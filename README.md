@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/brand/banner.jpg" alt="overtake. Your browser. Your sessions. Any agent." width="100%">
+  <img src="docs/brand/banner.png" alt="overtake. Your browser. Your sessions. Any agent." width="100%">
 </p>
 
 <p align="center">
