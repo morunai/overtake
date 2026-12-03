@@ -5,7 +5,7 @@ export interface SpaceTabV { tabId: number; openedBy: string; managed: boolean; 
 export interface SpaceV {
   spaceId: number; name: string; windowId: number | null; createdBy: string; owner: string | null; ownerName: string | null;
   ownerConnected: boolean; control: string; userReason: string | null; statusText: string; actionRequired: string | null;
-  error: string | null; tabs: SpaceTabV[]; createdAt: number;
+  error: string | null; tabs: SpaceTabV[]; createdAt: number; activityAt?: number;
 }
 export interface AgentV { agentKey: string; name: string; connected: boolean }
 export interface Snapshot { spaces: SpaceV[]; agents: AgentV[]; brokerConnected: boolean; strictInputGate: boolean | null }

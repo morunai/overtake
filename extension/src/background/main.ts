@@ -27,6 +27,8 @@ interface Space {
   error: string | null;
   tabs: Map<number, { tabId: number; openedBy: 'agent' | 'user'; managed: boolean }>;
   createdAt: number;
+  /** Last status or control change, for the overview's "2s ago". Missing in older saved state. */
+  activityAt?: number;
 }
 
 interface PersistedSpace extends Omit<Space, 'tabs'> {
@@ -155,7 +157,7 @@ function pushUi() {
 function uiSnapshot() {
   return {
     type: 'overtake:spaces',
-    spaces: [...spaces.values()].map(summary),
+    spaces: [...spaces.values()].map((s) => ({ ...summary(s), activityAt: s.activityAt ?? s.createdAt })),
     agents: [...agents.entries()].map(([agentKey, a]) => ({ agentKey, ...a })),
     brokerConnected: brokerPort !== null,
     strictInputGate,
@@ -170,6 +172,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
   s.ctl = r.state;
   if (s.ctl.owner) s.ownerName = agents.get(s.ctl.owner)?.name || s.ownerName;
   if (r.changed) {
+    s.activityAt = Date.now();
     persist();
     pushOverlay(s);
     executors.get(s.id)?.notify();
@@ -436,6 +439,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   let last = { x: 0, y: 0 };
   if (label) {
     s.statusText = label;
+    s.activityAt = Date.now();
     pushOverlay(s);
     pushUi();
   }
@@ -607,6 +611,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
     error: null,
     tabs: new Map(),
     createdAt: Date.now(),
+    activityAt: Date.now(),
   };
   if (tab?.id !== undefined) {
     addTab(s, { tabId: tab.id, openedBy: createdBy, managed: createdBy === 'agent' });
@@ -947,6 +952,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const d = gate(s.ctl, agentKey);
       if (!d.run && !d.wait) throw new OvertakeError(d.code, d.message);
       s.statusText = String(args.text ?? '').slice(0, 120);
+      s.activityAt = Date.now();
       persist();
       pushOverlay(s);
       pushUi();

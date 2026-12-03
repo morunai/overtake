@@ -1,7 +1,11 @@
-// Spaces overview: stable card order, a selection ring, hover controls, one caption line,
-// a "+" tile and a keyboard hint.
-import { human, ownerState, activity, controls, identityOf, el, activeTab, host, type Snapshot, type SpaceV } from './ui.ts';
-import { AGENT_LOGO } from '../ui/identity.ts';
+// Spaces overview: one bordered card per Space in a stable order (preview, who and what,
+// the actions that fit its state), filters for the Spaces that need the user, a New Space
+// tile, and an empty state that walks through setup.
+import { human, identityOf, el, activeTab, type Snapshot, type SpaceV } from './ui.ts';
+
+type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
+type Filter = 'all' | 'needs' | 'paused';
+interface Act { action: string; label: string; icon?: string }
 
 let snap: Snapshot = { spaces: [], agents: [], brokerConnected: false, strictInputGate: null };
 const previews: Record<number, { dataUrl: string; at: number }> = {};
@@ -11,30 +15,28 @@ let confirming: number | null = null;
 let renaming: number | null = null;
 let menuFor: number | null = null;
 let detailsOpen = false;
+let filter: Filter = 'all';
 let newTileNode: HTMLElement | null = null;
 let firstSnapshot = true;
 
-const grid = document.getElementById('grid')!;
-const panel = document.getElementById('panel')!;
-const toast = document.getElementById('toast')!;
-const menu = document.getElementById('menu')!;
-const titleBtn = document.getElementById('title')!;
-const agentsBtn = document.getElementById('agents')!;
+const $ = (id: string) => document.getElementById(id)!;
+const grid = $('grid');
+const panel = $('panel');
+const toast = $('toast');
+const agentsBtn = $('agents');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
-const svg = (body: string, vb = '0 0 16 16') => `<svg viewBox="${vb}" aria-hidden="true">${body}</svg>`;
-const ICONS: Record<string, string> = {
-  takeover: svg('<path d="M5.5 8V3.6a1.1 1.1 0 0 1 2.2 0V7m0-.6V2.6a1.1 1.1 0 0 1 2.2 0V7m0-.4V3.8a1.1 1.1 0 0 1 2.2 0v5.4c0 2.7-1.8 4.8-4.4 4.8-1.8 0-2.7-.8-3.7-2.2L2.6 9.1a1.1 1.1 0 0 1 1.8-1.3L5.5 9.3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>'),
-  pause: svg('<rect x="4" y="3" width="2.6" height="10" rx="1" fill="currentColor"/><rect x="9.4" y="3" width="2.6" height="10" rx="1" fill="currentColor"/>'),
-  resume: svg('<path d="M5 3.2v9.6a.6.6 0 0 0 .9.5l7.4-4.8a.6.6 0 0 0 0-1L5.9 2.7a.6.6 0 0 0-.9.5Z" fill="currentColor"/>'),
-  stop: svg('<rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/>'),
-  giveback: svg('<path d="M6 4 2.5 7.5 6 11M3 7.5h6.5a4 4 0 0 1 4 4V13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'),
-  dismissError: svg('<path d="m3.5 8.5 3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'),
-  close: svg('<path d="m4 4 8 8m0-8-8 8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>'),
-  plus: svg('<path d="M20 6v28M6 20h28" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>', '0 0 40 40'),
-  more: svg('<circle cx="3.5" cy="8" r="1.4" fill="currentColor"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/><circle cx="12.5" cy="8" r="1.4" fill="currentColor"/>'),
-  tabs: svg('<rect x="2.5" y="4.5" width="9" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5 2.5h6.5a2 2 0 0 1 2 2V11" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>'),
-  user: svg('<circle cx="8" cy="5.6" r="2.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 13.5c.8-2.4 2.7-3.6 5-3.6s4.2 1.2 5 3.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>'),
+const svg = (body: string, vb = '0 0 24 24') => `<svg viewBox="${vb}" aria-hidden="true">${body}</svg>`;
+const ICONS = {
+  pause: svg('<path d="M9 5v14M15 5v14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>'),
+  square: svg('<rect x="4" y="4" width="16" height="16" rx="3" fill="currentColor"/>'),
+  giveback: svg('<path d="M9 6 4.5 10.5 9 15M5 10.5h9a5 5 0 0 1 5 5V18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'),
+  more: svg('<circle cx="5.5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="18.5" cy="12" r="1.8" fill="currentColor"/>'),
+  close: svg('<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>'),
+  plus: svg('<path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>'),
+  lock: svg('<g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></g>'),
+  check: svg('<path d="M5 12l5 5 9-10" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'),
+  cursor: '<svg class="cursor" viewBox="0 0 16 18" aria-hidden="true"><path d="M1 1 L1 15 L5 11.5 L8 17 L10.5 15.8 L7.6 10.4 L13 10 Z" fill="#e5243b" stroke="#0b0b0c" stroke-width="1.2" stroke-linejoin="round"/></svg>',
 };
 
 function flash(msg: string) {
@@ -56,125 +58,172 @@ function ordered(): SpaceV[] {
   return [...snap.spaces].sort((a, b) => a.createdAt - b.createdAt || a.spaceId - b.spaceId);
 }
 
-/** Compact status pill. A strong accent only where the user is needed. */
-function pill(s: SpaceV): { cls: string; text: string } | null {
-  if (s.error) return { cls: 'failed', text: 'Failed' };
-  if (s.control === 'AGENT_CONTROL') return { cls: 'running', text: 'Running' };
-  if (s.userReason === 'handoff') return { cls: 'attention', text: 'Needs you' };
-  if (s.control === 'AGENT_PAUSED') return { cls: 'quiet', text: 'Paused' };
-  if (s.control === 'STOPPED') return { cls: 'quiet', text: 'Stopped' };
-  if (s.userReason === 'takeover') return { cls: 'quiet', text: 'You have control' };
-  if (s.userReason === 'agent-disconnected') return { cls: 'quiet', text: 'Agent left' };
-  return null;
+/** Who drives the Space right now, as the card shows it. */
+function kind(s: SpaceV): { key: Kind; label: string } {
+  if (s.error) return { key: 'failed', label: 'Failed' };
+  switch (s.control) {
+    case 'AGENT_CONTROL': return { key: 'agent', label: 'Agent driving' };
+    case 'AGENT_PAUSED': return { key: 'paused', label: 'Paused' };
+    case 'STOPPED': return { key: 'stopped', label: 'Stopped' };
+  }
+  if (s.userReason === 'handoff') return { key: 'needs', label: 'Needs you' };
+  if (s.userReason === 'takeover') return { key: 'human', label: 'You have control' };
+  if (s.userReason === 'agent-disconnected') return { key: 'idle', label: 'Agent left' };
+  return { key: 'idle', label: s.createdBy === 'user' && !s.owner ? 'No agent' : 'Idle' };
+}
+
+function matches(s: SpaceV, f: Filter): boolean {
+  const k = kind(s).key;
+  if (f === 'needs') return k === 'needs' || k === 'failed';
+  if (f === 'paused') return k === 'paused' || k === 'human';
+  return true;
 }
 
 function who(s: SpaceV): string {
   const id = identityOf(s);
   if (id) return id.label;
-  return s.createdBy === 'user' ? 'You' : '';
+  return s.createdBy === 'user' ? 'You' : 'Agent';
 }
 
-/** Columns that keep previews near 428 px at a 2000 px wide window. */
-function layoutCards() {
-  const style = getComputedStyle(grid);
-  const avail = grid.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-  if (avail <= 0) return;
-  const gap = parseFloat(style.columnGap) || 0;
-  const target = 480;
-  let cols = Math.max(1, Math.round((avail + gap) / (target + gap)));
-  const width = () => (avail - (cols - 1) * gap) / cols;
-  while (width() > 640) cols++;
-  while (cols > 1 && width() < 300) cols--;
-  grid.style.setProperty('--columns', String(cols));
-  grid.style.setProperty('--card-width', `${Math.floor(width())}px`);
-  placeHint();
+/** The latest thing that happened in the Space, one line. */
+function lastLine(s: SpaceV): string {
+  if (s.error) return s.error;
+  if (s.control === 'AGENT_CONTROL') return s.statusText && s.statusText !== 'Starting' ? s.statusText : 'starting';
+  if (s.control === 'AGENT_PAUSED') return 'paused by you';
+  if (s.control === 'STOPPED') return 'stopped';
+  if (s.userReason === 'handoff') return 'waiting for you';
+  if (s.userReason === 'takeover') return s.ownerConnected ? 'you took over · agent waiting' : 'you took over';
+  if (s.userReason === 'agent-disconnected') return 'agent disconnected';
+  const title = activeTab(s)?.title;
+  return title && title !== 'New Tab' ? title : 'idle';
 }
 
-/** The keyboard hint sits at the bottom, but never on top of a Space. */
-function placeHint() {
-  const hint = document.getElementById('hint')!;
-  const last = grid.lastElementChild?.getBoundingClientRect();
-  const top = innerHeight - hint.offsetHeight - 24;
-  hint.classList.toggle('covered', !!last && last.bottom + 16 > top);
+function ago(t?: number): string {
+  if (!t) return '';
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 2) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
 }
-addEventListener('scroll', placeHint, { passive: true });
-new ResizeObserver(layoutCards).observe(grid);
 
-function columns(): number {
-  return Number(grid.style.getPropertyValue('--columns')) || 1;
+/** Address bar text: host and path only. Query strings and fragments can hold tokens. */
+function where(s: SpaceV): { text: string; secure: boolean } {
+  const url = activeTab(s)?.url;
+  if (!url || url === 'about:blank' || url.startsWith('chrome://newtab')) return { text: 'New tab', secure: false };
+  try {
+    const u = new URL(url);
+    const text = (/^https?:$/.test(u.protocol) ? `${u.host}${u.pathname}` : `${u.protocol}//${u.host}${u.pathname}`).replace(/\/$/, '');
+    return { text, secure: u.protocol === 'https:' };
+  } catch {
+    return { text: 'New tab', secure: false };
+  }
+}
+
+/** Contextual actions only: one primary button and the icons that make sense in this state. */
+function actions(s: SpaceV): { primary: Act; icons: Act[] } {
+  const k = kind(s).key;
+  const canGiveBack = !!s.owner && s.ownerConnected;
+  if (k === 'failed') return { primary: { action: 'dismissError', label: 'Dismiss' }, icons: [] };
+  if (k === 'agent') return { primary: { action: 'takeover', label: 'Take over' }, icons: [{ action: 'pause', label: 'Pause', icon: ICONS.pause }] };
+  if (k === 'paused') return { primary: { action: 'resume', label: 'Resume' }, icons: [] };
+  if (k === 'needs') return { primary: { action: 'switch', label: 'Open Space' }, icons: canGiveBack ? [{ action: 'giveback', label: 'Hand back to agent', icon: ICONS.giveback }] : [] };
+  if (k === 'human' && canGiveBack) return { primary: { action: 'giveback', label: 'Hand back to agent' }, icons: [] };
+  return { primary: { action: 'switch', label: 'Open Space' }, icons: [] };
+}
+
+function run(action: string, spaceId: number) {
+  if (action === 'switch') openSpace(spaceId);
+  else void act(action, spaceId);
+}
+
+function iconButton(label: string, icon: string, cls = ''): HTMLButtonElement {
+  const b = el('button', { class: `ico ${cls}`.trim(), title: label, 'aria-label': label });
+  b.innerHTML = icon;
+  return b;
+}
+
+function skeleton(): HTMLElement {
+  const bar = (w = '') => el('span', w ? { style: `width:${w}` } : {});
+  return el('div', { class: 'skel', 'aria-hidden': 'true' },
+    el('div', {}, bar(), bar('80%'), bar('60%')),
+    el('div', {}, el('span', { class: 'block' }), bar('90%'), bar('70%'), bar('50%')));
 }
 
 function card(s: SpaceV): HTMLElement {
+  const k = kind(s).key;
+  const url = el('div', { class: 'url' });
+  url.innerHTML = ICONS.lock;
+  url.append(el('span'));
   const prev = previews[s.spaceId];
-  const shot = el('div', { class: 'shot' });
-  if (prev) shot.append(el('img', { src: prev.dataUrl, alt: '' }));
-  else shot.append(el('div', { class: 'empty' }, host(activeTab(s)?.url) || 'No preview yet'));
-  shot.append(el('div', { class: 'glow' }), el('div', { class: 'status' }));
-
-  const hov = el('div', { class: 'hov' });
-  for (const c of controls(s)) {
-    const b = el('button', { class: `round${c.action === 'stop' ? ' danger' : ''}`, title: c.label, 'aria-label': c.label });
-    b.innerHTML = ICONS[c.action] ?? ICONS.dismissError;
-    b.addEventListener('click', (e) => {
-      e.stopPropagation();
-      void act(c.action, s.spaceId);
-    });
-    hov.append(b);
+  const view = el('div', { class: 'view' }, prev ? el('img', { src: prev.dataUrl, alt: '' }) : skeleton());
+  const shot = el('div', { class: 'shot' }, url, view);
+  if (k === 'agent') shot.insertAdjacentHTML('beforeend', ICONS.cursor);
+  if (k === 'needs') {
+    const pill = el('span');
+    pill.innerHTML = ICONS.lock;
+    pill.append(el('i', { class: 'why' }));
+    shot.append(el('div', { class: 'ask' }, pill));
   }
-  const x = el('button', { class: 'round end', title: 'Close Space', 'aria-label': 'Close Space' });
-  x.innerHTML = ICONS.close;
-  x.addEventListener('click', (e) => {
-    e.stopPropagation();
-    confirming = s.spaceId;
-    render();
-  });
-  hov.append(x);
-
-  const frame = el('div', { class: 'frame' }, shot, hov);
   if (confirming === s.spaceId) {
     const yes = el('button', { class: 'danger' }, 'Close');
     const no = el('button', {}, 'Cancel');
-    yes.addEventListener('click', (e) => {
-      e.stopPropagation();
+    yes.addEventListener('click', () => {
       confirming = null;
       void act('close', s.spaceId);
     });
-    no.addEventListener('click', (e) => {
-      e.stopPropagation();
+    no.addEventListener('click', () => {
       confirming = null;
       render();
     });
-    frame.append(el('div', { class: 'confirm' }, el('p', {}, s.control === 'AGENT_CONTROL' ? 'Stop the task and close this Space?' : 'Close this Space and its window?'), el('div', {}, no, yes)));
+    const box = el('div', { class: 'confirm' }, el('p', {}, k === 'agent' ? 'Stop the task and close this Space?' : 'Close this Space and its window?'), el('div', {}, no, yes));
+    box.addEventListener('click', (e) => e.stopPropagation());
+    shot.append(box);
   }
 
-  const p = pill(s);
-  const name = renaming === s.spaceId ? renameInput(s) : (() => {
-    const n = el('span', { class: 'name', title: 'Double-click to rename' }, s.name);
-    n.addEventListener('dblclick', (e) => {
+  const task = renaming === s.spaceId ? renameInput(s) : (() => {
+    const t = el('div', { class: 'task', title: 'Double-click to rename' });
+    t.addEventListener('dblclick', (e) => {
       e.stopPropagation();
       renaming = s.spaceId;
       render();
     });
-    n.addEventListener('click', (e) => e.detail > 1 && e.stopPropagation());
-    return n;
+    return t;
   })();
-  const id = identityOf(s);
-  const badge = el('span', { class: `who${id ? '' : ' user'}`, title: who(s) || 'Agent', 'aria-label': who(s) || 'Agent' });
-  badge.innerHTML = id ? AGENT_LOGO[id.kind] : s.createdBy === 'user' ? ICONS.user : AGENT_LOGO.generic;
-  const tabs = el('span', { class: 'tabs', title: `${s.tabs.length} tab${s.tabs.length === 1 ? '' : 's'}` });
-  tabs.innerHTML = ICONS.tabs;
-  tabs.append(el('span', {}, tabCount(s)));
-  const more = el('button', { class: 'more', title: 'More', 'aria-label': 'More actions', 'aria-haspopup': 'menu', 'aria-expanded': String(menuFor === s.spaceId) });
-  more.innerHTML = ICONS.more;
-  more.addEventListener('click', (e) => {
-    e.stopPropagation();
+  const body = el('div', { class: 'body' },
+    el('div', { class: 'top' }, el('span', { class: 'who' }), el('span', { class: 'state' })),
+    task,
+    el('div', { class: 'meta' }, el('span', { class: 'status' }), el('span', { class: 'ago' })));
+
+  const { primary, icons } = actions(s);
+  const main = el('button', { class: 'act' }, primary.label);
+  main.addEventListener('click', () => run(primary.action, s.spaceId));
+  const foot = el('div', { class: 'foot' }, main);
+  for (const a of icons) {
+    const b = iconButton(a.label, a.icon!);
+    b.addEventListener('click', () => run(a.action, s.spaceId));
+    foot.append(b);
+  }
+  const x = iconButton(k === 'agent' ? 'Stop and close Space' : 'Close Space', ICONS.square, 'close');
+  x.addEventListener('click', () => {
+    confirming = s.spaceId;
+    menuFor = null;
+    render();
+  });
+  const more = iconButton('More actions', ICONS.more, 'more');
+  more.setAttribute('aria-haspopup', 'menu');
+  more.setAttribute('aria-expanded', String(menuFor === s.spaceId));
+  more.addEventListener('click', () => {
     menuFor = menuFor === s.spaceId ? null : s.spaceId;
     render();
   });
-  const cap = el('div', { class: 'cap' }, badge, name, p ? el('span', { class: `pill ${p.cls}` }, p.text) : null, tabs, more);
-  if (menuFor === s.spaceId) cap.append(cardMenu(s));
+  foot.append(x, more);
+  if (menuFor === s.spaceId) foot.append(cardMenu(s));
+  // The footer holds buttons only: a click between them does not open the Space.
+  foot.addEventListener('click', (e) => e.stopPropagation());
 
-  const c = el('article', { class: 'card', tabindex: '0', 'data-space': String(s.spaceId) }, frame, cap, el('div', { class: 'flow' }));
+  const c = el('article', { class: 'card', tabindex: '0', 'data-space': String(s.spaceId) }, shot, body, foot, el('div', { class: 'flow' }));
   // One click opens the Space. Never rebuild the grid from pointer or focus handlers:
   // replacing the card between mousedown and mouseup makes the browser drop the click.
   c.addEventListener('click', (e) => {
@@ -186,25 +235,23 @@ function card(s: SpaceV): HTMLElement {
   return c;
 }
 
-const tabCount = (s: SpaceV) => String(s.tabs.length);
-
-/** The "..." menu on a card: rename, details, close. */
+/** The "..." menu on a card: rename, details, and stopping the agent without closing. */
 function cardMenu(s: SpaceV): HTMLElement {
-  const item = (label: string, run: () => void, cls = '') => {
+  const item = (label: string, fn: () => void, cls = '') => {
     const b = el('button', { role: 'menuitem', class: cls }, label);
     b.addEventListener('click', (e) => {
       e.stopPropagation();
       menuFor = null;
-      run();
+      fn();
     });
     return b;
   };
+  const shown = detailsOpen && selected === s.spaceId;
   const pop = el('div', { class: 'pop', role: 'menu' },
     item('Rename', () => { renaming = s.spaceId; render(); }),
-    item(detailsOpen && selected === s.spaceId ? 'Hide details' : 'Show details', () => { select(s.spaceId); toggleDetails(!(detailsOpen && selected === s.spaceId)); render(); }),
-    item('Close Space', () => { confirming = s.spaceId; render(); }, 'danger'),
+    item(shown ? 'Hide details' : 'Show details', () => { select(s.spaceId); toggleDetails(!shown); render(); }),
+    s.control === 'AGENT_CONTROL' ? item('Stop agent, keep window', () => void act('stop', s.spaceId), 'danger') : null,
   );
-  pop.addEventListener('click', (e) => e.stopPropagation());
   return pop;
 }
 
@@ -227,30 +274,37 @@ function renameInput(s: SpaceV): HTMLElement {
   });
   i.addEventListener('blur', () => void commit());
   setTimeout(() => i.select(), 0);
-  return el('span', { class: 'name' }, i);
+  return el('div', { class: 'task' }, i);
 }
 
 /** Card structure: anything that changes which elements a card has. Text and state
  *  classes are patched in place (patchCard), so frequent agent updates never rebuild it. */
 function cardKey(s: SpaceV): string {
-  return [pill(s)?.text ?? '', controls(s).map((c) => c.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId, who(s), s.createdBy, !!previews[s.spaceId]].join('|');
+  const a = actions(s);
+  return [kind(s).key, a.primary.action, a.icons.map((x) => x.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId, !!previews[s.spaceId]].join('|');
+}
+
+function setText(root: Element, sel: string, text: string, title = false) {
+  const n = root.querySelector(sel);
+  if (!n) return;
+  if (n.textContent !== text) n.textContent = text;
+  if (title && n.getAttribute('title') !== text) n.setAttribute('title', text);
 }
 
 function patchCard(c: HTMLElement, s: SpaceV) {
-  const st = ownerState(s);
+  const st = kind(s);
   const cls = `card ${st.key}${busy.has(s.spaceId) ? ' busy' : ''}${selected === s.spaceId ? ' sel' : ''}`;
   if (c.className !== cls) c.className = cls;
-  c.setAttribute('aria-label', `${s.name}${pill(s) ? `, ${pill(s)!.text}` : ''}`);
-  const name = c.querySelector('.cap .name');
-  if (name && renaming !== s.spaceId && name.textContent !== s.name) name.textContent = s.name;
-  const tabs = c.querySelector('.cap .tabs span');
-  if (tabs && tabs.textContent !== tabCount(s)) tabs.textContent = tabCount(s);
-  const status = c.querySelector('.status');
-  const a = activity(s);
-  if (status && status.textContent !== a) status.textContent = a;
-  const empty = c.querySelector('.shot .empty');
-  const e = host(activeTab(s)?.url) || 'No preview yet';
-  if (empty && empty.textContent !== e) empty.textContent = e;
+  c.setAttribute('aria-label', `${s.name}, ${who(s)}, ${st.label}`);
+  const w = where(s);
+  setText(c, '.url span', w.text, true);
+  c.querySelector('.url')?.classList.toggle('plain', !w.secure);
+  setText(c, '.ask .why', s.actionRequired || 'The agent needs your help', true);
+  setText(c, '.who', who(s));
+  setText(c, '.state', st.label);
+  if (renaming !== s.spaceId) setText(c, '.task', s.name);
+  setText(c, '.meta .status', lastLine(s), true);
+  setText(c, '.meta .ago', ago(s.activityAt ?? s.createdAt));
 }
 
 function select(id: number) {
@@ -262,14 +316,14 @@ function select(id: number) {
 
 /** Opening a Space: its preview grows to fill the view, then its window comes forward. */
 function openSpace(id: number) {
-  const frame = grid.querySelector<HTMLElement>(`.card[data-space="${id}"] .frame`);
-  if (!frame || reduced.matches || document.body.classList.contains('entering')) {
+  const shot = grid.querySelector<HTMLElement>(`.card[data-space="${id}"] .shot`);
+  if (!shot || reduced.matches || document.body.classList.contains('entering')) {
     void act('switch', id);
     return;
   }
-  const r = frame.getBoundingClientRect();
+  const r = shot.getBoundingClientRect();
   const z = el('div', { class: 'zoom' });
-  const img = frame.querySelector('img');
+  const img = shot.querySelector('img');
   if (img) z.append(el('img', { src: img.src, alt: '' }));
   Object.assign(z.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
   document.body.append(z);
@@ -284,7 +338,7 @@ function openSpace(id: number) {
 }
 
 function newTile(): HTMLElement {
-  const t = el('button', { class: 'new', title: 'New Space (N)' }, el('b', {}, 'New Space'), el('span', {}, 'Open a browser window for an agent'));
+  const t = el('button', { class: 'new', title: 'New Space (N)' }, el('b', {}, 'New Space'), el('span', {}, 'Open a window for an agent · press N'));
   t.insertAdjacentHTML('afterbegin', ICONS.plus);
   t.addEventListener('click', () => void newSpace());
   return t;
@@ -310,14 +364,14 @@ function renderPanel() {
     const dl = el('dl');
     const row = (k: string, v: string) => dl.append(el('dt', {}, k), el('dd', {}, v));
     row('space id', String(s.spaceId));
-    row('window id', String(s.windowId ?? '—'));
+    row('window id', String(s.windowId ?? '-'));
     row('created by', s.createdBy);
     row('control', s.control);
-    row('reason', s.userReason ?? '—');
-    row('owner name', s.ownerName ?? '—');
-    row('owner key', s.owner ?? '—');
+    row('reason', s.userReason ?? '-');
+    row('owner name', s.ownerName ?? '-');
+    row('owner key', s.owner ?? '-');
     row('connected', String(s.ownerConnected));
-    row('status', s.statusText || '—');
+    row('status', s.statusText || '-');
     panel.append(el('h3', {}, 'Space'), dl);
     panel.append(el('h3', {}, `Tabs (${s.tabs.length})`));
     for (const t of s.tabs) panel.append(el('div', { class: 'tab' }, `#${t.tabId} · ${t.openedBy}${t.managed ? ' · managed' : ''}${t.active ? ' · active' : ''}\n${t.url || ''}`));
@@ -340,34 +394,44 @@ function renderPanel() {
 
 function toggleDetails(open = !detailsOpen) {
   detailsOpen = open;
-  const b = menu.querySelector('[data-menu="details"]');
-  if (b) b.textContent = detailsOpen ? 'Hide details' : 'Show details';
   renderPanel();
 }
 
-function setMenu(open: boolean) {
-  menu.hidden = !open;
-  titleBtn.setAttribute('aria-expanded', String(open));
+/** Empty state: setup steps that follow what is actually connected. */
+function renderEmpty(connected: number) {
+  const step2 = $('step2');
+  const step3 = $('step3');
+  const state2 = step2.querySelector('.state')!;
+  const state3 = step3.querySelector('.state')!;
+  const names = [...new Set(snap.agents.filter((a) => a.connected).map((a) => identityOf({ owner: a.agentKey, ownerName: a.name } as SpaceV)?.label ?? a.name))];
+  step2.className = connected ? 'done' : 'current';
+  step3.className = connected ? 'current' : '';
+  state2.innerHTML = connected ? `${ICONS.check}Done` : snap.brokerConnected ? 'Waiting' : 'Bridge offline';
+  state3.textContent = connected ? 'Next' : '';
+  step2.querySelector('p')!.textContent = connected
+    ? `${names.join(', ')} ${names.length === 1 ? 'is' : 'are'} connected.`
+    : snap.brokerConnected
+      ? 'Add the Overtake MCP server to Claude Code or any MCP client.'
+      : 'The local bridge is not running. Run npm run install:host, then reload the extension.';
 }
-titleBtn.addEventListener('click', (e) => {
-  e.stopPropagation();
-  setMenu(menu.hidden !== false);
-});
-menu.addEventListener('click', (e) => {
-  const item = (e.target as HTMLElement).closest<HTMLElement>('[data-menu]');
-  if (!item) return;
-  setMenu(false);
-  if (item.dataset.menu === 'new') void newSpace();
-  if (item.dataset.menu === 'details') toggleDetails();
-});
+
+for (const b of $('filters').querySelectorAll<HTMLElement>('[data-filter]')) {
+  b.addEventListener('click', () => {
+    filter = b.dataset.filter as Filter;
+    menuFor = null;
+    confirming = null;
+    render();
+  });
+}
+agentsBtn.addEventListener('click', () => toggleDetails());
+$('newTop').addEventListener('click', () => void newSpace());
+$('newEmpty').addEventListener('click', () => void newSpace());
 document.addEventListener('click', (e) => {
-  if (!menu.hidden && !menu.contains(e.target as Node)) setMenu(false);
-  if (menuFor !== null && !(e.target as HTMLElement).closest?.('.pop')) {
+  if (menuFor !== null && !(e.target as HTMLElement).closest?.('.pop, .ico.more')) {
     menuFor = null;
     render();
   }
 });
-agentsBtn.addEventListener('click', () => toggleDetails());
 
 // A card can still be rebuilt when its structure changes (e.g. control state). Never do
 // that while a mouse button is down, or the click in progress is lost.
@@ -389,19 +453,39 @@ function render() {
     renderPending = true;
     return;
   }
-  const list = ordered();
+  const all = ordered();
+  const connected = snap.agents.filter((a) => a.connected).length;
+  agentsBtn.className = `chip${!snap.brokerConnected ? ' off' : connected ? ' on' : ''}`;
+  $('agentText').textContent = !snap.brokerConnected ? 'Bridge offline' : connected ? `${connected} agent${connected === 1 ? '' : 's'} connected` : 'No agents connected';
+  agentsBtn.title = snap.brokerConnected ? 'Show details' : 'Bridge offline: agents cannot reach Chrome. Show details';
+  document.title = `${all.length} Space${all.length === 1 ? '' : 's'} · Overtake`;
+
+  const has = all.length > 0;
+  $('list').hidden = !has;
+  $('empty').hidden = has;
+  $('emptyHint').hidden = has;
+  $('newTop').hidden = !has;
+  if (!has) {
+    filter = 'all';
+    renderEmpty(connected);
+  }
+
+  for (const b of $('filters').querySelectorAll<HTMLElement>('[data-filter]')) {
+    const f = b.dataset.filter as Filter;
+    const n = all.filter((s) => matches(s, f)).length;
+    b.setAttribute('aria-selected', String(f === filter));
+    b.classList.toggle('has', n > 0);
+    const count = b.querySelector('span')!;
+    if (count.textContent !== String(n)) count.textContent = String(n);
+  }
+
+  const list = all.filter((s) => matches(s, filter));
   if (selected !== null && !list.some((s) => s.spaceId === selected)) selected = null;
   if (selected === null && list.length) {
     // Start on the Space that most needs the user, else the one an agent is driving.
     const pick = list.find((s) => s.userReason === 'handoff' || s.error) || list.find((s) => s.control === 'AGENT_CONTROL') || list[list.length - 1];
     selected = pick.spaceId;
   }
-  document.getElementById('count')!.textContent = `${list.length} Space${list.length === 1 ? '' : 's'}`;
-  const n = snap.agents.filter((a) => a.connected).length;
-  document.getElementById('agentCount')!.textContent = String(n);
-  agentsBtn.classList.toggle('off', !snap.brokerConnected);
-  agentsBtn.title = snap.brokerConnected ? `${n} agent${n === 1 ? '' : 's'} connected` : 'Bridge offline: agents cannot reach Chrome';
-  document.getElementById('bridge')!.textContent = agentsBtn.title;
 
   const focused = document.activeElement?.closest?.('.card') ? selected : null;
   // Keyed update: keep each card element while its structure is unchanged, patch text and
@@ -419,28 +503,35 @@ function render() {
     patchCard(c, s);
     nodes.push(c);
   }
-  nodes.push(newTileNode ??= newTile());
+  if (filter === 'all') nodes.push(newTileNode ??= newTile());
   nodes.forEach((node, i) => {
     if (grid.children[i] !== node) grid.insertBefore(node, grid.children[i] ?? null);
   });
   while (grid.children.length > nodes.length) grid.lastElementChild!.remove();
   if (focused !== null && !document.activeElement?.closest?.('.card')) (grid.querySelector('.card.sel') as HTMLElement | null)?.focus({ preventScroll: true });
+
+  const none = $('none');
+  none.hidden = !has || list.length > 0;
+  none.textContent = filter === 'needs' ? 'Nothing needs you right now.' : 'No paused Spaces.';
   renderPanel();
-  layoutCards();
-  document.title = `${list.length} Space${list.length === 1 ? '' : 's'} · Overtake`;
-  const hintText = document.getElementById('hintText')!;
-  const mode = list.length ? 'spaces' : 'empty';
-  if (hintText.dataset.mode !== mode) {
-    hintText.dataset.mode = mode;
-    hintText.innerHTML = list.length
-      ? 'Press <kbd>N</kbd> for a new Space, <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>S</kbd> to come back here'
-      : '<b>Agents open a Space</b> when they start working. Press <kbd>N</kbd> to open one yourself';
+}
+
+// "2s ago" keeps counting without re-rendering the cards.
+setInterval(() => {
+  for (const c of grid.querySelectorAll<HTMLElement>('.card[data-space]')) {
+    const s = snap.spaces.find((x) => x.spaceId === Number(c.dataset.space));
+    if (s) setText(c, '.meta .ago', ago(s.activityAt ?? s.createdAt));
   }
+}, 1000);
+
+function columns(): number {
+  return getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length || 1;
 }
 
 document.addEventListener('keydown', (e) => {
-  if ((e.target as HTMLElement).tagName === 'INPUT') return;
-  const list = ordered();
+  const target = e.target as HTMLElement;
+  if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.closest('[role="tablist"]')) return;
+  const list = ordered().filter((s) => matches(s, filter));
   const i = list.findIndex((s) => s.spaceId === selected);
   const move = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: columns(), ArrowUp: -columns() }[e.key];
   if (move !== undefined && list.length) {
@@ -448,7 +539,7 @@ document.addEventListener('keydown', (e) => {
     const next = list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + move)))];
     select(next.spaceId);
     grid.querySelector<HTMLElement>(`.card[data-space="${next.spaceId}"]`)?.focus({ preventScroll: false });
-  } else if (e.key === 'Enter' && selected !== null) {
+  } else if (e.key === 'Enter' && selected !== null && target.closest('.card')) {
     openSpace(selected);
   } else if (e.key === 'i') {
     toggleDetails();
@@ -456,13 +547,9 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     void newSpace();
   } else if (e.key === 'Escape') {
-    setMenu(false);
     if (detailsOpen) toggleDetails(false);
-    if (menuFor !== null) {
+    if (menuFor !== null || confirming !== null) {
       menuFor = null;
-      render();
-    }
-    if (confirming !== null) {
       confirming = null;
       render();
     }
@@ -493,7 +580,7 @@ port.onMessage.addListener((msg) => {
     // Swap preview images in place: no full re-render, no flicker.
     for (const [id, p] of Object.entries(msg.previews as Record<string, { dataUrl: string }>)) {
       const c = grid.querySelector(`.card[data-space="${Number(id)}"]`);
-      const img = c?.querySelector('.shot img') as HTMLImageElement | null;
+      const img = c?.querySelector('.view img') as HTMLImageElement | null;
       if (img) img.src = p.dataUrl;
       else if (c && renaming === null) render();
     }
