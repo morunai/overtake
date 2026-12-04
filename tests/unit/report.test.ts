@@ -1,0 +1,97 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { describeAction, instructions, isRelevant, renderMarkdown, shortUrl, shortenTokens, statusText, toCurl, type Report } from '../../mcp/report.ts';
+import type { ActionEvent } from '../../mcp/engine.ts';
+
+const act = (a: Partial<ActionEvent> & Pick<ActionEvent, 'kind'>): ActionEvent => ({ tabId: 1, at: 0, endedAt: 0, ...a });
+
+test('only pages, API calls, writes and failures get a row', () => {
+  assert.equal(isRelevant({ type: 'Document', method: 'GET', url: 'https://a.test/' }), true);
+  assert.equal(isRelevant({ type: 'XHR', method: 'GET', url: 'https://a.test/api' }), true);
+  assert.equal(isRelevant({ type: 'Other', method: 'POST', url: 'https://a.test/save' }), true);
+  assert.equal(isRelevant({ type: 'Image', method: 'GET', url: 'https://a.test/a.png' }), false);
+  assert.equal(isRelevant({ type: 'Image', method: 'GET', url: 'https://a.test/a.png', status: 404 }), true);
+  assert.equal(isRelevant({ type: 'Ping', method: 'POST', url: 'https://t.test/collect' }), false);
+  assert.equal(isRelevant({ type: 'Preflight', method: 'OPTIONS', url: 'https://a.test/api' }), false);
+  assert.equal(isRelevant({ type: 'Script', method: 'GET', url: 'https://a.test/x.js', failed: 'net::ERR_FAILED' }), true);
+  assert.equal(isRelevant({ type: 'XHR', method: 'GET', url: 'data:text/plain,hi' }), false);
+});
+
+test('actions read as instructions a person can follow', () => {
+  assert.equal(describeAction(act({ kind: 'click', desc: 'button "Add to cart"' })), 'Click the "Add to cart" button');
+  assert.equal(describeAction(act({ kind: 'click', desc: '#add', count: 2 })), 'Double-click #add');
+  assert.equal(describeAction(act({ kind: 'type', desc: 'textbox "Coupon"', text: 'SAVE10', submit: true })), 'Type "SAVE10" into the "Coupon" field and press Enter');
+  assert.equal(describeAction(act({ kind: 'type', desc: 'textbox "Password"', secret: true })), 'Type into the "Password" field (value hidden)');
+  assert.equal(describeAction(act({ kind: 'select', desc: 'combobox "Size"', values: ['Large'] })), 'Choose "Large" in the "Size" dropdown');
+  assert.equal(describeAction(act({ kind: 'navigate', url: 'https://a.test/p?token=abc&id=4' })), 'Open https://a.test/p?token=%5Bredacted%203%20chars%5D&id=4');
+  // A hover right before clicking the same element is part of the click; scrolls collapse.
+  assert.deepEqual(instructions([
+    act({ kind: 'hover', desc: 'link "Menu"' }), act({ kind: 'click', desc: 'link "Menu"' }),
+    act({ kind: 'scroll', desc: 'down' }), act({ kind: 'scroll', desc: 'down' }), act({ kind: 'press', keys: 'Meta+R' }),
+  ]), ['Click the "Menu" link', 'Scroll down', 'Press Meta+R']);
+});
+
+test('URLs, statuses and tokens are shown short', () => {
+  assert.equal(shortUrl('https://a.test/cart/add?x=1', 'https://a.test/p'), '/cart/add?x=1');
+  assert.equal(shortUrl('https://cdn.test/a.js', 'https://a.test/p'), 'cdn.test/a.js');
+  assert.equal(statusText({ requestId: '1', method: 'POST', url: 'https://a.test/add', status: 302, redirectedTo: 'https://a.test/p', startedAt: 0 }, 'https://a.test/'), '302 → /p');
+  assert.equal(statusText({ requestId: '1', method: 'GET', url: 'https://a.test/p', status: 200, fromCache: true, startedAt: 0 }), '200 (cache)');
+  assert.equal(statusText({ requestId: '1', method: 'GET', url: 'https://a.test/p', failed: 'net::ERR_ABORTED', startedAt: 0 }), 'failed (net::ERR_ABORTED)');
+  assert.equal(shortenTokens('Q7rT0aWb3kLm9xZe from cookie'), 'Q7rT…Ze from cookie');
+  assert.equal(shortenTokens('200 · cart count 1'), '200 · cart count 1');
+  assert.equal(shortenTokens('abcdefghijklmnopqrst'), 'abcdefghijklmnopqrst', 'letters only: a word, not a token');
+});
+
+test('cURL keeps useful headers and puts placeholders where the session goes', () => {
+  const c = toCurl({
+    method: 'POST', url: 'https://a.test/cart/add',
+    requestHeaders: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: 'Bearer [redacted 40 chars]', 'User-Agent': 'Chrome', 'X-CSRF-Token': '[redacted 20 chars]', 'sec-ch-ua': 'x', Cookie: 'sid=[redacted 9 chars]' },
+    postData: "product=4&note=it's",
+  });
+  assert.match(c, /^curl -X POST 'https:\/\/a\.test\/cart\/add'/);
+  assert.match(c, /-H 'Content-Type: application\/x-www-form-urlencoded'/);
+  assert.match(c, /-H 'Authorization: Bearer <your token>'/);
+  assert.match(c, /-H 'X-CSRF-Token: <redacted>'/);
+  assert.match(c, /-H 'Cookie: <your session cookies>'/);
+  assert.doesNotMatch(c, /User-Agent|sec-ch-ua|sid=/);
+  assert.match(c, /--data-raw 'product=4&note=it'\\''s'/);
+});
+
+test('the Markdown report has the steps, key requests and who wrote what', () => {
+  const r: Report = {
+    tabId: 1, title: 'Add to cart does nothing after a reload', bugId: 'BUG-118', environment: 'staging',
+    auto: { url: 'https://shop.test/p/42', browser: 'Chrome 143', viewport: '1280×800', date: '2026-12-03 21:40', agent: 'Claude Code' },
+    preconditions: ['Logged in as a test customer'], expected: 'Cart shows 1 item', actual: 'Cart stays at 0', attempts: { reproduced: 3, total: 3 },
+    hypothesis: 'The cached page kept an old form_key.', startedAt: 0, notes: new Map(), rows: new Map(), details: new Map(),
+    steps: [
+      { n: 1, title: 'Reload the page', how: 'Normal reload, not a hard reload.', notes: ['The page came from the cache.'], startedAt: 0, endedAt: 1, actions: [], others: { Image: 3, Script: 2 },
+        requests: [
+          { requestId: 'a', method: 'GET', url: 'https://shop.test/p/42', type: 'Document', status: 200, fromCache: true, ms: 18, startedAt: 0 },
+          { requestId: 'c', method: 'POST', url: 'https://shop.test/cart/add?retry=1', status: 200, ms: 90, startedAt: 0 },
+        ] },
+      { n: 2, title: 'Click Add to cart', notes: [], startedAt: 2, endedAt: 3, others: {}, actions: [act({ kind: 'click', desc: 'button "Add to cart"' })],
+        requests: [{ requestId: 'b.r1', method: 'POST', url: 'https://shop.test/cart/add', status: 302, redirectedTo: 'https://shop.test/p/42', ms: 140, startedAt: 2 }] },
+    ],
+  };
+  r.notes.set('b.r1', { requestId: 'b.r1', purpose: 'Adds the product to the cart', fields: [{ name: 'form_key', expected: 'Q7rT0aWb3kLm9xZe (cookie)', actual: 'nxmk2GPlqveRuv9z (cached page)' }] });
+  r.rows.set('b.r1', r.steps[1].requests[0]);
+  r.details.set('b.r1', { requestHeaders: {}, postData: 'product=42&qty=1', location: 'https://shop.test/p/42', curl: "curl -X POST 'https://shop.test/cart/add'" });
+  const md = renderMarkdown(r, new Map([[1, 'step-1.png']]));
+  assert.match(md, /^# BUG-118 · Add to cart does nothing after a reload/);
+  assert.match(md, /\*\*Reproduced 3\/3\*\* · staging · Chrome 143/);
+  assert.match(md, /## Before you start\n\n- Logged in as a test customer/);
+  assert.match(md, /### 1\. Reload the page\n\nNormal reload, not a hard reload\./);
+  assert.match(md, /> Note: The page came from the cache\./);
+  assert.match(md, /!\[After step 1\]\(step-1\.png\)/);
+  assert.match(md, /\| `GET \/p\/42` \| 200 \(cache\) \| 18 ms \|/);
+  assert.match(md, /_\+ 5 other requests \(3 Image, 2 Script\)_/);
+  assert.match(md, /\| `POST \/cart\/add\?retry=1` \| 200 \| 90 ms \| Adds the product to the cart \|/, 'what an API does applies to the same endpoint elsewhere');
+  assert.match(md, /### 2\. Click Add to cart\n\n- Click the "Add to cart" button/, 'no how: the recorded actions');
+  assert.match(md, /\| `POST \/cart\/add` \| 302 → \/p\/42 \| 140 ms \| Adds the product to the cart \|/);
+  assert.match(md, /### `POST \/cart\/add` → 302 → \/p\/42 \(step 2\)/);
+  assert.match(md, /\| form_key \| Q7rT…Ze \(cookie\) \| nxmk…9z \(cached page\) \|/);
+  assert.match(md, /```bash\ncurl -X POST/);
+  assert.match(md, /## Likely cause \(hypothesis\)[\s\S]*seen in 3 of 3 attempts\. For a developer to confirm\./);
+  assert.match(md, /written by Claude Code/);
+  assert.doesNotMatch(md, /—/, 'no em dashes');
+});

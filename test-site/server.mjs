@@ -8,6 +8,35 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const port = Number(process.env.PORT || 8765);
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json' };
 
+// A tiny shop for the repro report test: the product page puts the session's form key in its
+// form; adding to the cart posts the form and is answered by a redirect back to the page, like
+// classic server-rendered shops. A wrong form key is dropped without an error.
+let cartCount = 0;
+const cookieOf = (req, name) => (req.headers.cookie || '').split(/;\s*/).map((c) => c.split('=')).find(([k]) => k === name)?.[1];
+async function shop(req, res, url) {
+  if (url.pathname === '/api/cart') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ count: cartCount }));
+    return;
+  }
+  if (url.pathname === '/shop/cart/add' && req.method === 'POST') {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const form = new URLSearchParams(body);
+    if (form.get('form_key') && form.get('form_key') === cookieOf(req, 'fk')) cartCount += Number(form.get('qty') || 1);
+    res.writeHead(302, { location: '/shop' });
+    res.end();
+    return;
+  }
+  const fk = cookieOf(req, 'fk') || Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': `fk=${fk}; Path=/` });
+  res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Test Shop</title></head>
+<body style="font:16px system-ui;padding:24px"><h1>Desk lamp</h1><p>Cart: <span id="count">...</span></p>
+<form method="post" action="/shop/cart/add"><input type="hidden" name="form_key" value="${fk}"><input type="hidden" name="product" value="42">
+<label>Qty <input name="qty" value="1" size="2"></label> <button id="add">Add to cart</button></form>
+<script>fetch('/api/cart').then((r) => r.json()).then((j) => { document.getElementById('count').textContent = j.count; });</script></body></html>`);
+}
+
 export function startTestServer(p = port) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -32,6 +61,7 @@ export function startTestServer(p = port) {
       res.end(JSON.stringify({ ok: true, user: 'tester', access_token: 'test-access-secret' }));
       return;
     }
+    if (url.pathname === '/shop' || url.pathname === '/shop/cart/add' || url.pathname === '/api/cart') return shop(req, res, url);
     if (url.pathname === '/download') {
       const body = `report generated for ${url.searchParams.get('name') || 'test'}\n`;
       res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': `attachment; filename="overtake-report.txt"`, 'content-length': Buffer.byteLength(body) });
