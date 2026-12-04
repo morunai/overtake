@@ -61,24 +61,50 @@
     $$('[data-step]', addForm).forEach((b) => b.addEventListener('click', () => {
       qty.value = String(Math.max(1, Math.min(20, (Number.parseInt(qty.value, 10) || 1) + Number(b.dataset.step))));
     }));
-    addForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const btn = $('#addBtn');
-      btn.disabled = true;
-      btn.textContent = 'Adding...';
-      try {
-        const r = await post('/api/cart/add', Object.fromEntries(new FormData(addForm)));
-        if (!r.ok) throw new Error(r.error || 'Could not add to cart.');
-        // The server said ok: trust it (SHOP-12 makes that a lie).
+    const addBtn = $('#addBtn');
+    const buyNow = $('#buyNow');
+    // Both buttons are disabled while the request runs and enabled again after it.
+    async function add(thenCheckout) {
+      addBtn.disabled = buyNow.disabled = true;
+      addBtn.textContent = 'Adding...';
+      const r = await fetch('/api/cart/add', {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest' },
+        body: JSON.stringify(Object.fromEntries(new FormData(addForm))),
+      });
+      const data = await r.json(); // an error page is HTML: this throws, and nothing below runs
+      if (data.redirect) notices(data.messages);
+      else if (data.error) toast(data.error, 'bad');
+      else {
         toast(`Added to cart: ${$('h1').textContent}`, 'ok');
-        setBadge(r.count, true);
-      } catch (err) {
-        toast(err.message, 'bad');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Add to cart';
+        setBadge(data.sections?.cart?.count ?? data.count, true);
+        if (thenCheckout) location.href = '/checkout';
       }
+      addBtn.disabled = buyNow.disabled = false;
+      addBtn.textContent = 'Add to cart';
+    }
+    addForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      add(false);
     });
+    buyNow.addEventListener('click', () => add(true));
+  }
+
+  /** Notices from the server (for example "Your session has expired"), with a reload button. */
+  function notices(list) {
+    const box = $('#notices');
+    if (!box || !list?.length) return;
+    box.replaceChildren(...list.map((n) => {
+      const d = document.createElement('div');
+      d.className = `notice ${n.type === 'error' ? 'error' : 'info'}`;
+      d.textContent = n.text;
+      const b = document.createElement('button');
+      b.className = 'link';
+      b.textContent = 'Reload the page';
+      b.addEventListener('click', () => location.reload());
+      d.append(' ', b);
+      return d;
+    }));
+    box.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   // -------------------------------------------------------------------------
@@ -123,6 +149,48 @@
       msg.className = `coupon-msg ${c.ok ? 'ok' : 'bad'}`;
       if (c.ok) renderTotals(c);
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Error log: filter by level, new entries appear as they are logged.
+
+  const logList = $('#logList');
+  if (logList) {
+    let level = 'ALL';
+    const apply = () => $$('.log', logList).forEach((x) => (x.hidden = level !== 'ALL' && x.dataset.level !== level));
+    $$('#logFilter button').forEach((b) => b.addEventListener('click', () => {
+      level = b.dataset.level;
+      $$('#logFilter button').forEach((x) => x.classList.toggle('on', x === b));
+      apply();
+    }));
+    const el = (tag, cls, text) => {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text !== undefined) n.textContent = text;
+      return n;
+    };
+    const row = (e) => {
+      const a = el('article', `log ${e.level.toLowerCase()} fresh`);
+      a.dataset.level = e.level;
+      const h = el('header');
+      h.append(el('span', 'lvl', e.level), el('b', '', `#${e.seq}`), el('time', '', e.at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')), el('span', 'ch', e.channel));
+      a.append(h, el('p', 'msg', e.message));
+      if (Object.keys(e.context).length) a.append(el('code', 'ctx', JSON.stringify(e.context)));
+      if (e.stack) {
+        const d = el('details');
+        d.append(el('summary', '', 'Stack trace'), el('pre', '', e.stack));
+        a.append(d);
+      }
+      return a;
+    };
+    setInterval(async () => {
+      const r = await fetch(`/api/logs?after=${logList.dataset.after}`).then((x) => x.json()).catch(() => null);
+      if (!r?.entries.length) return;
+      $('.empty-log', logList)?.remove();
+      for (const e of r.entries) logList.prepend(row(e));
+      logList.dataset.after = r.entries.at(-1).seq;
+      apply();
+    }, 2000);
   }
 
   // -------------------------------------------------------------------------

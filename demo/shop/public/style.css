@@ -185,6 +185,38 @@ input, select { font: inherit; }
 .done { text-align: center; }
 .done .check { width: 64px; height: 64px; border-radius: 50%; background: var(--green); color: #fff; display: grid; place-items: center; font-size: 30px; margin: 0 auto 18px; }
 
+/* Notices */
+.notices:empty { display: none; }
+.notices { padding-top: 16px; }
+.notice { border-radius: 12px; padding: 12px 16px; font-size: 14px; margin-bottom: 8px; }
+.notice.error { background: #fbeae6; color: #8f2f1f; border: 1px solid #f1cdc4; }
+.notice.info { background: #e9f1ed; color: var(--green-2); border: 1px solid #cfe0d7; }
+.notice .link { color: inherit; font-weight: 600; margin-left: 6px; }
+.buy-now { margin-top: 12px; }
+
+/* Error log */
+.logs .section-head { align-items: start; }
+.log-filter { display: flex; gap: 6px; margin: 4px 0 14px; }
+.log-filter button { border: 1px solid var(--line); background: var(--paper); border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 13px; color: var(--soft); cursor: pointer; }
+.log-filter button.on { background: var(--ink); border-color: var(--ink); color: #fff; }
+.log-list { margin-bottom: 64px; }
+.log { background: var(--paper); border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 12px; padding: 12px 16px; margin-bottom: 10px; font-size: 14px; }
+.log.fresh { animation: fresh 1.6s ease-out; }
+@keyframes fresh { from { background: #fff8e6; } }
+.log header { display: flex; gap: 12px; align-items: center; font-size: 12.5px; color: var(--muted); }
+.log .lvl { font: 700 11px ui-monospace, Menlo, monospace; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px; background: var(--tint); color: var(--soft); }
+.log.warning { border-left-color: var(--gold); }
+.log.warning .lvl { background: #fbf0d9; color: #8a5d12; }
+.log.error, .log.critical { border-left-color: var(--red); }
+.log.error .lvl, .log.critical .lvl { background: #fbe4df; color: #8f2f1f; }
+.log.info { border-left-color: var(--green); }
+.log .ch { margin-left: auto; font-family: ui-monospace, Menlo, monospace; }
+.log .msg { margin: 8px 0 6px; font: 13.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink); overflow-wrap: anywhere; }
+.log .ctx { display: block; background: var(--tint); white-space: pre-wrap; overflow-wrap: anywhere; padding: 6px 8px; font-size: 12px; }
+.log details { margin-top: 8px; }
+.log summary { cursor: pointer; font-size: 13px; color: var(--soft); }
+.log pre { margin: 8px 0 0; background: #1f1d1a; color: #f1ece4; padding: 12px; border-radius: 8px; font-size: 12px; overflow: auto; }
+
 /* Demo bugs */
 .bug { display: flex; gap: 16px; background: var(--paper); border: 1px solid var(--line); border-radius: 16px; padding: 18px; margin: 14px 0; }
 .bug h3 { font-family: var(--sans); font-size: 16px; }

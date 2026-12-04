@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import { startShop } from '../../demo/shop/server.mjs';
 
+process.env.FERNWAY_QUIET = '1';
 let server: Server;
 let base: string;
 before(async () => {
@@ -33,7 +34,7 @@ function client() {
 
 test('pages render and the static files load', async () => {
   const c = client();
-  for (const p of ['/', '/c/kitchen', '/p/dutch-oven', '/search?q=mug', '/cart', '/bugs', '/account/login', '/help/shipping']) {
+  for (const p of ['/', '/c/kitchen', '/p/dutch-oven', '/search?q=mug', '/cart', '/bugs', '/account/login', '/help/shipping', '/admin/logs']) {
     const r = await c.go(p);
     assert.equal(r.status, 200, p);
   }
@@ -42,18 +43,45 @@ test('pages render and the static files load', async () => {
   assert.equal((await c.go('/static/../server.mjs')).status, 404);
 });
 
-test('SHOP-12: after signing in elsewhere, add to cart answers ok but adds nothing', async () => {
+test('SHOP-12: a stale form key makes add to cart fail with a 500 and a TypeError in the log', async () => {
   const c = client();
   const key = await c.formKey();
-  assert.equal((await (await c.add(key)).json()).count, 1);
+  const ok = await (await c.add(key)).json();
+  assert.equal(ok.count, 1);
+  assert.deepEqual(ok.sections, { cart: { count: 1 } }, 'the plugin adds the cart section');
   assert.equal((await c.go('/account/login', { form: { email: 'demo@fernway.test', password: 'demo1234' } })).status, 302);
-  const r = await c.add(key);
-  assert.equal(r.status, 200);
-  assert.equal((await c.cart()).count, 1, 'the stale key is dropped silently');
+  const broken = await c.add(key);
+  assert.equal(broken.status, 500);
+  assert.match(await broken.text(), /Error log record #\d+/);
+  const log = (await (await c.go('/api/logs')).json()).entries;
+  assert.ok(log.some((e: { level: string; message: string }) => e.level === 'WARNING' && e.message === 'Invalid form key: replaced (signed in)'), JSON.stringify(log));
+  const crit = log.find((e: { level: string }) => e.level === 'CRITICAL');
+  assert.equal(crit.message, 'TypeError: CartAddPlugin.afterExecute(): Argument #2 ($result) must be of type JsonResult, RedirectResult given');
+  assert.match(crit.stack, /app\/plugins\/cart-add\.mjs:\d+/);
+  assert.doesNotMatch(crit.stack, /\/Users\/|file:/, 'paths are relative to the shop');
+
+  // Fixed: the notice comes back as JSON and nothing is logged as critical.
   await c.bugs(['SHOP-31', 'SHOP-44', 'SHOP-57']);
-  const fixed = await c.add(key);
-  assert.equal(fixed.status, 409);
-  assert.match((await fixed.json()).error, /Reload the page/);
+  await c.go('/admin/logs/clear', { form: {} });
+  await c.go('/bugs/expire', { form: {} });
+  await c.go('/'); // any request replaces the expired key
+  const fixed = await (await c.add(await c.formKey().then(() => key))).json();
+  assert.equal(fixed.messages[0].text, 'Your session has expired. Reload the page and try again.');
+  assert.equal((await c.cart()).count, 1);
+  const after = (await (await c.go('/api/logs')).json()).entries;
+  assert.ok(after.every((e: { level: string }) => e.level !== 'CRITICAL'));
+});
+
+test('an expired form key is logged as expired', async () => {
+  const c = client();
+  await c.bugs([]);
+  const key = await c.formKey();
+  await c.go('/bugs/expire', { form: {} });
+  await c.go('/');
+  await c.add(key);
+  const w = (await (await c.go('/api/logs')).json()).entries.find((e: { level: string }) => e.level === 'WARNING');
+  assert.equal(w.message, 'Invalid form key: expired');
+  assert.equal(w.context.ttlMinutes, 20);
 });
 
 test('SHOP-31: the coupon discount grows with each quantity change, unless fixed', async () => {
@@ -77,6 +105,9 @@ test('SHOP-44: a ZIP code with a leading zero breaks the shipping quote, unless 
   assert.equal((await c.go('/api/shipping?zip=94107')).status, 200);
   const broken = await c.go('/api/shipping?zip=02134');
   assert.equal(broken.status, 500);
+  const crit = (await (await c.go('/api/logs')).json()).entries.find((e: { level: string }) => e.level === 'CRITICAL');
+  assert.equal(crit.message, 'RangeError: ZIP code must have 5 digits, got "2134"');
+  assert.match(crit.stack, /app\/services\/shipping\.mjs/);
   await c.bugs([]);
   const ok = await (await c.go('/api/shipping?zip=02134')).json();
   assert.equal(ok.zone, 'Northeast');
