@@ -107,6 +107,10 @@ Then ask your agent something like:
 
 > Open a Space, go to localhost:3000, log in with the test account and check the checkout total.
 
+To see repro reports, recordings and the side panel on something with real bugs, run the demo
+shop with `npm run demo-shop` ([demo/README.md](demo/README.md)). More prompts for everyday work
+are in [docs/examples.md](docs/examples.md).
+
 ### What the installer changes
 
 - `~/.overtake/`: the access token (mode 0600), the bundled broker, the socket directory and logs.
@@ -340,6 +344,7 @@ used. Human actions are simulated as trusted mouse and keyboard events.
 | `mcp/` | MCP server and automation engine |
 | `shared/` | Protocol types shared by all parts |
 | `scripts/` | Build, install and isolated profile scripts |
+| `demo/` | Fernway, a demo shop with bugs to reproduce |
 | `tests/` | Unit and end-to-end tests |
 | `bench/` | Benchmark harness and results |
 
