@@ -250,6 +250,10 @@ function cardMenu(s: SpaceV): HTMLElement {
   const pop = el('div', { class: 'pop', role: 'menu' },
     item('Rename', () => { renaming = s.spaceId; render(); }),
     item(shown ? 'Hide details' : 'Show details', () => { select(s.spaceId); toggleDetails(!shown); render(); }),
+    s.windowId !== null ? item('Open side panel', () => {
+      // Within the click (Chrome requires a user gesture), then bring the window forward.
+      void chrome.sidePanel.open({ windowId: s.windowId! }).then(() => act('switch', s.spaceId)).catch(() => {});
+    }) : null,
     s.control === 'AGENT_CONTROL' ? item('Stop agent, keep window', () => void act('stop', s.spaceId), 'danger') : null,
   );
   return pop;
