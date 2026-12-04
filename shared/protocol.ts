@@ -34,6 +34,7 @@ export const ErrorCode = {
   ELEMENT_AMBIGUOUS: 'ELEMENT_AMBIGUOUS',
   ELEMENT_NOT_ACTIONABLE: 'ELEMENT_NOT_ACTIONABLE',
   PAGE_NAVIGATED: 'PAGE_NAVIGATED',
+  FFMPEG_MISSING: 'FFMPEG_MISSING',
   INTERNAL: 'INTERNAL',
 } as const;
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
@@ -175,12 +176,13 @@ export type Operation =
   | 'cdp'
   | 'input.batch'
   | 'screenshot'
+  | 'record.state'
   | 'run.cancel';
 
 export const OPERATIONS: readonly Operation[] = [
   'hello', 'capabilities', 'spaces.list', 'spaces.create', 'spaces.close', 'spaces.switch', 'spaces.rename',
   'space.claim', 'space.release', 'space.handoff', 'space.resume', 'space.setStatus', 'space.markError',
-  'tabs.list', 'downloads.list', 'tabs.create', 'tabs.close', 'tabs.activate', 'tabs.navigate', 'tabs.adopt', 'cdp', 'input.batch', 'screenshot', 'run.cancel',
+  'tabs.list', 'downloads.list', 'tabs.create', 'tabs.close', 'tabs.activate', 'tabs.navigate', 'tabs.adopt', 'cdp', 'input.batch', 'screenshot', 'record.state', 'run.cancel',
 ];
 
 // ---------------------------------------------------------------------------

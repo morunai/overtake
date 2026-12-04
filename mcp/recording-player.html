@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob: file: 'self'; media-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Recording</title>
+<style>
+  :root { --bg: #0d0f14; --panel: #15181f; --line: #262a33; --text: #ececf1; --dim: #9a9aa2; --red: rgb(255 61 79); --green: #3ecf8e; --amber: #f5b342;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif; -webkit-font-smoothing: antialiased; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-size: 14px; }
+  header { padding: 18px 24px 14px; border-bottom: 1px solid var(--line); }
+  h1 { margin: 0 0 6px; font-size: 18px; font-weight: 650; }
+  .meta { color: var(--dim); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 6px 14px; }
+  .meta b { color: var(--text); font-weight: 550; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 0; min-height: calc(100vh - 120px); }
+  .stage { padding: 18px 24px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  canvas { width: 100%; height: auto; background: #000; border-radius: 10px; border: 1px solid var(--line); display: block; }
+  .controls { display: flex; align-items: center; gap: 12px; }
+  button, select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button:hover, select:hover { border-color: #3a3f4b; }
+  button.play { width: 42px; padding: 6px 0; font-size: 15px; }
+  .time { font-variant-numeric: tabular-nums; color: var(--dim); font-size: 12.5px; white-space: nowrap; }
+  .bar { position: relative; flex: 1; height: 26px; cursor: pointer; }
+  .bar .track { position: absolute; left: 0; right: 0; top: 11px; height: 4px; border-radius: 2px; background: var(--line); }
+  .bar .fill { position: absolute; left: 0; top: 11px; height: 4px; border-radius: 2px; background: var(--red); }
+  .bar .tick { position: absolute; top: 5px; width: 2px; height: 16px; background: #5b6170; border-radius: 1px; }
+  .bar .tick span { position: absolute; top: -2px; left: 4px; font-size: 10px; color: var(--dim); }
+  label.opt { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: 12.5px; white-space: nowrap; }
+  aside { border-left: 1px solid var(--line); padding: 18px 18px 24px; overflow: auto; max-height: calc(100vh - 80px); position: sticky; top: 0; }
+  aside h2 { font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--dim); margin: 0 0 10px; }
+  .step { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; cursor: pointer; background: var(--panel); }
+  .step.on { border-color: var(--red); }
+  .step .t { font-weight: 600; margin-bottom: 4px; }
+  .step .how { color: #c9c9d1; font-size: 13px; margin-bottom: 4px; }
+  .step .exp { color: var(--dim); font-size: 12.5px; }
+  .req { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 6px; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
+  .req .st { color: var(--green); }
+  .req .st.bad { color: var(--red); }
+  .req .p { grid-column: 1 / -1; font: 12px -apple-system, system-ui, sans-serif; color: var(--dim); }
+  .empty { color: var(--dim); font-size: 13px; }
+  footer { padding: 14px 24px 22px; color: var(--dim); font-size: 12px; border-top: 1px solid var(--line); }
+  body.render { overflow: hidden; }
+  body.render header, body.render aside, body.render footer, body.render .controls { display: none; }
+  body.render main { display: block; min-height: 0; }
+  body.render .stage { padding: 0; }
+  body.render canvas { border: 0; border-radius: 0; width: 100vw; height: 100vh; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } aside { border-left: 0; border-top: 1px solid var(--line); max-height: none; position: static; } }
+</style>
+</head>
+<body>
+<header><h1 id="title">Recording</h1><div class="meta" id="meta"></div></header>
+<main>
+  <section class="stage">
+    <canvas id="cv" width="1280" height="800"></canvas>
+    <div class="controls">
+      <button class="play" id="play" title="Play (space)">&#9654;</button>
+      <span class="time" id="time">0:00 / 0:00</span>
+      <div class="bar" id="bar"><div class="track"></div><div class="fill" id="fill"></div></div>
+      <select id="speed" title="Speed"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option><option value="4">4x</option></select>
+      <label class="opt"><input type="checkbox" id="skip"> Skip idle time</label>
+      <button id="save" title="Play once and save as a WebM video">Save video</button>
+    </div>
+  </section>
+  <aside><h2>Steps</h2><div id="steps"></div></aside>
+</main>
+<footer id="foot"></footer>
+<script>
+'use strict';
+const D = /*__OVERTAKE_DATA__*/null;
+(function () {
+  if (!D) { document.getElementById('title').textContent = 'No recording data'; return; }
+  const $ = (id) => document.getElementById(id);
+  const render = !!D.render || location.hash === '#render';
+  if (render) document.body.classList.add('render');
+  const cv = $('cv'), ctx = cv.getContext('2d');
+  const W = (D.canvas || D.viewport).w, H = (D.canvas || D.viewport).h;
+  cv.width = W; cv.height = H;
+
+  // ---- time: optional idle skipping (same rule as the exporter) ----
+  const moments = D.moments || D.frames.map((f) => f.t);
+  function timeMap(maxIdle) {
+    const end = D.durationMs;
+    const pts = [...new Set([0, ...moments.filter((t) => t >= 0 && t <= end), end])].sort((a, b) => a - b);
+    const out = [0];
+    for (let i = 1; i < pts.length; i++) out.push(out[i - 1] + (maxIdle == null ? pts[i] - pts[i - 1] : Math.min(pts[i] - pts[i - 1], maxIdle)));
+    const find = (xs, v) => { let lo = 0, hi = xs.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (xs[m] <= v) lo = m; else hi = m - 1; } return lo; };
+    return {
+      duration: out[out.length - 1],
+      toOut(t) { const i = find(pts, Math.max(0, Math.min(t, end))); return out[i] + Math.min(t - pts[i], (out[i + 1] ?? out[i]) - out[i]); },
+      toIn(o) { const i = find(out, Math.max(0, o)); return Math.min(pts[i] + (o - out[i]), pts[i + 1] ?? pts[i]); },
+    };
+  }
+  let skip = D.trim ? !!D.trim.skipIdle : true;
+  const maxIdle = D.trim ? D.trim.maxIdleMs : 1500;
+  let tm = timeMap(skip ? maxIdle : null);
+
+  // ---- frames ----
+  const imgs = D.frames.map((f) => { const i = new Image(); i.decoding = 'async'; i.src = f.src; return i; });
+  function frameAt(t) {
+    let lo = 0, hi = D.frames.length - 1;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (D.frames[m].t <= t) lo = m; else hi = m - 1; }
+    return lo;
+  }
+
+  // ---- cursor (drawn only for clean recordings: live ones show the real overlay) ----
+  const pointed = D.actions.filter((a) => a.point).map((a) => ({ a, at: a.t + Math.min(500, Math.max(0, a.tEnd - a.t) / 2), x: a.point.x, y: a.point.y }));
+  const ease = (u) => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
+  function cursorAt(t) {
+    if (!pointed.length || t < pointed[0].at - 700) return null;
+    let k = 0;
+    while (k + 1 < pointed.length && pointed[k + 1].at <= t) k++;
+    const cur = pointed[k];
+    if (t < cur.at) return { x: cur.x, y: cur.y, alpha: Math.min(1, (t - (cur.at - 700)) / 300) };
+    const next = pointed[k + 1];
+    if (!next) return { x: cur.x, y: cur.y, alpha: 1 };
+    const glide = Math.min(500, (next.at - cur.at) * 0.8);
+    const u = Math.max(0, Math.min(1, (t - (next.at - glide)) / glide));
+    return { x: cur.x + (next.x - cur.x) * ease(u), y: cur.y + (next.y - cur.y) * ease(u), alpha: 1 };
+  }
+  function ripplesAt(t) {
+    return pointed.filter((p) => /click|select|drag/.test(p.a.kind) && t >= p.at && t < p.at + 500).map((p) => ({ x: p.x, y: p.y, u: (t - p.at) / 500 }));
+  }
+
+  // ---- captions and requests ----
+  function stepAt(t) { let s = null; for (const x of D.steps) if (x.t <= t) s = x; return s; }
+  function actionAt(t, step) {
+    let a = null;
+    for (const x of D.actions) if (x.t <= t && (!step || x.t >= step.t)) a = x;
+    if (a && !step && t > a.tEnd + 2500) return null;
+    return a;
+  }
+  function requestsAt(t, step) {
+    if (!step) return [];
+    return step.requests.filter((q) => q.t <= t && t - q.t < 3000).slice(-3);
+  }
+
+  // ---- drawing ----
+  const ARROW = new Path2D('M3.2 2.3c-.4-.3-1 0-.9.6l2.3 17.6c.1.6.9.8 1.2.2l3.6-6.2 7.1.2c.6 0 .9-.7.5-1.1Z');
+  const FONT = '-apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, system-ui, sans-serif';
+  const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+  const u = Math.max(1, W / 1280); // UI scale
+  function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+  function fit(text, max) {
+    if (ctx.measureText(text).width <= max) return text;
+    let s = text; while (s.length > 1 && ctx.measureText(s + '...').width > max) s = s.slice(0, -1);
+    return s + '...';
+  }
+  let lastSig = '';
+  function draw(tIn, force) {
+    const fi = frameAt(tIn), f = D.frames[fi], img = imgs[fi];
+    const step = stepAt(tIn), act = actionAt(tIn, step), reqs = requestsAt(tIn, step);
+    const cur = D.live ? null : cursorAt(tIn), rip = D.live ? [] : ripplesAt(tIn);
+    const sig = [fi, step && step.n, act && act.t, reqs.map((q) => q.t).join(','), cur && [Math.round(cur.x), Math.round(cur.y), Math.round(cur.alpha * 10)].join(':'), rip.map((r) => Math.round(r.u * 20)).join(',')].join('|');
+    if (!force && sig === lastSig) return false;
+    lastSig = sig;
+    ctx.fillStyle = '#17181c'; ctx.fillRect(0, 0, W, H);
+    // Top-left at the page's own scale: when the viewport changes (Chrome's debugging bar, the
+    // side panel opening), the page keeps its size. Only a frame wider than the video shrinks.
+    const iw = img.naturalWidth || f.w, ih = img.naturalHeight || f.h;
+    const sc = Math.min(W / f.w, 1) * (f.w / iw), dw = iw * sc, dh = ih * sc, dx = 0, dy = 0;
+    if (img.complete && img.naturalWidth) ctx.drawImage(img, dx, dy, dw, dh);
+    const px = (x) => dx + x * (dw / f.w), py = (y) => dy + y * (dh / f.h);
+    for (const r of rip) {
+      ctx.beginPath(); ctx.arc(px(r.x), py(r.y), (8 + 22 * r.u) * u, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(255,61,79,${0.9 * (1 - r.u)})`; ctx.lineWidth = 3 * u; ctx.stroke();
+    }
+    if (cur) {
+      ctx.save(); ctx.globalAlpha = cur.alpha; ctx.translate(px(cur.x) - 3 * u, py(cur.y) - 2 * u); ctx.scale(u * 1.1, u * 1.1);
+      ctx.shadowColor = 'rgba(0,0,0,.35)'; ctx.shadowBlur = 4; ctx.shadowOffsetY = 2;
+      ctx.lineJoin = 'round'; ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke(ARROW); ctx.fillStyle = '#0d0f14'; ctx.fill(ARROW);
+      ctx.restore();
+    }
+    // Requests, top right.
+    let y = 14 * u;
+    ctx.textBaseline = 'top';
+    for (const q of reqs) {
+      const bw = Math.min(W * 0.42, 460 * u), pad = 10 * u, lines = q.purpose ? 2 : 1, bh = pad * 2 + 16 * u * lines + (lines - 1) * 4 * u;
+      const bx = W - bw - 14 * u;
+      roundRect(bx, y, bw, bh, 8 * u); ctx.fillStyle = 'rgba(13,15,20,.86)'; ctx.fill();
+      ctx.font = `${12.5 * u}px ${MONO}`;
+      const st = q.status; const sw = ctx.measureText(st).width;
+      ctx.fillStyle = q.failed ? '#ff808c' : '#3ecf8e'; ctx.fillText(st, bx + bw - pad - sw, y + pad);
+      ctx.fillStyle = '#ececf1'; ctx.fillText(fit(q.request, bw - pad * 3 - sw), bx + pad, y + pad);
+      if (q.purpose) { ctx.font = `${12.5 * u}px ${FONT}`; ctx.fillStyle = '#b4b4bc'; ctx.fillText(fit(q.purpose, bw - pad * 2), bx + pad, y + pad + 20 * u); }
+      y += bh + 8 * u;
+    }
+    // Caption, bottom.
+    const l1 = step ? `Step ${step.n}${D.steps.length ? ` of ${D.steps.length}` : ''} · ${step.title}` : '';
+    const l2 = act ? act.says : step && step.how ? step.how : '';
+    if (l1 || l2) {
+      const pad = 14 * u, bh = pad * 2 + (l1 && l2 ? 46 : 22) * u, by = H - bh - 14 * u, bw = Math.min(W - 28 * u, 980 * u), bx = (W - bw) / 2;
+      roundRect(bx, by, bw, bh, 10 * u); ctx.fillStyle = 'rgba(13,15,20,.86)'; ctx.fill();
+      let ty = by + pad;
+      if (l1) { ctx.font = `600 ${17 * u}px ${FONT}`; ctx.fillStyle = '#fff'; ctx.fillText(fit(l1, bw - pad * 2), bx + pad, ty); ty += 24 * u; }
+      if (l2) { ctx.font = `${15 * u}px ${FONT}`; ctx.fillStyle = '#c9c9d1'; ctx.fillText(fit(l2, bw - pad * 2), bx + pad, ty); }
+    }
+    return true;
+  }
+
+  // ---- render mode API (used by the video exporter) ----
+  window.__overtake = {
+    ready: true,
+    get duration() { return tm.duration; },
+    preload: () => Promise.all(imgs.map((i) => i.decode().catch(() => {}))).then(() => true),
+    seek: (o) => draw(tm.toIn(o), false),
+  };
+  if (render) { draw(0, true); return; }
+
+  // ---- interactive player ----
+  document.title = (D.title || 'Recording') + ' · Overtake recording';
+  $('title').textContent = D.title || 'Recording';
+  const meta = $('meta');
+  const add = (label, value) => { if (!value) return; const s = document.createElement('span'); if (label) { const b = document.createElement('b'); b.textContent = label + ' '; s.append(b); } s.append(value); meta.append(s); };
+  add('', new Date(D.startedAt).toLocaleString());
+  add('Page', D.url || '');
+  add('Recorded by', D.agent);
+  add('', D.live ? 'Agent cursor as recorded' : 'Cursor drawn from the actions');
+  $('foot').textContent = `Recorded with Overtake. The page frames, actions and requests were captured by Overtake; step titles, descriptions and API notes were written by ${D.agent}. Page content in the frames is not masked.`;
+  const stepsEl = $('steps');
+  if (!D.steps.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = 'No steps: start a browser_report on the same tab to get step captions.'; stepsEl.append(p); }
+  const cards = D.steps.map((s) => {
+    const c = document.createElement('div'); c.className = 'step';
+    const t = document.createElement('div'); t.className = 't'; t.textContent = `${s.n}. ${s.title}`; c.append(t);
+    if (s.how) { const h = document.createElement('div'); h.className = 'how'; h.textContent = s.how; c.append(h); }
+    if (s.expect) { const e = document.createElement('div'); e.className = 'exp'; e.textContent = 'Expect: ' + s.expect; c.append(e); }
+    for (const q of s.requests) {
+      const r = document.createElement('div'); r.className = 'req';
+      const a = document.createElement('span'); a.textContent = q.request;
+      const b = document.createElement('span'); b.className = 'st' + (q.failed ? ' bad' : ''); b.textContent = q.status;
+      r.append(a, b);
+      if (q.purpose) { const p = document.createElement('span'); p.className = 'p'; p.textContent = q.purpose; r.append(p); }
+      c.append(r);
+    }
+    c.addEventListener('click', () => { pos = tm.toOut(s.t); show(true); });
+    stepsEl.append(c);
+    return c;
+  });
+
+  let pos = 0, playing = false, last = 0, speed = 1;
+  const bar = $('bar'), fill = $('fill');
+  const fmt = (ms) => { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+  function ticks() {
+    for (const t of bar.querySelectorAll('.tick')) t.remove();
+    for (const s of D.steps) {
+      const k = document.createElement('div'); k.className = 'tick'; k.style.left = `${(tm.toOut(s.t) / tm.duration) * 100}%`; k.title = `${s.n}. ${s.title}`;
+      const n = document.createElement('span'); n.textContent = s.n; k.append(n); bar.append(k);
+    }
+  }
+  function show(force) {
+    const tIn = tm.toIn(pos);
+    draw(tIn, force);
+    fill.style.width = `${(pos / tm.duration) * 100}%`;
+    $('time').textContent = `${fmt(pos)} / ${fmt(tm.duration)}`;
+    const st = stepAt(tIn);
+    cards.forEach((c, i) => c.classList.toggle('on', !!st && D.steps[i].n === st.n));
+  }
+  function tick(now) {
+    if (!playing) return;
+    pos = Math.min(tm.duration, pos + (now - last) * speed); last = now;
+    show(false);
+    if (pos >= tm.duration) { setPlaying(false); if (onEnd) onEnd(); return; }
+    requestAnimationFrame(tick);
+  }
+  function setPlaying(v) {
+    playing = v; $('play').innerHTML = v ? '&#10074;&#10074;' : '&#9654;';
+    if (v) { if (pos >= tm.duration) pos = 0; last = performance.now(); requestAnimationFrame(tick); }
+  }
+  $('play').addEventListener('click', () => setPlaying(!playing));
+  document.addEventListener('keydown', (e) => { if (e.code === 'Space' && e.target === document.body) { e.preventDefault(); setPlaying(!playing); } });
+  $('speed').addEventListener('change', (e) => { speed = Number(e.target.value); });
+  $('skip').checked = skip;
+  $('skip').addEventListener('change', (e) => { const tIn = tm.toIn(pos); skip = e.target.checked; tm = timeMap(skip ? maxIdle : null); pos = tm.toOut(tIn); ticks(); show(true); });
+  let dragging = false;
+  const seekTo = (e) => { const r = bar.getBoundingClientRect(); pos = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * tm.duration; show(true); };
+  bar.addEventListener('pointerdown', (e) => { dragging = true; bar.setPointerCapture(e.pointerId); seekTo(e); });
+  bar.addEventListener('pointermove', (e) => { if (dragging) seekTo(e); });
+  bar.addEventListener('pointerup', () => { dragging = false; });
+
+  // Save: play once at 1x into a MediaRecorder (WebM), no extra software.
+  let onEnd = null;
+  $('save').addEventListener('click', () => {
+    if (!window.MediaRecorder || !cv.captureStream) { $('save').textContent = 'Not supported here'; return; }
+    const stream = cv.captureStream(30);
+    const type = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
+    const rec = new MediaRecorder(stream, type ? { mimeType: type, videoBitsPerSecond: 6e6 } : undefined);
+    const chunks = [];
+    rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }));
+      a.download = `${(D.title || 'recording').replace(/[^\w-]+/g, '-').slice(0, 50)}.webm`; a.click();
+      $('save').textContent = 'Save video'; $('save').disabled = false; onEnd = null;
+    };
+    $('save').textContent = 'Recording...'; $('save').disabled = true;
+    speed = 1; $('speed').value = '1'; pos = 0;
+    onEnd = () => setTimeout(() => rec.stop(), 300);
+    rec.start(250);
+    show(true);
+    setPlaying(true);
+  });
+
+  Promise.all(imgs.slice(0, 3).map((i) => i.decode().catch(() => {}))).then(() => show(true));
+  imgs.forEach((i) => i.addEventListener('load', () => { if (!playing) show(true); }, { once: true }));
+  ticks();
+  show(true);
+})();
+</script>
+</body>
+</html>

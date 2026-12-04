@@ -41,6 +41,14 @@ export interface NetEntry {
 
 /** An input or navigation action, as a person would describe it. For repro reports (and later
  *  recordings): the steps a human would take to do the same. */
+export interface ScreencastFrame {
+  tabId: number;
+  data: string; // base64 image
+  /** CDP ScreencastFrameMetadata: deviceWidth/Height are the viewport in CSS pixels. */
+  metadata: { offsetTop: number; pageScaleFactor: number; deviceWidth: number; deviceHeight: number; scrollOffsetX: number; scrollOffsetY: number; timestamp?: number };
+  receivedAt: number;
+}
+
 export interface ActionEvent {
   tabId: number;
   kind: 'click' | 'type' | 'select' | 'press' | 'hover' | 'scroll' | 'drag' | 'upload' | 'navigate' | 'dialog';
@@ -494,6 +502,49 @@ export class Engine {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Screencast (recordings)
+
+  #screencasts = new Map<number, Json>();
+  /** When the overlay was last hidden for a screenshot, per tab: a live recording skips the
+   *  frames of that moment so the overlay does not blink. */
+  #overlayHidden = new Map<number, { from: number; to: number }>();
+  overlayHiddenAt(tabId: number, at: number, slackMs = 120): boolean {
+    const w = this.#overlayHidden.get(tabId);
+    return !!w && at >= w.from && at <= w.to + slackMs;
+  }
+  #frameListeners = new Set<(f: ScreencastFrame) => void>();
+
+  /** Observe screencast frames (the extension acknowledges them). Frames are not kept in the
+   *  tab's event log: they are large. */
+  onFrame(fn: (f: ScreencastFrame) => void): () => void {
+    this.#frameListeners.add(fn);
+    return () => this.#frameListeners.delete(fn);
+  }
+
+  /** Start the page screencast; it is started again if the debugger re-attaches. */
+  async startScreencast(tabId: number, params: { format: 'jpeg' | 'png'; quality?: number; maxWidth?: number; maxHeight?: number }) {
+    await this.ensureTab(tabId);
+    this.#screencasts.set(tabId, { ...params, everyNthFrame: 1 });
+    try {
+      await this.cdp(tabId, 'Page.startScreencast', this.#screencasts.get(tabId));
+    } catch (e) {
+      this.#screencasts.delete(tabId);
+      throw e;
+    }
+  }
+
+  async stopScreencast(tabId: number) {
+    if (!this.#screencasts.delete(tabId)) return;
+    await this.cdp(tabId, 'Page.stopScreencast').catch(() => {});
+  }
+
+  /** Tell the extension a recording runs on this tab: the dock and effects hide, and clean also
+   *  hides the agent cursor; null ends it. */
+  async recordState(tabId: number, mode: 'live' | 'clean' | null) {
+    await this.client.request('record.state', { tabId, mode });
+  }
+
   /** Whether actions on this tab should name their targets the way a person would (for a repro
    *  report). Costs one call per action targeted by a selector, so it is off unless asked for. */
   wantsActionNames: (tabId: number) => boolean = () => false;
@@ -593,12 +644,31 @@ export class Engine {
           t.childContexts.clear();
           if (e.type === 'tab-closed') this.#tabs.delete(e.tabId);
         }
+        if (e.type === 'tab-closed') this.#screencasts.delete(e.tabId);
+        else if (e.type === 'debugger-attached' && this.#screencasts.has(e.tabId)) {
+          // A fresh debugger session has no screencast: start it again for the recording.
+          const params = this.#screencasts.get(e.tabId)!;
+          void this.ensureTab(e.tabId).then(() => this.cdp(e.tabId, 'Page.startScreencast', params)).catch(() => {});
+        }
         return;
       }
       case 'extension':
         for (const t of this.#tabs.values()) t.enabled = false;
         return;
       case 'cdp':
+        if (e.method === 'Page.screencastFrame') {
+          if (!e.sessionId) {
+            const p = e.params as { data: string; metadata: ScreencastFrame['metadata'] };
+            for (const fn of this.#frameListeners) {
+              try {
+                fn({ tabId: e.tabId, data: p.data, metadata: p.metadata, receivedAt: Date.now() });
+              } catch {
+                /* a listener must not break event handling */
+              }
+            }
+          }
+          return;
+        }
         this.#onCdp(e.tabId, e.sessionId, e.method, e.params as Json);
         return;
     }
@@ -2219,7 +2289,13 @@ export class Engine {
       const cssScale = !opts.hiDpi && !pinched && Math.abs(native - 1) > 0.01;
       if (cssScale && !clip) clip = { x: m.cssVisualViewport.pageX, y: m.cssVisualViewport.pageY, width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight };
       if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
-      const r = await this.client.request<{ data: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay }, 60_000);
+      const from = Date.now();
+      let r: { data: string };
+      try {
+        r = await this.client.request<{ data: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay }, 60_000);
+      } finally {
+        if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
+      }
       const bytes = Buffer.from(r.data, 'base64');
       let savedTo: string | undefined;
       if (opts.path || bytes.length > 4_500_000) {

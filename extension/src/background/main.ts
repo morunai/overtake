@@ -29,6 +29,9 @@ interface Space {
   createdAt: number;
   /** Last status or control change, for the overview's "2s ago". Missing in older saved state. */
   activityAt?: number;
+  /** An agent is recording the Space's page: the overlay hides its dock and effects (clean also
+   *  the agent cursor; the input shield stays). Cleared when the agent goes away. */
+  recording?: 'live' | 'clean' | null;
 }
 
 interface PersistedSpace extends Omit<Space, 'tabs'> {
@@ -69,7 +72,7 @@ async function restore() {
   const windows = new Set((await chrome.windows.getAll()).map((w) => w.id));
   for (const s of saved) {
     if (s.windowId === null || !windows.has(s.windowId)) continue;
-    const space: Space = { ...s, tabs: new Map(s.tabs.map((t) => [t.tabId, t])) };
+    const space: Space = { ...s, recording: null, tabs: new Map(s.tabs.map((t) => [t.tabId, t])) };
     // Agents are unknown after a restart: never come back up in an agent state.
     if (space.ctl.owner) {
       const r = transition(space.ctl, { type: 'AGENT_DISCONNECTED', agent: space.ctl.owner });
@@ -109,7 +112,7 @@ const tabInfo = new Map<number, { url?: string; title?: string; active?: boolean
 
 function overlayStateFor(s: Space | undefined): OverlayState {
   if (!s) {
-    return { shield: false, control: 'NONE', spaceId: null, spaceName: '', ownerName: null, ownerConnected: false, statusText: '', actionRequired: null, userReason: null, inSpace: false, error: null, suppressForeignFrames: false };
+    return { shield: false, control: 'NONE', spaceId: null, spaceName: '', ownerName: null, ownerConnected: false, statusText: '', actionRequired: null, userReason: null, inSpace: false, error: null, suppressForeignFrames: false, recording: null };
   }
   const sum = summary(s);
   return {
@@ -125,6 +128,7 @@ function overlayStateFor(s: Space | undefined): OverlayState {
     inSpace: true,
     error: s.error,
     suppressForeignFrames: s.ctl.owner !== null,
+    recording: s.recording ?? null,
   };
 }
 
@@ -170,6 +174,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
   const r = transition(s.ctl, ev);
   if (!r.ok) return r;
   s.ctl = r.state;
+  if (prevOwner !== s.ctl.owner || !s.ctl.ownerConnected) s.recording = null;
   if (s.ctl.owner) s.ownerName = agents.get(s.ctl.owner)?.name || s.ownerName;
   if (r.changed) {
     s.activityAt = Date.now();
@@ -188,8 +193,9 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
 function updateBadge() {
   const running = [...spaces.values()].filter((s) => s.ctl.control === 'AGENT_CONTROL').length;
   const needs = [...spaces.values()].some((s) => s.ctl.userReason === 'handoff');
-  void chrome.action.setBadgeText({ text: needs ? '!' : running ? String(running) : '' });
-  void chrome.action.setBadgeBackgroundColor({ color: needs ? '#f59f00' : '#1c1c1e' });
+  const recording = [...spaces.values()].some((s) => s.recording);
+  void chrome.action.setBadgeText({ text: needs ? '!' : recording ? 'REC' : running ? String(running) : '' });
+  void chrome.action.setBadgeBackgroundColor({ color: needs ? '#f59f00' : recording ? '#e5484d' : '#1c1c1e' });
 }
 
 // ---------------------------------------------------------------------------
@@ -758,6 +764,9 @@ chrome.windows.onRemoved.addListener((windowId) => {
 
 function onCdpEvent(tabId: number, sessionId: string | undefined, method: string, params: unknown) {
   if (method === 'Input.dragIntercepted' && !sessionId) dragWatch.get(tabId)?.((params as { data?: unknown })?.data);
+  // Chrome sends the next screencast frame only after the last one is acknowledged: ack here,
+  // at once, so a recording never waits on the agent's queue or the broker round trip.
+  if (method === 'Page.screencastFrame') void dbg.send(tabId, 'Page.screencastFrameAck', { sessionId: (params as { sessionId?: number })?.sessionId }, sessionId).catch(() => {});
   const s = spaceOfTab(tabId);
   if (!s?.ctl.owner) return;
   emit(s.ctl.owner, { type: 'cdp', tabId, sessionId, method, params });
@@ -1094,6 +1103,16 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       }
       const label = typeof args.label === 'string' ? args.label.slice(0, 80) : undefined;
       return gated(space, agentKey, label || 'input', () => runInputBurst(space, agentKey, tabId, steps, label), { tabId });
+    }
+
+    case 'record.state': {
+      const { space } = managedTab(agentKey, args.tabId);
+      const mode = args.mode === 'live' || args.mode === 'clean' ? args.mode : null;
+      space.recording = mode;
+      pushOverlay(space);
+      updateBadge();
+      pushUi();
+      return { recording: mode };
     }
 
     case 'screenshot': {
