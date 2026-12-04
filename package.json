@@ -15,7 +15,8 @@
     "test:e2e": "node --test --test-concurrency=1 tests/e2e/*.test.ts",
     "install:host": "node scripts/install.mjs",
     "mcp": "node mcp/server.ts",
-    "test-site": "node test-site/server.mjs"
+    "test-site": "node test-site/server.mjs",
+    "demo-shop": "node demo/shop/server.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
