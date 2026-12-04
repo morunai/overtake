@@ -155,11 +155,11 @@ const D = /*__OVERTAKE_DATA__*/null;
     const sig = [fi, step && step.n, act && act.t, reqs.map((q) => q.t).join(','), cur && [Math.round(cur.x), Math.round(cur.y), Math.round(cur.alpha * 10)].join(':'), rip.map((r) => Math.round(r.u * 20)).join(',')].join('|');
     if (!force && sig === lastSig) return false;
     lastSig = sig;
-    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
-    // Match the width, top aligned: when the viewport changes height (Chrome's debugging bar
-    // comes and goes), the page's top stays put and only the bottom edge moves.
+    ctx.fillStyle = '#17181c'; ctx.fillRect(0, 0, W, H);
+    // Top-left at the page's own scale: when the viewport changes (Chrome's debugging bar, the
+    // side panel opening), the page keeps its size. Only a frame wider than the video shrinks.
     const iw = img.naturalWidth || f.w, ih = img.naturalHeight || f.h;
-    const sc = W / iw, dw = W, dh = ih * sc, dx = 0, dy = 0;
+    const sc = Math.min(W / f.w, 1) * (f.w / iw), dw = iw * sc, dh = ih * sc, dx = 0, dy = 0;
     if (img.complete && img.naturalWidth) ctx.drawImage(img, dx, dy, dw, dh);
     const px = (x) => dx + x * (dw / f.w), py = (y) => dy + y * (dh / f.h);
     for (const r of rip) {

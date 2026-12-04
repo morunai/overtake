@@ -145,6 +145,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   .rec-hide .edge, .rec-hide .field { visibility: hidden !important; }
   .rec-hide:not(.peek) .dock, .rec-hide:not(.peek) .stash { visibility: hidden !important; }
   .clean .cursor { visibility: hidden !important; }
+  /* No idle motion while recording: every repaint becomes a frame. */
+  .rec-hide .cursor.idle .arrow, .rec-hide .cursor.idle .label { animation: none !important; }
   .rec { display: none; flex: none; align-items: center; gap: 5px; margin-right: 2px; font-size: 11px; font-weight: 600; letter-spacing: .04em; color: rgb(var(--red-text)); }
   .rec::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: rgb(var(--red)); animation: breathe 1.6s var(--ease-io) infinite; }
   .recording .rec { display: flex; }
@@ -293,9 +295,14 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         unstash();
       }
     });
-    // Recording hides the dock; the human's mouse over the page brings it back for a moment.
+    // Recording hides the dock; the human's mouse near it brings it back for a moment (not
+    // anywhere on the page, or every look at the page would put the dock in the recording).
     el.blocker.addEventListener('pointermove', (e) => {
-      if (e.isTrusted) peek();
+      if (!e.isTrusted || !el.wrap.classList.contains('rec-hide')) return;
+      const r = (stashSide ? el.stash : el.dock).getBoundingClientRect();
+      const dx = Math.max(r.left - e.clientX, 0, e.clientX - r.right);
+      const dy = Math.max(r.top - e.clientY, 0, e.clientY - r.bottom);
+      if (Math.hypot(dx, dy) < 72) peek();
     });
     for (const n of [el.dock, el.stash]) {
       n.addEventListener('pointerenter', () => {
