@@ -343,6 +343,19 @@ export class Reports {
       const s = r?.steps.at(-1);
       if (s && s.actions.length < MAX_ACTIONS) s.actions.push(e);
     });
+    engine.subscribe((e) => {
+      if (e.type === 'tab-closed') this.#gone.set(e.tabId, e.reason || `Tab ${e.tabId} was closed.`);
+    });
+  }
+
+  /** Tabs that closed: their reports can still be read and exported, not extended. */
+  #gone = new Map<number, string>();
+
+  #open(tabId: number): Report {
+    const r = this.#need(tabId);
+    const gone = this.#gone.get(tabId);
+    if (gone) throw new OvertakeError(ErrorCode.TAB_CLOSED, `${gone} The report is kept: browser_report export still writes it, without new screenshots.`);
+    return r;
   }
 
   active(tabId: number): boolean {
@@ -357,6 +370,8 @@ export class Reports {
 
   async start(tabId: number, o: Partial<Pick<Report, 'title' | 'bugId' | 'environment' | 'preconditions' | 'expected' | 'actual' | 'attempts' | 'hypothesis'>>) {
     if (!o.title) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'start needs a title.');
+    const gone = this.#gone.get(tabId);
+    if (gone) throw new OvertakeError(ErrorCode.TAB_CLOSED, gone);
     const env = await this.#engine.evaluate(tabId, '({ ua: navigator.userAgent, w: innerWidth, h: innerHeight, url: location.href })').catch(() => null);
     const v = (env?.ok ? env.value : null) as { ua: string; w: number; h: number; url: string } | null;
     const chrome = v ? /Chrome\/(\d+)/.exec(v.ua)?.[1] : undefined;
@@ -378,7 +393,7 @@ export class Reports {
   }
 
   async step(tabId: number, o: { title?: string; how?: string; expect?: string }) {
-    const r = this.#need(tabId);
+    const r = this.#open(tabId);
     if (!o.title) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'step needs a title (step).');
     if (r.steps.length >= MAX_STEPS) throw new OvertakeError(ErrorCode.BAD_REQUEST, `A report holds at most ${MAX_STEPS} steps.`);
     const prev = r.steps.at(-1);
@@ -458,7 +473,7 @@ export class Reports {
   }
 
   async note(tabId: number, o: { requestId?: string; purpose?: string; fields?: Field[]; note?: string }) {
-    const r = this.#need(tabId);
+    const r = this.#open(tabId);
     if (!o.requestId) {
       const s = r.steps.at(-1);
       if (!s) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'A note without requestId goes on the current step; add a step first.');
