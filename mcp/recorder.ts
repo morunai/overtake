@@ -228,6 +228,8 @@ export class Recorder {
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
       // CSS pixels: sharp enough to read, small enough to keep minutes of it.
       await this.#engine.startScreencast(tabId, { format: 'jpeg', quality: live ? 60 : 70, maxWidth: Math.min(viewport.w, 1920), maxHeight: Math.min(viewport.h, 1200) });
+      // Chrome sends frames only when the page paints: a still page needs a first one.
+      setTimeout(() => void this.#firstFrame(r), 400);
     } catch (e) {
       clearTimeout(r.limitTimer);
       this.#active.delete(tabId);
@@ -294,6 +296,14 @@ export class Recorder {
     }
   }
 
+  /** A frame of the page as it is, when the screencast has sent none yet. */
+  async #firstFrame(r: Rec) {
+    if (r.frames.length || r.pending) return;
+    const shot = await this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }).catch(() => null);
+    if (!shot?.data || r.frames.length || r.pending) return;
+    this.#write(r, { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: 1, deviceWidth: r.viewport.w, deviceHeight: r.viewport.h, scrollOffsetX: 0, scrollOffsetY: 0 } });
+  }
+
   #write(r: Rec, f: ScreencastFrame) {
     const buf = Buffer.from(f.data, 'base64');
     const file = `frames/${String(r.frames.length + 1).padStart(6, '0')}.jpg`;
@@ -310,6 +320,7 @@ export class Recorder {
     if (r.stopping) return r.stopping;
     r.stopping = (async () => {
       clearTimeout(r.limitTimer);
+      if (!r.frames.length && !r.pending) await this.#firstFrame(r);
       await this.#engine.stopScreencast(tabId);
       await this.#engine.recordState(tabId, null).catch(() => {});
       if (r.flushTimer) clearTimeout(r.flushTimer);
