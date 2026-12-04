@@ -1,0 +1,490 @@
+// Recordings: the page as the agent drives it, for a person to watch how a bug reproduces.
+//
+// Two tracks, merged only on export:
+//   frames/      screencast frames (JPEG), written as the page changes, at most MAX_FPS
+//   timeline.json  frame times, the agent's actions (with points) and, when a browser_report
+//                runs on the same tab, its steps and requests
+// live: true keeps the Overtake overlay (the agent cursor, a REC mark) in the frames, as the
+// person watching saw it. live: false hides the overlay visuals while recording; export draws
+// a cursor, clicks and step captions from the timeline instead.
+//
+// Export: recording.html is a self-contained player (no extra software). MP4 and GIF need
+// ffmpeg, which Overtake never installs: FFMPEG_MISSING says how the user can. Frames for a
+// video are rendered by the same player in a headless Chrome with its own temporary profile,
+// then piped to ffmpeg.
+
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import type { ActionEvent, Engine, ScreencastFrame } from './engine.ts';
+import type { Reports } from './report.ts';
+import { describeAction } from './report.ts';
+import { redactUrl } from './redact.ts';
+import { overtakeHome } from '../bridge/paths.ts';
+import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
+import { agentIdentity } from '../extension/src/ui/identity.ts';
+
+const MAX_FPS = 10;
+const MAX_BYTES = 400 * 1024 * 1024;
+const KEEP_DAYS = 7;
+const EMBED_LIMIT = 60 * 1024 * 1024; // frames above this stay files next to recording.html
+const ID_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
+
+export interface TimelineFrame { file: string; t: number; w: number; h: number }
+export interface TimelineAction extends Omit<ActionEvent, 'tabId' | 'at' | 'endedAt'> { t: number; tEnd: number; says: string }
+export interface TimelineStep {
+  n: number; title: string; how?: string; expect?: string; notes: string[]; t: number; tEnd?: number;
+  requests: { request: string; status: string; purpose?: string; t: number; ms?: number; failed: boolean }[];
+}
+export interface Timeline {
+  version: 1;
+  id: string;
+  live: boolean;
+  startedAt: number;
+  durationMs: number;
+  stoppedBy: string;
+  url?: string;
+  title?: string;
+  agent: string;
+  viewport: { w: number; h: number };
+  frames: TimelineFrame[];
+  actions: TimelineAction[];
+  steps: TimelineStep[];
+}
+
+interface Rec {
+  id: string;
+  tabId: number;
+  dir: string;
+  live: boolean;
+  startedAt: number;
+  frames: TimelineFrame[];
+  actions: TimelineAction[];
+  bytes: number;
+  lastWritten: number;
+  pending: ScreencastFrame | null;
+  flushTimer: ReturnType<typeof setTimeout> | null;
+  limitTimer: ReturnType<typeof setTimeout>;
+  writing: Promise<void>;
+  url?: string;
+  title?: string;
+  viewport: { w: number; h: number };
+  stopping: Promise<Timeline> | null;
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit tested)
+
+/** When something happened: actions, steps and requests (start and end). Not frames: a blinking
+ *  caret or the live overlay repaints all the time. Frames only when nothing else is known. */
+export function moments(tl: Pick<Timeline, 'frames' | 'actions' | 'steps'>): number[] {
+  const m: number[] = [];
+  for (const a of tl.actions) m.push(a.t, a.tEnd);
+  for (const s of tl.steps) {
+    m.push(s.t);
+    for (const q of s.requests) m.push(q.t, q.t + (q.ms ?? 0));
+  }
+  if (!m.length) for (const f of tl.frames) m.push(f.t);
+  return m;
+}
+
+/** The size most frames have (the viewport can change while recording, e.g. when Chrome shows
+ *  its debugging bar). */
+export function frameSize(frames: TimelineFrame[], fallback: { w: number; h: number }): { w: number; h: number } {
+  const n = new Map<string, number>();
+  for (const f of frames) n.set(`${f.w}x${f.h}`, (n.get(`${f.w}x${f.h}`) ?? 0) + 1);
+  const top = [...n.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+  if (!top) return fallback;
+  const [w, h] = top.split('x').map((x) => Math.round(Number(x)));
+  return w > 0 && h > 0 ? { w, h } : fallback;
+}
+
+/** Output time for a recording with long idle gaps shortened: between two moments where
+ *  something happened, at most maxIdleMs pass. */
+export function timeMap(moments: number[], end: number, maxIdleMs: number | null) {
+  const pts = [...new Set([0, ...moments.filter((t) => t >= 0 && t <= end), end])].sort((a, b) => a - b);
+  const outAt: number[] = [0];
+  for (let i = 1; i < pts.length; i++) outAt.push(outAt[i - 1] + (maxIdleMs === null ? pts[i] - pts[i - 1] : Math.min(pts[i] - pts[i - 1], maxIdleMs)));
+  const find = (xs: number[], v: number) => {
+    let lo = 0, hi = xs.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (xs[mid] <= v) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  };
+  return {
+    duration: outAt.at(-1)!,
+    toOut(t: number) {
+      const i = find(pts, Math.max(0, Math.min(t, end)));
+      return outAt[i] + Math.min(t - pts[i], (outAt[i + 1] ?? outAt[i]) - outAt[i]);
+    },
+    toIn(o: number) {
+      const i = find(outAt, Math.max(0, o));
+      return Math.min(pts[i] + (o - outAt[i]), pts[i + 1] ?? pts[i]);
+    },
+  };
+}
+
+/** ffmpeg arguments for JPEG frames on stdin at fps to an MP4 or GIF file. */
+export function ffmpegArgs(format: 'mp4' | 'gif', fps: number, out: string): string[] {
+  const input = ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'image2pipe', '-framerate', String(fps), '-c:v', 'mjpeg', '-i', '-'];
+  if (format === 'gif') {
+    return [...input, '-vf', `fps=${fps},scale='min(1280,iw)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4`, '-loop', '0', out];
+  }
+  return [...input, '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out];
+}
+
+/** The player page with the recording's data. Frames are data: URIs when embedded, else paths
+ *  relative to the recording folder. */
+export function playerHtml(template: string, data: unknown): string {
+  // JSON in a script element: escape what could end it or open a comment.
+  const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  return template.replace('/*__OVERTAKE_DATA__*/null', () => json);
+}
+
+function stamp(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+/** An executable named name: from env, PATH, then the usual install folders. */
+export function findExecutable(name: string, envVar: string, extra: string[] = []): string | null {
+  const fromEnv = process.env[envVar];
+  if (fromEnv) return existsSync(fromEnv) ? fromEnv : null;
+  const dirs = [...(process.env.PATH || '').split(delimiter), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'];
+  for (const d of dirs) if (d && existsSync(join(d, name))) return join(d, name);
+  for (const p of extra) if (existsSync(p)) return p;
+  return null;
+}
+
+const findFfmpeg = () => findExecutable('ffmpeg', 'OVERTAKE_FFMPEG');
+const findChrome = () => {
+  const env = process.env.CHROME_PATH;
+  if (env) return existsSync(env) ? env : null;
+  for (const p of [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+  ]) if (existsSync(p)) return p;
+  return null;
+};
+
+// ---------------------------------------------------------------------------
+// Recorder
+
+export class Recorder {
+  #active = new Map<number, Rec>();
+  readonly #engine: Engine;
+  readonly #reports: Reports;
+  readonly #agent: () => string;
+  readonly root: string;
+
+  constructor(engine: Engine, reports: Reports, agentName: () => string, root = join(overtakeHome(), 'recordings')) {
+    this.#engine = engine;
+    this.#reports = reports;
+    this.#agent = agentName;
+    this.root = root;
+    const named = engine.wantsActionNames;
+    engine.wantsActionNames = (tabId) => named(tabId) || this.#active.has(tabId);
+    engine.onFrame((f) => this.#frame(f));
+    engine.onAction((e) => {
+      const r = this.#active.get(e.tabId);
+      if (!r || r.stopping) return;
+      const { tabId: _t, at, endedAt, ...rest } = e;
+      r.actions.push({ ...rest, ...(rest.url ? { url: redactUrl(rest.url) } : {}), t: at - r.startedAt, tEnd: endedAt - r.startedAt, says: describeAction(e) });
+    });
+    engine.subscribe((e) => {
+      if (e.type === 'tab-closed') void this.#finish(e.tabId, 'the tab was closed').catch(() => {});
+      if (e.type === 'space-closed') for (const r of this.#active.values()) void this.#engine.spaceOf(r.tabId).catch(() => this.#finish(r.tabId, 'the Space was closed'));
+    });
+  }
+
+  active(tabId: number): boolean {
+    return this.#active.has(tabId);
+  }
+
+  async start(tabId: number, o: { live?: boolean; maxMinutes?: number } = {}) {
+    if (this.#active.has(tabId)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is already being recorded (${this.#active.get(tabId)!.id}). Stop it first.`);
+    await this.#cleanup();
+    const env = await this.#engine.evaluate(tabId, '({ w: innerWidth, h: innerHeight, url: location.href, title: document.title })').catch(() => null);
+    const v = (env?.ok ? env.value : null) as { w: number; h: number; url: string; title: string } | null;
+    const viewport = { w: v?.w || 1280, h: v?.h || 800 };
+    const live = o.live ?? true;
+    const id = `${stamp()}-${Math.random().toString(36).slice(2, 6).padEnd(4, '0')}`;
+    const dir = join(this.root, id);
+    await mkdir(join(dir, 'frames'), { recursive: true, mode: 0o700 });
+    const minutes = Math.min(Math.max(o.maxMinutes ?? 5, 0.1), 15);
+    const r: Rec = {
+      id, tabId, dir, live, startedAt: Date.now(), frames: [], actions: [], bytes: 0, lastWritten: 0, pending: null, flushTimer: null, writing: Promise.resolve(),
+      limitTimer: setTimeout(() => void this.#finish(tabId, `the ${minutes}-minute limit`).catch(() => {}), minutes * 60_000),
+      url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, stopping: null,
+    };
+    this.#active.set(tabId, r);
+    try {
+      await this.#engine.recordState(tabId, live ? 'live' : 'clean');
+      // CSS pixels: sharp enough to read, small enough to keep minutes of it.
+      await this.#engine.startScreencast(tabId, { format: 'jpeg', quality: live ? 60 : 70, maxWidth: Math.min(viewport.w, 1920), maxHeight: Math.min(viewport.h, 1200) });
+    } catch (e) {
+      clearTimeout(r.limitTimer);
+      this.#active.delete(tabId);
+      await this.#engine.recordState(tabId, null).catch(() => {});
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      throw e;
+    }
+    return {
+      recording: id, live, maxMinutes: minutes,
+      note: live ? 'The Overtake overlay (agent cursor, REC mark) is part of the recording.' : 'The overlay is hidden while recording; export draws the cursor, clicks and steps.',
+      next: 'Do the steps (with browser_report steps for captions), then browser_record stop.',
+    };
+  }
+
+  status(tabId: number) {
+    const r = this.#active.get(tabId);
+    if (!r) return { recording: false };
+    return { recording: r.id, live: r.live, seconds: Math.round((Date.now() - r.startedAt) / 1000), frames: r.frames.length, megabytes: +(r.bytes / 1048576).toFixed(1), actions: r.actions.length };
+  }
+
+  async stop(tabId: number) {
+    if (!this.#active.has(tabId)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is not being recorded. Start with browser_record action "start".`);
+    const tl = await this.#finish(tabId, 'the agent');
+    return this.#result(tl);
+  }
+
+  #result(tl: Timeline) {
+    return {
+      recording: tl.id, dir: join(this.root, tl.id), seconds: Math.round(tl.durationMs / 1000), frames: tl.frames.length, actions: tl.actions.length, steps: tl.steps.length, stoppedBy: tl.stoppedBy,
+      next: 'browser_record export (format html: a player page, no extra software; mp4 or gif need ffmpeg).',
+    };
+  }
+
+  #frame(f: ScreencastFrame) {
+    const r = this.#active.get(f.tabId);
+    if (!r || r.stopping) return;
+    // Prefer the browser's timestamp (same wall clock, no transport delay) when it is sane.
+    const ts = f.metadata.timestamp ? f.metadata.timestamp * 1000 : 0;
+    const at = ts && Math.abs(ts - f.receivedAt) < 2000 ? ts : f.receivedAt;
+    if (r.live && this.#engine.overlayHiddenAt(f.tabId, at)) return;
+    const frame = { ...f, receivedAt: at };
+    const gap = 1000 / MAX_FPS;
+    if (at - r.lastWritten >= gap && !r.pending) {
+      this.#write(r, frame);
+      return;
+    }
+    // Too soon: keep the latest and write it when its turn comes, so the last state of a burst
+    // of changes is never lost.
+    r.pending = frame;
+    if (!r.flushTimer) {
+      r.flushTimer = setTimeout(() => {
+        r.flushTimer = null;
+        const p = r.pending;
+        r.pending = null;
+        if (p) this.#write(r, p);
+      }, Math.max(0, r.lastWritten + gap - Date.now()));
+    }
+  }
+
+  #write(r: Rec, f: ScreencastFrame) {
+    const buf = Buffer.from(f.data, 'base64');
+    const file = `frames/${String(r.frames.length + 1).padStart(6, '0')}.jpg`;
+    r.lastWritten = f.receivedAt;
+    r.bytes += buf.length;
+    r.frames.push({ file, t: Math.max(0, f.receivedAt - r.startedAt), w: f.metadata.deviceWidth, h: f.metadata.deviceHeight });
+    r.writing = r.writing.then(() => writeFile(join(r.dir, file), buf, { mode: 0o600 })).catch(() => {});
+    if (r.bytes > MAX_BYTES) void this.#finish(r.tabId, `the ${MAX_BYTES / 1048576} MB limit`).catch(() => {});
+  }
+
+  #finish(tabId: number, by: string): Promise<Timeline> {
+    const r = this.#active.get(tabId);
+    if (!r) return Promise.reject(new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is not being recorded.`));
+    if (r.stopping) return r.stopping;
+    r.stopping = (async () => {
+      clearTimeout(r.limitTimer);
+      await this.#engine.stopScreencast(tabId);
+      await this.#engine.recordState(tabId, null).catch(() => {});
+      if (r.flushTimer) clearTimeout(r.flushTimer);
+      if (r.pending) {
+        // #frame drops frames once stopping is set; this one was already taken.
+        const p = r.pending;
+        r.pending = null;
+        this.#write(r, p);
+      }
+      await r.writing;
+      const endedAt = Date.now();
+      const rep = this.#reports.timeline(tabId);
+      const steps: TimelineStep[] = (rep?.steps ?? [])
+        .filter((s) => (s.endedAt ?? endedAt) >= r.startedAt && s.startedAt <= endedAt)
+        .map((s) => ({
+          n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, t: Math.max(0, s.startedAt - r.startedAt), tEnd: s.endedAt ? s.endedAt - r.startedAt : undefined,
+          requests: s.requests.map((q) => ({ request: q.request, status: q.status, purpose: q.purpose, t: q.startedAt - r.startedAt, ms: q.ms, failed: q.failed })),
+        }));
+      const tl: Timeline = {
+        version: 1, id: r.id, live: r.live, startedAt: r.startedAt, durationMs: endedAt - r.startedAt, stoppedBy: by, url: r.url, title: rep?.title ?? r.title,
+        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, frames: r.frames, actions: r.actions, steps,
+      };
+      await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
+      this.#active.delete(tabId);
+      return tl;
+    })();
+    return r.stopping;
+  }
+
+  /** Remove recordings older than KEEP_DAYS. */
+  async #cleanup() {
+    const names = await readdir(this.root).catch(() => [] as string[]);
+    const cutoff = Date.now() - KEEP_DAYS * 86_400_000;
+    for (const n of names) {
+      if (!ID_RE.test(n)) continue;
+      const st = await stat(join(this.root, n)).catch(() => null);
+      if (st && st.mtimeMs < cutoff) await rm(join(this.root, n), { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async #load(id: string): Promise<Timeline> {
+    if (!ID_RE.test(id)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Not a recording id: ${id}`);
+    const raw = await readFile(join(this.root, id, 'timeline.json'), 'utf8').catch(() => null);
+    if (!raw) {
+      const live = [...this.#active.values()].some((r) => r.id === id);
+      throw new OvertakeError(ErrorCode.BAD_REQUEST, live ? `Recording ${id} is still running; stop it first.` : `No recording ${id} (recordings are kept ${KEEP_DAYS} days).`);
+    }
+    return JSON.parse(raw) as Timeline;
+  }
+
+  /** Write recording.html (a player), or recording.mp4 / recording.gif with ffmpeg. */
+  async export(id: string, o: { format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number } = {}) {
+    const tl = await this.#load(id);
+    if (!tl.frames.length) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Recording ${id} has no frames (the page never painted while recording).`);
+    const dir = join(this.root, id);
+    const format = o.format ?? 'html';
+    const trim = { skipIdle: o.skipIdle ?? true, maxIdleMs: Math.min(Math.max(o.maxIdleMs ?? 1500, 300), 10_000) };
+    const template = await readFile(new URL('./recording-player.html', import.meta.url), 'utf8');
+    const canvas = frameSize(tl.frames, tl.viewport);
+    const base = { ...tl, canvas, moments: moments(tl), trim };
+    if (format === 'html') {
+      const sizes = await Promise.all(tl.frames.map((f) => stat(join(dir, f.file)).then((s) => s.size, () => 0)));
+      const total = sizes.reduce((a, b) => a + b, 0);
+      const embed = total <= EMBED_LIMIT;
+      const frames = embed
+        ? await Promise.all(tl.frames.map(async (f) => ({ ...f, src: `data:image/jpeg;base64,${(await readFile(join(dir, f.file))).toString('base64')}` })))
+        : tl.frames.map((f) => ({ ...f, src: f.file }));
+      const file = join(dir, 'recording.html');
+      await writeFile(file, playerHtml(template, { ...base, frames }), { mode: 0o600 });
+      return {
+        file, megabytes: +((embed ? total * 1.34 : 0) / 1048576 + 0.1).toFixed(1), selfContained: embed,
+        ...(embed ? {} : { note: 'Too large to embed: recording.html reads the frames/ folder next to it; share the whole folder.' }),
+      };
+    }
+    const ffmpeg = findFfmpeg();
+    if (!ffmpeg) {
+      throw new OvertakeError(ErrorCode.FFMPEG_MISSING, `Exporting ${format.toUpperCase()} needs ffmpeg, which is not installed (Overtake never installs software). Export format "html" instead (a player page, no extra software), or ask the user whether to install ffmpeg (macOS: brew install ffmpeg; Debian/Ubuntu: sudo apt install ffmpeg), then export again. OVERTAKE_FFMPEG can point to an ffmpeg binary.`);
+    }
+    const chrome = findChrome();
+    if (!chrome) throw new OvertakeError(ErrorCode.UNSUPPORTED, 'Rendering a video needs Google Chrome or Chromium installed in the usual place (or CHROME_PATH). Export format "html" instead.');
+    const out = join(dir, `recording.${format}`);
+    const fps = format === 'gif' ? 8 : 15;
+    const page = join(dir, '.render.html');
+    await writeFile(page, playerHtml(template, { ...base, frames: tl.frames.map((f) => ({ ...f, src: f.file })), render: true }), { mode: 0o600 });
+    try {
+      const n = await renderVideo(chrome, ffmpeg, page, canvas, fps, ffmpegArgs(format, fps, out));
+      await chmod(out, 0o600);
+      const size = (await stat(out)).size;
+      return { file: out, megabytes: +(size / 1048576).toFixed(1), seconds: +(n / fps).toFixed(1), frames: n };
+    } finally {
+      await rm(page, { force: true }).catch(() => {});
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Video rendering: the player in a headless Chrome (temporary profile, controlled over a pipe,
+// no network port), each output frame captured and piped to ffmpeg.
+
+async function renderVideo(chromePath: string, ffmpegPath: string, page: string, viewport: { w: number; h: number }, fps: number, args: string[]): Promise<number> {
+  const profile = await mkdtemp(join(tmpdir(), 'overtake-render-'));
+  const chrome = spawn(chromePath, [
+    '--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+    '--allow-file-access-from-files', '--hide-scrollbars', '--mute-audio', 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  const toChrome = chrome.stdio[3] as NodeJS.WritableStream;
+  const fromChrome = chrome.stdio[4] as NodeJS.ReadableStream;
+  let nextId = 0;
+  const waiting = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+  let buf = '';
+  fromChrome.setEncoding('utf8');
+  fromChrome.on('data', (d: string) => {
+    buf += d;
+    const parts = buf.split('\0');
+    buf = parts.pop()!;
+    for (const p of parts) {
+      const m = JSON.parse(p) as { id?: number; result?: Record<string, unknown>; error?: { message: string } };
+      const w = m.id !== undefined ? waiting.get(m.id) : undefined;
+      if (!w) continue;
+      waiting.delete(m.id!);
+      if (m.error) w.reject(new Error(m.error.message));
+      else w.resolve(m.result ?? {});
+    }
+  });
+  const exited = new Promise<void>((resolve) => chrome.once('exit', () => resolve()));
+  chrome.once('exit', () => {
+    for (const w of waiting.values()) w.reject(new Error('Chrome exited while rendering'));
+    waiting.clear();
+  });
+  const send = <T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> => new Promise((resolve, reject) => {
+    const id = ++nextId;
+    waiting.set(id, { resolve: resolve as (v: Record<string, unknown>) => void, reject });
+    toChrome.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
+  });
+  let ff: ReturnType<typeof spawn> | null = null;
+  try {
+    const { targetId } = await send<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+    const s = (m: string, p: Record<string, unknown> = {}) => send<Record<string, unknown>>(m, p, sessionId);
+    await s('Emulation.setDeviceMetricsOverride', { width: viewport.w, height: viewport.h, deviceScaleFactor: 1, mobile: false });
+    await s('Page.enable');
+    await s('Page.navigate', { url: `file://${page}#render` });
+    const ev = async (expression: string) => {
+      const r = await s('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }) as { result?: { value?: unknown }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || 'render error');
+      return r.result?.value;
+    };
+    let ready = false;
+    for (let i = 0; i < 100 && !ready; i++) {
+      ready = (await ev('!!(window.__overtake && window.__overtake.ready)').catch(() => false)) === true;
+      if (!ready) await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!ready) throw new Error('the player page did not load');
+    await ev('window.__overtake.preload()');
+    const duration = (await ev('window.__overtake.duration')) as number;
+    const count = Math.max(1, Math.ceil((duration / 1000) * fps));
+    ff = spawn(ffmpegPath, args, { stdio: ['pipe', 'ignore', 'pipe'] });
+    let err = '';
+    ff.stderr!.on('data', (d) => { err += d; });
+    const ffDone = new Promise<void>((resolve, reject) => {
+      ff!.once('error', reject);
+      ff!.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg failed (${code}): ${err.trim().slice(-400)}`))));
+    });
+    const sink = ff.stdin!;
+    let last: Buffer | null = null;
+    for (let i = 0; i < count; i++) {
+      // The player draws synchronously; it says whether the picture changed since the last call.
+      const changed = await ev(`window.__overtake.seek(${(i * 1000) / fps})`);
+      if (changed || !last) {
+        const shot = await s('Page.captureScreenshot', { format: 'jpeg', quality: 88, captureBeyondViewport: false }) as { data: string };
+        last = Buffer.from(shot.data, 'base64');
+      }
+      if (!sink.write(last)) await new Promise((r) => sink.once('drain', r));
+    }
+    sink.end();
+    await ffDone;
+    return count;
+  } finally {
+    if (ff && ff.exitCode === null) ff.kill();
+    await send('Browser.close').catch(() => {});
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
+    if (chrome.exitCode === null) chrome.kill();
+    await rm(profile, { recursive: true, force: true }).catch(() => {});
+  }
+}

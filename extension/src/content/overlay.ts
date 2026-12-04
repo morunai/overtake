@@ -25,6 +25,7 @@ interface OverlayState {
   inSpace: boolean;
   error: string | null;
   suppressForeignFrames: boolean;
+  recording?: 'live' | 'clean' | null;
 }
 
 import { AgentField } from './agent-field.ts';
@@ -138,6 +139,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   .field { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
+  /* A clean recording: the visuals stay out of the frames; the blocker keeps working. */
+  .clean .edge, .clean .field, .clean .cursor, .clean .dock { visibility: hidden !important; }
+  .rec { display: none; flex: none; align-items: center; gap: 5px; margin-right: 2px; font-size: 11px; font-weight: 600; letter-spacing: .04em; color: rgb(var(--red-text)); }
+  .rec::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: rgb(var(--red)); animation: breathe 1.6s var(--ease-io) infinite; }
+  .recording .rec { display: flex; }
+
   /* Agent cursor: dark arrow, white outline (legible anywhere), label pill. */
   .cursor { position: absolute; left: 0; top: 0; pointer-events: none; opacity: 0; transition: opacity var(--slow) var(--ease-out); will-change: transform; }
   .cursor.show { opacity: 1; }
@@ -226,6 +233,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         <div class="dock" role="toolbar" aria-label="Agent control">
           <div class="grip" title="Drag to move" aria-hidden="true">${ICON_GRIP}</div>
           <div class="divider" aria-hidden="true"></div>
+          <div class="rec" title="The agent is recording this page">REC</div>
           <div class="mark"></div>
           <div class="txt"><span class="t1"></span><span class="t2" aria-live="polite"></span></div>
           <div class="btns">
@@ -387,6 +395,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     wrap.classList.toggle('paused', s.control === 'AGENT_PAUSED');
     wrap.classList.toggle('user', s.control === 'USER_CONTROL' || s.control === 'STOPPED');
     wrap.classList.toggle('need', s.control === 'USER_CONTROL' && s.userReason === 'handoff');
+    wrap.classList.toggle('clean', s.recording === 'clean' && s.shield);
+    wrap.classList.toggle('recording', s.recording === 'live');
     host!.inert = pass;
     host!.style.setProperty('visibility', hidden ? 'hidden' : 'visible', 'important');
 

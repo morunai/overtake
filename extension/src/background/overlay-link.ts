@@ -14,6 +14,9 @@ export interface OverlayState {
   error: string | null;
   /** Remove other extensions' frames: Chrome refuses chrome.debugger on tabs that contain them. */
   suppressForeignFrames: boolean;
+  /** The agent is recording this page: live keeps the overlay in the recording (with a
+   *  Recording mark), clean hides its visuals while the shield keeps blocking input. */
+  recording: 'live' | 'clean' | null;
 }
 
 /** Trusted events the top frame should admit for the agent step being dispatched. */
