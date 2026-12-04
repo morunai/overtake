@@ -139,8 +139,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   .field { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
-  /* A clean recording: the visuals stay out of the frames; the blocker keeps working. */
-  .clean .edge, .clean .field, .clean .cursor, .clean .dock { visibility: hidden !important; }
+  /* While the agent records, the dot field, edge light and dock stay out of the frames; the agent
+     cursor stays (except in a clean recording, where export draws it). Moving the mouse over the
+     page peeks the dock. The blocker keeps working throughout. */
+  .rec-hide .edge, .rec-hide .field { visibility: hidden !important; }
+  .rec-hide:not(.peek) .dock, .rec-hide:not(.peek) .stash { visibility: hidden !important; }
+  .clean .cursor { visibility: hidden !important; }
   .rec { display: none; flex: none; align-items: center; gap: 5px; margin-right: 2px; font-size: 11px; font-weight: 600; letter-spacing: .04em; color: rgb(var(--red-text)); }
   .rec::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: rgb(var(--red)); animation: breathe 1.6s var(--ease-io) infinite; }
   .recording .rec { display: flex; }
@@ -169,6 +173,25 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     interpolate-size: allow-keywords; max-width: calc(100vw - 16px); }
   .dock.show { opacity: 1; translate: 0 0; scale: 1; pointer-events: auto; }
   .dock.dragging { transition: none; cursor: grabbing; }
+  /* Stashed: dragged against a side, the dock tucks away to a small tab at that edge (like a
+     stashed picture-in-picture video). A click brings it back. */
+  .stash { all: unset; box-sizing: border-box; position: absolute; top: 16px; width: 22px; height: 64px; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 9px;
+    pointer-events: auto; cursor: pointer; color: rgb(255 255 255 / .55); background: rgb(32 32 35 / .88); backdrop-filter: blur(24px) saturate(1.4); -webkit-backdrop-filter: blur(24px) saturate(1.4);
+    box-shadow: inset 0 0 0 1px rgb(255 255 255 / .1), 0 8px 24px rgb(0 0 0 / .3); transition: width var(--fast) var(--ease-out), color var(--fast); }
+  .stash.left { left: 0; border-radius: 0 14px 14px 0; }
+  .stash.right { right: 0; border-radius: 14px 0 0 14px; }
+  .stash:hover { width: 28px; color: #fff; }
+  .stash:focus-visible { outline: 2px solid rgb(var(--red)); outline-offset: 2px; }
+  .stash i { width: 7px; height: 7px; border-radius: 50%; background: #9a9aa2; flex: none; }
+  .agent .stash i, .paused .stash i, .recording .stash i { background: rgb(var(--tone)); box-shadow: 0 0 8px rgb(var(--tone) / .8); }
+  .agent .stash i { animation: breathe 1.6s var(--ease-io) infinite; }
+  .stash svg { width: 7px; height: 12px; flex: none; }
+  .stash.right svg { rotate: 180deg; }
+  .stashed .dock.show + .stash { display: flex; }
+  .stashed .dock { opacity: 0 !important; pointer-events: none !important; }
+  /* The agent is waiting for the human: never tucked away. */
+  .need.stashed .dock.show { opacity: 1 !important; pointer-events: auto !important; }
+  .need.stashed .stash { display: none !important; }
   .grip { flex: none; width: 16px; height: 40px; display: grid; place-items: center; border-radius: 6px; color: rgb(255 255 255 / .32); cursor: grab; touch-action: none;
     transition: color var(--fast), background var(--fast); }
   .grip:hover { color: rgb(255 255 255 / .62); }
@@ -217,6 +240,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   const ARROW = `<svg class="arrow" viewBox="0 0 22 24" aria-hidden="true"><path d="M3.2 2.3c-.4-.3-1 0-.9.6l2.3 17.6c.1.6.9.8 1.2.2l3.6-6.2 7.1.2c.6 0 .9-.7.5-1.1Z" fill="#0d0f14" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>`;
   const ICON_PAUSE = `<svg viewBox="0 0 14 14"><rect x="3" y="2.5" width="2.6" height="9" rx="1" fill="currentColor"/><rect x="8.4" y="2.5" width="2.6" height="9" rx="1" fill="currentColor"/></svg>`;
   const ICON_GRIP = `<svg viewBox="0 0 6 12"><g fill="currentColor"><circle cx="1" cy="1.5" r="1"/><circle cx="5" cy="1.5" r="1"/><circle cx="1" cy="6" r="1"/><circle cx="5" cy="6" r="1"/><circle cx="1" cy="10.5" r="1"/><circle cx="5" cy="10.5" r="1"/></g></svg>`;
+  const ICON_CHEVRON = `<svg viewBox="0 0 7 12" aria-hidden="true"><path d="M1.5 1.5 6 6l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   const ICON_STOP = `<svg viewBox="0 0 14 14"><rect x="3" y="3" width="8" height="8" rx="1.8" fill="currentColor"/></svg>`;
 
   function buildUi() {
@@ -245,8 +269,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
             <button data-a="dismissError">Dismiss</button>
           </div>
         </div>
+        <div class="stash left" role="button" tabindex="0" title="Show the agent controls" aria-label="Show the agent controls"><i></i>${ICON_CHEVRON}</div>
       </div>`;
-    for (const k of ['wrap', 'edge', 'blocker', 'cursor', 'dock', 'mark', 't1', 't2', 'label']) el[k] = root.querySelector('.' + k) as HTMLElement;
+    for (const k of ['wrap', 'edge', 'blocker', 'cursor', 'dock', 'stash', 'mark', 't1', 't2', 'label']) el[k] = root.querySelector('.' + k) as HTMLElement;
     el.labelText = el.label.querySelector('span') as HTMLElement;
     // The field canvas sits between the blocker and the cursor.
     field = new AgentField(el.wrap);
@@ -259,6 +284,29 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       void chrome.runtime.sendMessage({ type: 'overtake:human', action: b.dataset.a! }).catch(() => teardown());
     });
     bindDrag(root.querySelector('.grip') as HTMLElement);
+    el.stash.addEventListener('click', (e) => {
+      if (e.isTrusted) unstash();
+    });
+    el.stash.addEventListener('keydown', (e) => {
+      if (e.isTrusted && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        unstash();
+      }
+    });
+    // Recording hides the dock; the human's mouse over the page brings it back for a moment.
+    el.blocker.addEventListener('pointermove', (e) => {
+      if (e.isTrusted) peek();
+    });
+    for (const n of [el.dock, el.stash]) {
+      n.addEventListener('pointerenter', () => {
+        overControls = true;
+        peek();
+      });
+      n.addEventListener('pointerleave', () => {
+        overControls = false;
+        peek();
+      });
+    }
     // Swallow everything that reaches the blocker.
     for (const t of ['pointerdown', 'mousedown', 'click', 'wheel', 'contextmenu', 'dblclick']) {
       el.blocker.addEventListener(t, (e) => {
@@ -276,6 +324,42 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   const DOCK_MARGIN = 8;
   const DOCK_KEY = 'overtake.dockPos';
   let dockPos: { x: number; y: number } | null = null;
+  let stashSide: 'left' | 'right' | null = null;
+  let peekTimer: ReturnType<typeof setTimeout> | null = null;
+  let overControls = false;
+
+  function saveDock() {
+    try {
+      if (dockPos) void chrome.storage.local.set({ [DOCK_KEY]: { ...dockPos, stash: stashSide } }).catch(() => {});
+    } catch {
+      /* extension context gone */
+    }
+  }
+
+  function stash(side: 'left' | 'right') {
+    stashSide = side;
+    const d = el.dock;
+    // Come back at the same height, against the same side.
+    placeDock(side === 'left' ? DOCK_MARGIN : innerWidth, dockPos?.y ?? DOCK_MARGIN);
+    el.stash.className = `stash ${side}`;
+    el.stash.style.top = `${Math.round(Math.min(Math.max(DOCK_MARGIN, (dockPos?.y ?? 0) + (d.offsetHeight - 64) / 2), innerHeight - 64 - DOCK_MARGIN))}px`;
+    el.wrap.classList.add('stashed');
+  }
+
+  function unstash() {
+    stashSide = null;
+    el.wrap.classList.remove('stashed');
+    saveDock();
+  }
+
+  function peek() {
+    if (!el.wrap?.classList.contains('rec-hide')) return;
+    el.wrap.classList.add('peek');
+    if (peekTimer) clearTimeout(peekTimer);
+    peekTimer = setTimeout(() => {
+      if (!overControls) el.wrap.classList.remove('peek');
+    }, 2500);
+  }
 
   function placeDock(x: number, y: number) {
     const d = el.dock;
@@ -290,8 +374,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   function bindDrag(grip: HTMLElement) {
     try {
       chrome.storage.local.get(DOCK_KEY).then((r) => {
-        const p = r?.[DOCK_KEY] as { x?: unknown; y?: unknown } | undefined;
+        const p = r?.[DOCK_KEY] as { x?: unknown; y?: unknown; stash?: unknown } | undefined;
         if (p && typeof p.x === 'number' && typeof p.y === 'number') placeDock(p.x, p.y);
+        if (p && (p.stash === 'left' || p.stash === 'right')) stash(p.stash);
       }).catch(() => {});
     } catch {
       /* extension context gone (reloaded): keep the default position */
@@ -304,26 +389,35 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       const oy = e.clientY - r.top;
       grip.setPointerCapture(e.pointerId);
       el.dock.classList.add('dragging');
+      // Past a side edge the dock may hang half off-screen; let go there and it stashes.
+      let over: 'left' | 'right' | null = null;
       const move = (ev: PointerEvent) => {
-        if (ev.isTrusted) placeDock(ev.clientX - ox, ev.clientY - oy);
+        if (!ev.isTrusted) return;
+        const w = el.dock.offsetWidth;
+        const x = ev.clientX - ox;
+        placeDock(x, ev.clientY - oy);
+        const off = Math.max(-x, x + w - innerWidth) / w;
+        over = off > 0.25 ? (x < 0 ? 'left' : 'right') : null;
+        if (over) el.dock.style.left = `${Math.round(Math.min(Math.max(x, -w * 0.5), innerWidth - w * 0.5))}px`;
       };
       const end = () => {
         grip.removeEventListener('pointermove', move);
         grip.removeEventListener('pointerup', end);
         grip.removeEventListener('pointercancel', end);
         el.dock.classList.remove('dragging');
-        try {
-          if (dockPos) void chrome.storage.local.set({ [DOCK_KEY]: dockPos }).catch(() => {});
-        } catch {
-          /* extension context gone */
-        }
+        if (over) stash(over);
+        else if (dockPos) placeDock(dockPos.x, dockPos.y);
+        saveDock();
       };
       grip.addEventListener('pointermove', move);
       grip.addEventListener('pointerup', end);
       grip.addEventListener('pointercancel', end);
     });
     // Keep the dock reachable when the window shrinks or the dock grows with longer text.
-    addEventListener('resize', () => dockPos && placeDock(dockPos.x, dockPos.y));
+    addEventListener('resize', () => {
+      if (stashSide) stash(stashSide);
+      else if (dockPos) placeDock(dockPos.x, dockPos.y);
+    });
     el.dock.addEventListener('transitionend', (e) => {
       if (e.propertyName === 'width' && dockPos) placeDock(dockPos.x, dockPos.y);
     });
@@ -395,8 +489,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     wrap.classList.toggle('paused', s.control === 'AGENT_PAUSED');
     wrap.classList.toggle('user', s.control === 'USER_CONTROL' || s.control === 'STOPPED');
     wrap.classList.toggle('need', s.control === 'USER_CONTROL' && s.userReason === 'handoff');
+    wrap.classList.toggle('recording', !!s.recording);
+    wrap.classList.toggle('rec-hide', !!s.recording && s.shield);
     wrap.classList.toggle('clean', s.recording === 'clean' && s.shield);
-    wrap.classList.toggle('recording', s.recording === 'live');
+    if (!(s.recording && s.shield)) wrap.classList.remove('peek');
     host!.inert = pass;
     host!.style.setProperty('visibility', hidden ? 'hidden' : 'visible', 'important');
 
@@ -454,7 +550,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     // A stop is acknowledged briefly, then the dock gets out of the way.
     if (stoppedTimer) clearTimeout(stoppedTimer);
     el.dock.classList.toggle('show', !!t1);
-    if (dockPos) placeDock(dockPos.x, dockPos.y);
+    if (stashSide) stash(stashSide);
+    else if (dockPos) placeDock(dockPos.x, dockPos.y);
     if (s.control === 'STOPPED') stoppedTimer = setTimeout(() => el.dock.classList.remove('show'), 3000);
 
     field!.setSurface(pageIsLight());

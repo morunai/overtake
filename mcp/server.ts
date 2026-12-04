@@ -428,7 +428,7 @@ server.registerTool('browser_report', {
 server.registerTool('browser_record', {
   description: [
     'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and, with a browser_report on the same tab, its steps and requests as captions.',
-    'start: begin on this tab. live (default true) keeps the Overtake overlay (your cursor, a REC mark) in the recording, as the person watching sees it; live false hides the overlay visuals while recording and draws the cursor and clicks at export. maxMinutes: stops by itself after it (default 5, max 15).',
+    'start: begin on this tab. The Overtake dock and visual effects are hidden while recording. live (default true) keeps your real cursor in the recording; live false hides it too and draws a cursor and clicks at export. maxMinutes: stops by itself after it (default 5, max 15).',
     'stop: end it; returns the recording id. status: frames and size so far.',
     'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs.',
     'Recordings are kept 7 days in ~/.overtake/recordings. Page content in the frames is not masked: record test accounts.',

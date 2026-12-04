@@ -539,8 +539,8 @@ export class Engine {
     await this.cdp(tabId, 'Page.stopScreencast').catch(() => {});
   }
 
-  /** Tell the extension a recording runs on this tab: live shows the overlay (with a REC mark),
-   *  clean hides its visuals; null ends it. */
+  /** Tell the extension a recording runs on this tab: the dock and effects hide, and clean also
+   *  hides the agent cursor; null ends it. */
   async recordState(tabId: number, mode: 'live' | 'clean' | null) {
     await this.client.request('record.state', { tabId, mode });
   }

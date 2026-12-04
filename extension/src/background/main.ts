@@ -29,8 +29,8 @@ interface Space {
   createdAt: number;
   /** Last status or control change, for the overview's "2s ago". Missing in older saved state. */
   activityAt?: number;
-  /** An agent is recording the Space's page: live shows the overlay in the recording, clean
-   *  hides its visuals (the input shield stays). Cleared when the agent goes away. */
+  /** An agent is recording the Space's page: the overlay hides its dock and effects (clean also
+   *  the agent cursor; the input shield stays). Cleared when the agent goes away. */
   recording?: 'live' | 'clean' | null;
 }
 

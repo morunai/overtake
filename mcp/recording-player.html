@@ -216,7 +216,7 @@ const D = /*__OVERTAKE_DATA__*/null;
   add('', new Date(D.startedAt).toLocaleString());
   add('Page', D.url || '');
   add('Recorded by', D.agent);
-  add('', D.live ? 'Live (overlay as seen)' : 'Clean (cursor drawn from the actions)');
+  add('', D.live ? 'Agent cursor as recorded' : 'Cursor drawn from the actions');
   $('foot').textContent = `Recorded with Overtake. The page frames, actions and requests were captured by Overtake; step titles, descriptions and API notes were written by ${D.agent}. Page content in the frames is not masked.`;
   const stepsEl = $('steps');
   if (!D.steps.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = 'No steps: start a browser_report on the same tab to get step captions.'; stepsEl.append(p); }

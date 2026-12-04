@@ -195,10 +195,13 @@ in screenshots is not masked, so use a test account when the report will be shar
 To show the bug instead of describing it, the agent records the page with `browser_record`:
 `start` before the first step, `stop` after the last, then `export`.
 
-- **Two modes.** `live: true` (the default) records the page with the Overtake overlay, as you
-  see it: the agent's cursor, its labels and a REC mark in the dock. `live: false` hides the
-  overlay while recording (the input shield still works) and draws a cursor and click rings from
-  the recorded actions at export.
+- **A clean picture.** While recording, the Overtake dock, dot field and edge light are hidden
+  (the input shield still works). Move your mouse over the page to show the dock for a moment,
+  with a REC mark; the toolbar icon shows REC too. When the agent hands off to you, the dock
+  shows as usual.
+- **Two modes.** `live: true` (the default) keeps the agent's real cursor and its labels in the
+  recording. `live: false` hides the cursor too and draws one, with click rings, from the
+  recorded actions at export.
 - **Steps as captions.** With a `browser_report` on the same tab, each step's title and the
   agent's action are shown at the bottom, and the step's requests (with what each API does) at
   the top right.
@@ -210,8 +213,8 @@ To show the bug instead of describing it, the agent records the page with `brows
   Chrome with a temporary profile.
 
 Recordings are kept for 7 days in `~/.overtake/recordings/` (owner-only files) and stop by
-themselves after 5 minutes (up to 15) or 400 MB. The toolbar icon shows REC while one runs. As
-with screenshots, page content in the frames is not masked.
+themselves after 5 minutes (up to 15) or 400 MB. As with screenshots, page content in the frames
+is not masked.
 
 The server ships instructions that tell the agent how to behave: one Space per goal, snapshot
 before acting, treat `USER_IN_CONTROL` as a hard stop, and use `space_handoff` when a human is
@@ -223,6 +226,7 @@ needed.
 |---|---|
 | Take over, pause, resume, stop, give back | The dock on every Space tab |
 | Move the dock | Drag the grip on its left edge; it stays where you put it |
+| Tuck the dock away | Drag it against the left or right edge; it becomes a small tab there. Click the tab to bring it back |
 | Open the Spaces overview | Toolbar icon, or `Alt+Shift+S` |
 | Take over or give back | `Alt+Shift+E` |
 | New Space | `N` on the Spaces overview, or the **New Space** card |

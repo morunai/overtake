@@ -4,9 +4,9 @@
 //   frames/      screencast frames (JPEG), written as the page changes, at most MAX_FPS
 //   timeline.json  frame times, the agent's actions (with points) and, when a browser_report
 //                runs on the same tab, its steps and requests
-// live: true keeps the Overtake overlay (the agent cursor, a REC mark) in the frames, as the
-// person watching saw it. live: false hides the overlay visuals while recording; export draws
-// a cursor, clicks and step captions from the timeline instead.
+// While recording, the Overtake dock, dot field and edge light are hidden (the person watching can
+// move the mouse over the page to show the dock). live: true keeps the agent's real cursor in the
+// frames; live: false hides it too, and export draws a cursor and clicks from the timeline.
 //
 // Export: recording.html is a self-contained player (no extra software). MP4 and GIF need
 // ffmpeg, which Overtake never installs: FFMPEG_MISSING says how the user can. Frames for a
@@ -237,7 +237,7 @@ export class Recorder {
     }
     return {
       recording: id, live, maxMinutes: minutes,
-      note: live ? 'The Overtake overlay (agent cursor, REC mark) is part of the recording.' : 'The overlay is hidden while recording; export draws the cursor, clicks and steps.',
+      note: live ? 'Your cursor is in the recording; the Overtake dock and effects are hidden while recording.' : 'The Overtake overlay is hidden while recording; export draws the cursor and clicks.',
       next: 'Do the steps (with browser_report steps for captions), then browser_record stop.',
     };
   }
