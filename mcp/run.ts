@@ -62,6 +62,8 @@ export interface RunOptions {
   args?: unknown;
   timeoutMs: number;
   maxSteps: number;
+  /** step(title, {how, expect}) in the script: marks a step of the tab's repro report. */
+  onStep?: (title: string, o: { how?: string; expect?: string }) => Promise<unknown>;
 }
 
 export interface Step {
@@ -179,6 +181,11 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       return `url: ${s.url}\ntitle: ${s.title}\n\n${s.snapshot}`;
     },
     url: async () => (await engine.pageInfo(tabId)).url,
+    step: async (title: string, opts: Opts) => {
+      if (!o.onStep) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'step() needs a report: call browser_report with action "start" on this tab first.');
+      const r = await o.onStep(String(title), { how: typeof opts?.how === 'string' ? opts.how : undefined, expect: typeof opts?.expect === 'string' ? opts.expect : undefined });
+      return (r as { step?: number }).step;
+    },
     evaluate: async (expression: string) => {
       const r = await engine.evaluate(tabId, String(expression));
       if (!r.ok) throw new OvertakeError('PAGE_EXCEPTION', String(r.exception));
