@@ -14,7 +14,7 @@ await build({ ...common, entryPoints: { background: join(root, 'extension/src/ba
 await build({ ...common, entryPoints: { overlay: join(root, 'extension/src/content/overlay.ts') }, format: 'iife', outdir: out });
 await build({
   ...common,
-  entryPoints: { overview: join(root, 'extension/src/overview/overview.ts') },
+  entryPoints: { overview: join(root, 'extension/src/overview/overview.ts'), panel: join(root, 'extension/src/panel/panel.ts') },
   format: 'esm',
   outdir: out,
 });
@@ -22,6 +22,8 @@ for (const [src, dst] of [
   ['extension/manifest.json', 'manifest.json'],
   ['extension/src/overview/overview.html', 'overview.html'],
   ['extension/src/overview/overview.css', 'overview.css'],
+  ['extension/src/panel/panel.html', 'panel.html'],
+  ['extension/src/panel/panel.css', 'panel.css'],
 ]) copyFileSync(join(root, src), join(out, dst));
 
 // Toolbar and extension icons: the Overtake mark, pre-rendered at each size.

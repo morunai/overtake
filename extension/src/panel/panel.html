@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overtake</title>
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header class="top">
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="repro" aria-selected="true">Repro</button>
+      <button role="tab" data-tab="net" aria-selected="false">Network <span id="netCount"></span></button>
+      <button role="tab" data-tab="console" aria-selected="false">Console <span id="conCount"></span></button>
+    </nav>
+    <div class="space" id="space" hidden><i></i><span id="spaceName"></span></div>
+  </header>
+
+  <section class="status" id="status" hidden>
+    <div class="who"><span class="dot" id="whoDot"></span><div><b id="whoText"></b><small id="whoSub"></small></div></div>
+    <div class="ctl" id="ctl"></div>
+  </section>
+  <section class="rec" id="rec" hidden>
+    <span class="recdot"></span><b>REC</b><span id="recTime">0:00</span><small id="recMode"></small>
+    <button id="recStop" class="btn small">Stop recording</button>
+  </section>
+  <section class="recdone" id="recDone" hidden></section>
+
+  <main>
+    <div class="pane" id="pane-repro"></div>
+    <div class="pane" id="pane-net" hidden>
+      <div class="tools">
+        <input id="netFilter" type="search" placeholder="Filter by URL or method" spellcheck="false">
+        <div class="chips" id="netKinds">
+          <button data-k="all" class="on">All</button><button data-k="api">Fetch/XHR</button><button data-k="doc">Doc</button><button data-k="err">Errors</button>
+        </div>
+        <button id="netClear" class="btn small ghost" title="Clear the list">Clear</button>
+      </div>
+      <div class="netlist" id="netList"></div>
+      <div class="detail" id="netDetail" hidden></div>
+    </div>
+    <div class="pane" id="pane-console" hidden>
+      <div class="tools">
+        <div class="chips" id="conLevels">
+          <button data-l="all" class="on">All</button><button data-l="error">Errors</button><button data-l="warn">Warnings</button>
+        </div>
+        <button id="conClear" class="btn small ghost" title="Clear the list">Clear</button>
+      </div>
+      <div class="conlist" id="conList"></div>
+    </div>
+  </main>
+
+  <footer class="actions" id="actions" hidden>
+    <button id="copyReport" class="btn primary">Copy bug report</button>
+    <button id="saveReport" class="btn">Save as evidence</button>
+    <span class="saved" id="saved"></span>
+  </footer>
+  <div class="toast" id="toast" hidden></div>
+  <script type="module" src="panel.js"></script>
+</body>
+</html>

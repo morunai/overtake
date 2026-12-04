@@ -43,6 +43,17 @@ const client = new BrokerClient();
 const engine = new Engine(client);
 const reports = new Reports(engine, () => client.agentName);
 const recorder = new Recorder(engine, reports, () => client.agentName);
+// Buttons in the side panel that this server carries out for the human.
+engine.subscribe((e) => {
+  if (e.type !== 'panel') return;
+  if (e.action === 'save-report' && reports.active(e.tabId)) void reports.export(e.tabId).catch(() => {});
+  if (e.action === 'stop-recording' && recorder.active(e.tabId)) {
+    void recorder.stop(e.tabId, 'the user')
+      .then((r) => recorder.export(r.recording))
+      .then((x) => engine.panelData(e.tabId, { recording: { file: x.file } }))
+      .catch(() => {});
+  }
+});
 const server = new McpServer({ name: 'overtake', version: '0.1.0' }, { instructions: INSTRUCTIONS });
 
 function text(v: unknown): ToolResult {

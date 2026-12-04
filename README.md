@@ -62,6 +62,8 @@ remote debugging port.
   each key API does with expected vs actual values, and a cURL to replay it.
 - **Recordings.** The agent records the page while it reproduces the bug: a player page with the
   steps and requests as captions, or MP4 and GIF when ffmpeg is installed.
+- **Side panel.** Beside the agent's tab: the repro steps as they happen, what each API does, the
+  tab's network and console, and controls that stay out of recordings.
 - **Multiple agents.** Several agents can work at once, each in its own Space.
 - **Visible activity.** An agent cursor, click ripples and a soft edge light show what the agent
   is doing. They are hidden from the agent's own screenshots.
@@ -216,6 +218,20 @@ Recordings are kept for 7 days in `~/.overtake/recordings/` (owner-only files) a
 themselves after 5 minutes (up to 15) or 400 MB. As with screenshots, page content in the frames
 is not masked.
 
+### Side panel
+
+Chrome's side panel shows what the agent is doing in the active tab of its window:
+
+- **Repro.** The report as the agent builds it: each step with the requests it caused (status,
+  time, what the API does), compared values for the key requests, and the likely cause. **Copy
+  bug report** copies it as Markdown; **Save as evidence** asks the agent's server to export it.
+- **Network** and **Console.** The tab's requests (filter by URL, Fetch/XHR, documents or errors;
+  open one for its payload, headers and response body) and console messages and exceptions.
+  Credentials are masked as in `browser_network`.
+- **Controls.** Take over, pause, stop and give back, and while recording, the elapsed time and
+  **Stop recording** (the recording is exported as `recording.html`). The panel is outside the
+  page, so none of it appears in a recording.
+
 The server ships instructions that tell the agent how to behave: one Space per goal, snapshot
 before acting, treat `USER_IN_CONTROL` as a hard stop, and use `space_handoff` when a human is
 needed.
@@ -227,6 +243,7 @@ needed.
 | Take over, pause, resume, stop, give back | The dock on every Space tab |
 | Move the dock | Drag the grip on its left edge; it stays where you put it |
 | Tuck the dock away | Drag it against the left or right edge; it becomes a small tab there. Click the tab to bring it back |
+| Open the side panel | The panel button on the dock, `Alt+Shift+R`, or **Open side panel** in a Space's menu on the overview |
 | Open the Spaces overview | Toolbar icon, or `Alt+Shift+S` |
 | Take over or give back | `Alt+Shift+E` |
 | New Space | `N` on the Spaces overview, or the **New Space** card |
