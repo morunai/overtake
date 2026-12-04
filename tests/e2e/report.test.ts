@@ -77,3 +77,19 @@ test('browser_run scripts mark report steps with step()', async () => {
   assert.deepEqual(d.steps[1].actions, ['Click the "Add to cart" button']);
   assert.ok(d.steps[1].requests.some((q: { request: string; status: string }) => q.request === 'POST /shop/cart/add' && q.status === '302 → /shop'), JSON.stringify(d.steps[1]));
 });
+
+test('after the tab closes, the report can be exported but not extended', async () => {
+  const sp = await A.call('spaces_create', { name: 'Closing', url: `${SITE}/shop` });
+  await A.call('browser_wait', { tabId: sp.tabId, selector: '#add' });
+  await A.call('browser_report', { tabId: sp.tabId, action: 'start', title: 'Closed tab' });
+  await A.call('browser_report', { tabId: sp.tabId, action: 'step', step: 'Look at the page' });
+  await A.call('spaces_close', { spaceId: sp.spaceId });
+  let r = await A.callRaw('browser_report', { tabId: sp.tabId, action: 'step', step: 'Too late' });
+  for (let i = 0; i < 20 && !(r.isError && /TAB_CLOSED/.test(r.content[0].text)); i++) {
+    await new Promise((res) => setTimeout(res, 100));
+    r = await A.callRaw('browser_report', { tabId: sp.tabId, action: 'step', step: 'Too late' });
+  }
+  assert.ok(r.isError && /TAB_CLOSED/.test(r.content[0].text) && /export still writes it/.test(r.content[0].text), JSON.stringify(r.content));
+  const x = await A.call('browser_report', { tabId: sp.tabId, action: 'export', dir: out });
+  assert.ok(existsSync(join(x.dir, 'report.md')));
+});
