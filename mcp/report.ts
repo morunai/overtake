@@ -336,7 +336,7 @@ export class Reports {
     engine.onAction((e) => {
       const r = this.#byTab.get(e.tabId);
       const s = r?.steps.at(-1);
-      if (s && s.actions.length < MAX_ACTIONS) s.actions.push(e);
+      if (s && s.actions.length < MAX_ACTIONS) s.actions.push({ ...e, ...(e.url ? { url: redactUrl(e.url) } : {}) });
     });
     engine.subscribe((e) => {
       if (e.type === 'cdp' && e.method.startsWith('Network.') && this.#byTab.has(e.tabId)) {

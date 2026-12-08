@@ -103,9 +103,10 @@ test('metadata is masked and the open step keeps captured evidence after tab clo
   const { join } = await import('node:path');
   const secret = 'test-only-secret-value';
   let listener: (e: any) => void = () => {};
+  let onAction: (e: any) => void = () => {};
   let entries: any[] = [];
   const engine = {
-    wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; },
+    wantsActionNames: () => false, onAction: (fn: typeof onAction) => { onAction = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
     evaluate: async () => ({ ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: `https://shop.test/?token=${secret}` } }),
     requestEntries: () => entries,
     networkDetail: async () => { throw new Error('tab closed'); },
@@ -113,6 +114,7 @@ test('metadata is masked and the open step keeps captured evidence after tab clo
   const reports = new Reports(engine as any, () => 'test');
   await reports.start(1, { title: 'Closed failing request' });
   await reports.step(1, { title: 'Send request' });
+  onAction({ kind: 'navigate', tabId: 1, at: Date.now(), endedAt: Date.now(), url: `https://shop.test/?token=${secret}` });
   entries = [{ requestId: 'failed-1', url: `https://shop.test/save?token=${secret}`, method: 'POST', type: 'Fetch', status: 500, startedAt: Date.now(), endedAt: Date.now(), postData: `password=${secret}`, requestHeaders: { 'Content-Type': 'application/x-www-form-urlencoded' } }];
   listener({ type: 'cdp', tabId: 1, method: 'Network.loadingFinished' });
   entries = [];
