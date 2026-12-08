@@ -69,3 +69,26 @@ test('a live recording and an MP4 export (when ffmpeg is installed)', async (t) 
   assert.ok(statSync(mp4.file).size > 1000, JSON.stringify(mp4));
   assert.ok(mp4.frames > 0);
 });
+
+test('submitting a removed password form keeps the secret out of the report and recording timeline', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    const form = document.createElement('form');
+    form.innerHTML = '<input id="record-secret" type="password" aria-label="Access code"><button>Continue</button>';
+    form.onsubmit = (e) => { e.preventDefault(); form.remove(); };
+    document.body.prepend(form);
+    return true;
+  })()` });
+  await A.call('browser_report', { tabId, action: 'start', title: 'Secret form' });
+  await A.call('browser_report', { tabId, action: 'step', step: 'Submit the access code' });
+  await A.call('browser_record', { tabId, action: 'start', live: false });
+  const secret = 'recording-dummy-secret-3948';
+  await A.call('browser_type', { tabId, target: '#record-secret', text: secret, submit: true });
+  const draft = await A.call('browser_report', { tabId, action: 'get' });
+  const stopped = await A.call('browser_record', { tabId, action: 'stop' });
+  const timeline = readFileSync(join(stopped.dir, 'timeline.json'), 'utf8');
+  assert.ok(!JSON.stringify(draft).includes(secret), 'report must not retain a submitted password');
+  assert.ok(!timeline.includes(secret), 'timeline must not retain a submitted password');
+  const typed = JSON.parse(timeline).actions.find((a: { kind: string }) => a.kind === 'type');
+  assert.ok(typed?.secret, JSON.stringify(typed));
+});
