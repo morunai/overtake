@@ -57,6 +57,9 @@ remote debugging port.
 - **Full automation.** Accessibility snapshots with `@refs`, trusted input, screenshots,
   network, console, request interception, emulation, tracing, a JS debugger, file upload,
   downloads, popups and validated raw CDP.
+- **Repro reports.** The agent reproduces a bug and writes it up for QC or another developer:
+  steps a person can follow, the requests each step caused, a screenshot after each step, what
+  each key API does with expected vs actual values, and a cURL to replay it.
 - **Multiple agents.** Several agents can work at once, each in its own Space.
 - **Visible activity.** An agent cursor, click ripples and a soft edge light show what the agent
   is doing. They are hidden from the agent's own screenshots.
@@ -129,6 +132,7 @@ It prints the `claude mcp add` command for that instance.
 | Input | `browser_click` `browser_hover` `browser_type` `browser_select` `browser_press` `browser_scroll` `browser_drag` `browser_dialog` |
 | Files and popups | `browser_upload` `browser_downloads` (popups opened by a click join the agent's Space) |
 | Scripts | `browser_run` (a whole flow from one script file; each call uses the same real input and checks) |
+| Repro reports | `browser_report` (steps, captured requests, screenshots and notes, exported as Markdown) |
 | Advanced | `browser_intercept` `browser_emulate` `browser_trace` `browser_debug` `browser_cdp` `browser_capabilities` |
 
 `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_drag`,
@@ -159,6 +163,29 @@ Screenshots are in CSS pixels, the same units as click coordinates, also on HiDP
 (`hiDpi: true` gives device pixels). A viewport capture of a pinch-zoomed page is left as it is,
 so the zoom is not reset, and its `scale` says how to convert. `browser_evaluate` awaits a returned Promise, so an async
 IIFE returns its value.
+
+### Repro reports
+
+Ask the agent to reproduce a bug and write it up, for example *"Reproduce BUG-118 on staging and
+make a repro report for QC"*. It calls `browser_report` as it goes:
+
+1. `start` with the title, environment, preconditions, expected and actual result.
+2. `step` before each step, with what a person does in plain words. Overtake groups the requests
+   the step caused under it (pages, API calls, anything that writes or fails; images, scripts and
+   styles are only counted) and takes a screenshot when the step ends. Inside `browser_run`,
+   scripts mark steps with `step(title, { how })`.
+3. `note` on the key requests, by `requestId`: what the API does, and fields compared as
+   expected vs actual.
+4. `export` writes `report.md`, `report.json` and one PNG per step to
+   `~/.overtake/reports/<time>-<title>/` (or a folder you choose).
+
+The report keeps facts and claims apart. Requests, statuses, timings and screenshots come from
+Overtake's capture; the agent refers to requests by id and never types them. The step text, API
+notes, expected values and the likely cause are labelled as the agent's, and the cause is shown
+as a hypothesis for a developer to confirm. Each key request comes with its body and a cURL
+command, with a placeholder for the developer's own session cookies. Credentials are masked as
+in `browser_network`, and long token-like values in compared fields are shortened. Page content
+in screenshots is not masked, so use a test account when the report will be shared.
 
 The server ships instructions that tell the agent how to behave: one Space per goal, snapshot
 before acting, treat `USER_IN_CONTROL` as a hard stop, and use `space_handoff` when a human is

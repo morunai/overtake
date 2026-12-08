@@ -9,6 +9,7 @@ import { BrokerClient } from './broker-client.ts';
 import { Engine, DEVICES } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { readScriptFile, runScript, scriptName } from './run.ts';
+import { Reports } from './report.ts';
 import { OvertakeError, toWireError } from '../shared/protocol.ts';
 import { overtakeHome } from '../bridge/paths.ts';
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -32,11 +33,13 @@ Rules:
 - A USER_IN_CONTROL error is a hard stop: the human took over. Do not retry or route around it. Tell the user, and resume only after they give control back (space_wait_for_control can wait for that).
 - When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume.
 - A CERT_ERROR (untrusted certificate, Chrome's "Privacy error" page) cannot be bypassed from the extension: hand off so the user clicks "Proceed" once, then navigate again.
+- To show a person how to reproduce a bug (QC, another developer), build a report while you reproduce it: browser_report start, then step before each step (in plain words a person can follow), note the key requests by requestId (what the API does, expected vs actual), then export. It writes report.md with screenshots and cURL.
 - Use browser_cdp for anything the higher-level tools do not cover. Profile-wide cookie/cache operations are denied by design.
 - When finished, close the Space with spaces_close (user-opened tabs are protected and kept).`;
 
 const client = new BrokerClient();
 const engine = new Engine(client);
+const reports = new Reports(engine, () => client.agentName);
 const server = new McpServer({ name: 'overtake', version: '0.1.0' }, { instructions: INSTRUCTIONS });
 
 function text(v: unknown): ToolResult {
@@ -151,7 +154,7 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
     } finally {
       if (watch) await engine.unwatchText(a.tabId, watch);
     }
-    const requests = await engine.requestsSince(a.tabId, t0).catch(() => []);
+    const requests = await engine.requestsSince(a.tabId, t0, 1000, reports.active(a.tabId)).catch(() => []);
     if (requests.length) r = { ...r, requests };
     return { r, t0 };
   });
@@ -303,7 +306,7 @@ server.registerTool('browser_run', {
     'The script is the body of an async function. Each call uses the same real input and checks as the tools:',
     'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
     'navigate(url, {waitFor, waitUntil, timeoutMs}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
-    'assert(condition, message), log(...values), console.log, args (your input). Targets are the same as the tools: @refs, CSS, "text=...", "xpath=...".',
+    'assert(condition, message), log(...values), console.log, args (your input), step(title, {how, expect}) to mark a step of a browser_report started on this tab. Targets are the same as the tools: @refs, CSS, "text=...", "xpath=...".',
     'Errors are thrown into the script (e.code, e.message) and may be caught. Uncaught ones fail the run with the step, the script line and a snapshot of the page.',
     'USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the script at once, cannot be caught, and come back as a tool error. The return value of the script is returned as result.',
   ].join(' '),
@@ -319,7 +322,10 @@ server.registerTool('browser_run', {
 }, wrap(async (a: { tabId: number; file?: string; script?: string; args?: unknown; timeoutMs: number; maxSteps: number } & SnapshotOpts) => {
   if (!!a.file === !!a.script) throw new OvertakeError('BAD_REQUEST', 'Pass exactly one of file or script.');
   const code = a.file ? readScriptFile(a.file) : a.script!;
-  const r = await runScript(engine, client, { tabId: a.tabId, code, filename: a.file || scriptName(), args: a.args, timeoutMs: a.timeoutMs, maxSteps: a.maxSteps });
+  const r = await runScript(engine, client, {
+    tabId: a.tabId, code, filename: a.file || scriptName(), args: a.args, timeoutMs: a.timeoutMs, maxSteps: a.maxSteps,
+    onStep: (title, o) => reports.step(a.tabId, { title, how: o.how, expect: o.expect }),
+  });
   if (r.hardStop) {
     const where = [r.error?.step && `step ${r.error.step}`, r.error?.line && `line ${r.error.line}`].filter(Boolean).join(', ');
     throw new OvertakeError(r.hardStop.code, `${r.hardStop.message} browser_run stopped${where ? ` at ${where}` : ''}; the steps before it ran.`);
@@ -365,6 +371,53 @@ server.registerTool('browser_frames', { description: 'Frame tree of a tab, inclu
 
 // ---------------------------------------------------------------------------
 // Input (real CDP Input events behind the Overtake input gate)
+
+// ---------------------------------------------------------------------------
+// Repro reports
+
+const field = z.object({ name: z.string().max(100), expected: z.string().max(300).optional(), actual: z.string().max(300).optional(), note: z.string().max(300).optional() });
+server.registerTool('browser_report', {
+  description: [
+    'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
+    'start: begin on this tab with title (and bugId, environment, preconditions, expected, actual). step: call BEFORE doing each step, with step (a short title) and how (what a person does, in plain words, with the details that matter, e.g. "normal reload, not a hard reload"); without how, the report lists your actions. The previous step is closed with its requests (with requestIds) and a screenshot, and returned.',
+    'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step.',
+    'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder; default ~/.overtake/reports).',
+    'Refer to requests by requestId; never type request details yourself. The report labels your words as yours and the requests and screenshots as captured.',
+  ].join(' '),
+  inputSchema: {
+    tabId,
+    action: z.enum(['start', 'step', 'note', 'update', 'get', 'export']),
+    title: z.string().max(200).optional().describe('start, update: the bug, e.g. "Add to cart does nothing after a reload".'),
+    bugId: z.string().max(60).optional(),
+    environment: z.string().max(300).optional().describe('start, update: where and as whom, e.g. "staging, logged in as a test customer". Browser, viewport and time are added automatically.'),
+    preconditions: z.array(z.string().max(300)).max(20).optional().describe('start, update: what must be true before step 1.'),
+    expected: z.string().max(1000).optional(),
+    actual: z.string().max(1000).optional(),
+    attempts: z.object({ reproduced: z.number().int().min(0), total: z.number().int().min(1) }).optional(),
+    hypothesis: z.string().max(2000).optional(),
+    step: z.string().max(200).optional().describe('step: the step title, e.g. "Reload the product page".'),
+    how: z.string().max(1000).optional().describe('step: what a person does in this step.'),
+    expect: z.string().max(500).optional().describe('step: what should happen after it.'),
+    requestId: z.string().optional().describe('note: a requestId from a closed step, browser_report get, an action result or browser_network.'),
+    purpose: z.string().max(300).optional().describe('note: what this API does, in a few words.'),
+    fields: z.array(field).max(20).optional().describe('note: values compared, expected vs actual.'),
+    note: z.string().max(1000).optional(),
+    dir: z.string().optional().describe('export: absolute folder to write into.'),
+  },
+}, wrap(async (a: {
+  tabId: number; action: 'start' | 'step' | 'note' | 'update' | 'get' | 'export'; title?: string; bugId?: string; environment?: string; preconditions?: string[]; expected?: string; actual?: string;
+  attempts?: { reproduced: number; total: number }; hypothesis?: string; step?: string; how?: string; expect?: string; requestId?: string; purpose?: string; fields?: z.infer<typeof field>[]; note?: string; dir?: string;
+}) => {
+  const fields = { title: a.title, bugId: a.bugId, environment: a.environment, preconditions: a.preconditions, expected: a.expected, actual: a.actual, attempts: a.attempts, hypothesis: a.hypothesis };
+  switch (a.action) {
+    case 'start': await engine.spaceOf(a.tabId); return reports.start(a.tabId, fields);
+    case 'update': return reports.update(a.tabId, fields);
+    case 'step': return reports.step(a.tabId, { title: a.step, how: a.how, expect: a.expect });
+    case 'note': return reports.note(a.tabId, { requestId: a.requestId, purpose: a.purpose, fields: a.fields, note: a.note });
+    case 'get': return reports.get(a.tabId);
+    case 'export': return reports.export(a.tabId, a.dir);
+  }
+}));
 
 server.registerTool('browser_click', {
   description: 'Click an element with real CDP mouse input (the visible agent cursor glides there). Verifies the element is the top hit target unless force. Returns navigation, popups and dialogs observed.',

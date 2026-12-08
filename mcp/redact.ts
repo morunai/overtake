@@ -25,6 +25,9 @@ const SAFE_NAME = /^(author|authors|authority|authored|token_type|expires_in|ses
 
 export const isSensitiveName = (name: string) => !SAFE_NAME.test(name) && SENSITIVE_NAME.test(name);
 
+/** A request or response header whose value is a credential. */
+export const isSensitiveHeader = (name: string) => SENSITIVE_HEADERS.has(name.toLowerCase()) || isSensitiveName(name.toLowerCase());
+
 const mask = (value: string) => `[redacted ${value.length} chars]`;
 
 /** Keep the auth scheme ("Bearer", "Basic") so the agent can still see what kind of auth was used. */

@@ -4,7 +4,7 @@
 // CDP Input.* only, and unsupported operations surface as errors.
 
 import { writeFile, mkdir, stat, copyFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { buildSnapshot, frameKey, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
@@ -15,7 +15,7 @@ import { navigationError } from './navigation-error.ts';
 
 type Json = Record<string, unknown>;
 
-interface NetEntry {
+export interface NetEntry {
   requestId: string;
   url: string;
   method: string;
@@ -35,6 +35,31 @@ interface NetEntry {
   fromCache?: boolean;
   frameId?: string;
   sessionId?: string;
+  /** Set on a redirect hop (a POST answered by a 302, say): where it redirected to. */
+  redirectedTo?: string;
+}
+
+/** An input or navigation action, as a person would describe it. For repro reports (and later
+ *  recordings): the steps a human would take to do the same. */
+export interface ActionEvent {
+  tabId: number;
+  kind: 'click' | 'type' | 'select' | 'press' | 'hover' | 'scroll' | 'drag' | 'upload' | 'navigate' | 'dialog';
+  at: number;
+  endedAt: number;
+  desc?: string;
+  point?: { x: number; y: number };
+  /** Typed text; omitted for password fields and fields that look secret (secret is set). */
+  text?: string;
+  secret?: boolean;
+  submit?: boolean;
+  keys?: string;
+  values?: string[];
+  to?: string;
+  files?: string[];
+  url?: string;
+  accept?: boolean;
+  button?: string;
+  count?: number;
 }
 
 interface ConsoleEntry {
@@ -280,7 +305,7 @@ type OtherDoc = { sid?: string; contextId?: number; guard: boolean; targetId?: s
  *  Returns { remote: true } when focus is inside a frame this document cannot reach
  *  (cross-site), and then `op` runs on the element: 'clear' selects an editable field's
  *  contents (true if it did), 'value' reads an editable field's value (null otherwise, capped,
- *  and only the length for a password). */
+ *  and only the length for a password), 'secret' classifies the field before input. */
 const FOCUSED_OP = (function focused(op: string) {
       let e: Element | null = document.activeElement;
       for (let i = 0; e && i < 30; i++) {
@@ -302,6 +327,11 @@ const FOCUSED_OP = (function focused(op: string) {
       // Not a text field: focus may be past a closed shadow root this document cannot follow
       // (an iframe inside it, say), so let the caller ask the other documents too.
       if (!editable || e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: op === 'clear' ? false : null };
+      if (op === 'secret') {
+        const names = ['type', 'name', 'id', 'autocomplete', 'aria-label', 'placeholder'].map((a) => e!.getAttribute(a) || '');
+        names.push(...Array.from((e as HTMLInputElement).labels || [], (l) => l.textContent || ''));
+        return { result: names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
+      }
       if (op === 'clear') {
         if (field) (e as HTMLInputElement).select();
         else {
@@ -317,6 +347,21 @@ const FOCUSED_OP = (function focused(op: string) {
       const v = field ? (e as HTMLInputElement).value : (e as HTMLElement).innerText;
       return { result: v.length > 200 ? v.slice(0, 200) + `…(+${v.length - 200} chars)` : v };
     }).toString();
+
+/** Role and visible name of an element, like a snapshot line ('button "Add to cart"'). */
+const NAME_FN = `function () {
+  const e = this.nodeType === 1 ? this : this.parentElement;
+  if (!e) return '';
+  const tag = e.localName, type = (e.getAttribute('type') || '').toLowerCase();
+  const field = tag === 'textarea' || (tag === 'input' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'hidden', 'range', 'color', 'image'].includes(type));
+  const role = e.getAttribute('role') || (tag === 'a' && e.hasAttribute('href') ? 'link' : tag === 'button' || (tag === 'input' && ['button', 'submit', 'reset', 'image'].includes(type)) ? 'button'
+    : tag === 'select' ? 'combobox' : field ? 'textbox' : type === 'checkbox' ? 'checkbox' : type === 'radio' ? 'radio' : '');
+  const label = e.labels && e.labels[0] ? e.labels[0].innerText : '';
+  const name = (e.getAttribute('aria-label') || label || (field || tag === 'select' ? '' : e.innerText) || e.getAttribute('placeholder') || e.getAttribute('title') || e.getAttribute('alt')
+    || (tag === 'input' && ['button', 'submit', 'reset'].includes(type) ? e.value : '') || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+  if (!role) return name ? '"' + name + '"' : '';
+  return name ? role + ' "' + name + '"' : role;
+}`;
 
 /** A long URL shortened for a receipt: apps that keep state in the URL make them very long.
  *  The full one is in location.href (browser_evaluate) or browser_tabs. */
@@ -435,6 +480,53 @@ export class Engine {
   }
 
   #listeners = new Set<(e: AgentEvent) => void>();
+  #actionListeners = new Set<(e: ActionEvent) => void>();
+
+  /** Observe completed input and navigation actions (tools and browser_run alike). */
+  onAction(fn: (e: ActionEvent) => void): () => void {
+    this.#actionListeners.add(fn);
+    return () => this.#actionListeners.delete(fn);
+  }
+
+  #acted(e: Omit<ActionEvent, 'endedAt'>) {
+    const ev = { ...e, endedAt: Date.now() } as ActionEvent;
+    for (const fn of this.#actionListeners) {
+      try {
+        fn(ev);
+      } catch {
+        /* a listener must not break the action */
+      }
+    }
+  }
+
+  /** Whether actions on this tab should name their targets the way a person would (for a repro
+   *  report). Costs one call per action targeted by a selector, so it is off unless asked for. */
+  wantsActionNames: (tabId: number) => boolean = () => false;
+
+  /** A person-readable name for an action's target: role and name for a ref (without the ref
+   *  number); for a selector, when wanted, the element's role and visible name. Never throws. */
+  async #named(t: TabState, r: { desc: string; node?: RefTarget & { objectId?: string } }): Promise<string> {
+    const ref = /^@\d+ (.*)$/.exec(r.desc);
+    if (ref) return ref[1];
+    if (!r.node || !this.wantsActionNames(t.tabId)) return r.desc;
+    const sid = r.node.sessionId;
+    try {
+      let objectId = sid ? undefined : r.node.objectId;
+      const own = !objectId;
+      if (!objectId) objectId = (await this.cdp<{ object: { objectId: string } }>(t.tabId, 'DOM.resolveNode', { backendNodeId: r.node.backendNodeId }, sid)).object.objectId;
+      const v = await this.cdp<{ result: { value?: string } }>(t.tabId, 'Runtime.callFunctionOn', { objectId, returnByValue: true, functionDeclaration: NAME_FN }, sid);
+      if (own) void this.cdp(t.tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+      return v.result.value || r.desc;
+    } catch {
+      return r.desc;
+    }
+  }
+
+  /** The captured requests of a tab, oldest first (raw: callers must redact before showing). */
+  requestEntries(tabId: number): NetEntry[] {
+    const t = this.#tabs.get(tabId);
+    return t ? [...t.net.values()].map((e) => ({ ...e })).sort((a, b) => a.startedAt - b.startedAt) : [];
+  }
 
   /** Observe broker events (after the engine has applied them). Returns an unsubscribe. */
   subscribe(fn: (e: AgentEvent) => void): () => void {
@@ -526,8 +618,20 @@ export class Engine {
         const req = p.request as Json;
         const id = p.requestId as string;
         const prev = t.net.get(id);
+        const redirect = p.redirectResponse as Json | undefined;
+        if (prev && redirect) {
+          // A redirect reuses the request id. Keep the hop as its own entry, or a form POST
+          // answered by a 302 would show up only as the GET it redirected to.
+          let n = 1;
+          while (t.net.has(`${id}.r${n}`)) n++;
+          const now = Date.now();
+          t.net.set(`${id}.r${n}`, {
+            ...prev, requestId: `${id}.r${n}`, status: redirect.status as number, statusText: redirect.statusText as string, mimeType: redirect.mimeType as string,
+            responseHeaders: redirect.headers as Json, respondedAt: now, endedAt: now, redirectedTo: req.url as string, fromCache: !!redirect.fromDiskCache,
+          });
+        }
         t.net.set(id, {
-          ...(prev || {}),
+          ...(prev && !redirect ? prev : {}),
           requestId: id, url: req.url as string, method: req.method as string, type: p.type as string, requestHeaders: req.headers as Json,
           hasPostData: !!req.hasPostData, postData: req.postData as string | undefined, startedAt: Date.now(), frameId: p.frameId as string, sessionId,
         });
@@ -797,10 +901,12 @@ export class Engine {
         if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Navigation used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
         const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
         if (w.url !== undefined) this.#saw(t, { url: w.url, title: w.title ?? '' });
+        this.#acted({ tabId, kind: 'navigate', at: started, url });
         return { url: w.url, title: w.title, readyState: w.readyState, loaded: isLoaded, sameDocument: !r.loaderId, found: opts.waitFor };
       }
       const info = await this.pageInfo(tabId);
       this.#saw(t, info);
+      this.#acted({ tabId, kind: 'navigate', at: started, url });
       return { ...info, loaded: isLoaded, sameDocument: !r.loaderId };
     });
   }
@@ -928,7 +1034,7 @@ export class Engine {
   /** Requests the page made since `since` (an action's start), skipping static assets. Waits
    *  briefly (at most maxMs) for ones still in flight, so a save the action triggered shows
    *  its status. */
-  async requestsSince(tabId: number, since: number, maxMs = 1000) {
+  async requestsSince(tabId: number, since: number, maxMs = 1000, withIds = false) {
     const t = this.#tabs.get(tabId);
     if (!t) return [];
     const skip = new Set(['Image', 'Font', 'Stylesheet', 'Script', 'Media', 'Manifest', 'Ping', 'CSPViolationReport', 'EventSource', 'WebSocket']);
@@ -936,7 +1042,7 @@ export class Engine {
     await sleep(30); // a request started by the action's last event may not be reported yet
     const deadline = Date.now() + maxMs;
     while (Date.now() < deadline && pick().some((e) => inFlight(e, Date.now()))) await sleep(25);
-    return pick().slice(0, 10).map((e) => ({ method: e.method, url: receiptUrl(e.url), status: e.status ?? (e.failed ? `failed: ${e.failed}` : 'pending'), ms: e.endedAt ? e.endedAt - e.startedAt : undefined }));
+    return pick().sort((a, b) => a.startedAt - b.startedAt).slice(0, 10).map((e) => ({ ...(withIds ? { requestId: e.requestId } : {}), method: e.method, url: receiptUrl(e.url), status: e.status ?? (e.failed ? `failed: ${e.failed}` : 'pending'), ms: e.endedAt ? e.endedAt - e.startedAt : undefined }));
   }
 
   /** Page URL, title and readyState. timeoutMs bounds the whole call, retries included. */
@@ -1788,9 +1894,11 @@ export class Engine {
       lap('resolve');
       const pt = r.point ?? (await this.#pointFor(t, r.node!, opts.force));
       lap('point');
+      const named = await this.#named(t, r);
       const navBefore = Date.now();
       const before = await this.#tabsBefore(tabId);
       lap('tabs');
+      const at = Date.now();
       const button = opts.button || 'left';
       const count = opts.clickCount || 1;
       // Default: the visible cursor glides (overlay animation) but the page only gets a
@@ -1811,6 +1919,7 @@ export class Engine {
       const state = r.node && !receipt.navigated ? await this.#controlState(tabId, r.node) : null;
       const popups = await this.#popups(tabId, before).catch(() => []);
       lap('popups');
+      this.#acted({ tabId, kind: 'click', at, desc: named, point: pt, ...(button !== 'left' ? { button } : {}), ...(count > 1 ? { count } : {}) });
       // Click timings only when asked for (benchmarks): in every receipt they cost tokens, and
       // their "popups" step was read as a popup count.
       return { clicked: r.desc, at: pt, ...receipt, ...(popups.length ? { popups } : {}), ...(state ? { state } : {}), ...(process.env.OVERTAKE_TIMING ? { timingMs: tm } : {}) };
@@ -1854,6 +1963,8 @@ export class Engine {
       const r = await this.#resolve(t, target);
       if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'select needs an element (@ref or selector), not coordinates.');
       const pt = await this.#pointFor(t, r.node, opts.force);
+      const named = await this.#named(t, r);
+      const at = Date.now();
       await this.client.request('input.batch', { tabId, steps: this.#jump(t, pt), label: opts.label || `select in ${r.desc}`.slice(0, 60) });
       const sid = r.node.sessionId;
       let objectId = sid ? undefined : r.node.objectId;
@@ -1901,6 +2012,7 @@ export class Engine {
       if (v.error === 'disabled') throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${r.desc} is disabled.`);
       if (v.error === 'single') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${r.desc} takes one value (it is not a multiple select).`);
       if (v.error === 'missing') throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, `No enabled option matches ${v.missing!.map((m) => JSON.stringify(m)).join(', ')} in ${r.desc}. Options: ${v.available!.join(', ')}.`);
+      this.#acted({ tabId, kind: 'select', at, desc: named, point: pt, values: (v.selected ?? []).map((o) => o.label || o.value) });
       return { selectedIn: r.desc, selected: v.selected, changed: v.changed, at: pt };
     });
   }
@@ -1909,7 +2021,10 @@ export class Engine {
     return this.action(tabId, async (t) => {
       const r = await this.#resolve(t, target);
       const pt = r.point ?? (await this.#pointFor(t, r.node!, true));
+      const named = await this.#named(t, r);
+      const at = Date.now();
       await this.client.request('input.batch', { tabId, steps: this.#path(t, pt), label: label || `hover ${r.desc}`.slice(0, 60) });
+      this.#acted({ tabId, kind: 'hover', at, desc: named, point: pt });
       return { hovered: r.desc, at: pt };
     });
   }
@@ -1918,16 +2033,25 @@ export class Engine {
     return this.action(tabId, async (t) => {
       const steps: InputStep[] = [];
       let desc = 'focused element';
+      let named = 'the focused field';
+      const at = Date.now();
+      let point: { x: number; y: number } | undefined;
       if (opts.target) {
         const r = await this.#resolve(t, opts.target);
         desc = r.desc;
         const pt = r.point ?? (await this.#pointFor(t, r.node!));
+        point = pt;
+        named = await this.#named(t, r);
         // Same as a default click: visual glide only, real move onto the field, press, release.
         steps.push(...this.#jump(t, pt));
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
         await this.client.request('input.batch', { tabId, steps: steps.splice(0), label: opts.label || `type into ${desc}`.slice(0, 60) });
       }
+      // Classify the actual input before typing: submit or page scripts may remove it or
+      // move focus, and a password's visible label need not say 'password'. Fail closed.
+      const sensitive = await this.#onFocused(t, 'secret').catch(() => null);
+      const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
       if (opts.clear && (await this.#onFocused(t, 'clear'))) steps.push(...chordSteps('Backspace'));
       if (opts.slowly) steps.push(...typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })));
@@ -1939,13 +2063,14 @@ export class Engine {
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
       const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : {};
+      this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
       return { typedInto: desc, value, ...receipt };
     });
   }
 
   /** Run FOCUSED_OP where focus is: the page (with its same-origin iframes), or the cross-site
    *  iframe that has focus. */
-  async #onFocused(t: TabState, op: 'clear' | 'value'): Promise<unknown> {
+  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret'): Promise<unknown> {
     type R = { result: { value?: { remote?: boolean; result?: unknown } } };
     const run = (sid?: string, guard = '') => this.cdp<R>(t.tabId, 'Runtime.evaluate', {
       expression: `(() => { ${guard} return (${FOCUSED_OP})(${JSON.stringify(op)}); })()`, returnByValue: true,
@@ -1972,7 +2097,9 @@ export class Engine {
       for (let i = 0; i < Math.min(repeat, 50); i++) steps.push(...chordSteps(keys));
       const navBefore = Date.now();
       await this.client.request('input.batch', { tabId, steps });
-      return { pressed: keys, repeat, ...(await this.#receiptAfter(t, navBefore)) };
+      const receipt = await this.#receiptAfter(t, navBefore);
+      this.#acted({ tabId, kind: 'press', at: navBefore, keys, ...(repeat > 1 ? { count: Math.min(repeat, 50) } : {}) });
+      return { pressed: keys, repeat, ...receipt };
     });
   }
 
@@ -1991,7 +2118,9 @@ export class Engine {
       const dy = opts.dy ?? 600;
       const n = Math.max(1, Math.min(20, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 200)));
       for (let i = 0; i < n; i++) steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: pt.x, y: pt.y, deltaX: dx / n, deltaY: dy / n }, delayMs: 24 });
+      const at = Date.now();
       await this.client.request('input.batch', { tabId, steps, label: opts.label || 'scroll' });
+      this.#acted({ tabId, kind: 'scroll', at, point: pt, desc: dy > 0 ? 'down' : dy < 0 ? 'up' : dx > 0 ? 'right' : 'left' });
       await sleep(250);
       const pos = await this.cdp<{ result: { value: { x: number; y: number; maxY: number } } }>(tabId, 'Runtime.evaluate', {
         expression: '({x: scrollX, y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight})', returnByValue: true,
@@ -2006,6 +2135,8 @@ export class Engine {
       const pa = a.point ?? (await this.#pointFor(t, a.node!, true));
       const b = await this.#resolve(t, to);
       const pb = b.point ?? (await this.#pointFor(t, b.node!, true));
+      const namedA = await this.#named(t, a);
+      const namedB = await this.#named(t, b);
       const steps: InputStep[] = this.#path(t, pa);
       steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pa.x, y: pa.y, button: 'left', clickCount: 1, buttons: 1 }, delayMs: 40 });
       const n = 12;
@@ -2019,6 +2150,7 @@ export class Engine {
       for (let i = 2; i <= n; i++) steps.push({ method: 'Input.dispatchDragEvent', params: { type: 'dragOver', ...at(i) }, delayMs: 18, drag: 'native' });
       steps.push({ method: 'Input.dispatchDragEvent', params: { type: 'drop', x: pb.x, y: pb.y }, delayMs: 40, drag: 'native' });
       t.cursor = pb;
+      const began = Date.now();
       // Native drag events go to the top page's process and cannot reach a cross-site
       // (out-of-process) iframe. The extension hit-tests the press origin and, right before
       // the drop, the drop point; if either is such an iframe it cancels the drag (the source
@@ -2027,6 +2159,7 @@ export class Engine {
       if (r.nativeDrag && r.crossFrame) {
         throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page started a native HTML5 drag, and native drags into or out of a cross-site iframe cannot be completed from here; the drag was cancelled. Try the page\'s own alternative (a menu, buttons or keyboard reordering), or browser_evaluate.');
       }
+      this.#acted({ tabId, kind: 'drag', at: began, desc: namedA, to: namedB, point: pb });
       return { dragged: { from: pa, to: pb }, kind: r.nativeDrag ? 'html5' : 'pointer' };
     });
   }
@@ -2195,7 +2328,7 @@ export class Engine {
 
   network(tabId: number, opts: { urlIncludes?: string; type?: string; status?: number; failedOnly?: boolean; limit?: number }) {
     const t = this.#tab(tabId);
-    let list = [...t.net.values()];
+    let list = [...t.net.values()].sort((a, b) => a.startedAt - b.startedAt);
     if (opts.urlIncludes) list = list.filter((e) => e.url.includes(opts.urlIncludes!));
     if (opts.type) list = list.filter((e) => (e.type || '').toLowerCase() === opts.type!.toLowerCase());
     if (opts.status !== undefined) list = list.filter((e) => e.status === opts.status);
@@ -2210,14 +2343,14 @@ export class Engine {
       if (!e) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Unknown requestId ${requestId}; list requests first.`);
       let body: { body: string; base64Encoded: boolean } | null = null;
       let bodyError: string | undefined;
-      if (includeBody && e.endedAt && !e.failed) {
+      if (includeBody && e.endedAt && !e.failed && !e.redirectedTo) {
         body = await this.cdp<{ body: string; base64Encoded: boolean }>(tabId, 'Network.getResponseBody', { requestId }, e.sessionId).catch((err) => {
           bodyError = (err as Error).message;
           return null;
         });
       }
       let postData = e.postData;
-      if (!postData && e.hasPostData) postData = (await this.cdp<{ postData: string }>(tabId, 'Network.getRequestPostData', { requestId }, e.sessionId).catch(() => null))?.postData;
+      if (!postData && e.hasPostData && !e.redirectedTo) postData = (await this.cdp<{ postData: string }>(tabId, 'Network.getRequestPostData', { requestId }, e.sessionId).catch(() => null))?.postData;
       const text = body ? (body.base64Encoded ? `[base64 ${body.body.length} chars]` : body.body) : undefined;
       // Credentials (auth headers, cookies, tokens, passwords) are masked: tool results reach the model and its logs.
       return redactNetworkEntry({ ...e, postData: postData?.slice(0, 20_000), responseBody: text?.slice(0, 100_000), responseBodyTruncated: (text?.length ?? 0) > 100_000, bodyError, redacted: true });
@@ -2541,7 +2674,9 @@ export class Engine {
       const v = info.result.value;
       if (!v) return null;
       if (files.length > 1 && !v.multiple) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'This file input accepts a single file.');
+      const at = Date.now();
       await this.cdp(tabId, 'DOM.setFileInputFiles', { files, backendNodeId: r.node.backendNodeId }, sid);
+      this.#acted({ tabId, kind: 'upload', at, desc: await this.#named(t, r), files: files.map((f) => basename(f)) });
       return { uploaded: files.length, via: 'input', target: r.desc };
     });
     if (direct) return direct;
@@ -2558,7 +2693,9 @@ export class Engine {
       await this.click(tabId, target, { label: label || 'Choose a file' });
       const ev = await opened;
       if (files.length > 1 && ev.mode !== 'selectMultiple') throw new OvertakeError(ErrorCode.BAD_REQUEST, 'This file chooser accepts a single file.');
+      const at = Date.now();
       await this.cdp(tabId, 'DOM.setFileInputFiles', { files, backendNodeId: ev.backendNodeId }, ev.sessionId);
+      this.#acted({ tabId, kind: 'upload', at, desc: 'the file chooser', files: files.map((f) => basename(f)) });
       return { uploaded: files.length, via: 'chooser', mode: ev.mode };
     } finally {
       if (waiter) t.chooserWaiters.delete(waiter);
@@ -2605,6 +2742,7 @@ export class Engine {
     await this.cdp(tabId, 'Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) });
     const was = t.dialog;
     t.dialog = null;
+    this.#acted({ tabId, kind: 'dialog', at: Date.now(), accept, desc: was.type });
     return { handled: was, accepted: accept };
   }
 
