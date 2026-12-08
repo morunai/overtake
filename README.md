@@ -60,6 +60,8 @@ remote debugging port.
 - **Repro reports.** The agent reproduces a bug and writes it up for QC or another developer:
   steps a person can follow, the requests each step caused, a screenshot after each step, what
   each key API does with expected vs actual values, and a cURL to replay it.
+- **Recordings.** The agent records the page while it reproduces the bug: a player page with the
+  steps and requests as captions, or MP4 and GIF when ffmpeg is installed.
 - **Multiple agents.** Several agents can work at once, each in its own Space.
 - **Visible activity.** An agent cursor, click ripples and a soft edge light show what the agent
   is doing. They are hidden from the agent's own screenshots.
@@ -133,6 +135,7 @@ It prints the `claude mcp add` command for that instance.
 | Files and popups | `browser_upload` `browser_downloads` (popups opened by a click join the agent's Space) |
 | Scripts | `browser_run` (a whole flow from one script file; each call uses the same real input and checks) |
 | Repro reports | `browser_report` (steps, captured requests, screenshots and notes, exported as Markdown) |
+| Recordings | `browser_record` (the page as the agent drives it, exported as a player page, MP4 or GIF) |
 | Advanced | `browser_intercept` `browser_emulate` `browser_trace` `browser_debug` `browser_cdp` `browser_capabilities` |
 
 `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_drag`,
@@ -187,6 +190,32 @@ command, with a placeholder for the developer's own session cookies. Credentials
 in `browser_network`, and long token-like values in compared fields are shortened. Page content
 in screenshots is not masked, so use a test account when the report will be shared.
 
+### Recordings
+
+To show the bug instead of describing it, the agent records the page with `browser_record`:
+`start` before the first step, `stop` after the last, then `export`.
+
+- **A clean picture.** While recording, the Overtake dock, dot field and edge light are hidden
+  (the input shield still works). Move your mouse over the page to show the dock for a moment,
+  with a REC mark; the toolbar icon shows REC too. When the agent hands off to you, the dock
+  shows as usual.
+- **Two modes.** `live: true` (the default) keeps the agent's real cursor and its labels in the
+  recording. `live: false` hides the cursor too and draws one, with click rings, from the
+  recorded actions at export.
+- **Steps as captions.** With a `browser_report` on the same tab, each step's title and the
+  agent's action are shown at the bottom, and the step's requests (with what each API does) at
+  the top right.
+- **Export.** `html` (the default) writes `recording.html`, a player with the steps beside the
+  video, a scrubber with step marks, speeds, a "skip idle time" switch that shortens long waits,
+  and a button that saves a WebM. It needs nothing installed. `mp4` and `gif` need
+  [ffmpeg](https://ffmpeg.org); Overtake never installs it, and without it the agent gets
+  `FFMPEG_MISSING` and asks you first. Video frames are rendered by the same player in a headless
+  Chrome with a temporary profile.
+
+Recordings are kept for 7 days in `~/.overtake/recordings/` (owner-only files) and stop by
+themselves after 5 minutes (up to 15) or 400 MB. As with screenshots, page content in the frames
+is not masked.
+
 The server ships instructions that tell the agent how to behave: one Space per goal, snapshot
 before acting, treat `USER_IN_CONTROL` as a hard stop, and use `space_handoff` when a human is
 needed.
@@ -197,6 +226,7 @@ needed.
 |---|---|
 | Take over, pause, resume, stop, give back | The dock on every Space tab |
 | Move the dock | Drag the grip on its left edge; it stays where you put it |
+| Tuck the dock away | Drag it against the left or right edge; it becomes a small tab there. Click the tab to bring it back |
 | Open the Spaces overview | Toolbar icon, or `Alt+Shift+S` |
 | Take over or give back | `Alt+Shift+E` |
 | New Space | `N` on the Spaces overview, or the **New Space** card |

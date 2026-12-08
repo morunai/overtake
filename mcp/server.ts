@@ -10,6 +10,7 @@ import { Engine, DEVICES } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { readScriptFile, runScript, scriptName } from './run.ts';
 import { Reports } from './report.ts';
+import { Recorder } from './recorder.ts';
 import { OvertakeError, toWireError } from '../shared/protocol.ts';
 import { overtakeHome } from '../bridge/paths.ts';
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -34,12 +35,14 @@ Rules:
 - When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume.
 - A CERT_ERROR (untrusted certificate, Chrome's "Privacy error" page) cannot be bypassed from the extension: hand off so the user clicks "Proceed" once, then navigate again.
 - To show a person how to reproduce a bug (QC, another developer), build a report while you reproduce it: browser_report start, then step before each step (in plain words a person can follow), note the key requests by requestId (what the API does, expected vs actual), then export. It writes report.md with screenshots and cURL.
+- To show it as a video too, browser_record start before the first step and stop after the last; export html gives a player page with the steps and requests as captions (mp4 or gif need ffmpeg: if it is missing, ask the user before installing anything).
 - Use browser_cdp for anything the higher-level tools do not cover. Profile-wide cookie/cache operations are denied by design.
 - When finished, close the Space with spaces_close (user-opened tabs are protected and kept).`;
 
 const client = new BrokerClient();
 const engine = new Engine(client);
 const reports = new Reports(engine, () => client.agentName);
+const recorder = new Recorder(engine, reports, () => client.agentName);
 const server = new McpServer({ name: 'overtake', version: '0.1.0' }, { instructions: INSTRUCTIONS });
 
 function text(v: unknown): ToolResult {
@@ -416,6 +419,40 @@ server.registerTool('browser_report', {
     case 'note': return reports.note(a.tabId, { requestId: a.requestId, purpose: a.purpose, fields: a.fields, note: a.note });
     case 'get': return reports.get(a.tabId);
     case 'export': return reports.export(a.tabId, a.dir);
+  }
+}));
+
+// ---------------------------------------------------------------------------
+// Recordings
+
+server.registerTool('browser_record', {
+  description: [
+    'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and, with a browser_report on the same tab, its steps and requests as captions.',
+    'start: begin on this tab. The Overtake dock and visual effects are hidden while recording. live (default true) keeps your real cursor in the recording; live false hides it too and draws a cursor and clicks at export. maxMinutes: stops by itself after it (default 5, max 15).',
+    'stop: end it; returns the recording id. status: frames and size so far.',
+    'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs.',
+    'Recordings are kept 7 days in ~/.overtake/recordings. Page content in the frames is not masked: record test accounts.',
+  ].join(' '),
+  inputSchema: {
+    tabId: tabId.optional().describe('start, stop, status: the tab.'),
+    action: z.enum(['start', 'stop', 'status', 'export']),
+    live: z.boolean().optional(),
+    maxMinutes: z.number().min(0.1).max(15).optional(),
+    recording: z.string().optional().describe('export: the recording id from stop.'),
+    format: z.enum(['html', 'mp4', 'gif']).optional(),
+    skipIdle: z.boolean().optional(),
+    maxIdleMs: z.number().int().min(300).max(10000).optional(),
+  },
+}, wrap(async (a: { tabId?: number; action: 'start' | 'stop' | 'status' | 'export'; live?: boolean; maxMinutes?: number; recording?: string; format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number }) => {
+  if (a.action === 'export') {
+    if (!a.recording) throw new OvertakeError('BAD_REQUEST', 'export needs recording (the id from stop).');
+    return recorder.export(a.recording, { format: a.format, skipIdle: a.skipIdle, maxIdleMs: a.maxIdleMs });
+  }
+  if (a.tabId === undefined) throw new OvertakeError('BAD_REQUEST', `${a.action} needs tabId.`);
+  switch (a.action) {
+    case 'start': await engine.spaceOf(a.tabId); return recorder.start(a.tabId, { live: a.live, maxMinutes: a.maxMinutes });
+    case 'stop': return recorder.stop(a.tabId);
+    case 'status': return recorder.status(a.tabId);
   }
 }));
 

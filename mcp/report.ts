@@ -230,6 +230,17 @@ function stepOf(r: Report, id: string): number | undefined {
   return r.steps.find((s) => s.requests.some((q) => q.requestId === id))?.n;
 }
 
+/** What an API does, said once, applies to every call of the same endpoint. */
+export function purposes(r: Report): (q: ReqRow) => string | undefined {
+  const endpoint = (q: ReqRow) => `${q.method} ${shortUrl(q.url.split('?')[0], r.auto.url)}`;
+  const byEndpoint = new Map<string, string>();
+  for (const n of r.notes.values()) {
+    const q = r.rows.get(n.requestId);
+    if (q && n.purpose && !byEndpoint.has(endpoint(q))) byEndpoint.set(endpoint(q), n.purpose);
+  }
+  return (q) => r.notes.get(q.requestId)?.purpose ?? byEndpoint.get(endpoint(q));
+}
+
 export function renderMarkdown(r: Report, shots: Map<number, string>): string {
   const base = r.auto.url;
   const L: string[] = [];
@@ -244,13 +255,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>): string {
   if (r.expected) L.push('', '## Expected', '', r.expected);
   if (r.actual) L.push('', '## Actual', '', r.actual);
   if (r.steps.length) L.push('', '## Steps to reproduce');
-  // What an API does, said once, applies to every call of the same endpoint.
-  const endpoint = (q: ReqRow) => `${q.method} ${shortUrl(q.url.split('?')[0], base)}`;
-  const purposes = new Map<string, string>();
-  for (const n of r.notes.values()) {
-    const q = r.rows.get(n.requestId);
-    if (q && n.purpose && !purposes.has(endpoint(q))) purposes.set(endpoint(q), n.purpose);
-  }
+  const purposeOf = purposes(r);
   for (const s of r.steps) {
     L.push('', `### ${s.n}. ${s.title}`);
     const blocks: string[] = [];
@@ -262,7 +267,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>): string {
     if (shot) blocks.push(`![After step ${s.n}](${shot})`);
     if (s.requests.length) {
       blocks.push(['| Request | Status | Time | What it does |', '|---|---|---|---|', ...s.requests.map((q) => {
-        const purpose = r.notes.get(q.requestId)?.purpose ?? purposes.get(endpoint(q)) ?? '';
+        const purpose = purposeOf(q) ?? '';
         return `| ${code(`${q.method} ${shortUrl(q.url, base)}`)} | ${cell(statusText(q, base))} | ${duration(q.ms)} | ${cell(purpose)} |`;
       })].join('\n'));
     }
@@ -522,6 +527,24 @@ export class Reports {
     r.notes.set(q.requestId, { ...prev, ...(o.purpose !== undefined ? { purpose: o.purpose } : {}), ...(o.fields !== undefined ? { fields: o.fields } : {}), ...(o.note !== undefined ? { note: o.note } : {}) });
     await this.#detail(r, q);
     return { noted: `${q.method} ${shortUrl(q.url, r.auto.url)}`, status: statusText(q, r.auto.url) };
+  }
+
+  /** The report's steps with their times and requests, for a recording of the same tab (the
+   *  open step's requests so far). Null without a report. */
+  timeline(tabId: number) {
+    const r = this.#byTab.get(tabId);
+    if (!r) return null;
+    const purposeOf = purposes(r);
+    return {
+      title: r.bugId ? `${r.bugId} · ${r.title}` : r.title,
+      steps: r.steps.map((s) => {
+        const rows = s.endedAt ? s.requests : this.#engine.requestEntries(tabId).filter((e) => e.startedAt >= s.startedAt && isRelevant(e)).map(rowOf);
+        return {
+          n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, startedAt: s.startedAt, endedAt: s.endedAt,
+          requests: rows.map((q) => ({ request: `${q.method} ${shortUrl(q.url, r.auto.url, 80)}`, status: statusText(q, r.auto.url), purpose: purposeOf(q), startedAt: q.startedAt, ms: q.ms, failed: !!q.failed || (q.status ?? 0) >= 400 })),
+        };
+      }),
+    };
   }
 
   get(tabId: number) {
