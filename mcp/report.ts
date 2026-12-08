@@ -10,7 +10,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import type { ActionEvent, Engine, NetEntry } from './engine.ts';
-import { isSensitiveHeader, redactUrl } from './redact.ts';
+import { isSensitiveHeader, redactNetworkEntry, redactUrl } from './redact.ts';
 import { overtakeHome } from '../bridge/paths.ts';
 import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
 import { agentIdentity } from '../extension/src/ui/identity.ts';
@@ -339,12 +339,30 @@ export class Reports {
       if (s && s.actions.length < MAX_ACTIONS) s.actions.push(e);
     });
     engine.subscribe((e) => {
-      if (e.type === 'tab-closed') this.#gone.set(e.tabId, e.reason || `Tab ${e.tabId} was closed.`);
+      if (e.type === 'cdp' && e.method.startsWith('Network.') && this.#byTab.has(e.tabId)) {
+        // The engine drops its tab state before the close notification. Keep the last
+        // captured entries so an open step remains exportable after the tab disappears.
+        this.#lastEntries.set(e.tabId, engine.requestEntries(e.tabId));
+      }
+      if (e.type === 'tab-closed') {
+        this.#gone.set(e.tabId, e.reason || `Tab ${e.tabId} was closed.`);
+        const r = this.#byTab.get(e.tabId), s = r?.steps.at(-1);
+        if (r && s && (!s.endedAt || (s.actions.at(-1)?.endedAt ?? 0) > s.endedAt)) {
+          s.endedAt = Date.now();
+          this.#collect(r, s, this.#lastEntries.get(e.tabId) ?? []);
+          for (const q of s.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || q.method !== 'GET').slice(0, MAX_DETAILS_PER_STEP)) {
+            const raw = this.#lastEntries.get(e.tabId)?.find((x) => x.requestId === q.requestId);
+            if (raw && !r.details.has(q.requestId)) this.#saveDetail(r, q, redactNetworkEntry({ ...raw }));
+          }
+        }
+        this.#lastEntries.delete(e.tabId);
+      }
     });
   }
 
   /** Tabs that closed: their reports can still be read and exported, not extended. */
   #gone = new Map<number, string>();
+  #lastEntries = new Map<number, NetEntry[]>();
 
   #open(tabId: number): Report {
     const r = this.#need(tabId);
@@ -372,7 +390,7 @@ export class Reports {
     const chrome = v ? /Chrome\/(\d+)/.exec(v.ua)?.[1] : undefined;
     const r: Report = {
       tabId, title: o.title, bugId: o.bugId, environment: o.environment, preconditions: o.preconditions ?? [], expected: o.expected, actual: o.actual, attempts: o.attempts, hypothesis: o.hypothesis,
-      auto: { url: v && /^https?:/.test(v.url) ? v.url : undefined, browser: chrome ? `Chrome ${chrome}` : undefined, viewport: v ? `${v.w}×${v.h}` : undefined, date: localDate(), agent: agentIdentity(this.#agent()).label },
+      auto: { url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, browser: chrome ? `Chrome ${chrome}` : undefined, viewport: v ? `${v.w}×${v.h}` : undefined, date: localDate(), agent: agentIdentity(this.#agent()).label },
       startedAt: Date.now(), steps: [], notes: new Map(), rows: new Map(), details: new Map(),
     };
     this.#byTab.set(tabId, r);
@@ -401,17 +419,12 @@ export class Reports {
   /** Close a step: let the page settle, take its requests and a screenshot. Again later only
    *  if more actions happened since. */
   async #close(r: Report, s: Step) {
+    if (this.#gone.has(r.tabId)) return this.#summary(r, s);
     const last = s.actions.at(-1)?.endedAt ?? s.startedAt;
     if (s.endedAt && last <= s.endedAt) return this.#summary(r, s);
     await this.#engine.settle(r.tabId, last).catch(() => {});
     s.endedAt = Date.now();
-    const entries = this.#engine.requestEntries(r.tabId).filter((e) => e.startedAt >= s.startedAt && e.startedAt <= s.endedAt!);
-    s.requests = [];
-    s.others = {};
-    for (const e of entries) {
-      if (isRelevant(e) || r.notes.has(e.requestId)) s.requests.push(rowOf(e));
-      else if (!/^(data|blob):/.test(e.url)) s.others[e.type || 'Other'] = (s.others[e.type || 'Other'] ?? 0) + 1;
-    }
+    this.#collect(r, s, this.#engine.requestEntries(r.tabId));
     // Details now, while the page still has the bodies: anything that writes or failed.
     const worth = s.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || (q.method !== 'GET' && q.method !== 'HEAD')).slice(0, MAX_DETAILS_PER_STEP);
     for (const q of worth) await this.#detail(r, q);
@@ -423,6 +436,15 @@ export class Reports {
       s.screenshotError = (e as Error).message;
     }
     return this.#summary(r, s);
+  }
+
+  #collect(r: Report, s: Step, entries: NetEntry[]) {
+    s.requests = [];
+    s.others = {};
+    for (const e of entries.filter((e) => e.startedAt >= s.startedAt && e.startedAt <= (s.endedAt ?? Date.now()))) {
+      if (isRelevant(e) || r.notes.has(e.requestId)) s.requests.push(rowOf(e));
+      else if (!/^(data|blob):/.test(e.url)) s.others[e.type || 'Other'] = (s.others[e.type || 'Other'] ?? 0) + 1;
+    }
   }
 
   #summary(r: Report, s: Step) {
@@ -438,11 +460,15 @@ export class Reports {
     if (r.details.has(q.requestId)) return;
     const d = await this.#engine.networkDetail(r.tabId, q.requestId, true).catch(() => null) as (Record<string, unknown> & { requestHeaders?: Record<string, unknown>; responseHeaders?: Record<string, unknown> }) | null;
     if (!d) return;
+    this.#saveDetail(r, q, d);
+  }
+
+  #saveDetail(r: Report, q: ReqRow, d: Record<string, unknown> & { requestHeaders?: Record<string, unknown>; responseHeaders?: Record<string, unknown> }) {
     const header = (h: Record<string, unknown> | undefined, name: string) => Object.entries(h ?? {}).find(([k]) => k.toLowerCase() === name)?.[1] as string | undefined;
     const keep: Record<string, string> = {};
     for (const [k, v] of Object.entries(d.requestHeaders ?? {})) if (/^(content-type|x-requested-with|origin|referer)$/i.test(k)) keep[k] = String(v);
     let body = typeof d.responseBody === 'string' ? d.responseBody : undefined;
-    let bodyNote: string | undefined;
+    let bodyNote: string | undefined = this.#gone.has(r.tabId) ? 'Response body not available after the tab closed' : undefined;
     const mime = String(d.mimeType ?? header(d.responseHeaders, 'content-type') ?? '');
     if (body && (q.type === 'Document' || /html/i.test(mime))) {
       bodyNote = `HTML page, ${body.length} characters (not included)`;
