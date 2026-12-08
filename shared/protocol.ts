@@ -149,7 +149,9 @@ export type AgentEvent =
   | { type: 'tab-closed'; tabId: number; spaceId: number; code?: string; reason?: string }
   | { type: 'debugger-detached'; tabId: number; reason: string }
   | { type: 'debugger-attached'; tabId: number } // fresh session: CDP domain state must be rebuilt
-  | { type: 'extension'; connected: boolean };
+  | { type: 'extension'; connected: boolean }
+  /** The human pressed a button in the side panel that the agent's server carries out. */
+  | { type: 'panel'; tabId: number; action: 'save-report' | 'stop-recording' };
 
 /** Operations the extension serves. `agentKey` is attached by the broker, never by the client. */
 export type Operation =
@@ -177,12 +179,13 @@ export type Operation =
   | 'input.batch'
   | 'screenshot'
   | 'record.state'
+  | 'panel.report'
   | 'run.cancel';
 
 export const OPERATIONS: readonly Operation[] = [
   'hello', 'capabilities', 'spaces.list', 'spaces.create', 'spaces.close', 'spaces.switch', 'spaces.rename',
   'space.claim', 'space.release', 'space.handoff', 'space.resume', 'space.setStatus', 'space.markError',
-  'tabs.list', 'downloads.list', 'tabs.create', 'tabs.close', 'tabs.activate', 'tabs.navigate', 'tabs.adopt', 'cdp', 'input.batch', 'screenshot', 'record.state', 'run.cancel',
+  'tabs.list', 'downloads.list', 'tabs.create', 'tabs.close', 'tabs.activate', 'tabs.navigate', 'tabs.adopt', 'cdp', 'input.batch', 'screenshot', 'record.state', 'panel.report', 'run.cancel',
 ];
 
 // ---------------------------------------------------------------------------

@@ -546,8 +546,13 @@ export class Engine {
 
   /** Tell the extension a recording runs on this tab: the dock and effects hide, and clean also
    *  hides the agent cursor; null ends it. */
-  async recordState(tabId: number, mode: 'live' | 'clean' | null) {
-    await this.client.request('record.state', { tabId, mode });
+  async recordState(tabId: number, mode: 'live' | 'clean' | null, startedAt?: number) {
+    await this.client.request('record.state', { tabId, mode, ...(startedAt ? { startedAt } : {}) });
+  }
+
+  /** Data for the side panel of this tab: the repro report, the latest recording. */
+  async panelData(tabId: number, data: { report?: unknown; recording?: unknown }) {
+    await this.client.request('panel.report', { tabId, ...data });
   }
 
   /** Whether actions on this tab should name their targets the way a person would (for a repro

@@ -73,6 +73,20 @@ export interface Report {
   notes: Map<string, RequestNote>;
   rows: Map<string, ReqRow>; // every request a note or a detail refers to
   details: Map<string, KeyDetail>;
+  exported?: { dir: string; at: number };
+}
+
+/** What the side panel shows for a report (no screenshots, bodies or headers). */
+export interface PanelRow {
+  requestId: string; method: string; path: string; status: string; code?: number; ms?: number; failed: boolean; fromCache?: boolean;
+  purpose?: string; note?: string; fields?: Field[];
+}
+export interface PanelReport {
+  title: string; bugId?: string; environment?: string; auto: Report['auto']; preconditions: string[]; expected?: string; actual?: string;
+  attempts?: { reproduced: number; total: number }; hypothesis?: string;
+  steps: { n: number; title: string; how?: string; expect?: string; notes: string[]; open: boolean; actions: string[]; requests: PanelRow[]; others: number }[];
+  markdown: string;
+  exported?: { dir: string; at: number };
 }
 
 const MAX_STEPS = 60;
@@ -241,6 +255,28 @@ export function purposes(r: Report): (q: ReqRow) => string | undefined {
   return (q) => r.notes.get(q.requestId)?.purpose ?? byEndpoint.get(endpoint(q));
 }
 
+/** The report as the side panel shows it. openRows: the open step's requests so far. */
+export function panelReport(r: Report, openRows: (s: Step) => ReqRow[]): PanelReport {
+  const purposeOf = purposes(r);
+  const row = (q: ReqRow): PanelRow => {
+    const n = r.notes.get(q.requestId);
+    return {
+      requestId: q.requestId, method: q.method, path: shortUrl(q.url, r.auto.url, 90), status: statusText(q, r.auto.url), code: q.status, ms: q.ms,
+      failed: !!q.failed || (q.status ?? 0) >= 400, fromCache: q.fromCache, purpose: purposeOf(q), note: n?.note,
+      fields: n?.fields?.map((f) => ({ ...f, expected: f.expected && shortenTokens(f.expected), actual: f.actual && shortenTokens(f.actual) })),
+    };
+  };
+  return {
+    title: r.title, bugId: r.bugId, environment: r.environment, auto: r.auto, preconditions: r.preconditions, expected: r.expected, actual: r.actual, attempts: r.attempts, hypothesis: r.hypothesis,
+    steps: r.steps.map((s) => ({
+      n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, open: !s.endedAt, actions: instructions(s.actions),
+      requests: (s.endedAt ? s.requests : openRows(s)).map(row), others: Object.values(s.others).reduce((a, b) => a + b, 0),
+    })),
+    markdown: renderMarkdown(r, new Map()),
+    exported: r.exported,
+  };
+}
+
 export function renderMarkdown(r: Report, shots: Map<number, string>): string {
   const base = r.auto.url;
   const L: string[] = [];
@@ -342,6 +378,7 @@ export class Reports {
       const r = this.#byTab.get(e.tabId);
       const s = r?.steps.at(-1);
       if (s && s.actions.length < MAX_ACTIONS) s.actions.push({ ...e, ...(e.url ? { url: redactUrl(e.url) } : {}) });
+      if (r) this.#push(e.tabId);
     });
     engine.subscribe((e) => {
       if (e.type === 'cdp' && e.method.startsWith('Network.') && this.#byTab.has(e.tabId)) {
@@ -376,6 +413,20 @@ export class Reports {
     return r;
   }
 
+  #pushTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  /** Show the report in the side panel (soon, once per burst of changes). Best effort. */
+  #push(tabId: number) {
+    if (this.#pushTimers.has(tabId)) return;
+    this.#pushTimers.set(tabId, setTimeout(() => {
+      this.#pushTimers.delete(tabId);
+      const r = this.#byTab.get(tabId);
+      if (!r) return;
+      const live = (s: Step) => this.#engine.requestEntries(tabId).filter((e) => e.startedAt >= s.startedAt && isRelevant(e)).map(rowOf);
+      void this.#engine.panelData(tabId, { report: panelReport(r, live) }).catch(() => {});
+    }, 250));
+  }
+
   active(tabId: number): boolean {
     return this.#byTab.has(tabId);
   }
@@ -399,6 +450,7 @@ export class Reports {
       startedAt: Date.now(), steps: [], notes: new Map(), rows: new Map(), details: new Map(),
     };
     this.#byTab.set(tabId, r);
+    this.#push(tabId);
     return { started: r.title, next: 'Call browser_report with action "step" before each step (step, how).' };
   }
 
@@ -407,6 +459,7 @@ export class Reports {
     for (const k of ['title', 'bugId', 'environment', 'preconditions', 'expected', 'actual', 'attempts', 'hypothesis'] as const) {
       if (o[k] !== undefined) (r as unknown as Record<string, unknown>)[k] = o[k];
     }
+    this.#push(tabId);
     return { updated: true };
   }
 
@@ -418,6 +471,7 @@ export class Reports {
     const closed = prev ? await this.#close(r, prev) : undefined;
     const s: Step = { n: r.steps.length + 1, title: o.title, how: o.how, expect: o.expect, notes: [], startedAt: Date.now(), actions: [], requests: [], others: {} };
     r.steps.push(s);
+    this.#push(tabId);
     return { step: s.n, ...(closed ? { closed } : {}) };
   }
 
@@ -505,6 +559,7 @@ export class Reports {
       if (!s) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'A note without requestId goes on the current step; add a step first.');
       if (!o.note) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Give note (text), or a requestId to note a request.');
       s.notes.push(o.note);
+      this.#push(tabId);
       return { noted: `step ${s.n}` };
     }
     let q = r.steps.flatMap((s) => s.requests).find((x) => x.requestId === o.requestId) ?? r.rows.get(o.requestId);
@@ -526,6 +581,7 @@ export class Reports {
     const prev = r.notes.get(q.requestId) ?? { requestId: q.requestId };
     r.notes.set(q.requestId, { ...prev, ...(o.purpose !== undefined ? { purpose: o.purpose } : {}), ...(o.fields !== undefined ? { fields: o.fields } : {}), ...(o.note !== undefined ? { note: o.note } : {}) });
     await this.#detail(r, q);
+    this.#push(tabId);
     return { noted: `${q.method} ${shortUrl(q.url, r.auto.url)}`, status: statusText(q, r.auto.url) };
   }
 
@@ -588,6 +644,8 @@ export class Reports {
     };
     await writeFile(join(folder, 'report.json'), JSON.stringify(json, null, 2), { mode: 0o600 });
     files.unshift('report.md', 'report.json');
+    r.exported = { dir: folder, at: Date.now() };
+    this.#push(tabId);
     return { dir: folder, files, steps: r.steps.length, keyRequests: keyRequests(r).length, missingScreenshots: r.steps.filter((s) => !s.screenshot).map((s) => s.n) };
   }
 }

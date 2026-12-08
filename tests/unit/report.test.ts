@@ -109,6 +109,7 @@ test('metadata is masked and the open step keeps captured evidence after tab clo
     wantsActionNames: () => false, onAction: (fn: typeof onAction) => { onAction = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
     evaluate: async () => ({ ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: `https://shop.test/?token=${secret}` } }),
     requestEntries: () => entries,
+    panelData: async () => {},
     networkDetail: async () => { throw new Error('tab closed'); },
   };
   const reports = new Reports(engine as any, () => 'test');

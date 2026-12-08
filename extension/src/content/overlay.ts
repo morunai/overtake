@@ -243,6 +243,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   const ICON_PAUSE = `<svg viewBox="0 0 14 14"><rect x="3" y="2.5" width="2.6" height="9" rx="1" fill="currentColor"/><rect x="8.4" y="2.5" width="2.6" height="9" rx="1" fill="currentColor"/></svg>`;
   const ICON_GRIP = `<svg viewBox="0 0 6 12"><g fill="currentColor"><circle cx="1" cy="1.5" r="1"/><circle cx="5" cy="1.5" r="1"/><circle cx="1" cy="6" r="1"/><circle cx="5" cy="6" r="1"/><circle cx="1" cy="10.5" r="1"/><circle cx="5" cy="10.5" r="1"/></g></svg>`;
   const ICON_CHEVRON = `<svg viewBox="0 0 7 12" aria-hidden="true"><path d="M1.5 1.5 6 6l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const ICON_PANEL = `<svg viewBox="0 0 14 14" aria-hidden="true"><rect x="1.8" y="2.5" width="10.4" height="9" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8.6 2.8v8.4" stroke="currentColor" stroke-width="1.4"/></svg>`;
   const ICON_STOP = `<svg viewBox="0 0 14 14"><rect x="3" y="3" width="8" height="8" rx="1.8" fill="currentColor"/></svg>`;
 
   function buildUi() {
@@ -269,6 +270,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
             <button data-a="pause" class="icon" title="Pause the agent" aria-label="Pause">${ICON_PAUSE}</button>
             <button data-a="stop" class="icon stop" title="Stop the agent" aria-label="Stop">${ICON_STOP}</button>
             <button data-a="dismissError">Dismiss</button>
+            <button data-a="panel" class="icon" title="Open the side panel: steps, network, console" aria-label="Open the side panel">${ICON_PANEL}</button>
           </div>
         </div>
         <div class="stash left" role="button" tabindex="0" title="Show the agent controls" aria-label="Show the agent controls"><i></i>${ICON_CHEVRON}</div>
@@ -283,6 +285,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       if (!e.isTrusted) return; // page script cannot press the dock
       const b = (e.target as HTMLElement).closest('button');
       if (!b) return;
+      if (b.dataset.a === 'panel') {
+        void chrome.runtime.sendMessage({ type: 'overtake:panel:open' }).catch(() => {});
+        return;
+      }
       void chrome.runtime.sendMessage({ type: 'overtake:human', action: b.dataset.a! }).catch(() => teardown());
     });
     bindDrag(root.querySelector('.grip') as HTMLElement);
@@ -507,7 +513,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     el.mark.innerHTML = AGENT_LOGO[who.kind];
     let t1 = who.label;
     let t2 = '';
-    const show: Record<string, boolean> = {};
+    const show: Record<string, boolean> = { panel: true };
     switch (s.control) {
       case 'AGENT_CONTROL':
         t2 = s.statusText && s.statusText !== 'Starting' ? s.statusText : 'Browsing the web';

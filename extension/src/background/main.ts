@@ -4,6 +4,7 @@
 
 import { DebuggerManager } from './debugger.ts';
 import { checkCdpMethod } from './cdp-policy.ts';
+import { PanelHub } from './panel-hub.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Permit } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
@@ -32,6 +33,7 @@ interface Space {
   /** An agent is recording the Space's page: the overlay hides its dock and effects (clean also
    *  the agent cursor; the input shield stays). Cleared when the agent goes away. */
   recording?: 'live' | 'clean' | null;
+  recordingAt?: number;
 }
 
 interface PersistedSpace extends Omit<Space, 'tabs'> {
@@ -141,6 +143,26 @@ function emit(agentKey: string | null, event: AgentEvent) {
   brokerSend({ t: 'evt', agentKey, event });
 }
 
+// Side panel: network/console of agent tabs, the agent's repro report, recording controls.
+const panelHub = new PanelHub({
+  space(tabId) {
+    const s = spaceOfTab(tabId);
+    return s ? { ...summary(s), recording: s.recording ?? null, recordingAt: s.recordingAt } : null;
+  },
+  toAgent(tabId, action) {
+    const s = spaceOfTab(tabId);
+    if (!s?.ctl.owner || !s.ctl.ownerConnected) return false;
+    emit(s.ctl.owner, { type: 'panel', tabId, action });
+    return true;
+  },
+  agentConnected(tabId) {
+    const s = spaceOfTab(tabId);
+    return !!s?.ctl.owner && s.ctl.ownerConnected;
+  },
+  send: (tabId, method, params, sessionId) => dbg.send(tabId, method, params, sessionId),
+});
+const activeTabOf = async (windowId: number) => (await chrome.tabs.query({ active: true, windowId }).catch(() => []))[0]?.id ?? null;
+
 const uiPorts = new Set<chrome.runtime.Port>();
 let uiTimer: ReturnType<typeof setTimeout> | null = null;
 function pushUi() {
@@ -148,6 +170,7 @@ function pushUi() {
   uiTimer = setTimeout(() => {
     uiTimer = null;
     const msg = uiSnapshot();
+    panelHub.changed();
     for (const p of uiPorts) {
       try {
         p.postMessage(msg);
@@ -711,6 +734,7 @@ const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (
 
 chrome.tabs.onRemoved.addListener((tabId, info) => {
   tabInfo.delete(tabId);
+  panelHub.forget(tabId);
   const s = spaceOfTab(tabId);
   if (!s) return;
   const wasManaged = s.tabs.get(tabId)?.managed;
@@ -743,6 +767,7 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
 });
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  void panelHub.retarget(windowId, activeTabOf);
   const s = spaceOfWindow(windowId);
   if (!s) return;
   for (const id of s.tabs.keys()) {
@@ -766,6 +791,7 @@ function onCdpEvent(tabId: number, sessionId: string | undefined, method: string
   if (method === 'Input.dragIntercepted' && !sessionId) dragWatch.get(tabId)?.((params as { data?: unknown })?.data);
   // Chrome sends the next screencast frame only after the last one is acknowledged: ack here,
   // at once, so a recording never waits on the agent's queue or the broker round trip.
+  if (method !== 'Page.screencastFrame' && spaceOfTab(tabId)) panelHub.onCdp(tabId, sessionId, method, params as Record<string, any>);
   if (method === 'Page.screencastFrame') void dbg.send(tabId, 'Page.screencastFrameAck', { sessionId: (params as { sessionId?: number })?.sessionId }, sessionId).catch(() => {});
   const s = spaceOfTab(tabId);
   if (!s?.ctl.owner) return;
@@ -1109,10 +1135,17 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const { space } = managedTab(agentKey, args.tabId);
       const mode = args.mode === 'live' || args.mode === 'clean' ? args.mode : null;
       space.recording = mode;
+      space.recordingAt = mode && typeof args.startedAt === 'number' ? args.startedAt : undefined;
       pushOverlay(space);
       updateBadge();
       pushUi();
       return { recording: mode };
+    }
+
+    case 'panel.report': {
+      const { tabId } = managedTab(agentKey, args.tabId);
+      panelHub.setData(tabId, { report: args.report, recording: args.recording });
+      return { shown: true };
     }
 
     case 'screenshot': {
@@ -1230,6 +1263,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse(overlayStateFor(tabId !== undefined && !fromExtensionPage ? spaceOfTab(tabId) : undefined));
     return false;
   }
+  if (msg.type === 'overtake:panel:open') {
+    // Must run within the user's click: open synchronously from this handler.
+    const target = !fromExtensionPage && tabId !== undefined ? { tabId } : typeof msg.windowId === 'number' ? { windowId: msg.windowId } : null;
+    if (target) chrome.sidePanel.open(target).then(() => sendResponse({ ok: true }), (e) => sendResponse({ ok: false, error: String(e?.message ?? e) }));
+    return !!target;
+  }
   if (msg.type === 'overtake:ui:get') {
     sendResponse(uiSnapshot());
     return false;
@@ -1252,6 +1291,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 chrome.commands.onCommand.addListener(async (command, tab) => {
+  if (command === 'open-panel') {
+    if (tab?.windowId !== undefined) await chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+    return;
+  }
   if (command === 'open-overview') {
     await chrome.tabs.create({ url: chrome.runtime.getURL('overview.html') });
     return;
@@ -1309,6 +1352,10 @@ function startPreviews() {
 chrome.runtime.onConnect.addListener((port) => {
   if (!port.sender?.url?.startsWith(EXTENSION_ORIGIN)) {
     port.disconnect();
+    return;
+  }
+  if (port.name === 'overtake-panel') {
+    panelHub.connect(port, activeTabOf);
     return;
   }
   if (port.name === 'overtake-ui' || port.name === 'overtake-overview') {

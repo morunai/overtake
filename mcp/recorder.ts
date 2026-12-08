@@ -225,7 +225,7 @@ export class Recorder {
     };
     this.#active.set(tabId, r);
     try {
-      await this.#engine.recordState(tabId, live ? 'live' : 'clean');
+      await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
       // CSS pixels: sharp enough to read, small enough to keep minutes of it.
       await this.#engine.startScreencast(tabId, { format: 'jpeg', quality: live ? 60 : 70, maxWidth: Math.min(viewport.w, 1920), maxHeight: Math.min(viewport.h, 1200) });
       // Chrome sends frames only when the page paints: a still page needs a first one.
@@ -250,9 +250,16 @@ export class Recorder {
     return { recording: r.id, live: r.live, seconds: Math.round((Date.now() - r.startedAt) / 1000), frames: r.frames.length, megabytes: +(r.bytes / 1048576).toFixed(1), actions: r.actions.length };
   }
 
-  async stop(tabId: number) {
-    if (!this.#active.has(tabId)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is not being recorded. Start with browser_record action "start".`);
-    const tl = await this.#finish(tabId, 'the agent');
+  #stopped = new Map<number, Timeline>(); // the latest finished recording per tab
+
+  async stop(tabId: number, by = 'the agent') {
+    if (!this.#active.has(tabId)) {
+      const last = this.#stopped.get(tabId);
+      // The user may have stopped it from the side panel: report that recording.
+      if (last && last.stoppedBy !== 'the agent' && Date.now() - (last.startedAt + last.durationMs) < 30 * 60_000) return { ...this.#result(last), note: `Already stopped by ${last.stoppedBy}.` };
+      throw new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is not being recorded. Start with browser_record action "start".`);
+    }
+    const tl = await this.#finish(tabId, by);
     return this.#result(tl);
   }
 
@@ -338,6 +345,8 @@ export class Recorder {
       };
       await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
       this.#active.delete(tabId);
+      this.#stopped.set(tabId, tl);
+      void this.#engine.panelData(tabId, { recording: { id: tl.id, dir: r.dir, seconds: Math.round(tl.durationMs / 1000), stoppedBy: by } }).catch(() => {});
       return tl;
     })();
     return r.stopping;
