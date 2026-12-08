@@ -313,7 +313,7 @@ type OtherDoc = { sid?: string; contextId?: number; guard: boolean; targetId?: s
  *  Returns { remote: true } when focus is inside a frame this document cannot reach
  *  (cross-site), and then `op` runs on the element: 'clear' selects an editable field's
  *  contents (true if it did), 'value' reads an editable field's value (null otherwise, capped,
- *  and only the length for a password). */
+ *  and only the length for a password), 'secret' classifies the field before input. */
 const FOCUSED_OP = (function focused(op: string) {
       let e: Element | null = document.activeElement;
       for (let i = 0; e && i < 30; i++) {
@@ -335,6 +335,11 @@ const FOCUSED_OP = (function focused(op: string) {
       // Not a text field: focus may be past a closed shadow root this document cannot follow
       // (an iframe inside it, say), so let the caller ask the other documents too.
       if (!editable || e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: op === 'clear' ? false : null };
+      if (op === 'secret') {
+        const names = ['type', 'name', 'id', 'autocomplete', 'aria-label', 'placeholder'].map((a) => e!.getAttribute(a) || '');
+        names.push(...Array.from((e as HTMLInputElement).labels || [], (l) => l.textContent || ''));
+        return { result: names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
+      }
       if (op === 'clear') {
         if (field) (e as HTMLInputElement).select();
         else {
@@ -2113,6 +2118,10 @@ export class Engine {
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
         await this.client.request('input.batch', { tabId, steps: steps.splice(0), label: opts.label || `type into ${desc}`.slice(0, 60) });
       }
+      // Classify the actual input before typing: submit or page scripts may remove it or
+      // move focus, and a password's visible label need not say 'password'. Fail closed.
+      const sensitive = await this.#onFocused(t, 'secret').catch(() => null);
+      const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
       if (opts.clear && (await this.#onFocused(t, 'clear'))) steps.push(...chordSteps('Backspace'));
       if (opts.slowly) steps.push(...typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })));
@@ -2124,7 +2133,6 @@ export class Engine {
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
       const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : {};
-      const secret = (typeof value === 'string' && /^\(password, \d+ chars\)$/.test(value)) || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
       return { typedInto: desc, value, ...receipt };
     });
@@ -2132,7 +2140,7 @@ export class Engine {
 
   /** Run FOCUSED_OP where focus is: the page (with its same-origin iframes), or the cross-site
    *  iframe that has focus. */
-  async #onFocused(t: TabState, op: 'clear' | 'value'): Promise<unknown> {
+  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret'): Promise<unknown> {
     type R = { result: { value?: { remote?: boolean; result?: unknown } } };
     const run = (sid?: string, guard = '') => this.cdp<R>(t.tabId, 'Runtime.evaluate', {
       expression: `(() => { ${guard} return (${FOCUSED_OP})(${JSON.stringify(op)}); })()`, returnByValue: true,
