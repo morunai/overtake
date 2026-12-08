@@ -95,3 +95,42 @@ test('the Markdown report has the steps, key requests and who wrote what', () =>
   assert.match(md, /written by Claude Code/);
   assert.doesNotMatch(md, /—/, 'no em dashes');
 });
+
+test('metadata is masked and the open step keeps captured evidence after tab closure', async () => {
+  const { Reports } = await import('../../mcp/report.ts');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const secret = 'test-only-secret-value';
+  let listener: (e: any) => void = () => {};
+  let onAction: (e: any) => void = () => {};
+  let entries: any[] = [];
+  const engine = {
+    wantsActionNames: () => false, onAction: (fn: typeof onAction) => { onAction = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => ({ ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: `https://shop.test/?token=${secret}` } }),
+    requestEntries: () => entries,
+    panelData: async () => {},
+    networkDetail: async () => { throw new Error('tab closed'); },
+  };
+  const reports = new Reports(engine as any, () => 'test');
+  await reports.start(1, { title: 'Closed failing request' });
+  await reports.step(1, { title: 'Send request' });
+  onAction({ kind: 'navigate', tabId: 1, at: Date.now(), endedAt: Date.now(), url: `https://shop.test/?token=${secret}` });
+  entries = [{ requestId: 'failed-1', url: `https://shop.test/save?token=${secret}`, method: 'POST', type: 'Fetch', status: 500, startedAt: Date.now(), endedAt: Date.now(), postData: `password=${secret}`, requestHeaders: { 'Content-Type': 'application/x-www-form-urlencoded' } }];
+  listener({ type: 'cdp', tabId: 1, method: 'Network.loadingFinished' });
+  entries = [];
+  listener({ type: 'tab-closed', tabId: 1 });
+  const draft = reports.get(1);
+  assert.doesNotMatch(JSON.stringify(draft), new RegExp(secret));
+  assert.equal(draft.steps[0].requests[0].requestId, 'failed-1');
+  const dir = await mkdtemp(join(tmpdir(), 'report-close-unit-'));
+  try {
+    const exported = await reports.export(1, dir);
+    const json = await readFile(join(exported.dir, 'report.json'), 'utf8');
+    const md = await readFile(join(exported.dir, 'report.md'), 'utf8');
+    assert.doesNotMatch(json + md, new RegExp(secret));
+    assert.match(md, /POST \/save.*500/);
+    assert.match(md, /Request body:/);
+    assert.match(md, /redacted/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

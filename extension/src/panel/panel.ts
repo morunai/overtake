@@ -4,6 +4,7 @@
 
 import { activity, controls, el, human, ownerState, type SpaceV } from '../overview/ui.ts';
 import { agentIdentity } from '../ui/identity.ts';
+import { isCurrentDetail } from './detail.ts';
 import type { ConsoleRow, NetDetail, NetRow, PanelReport, PanelRequest, PanelState } from './types.ts';
 
 type PanelRow = PanelReport['steps'][number]['requests'][number];
@@ -22,10 +23,17 @@ const send = (m: PanelRequest) => port.postMessage(m);
 
 port.onMessage.addListener((m: { type: string } & Record<string, unknown>) => {
   if (m.type === 'panel:state') {
+    if (state?.tabId !== m.tabId) {
+      selected = null;
+      detail = null;
+      $('netDetail').replaceChildren();
+    }
     state = m as unknown as PanelState;
     render();
   } else if (m.type === 'panel:detail') {
+    if (!isCurrentDetail(state?.tabId, selected, { tabId: m.tabId, id: m.id })) return;
     detail = (m.detail as NetDetail | null) ?? null;
+    if (!detail) selected = null;
     renderDetail();
   } else if (m.type === 'panel:ack' && !m.ok) {
     toast('The agent is not connected, so it cannot do that now.');
@@ -259,7 +267,10 @@ function kv(h?: Record<string, unknown>): HTMLElement {
 function renderDetail() {
   const box = $('netDetail');
   box.hidden = !selected || tab !== 'net';
-  if (box.hidden) return;
+  if (box.hidden) {
+    box.replaceChildren();
+    return;
+  }
   if (!detail || detail.id !== selected) {
     box.replaceChildren(el('div', { class: 'empty' }, 'Loading...'));
     return;
@@ -336,4 +347,3 @@ function render() {
   if (tab === 'net') renderNet();
   if (tab === 'console') renderConsole();
 }
-
