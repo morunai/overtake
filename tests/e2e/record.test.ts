@@ -70,12 +70,13 @@ test('a live recording and an MP4 export (when ffmpeg is installed)', async (t) 
   assert.ok(mp4.frames > 0);
 });
 
-test('submitting a removed password form keeps the secret out of the report and recording timeline', async () => {
+test('a removed password field keeps the secret out of the report and recording timeline', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
   await A.call('browser_evaluate', { tabId, expression: `(() => {
     const form = document.createElement('form');
     form.innerHTML = '<input id="record-secret" type="password" aria-label="Access code"><button>Continue</button>';
-    form.onsubmit = (e) => { e.preventDefault(); form.remove(); };
+    form.onsubmit = (e) => e.preventDefault();
+    form.addEventListener('input', () => form.remove(), { once: true });
     document.body.prepend(form);
     return true;
   })()` });
@@ -84,6 +85,8 @@ test('submitting a removed password form keeps the secret out of the report and 
   await A.call('browser_record', { tabId, action: 'start', live: false });
   const secret = 'recording-dummy-secret-3948';
   await A.call('browser_type', { tabId, target: '#record-secret', text: secret, submit: true });
+  const removed = await A.call('browser_evaluate', { tabId, expression: '!document.getElementById("record-secret")' });
+  assert.equal(removed.value, true, 'the original password field disappeared before receipt');
   const draft = await A.call('browser_report', { tabId, action: 'get' });
   const stopped = await A.call('browser_record', { tabId, action: 'stop' });
   const timeline = readFileSync(join(stopped.dir, 'timeline.json'), 'utf8');
