@@ -2,7 +2,7 @@
 // worker already receives for agent tabs, the repro report the agent's server pushes, and the
 // recording state. Credentials are masked before anything reaches the panel.
 
-import { redactBody, redactHeaders, redactUrl } from '../../../mcp/redact.ts';
+import { isSensitiveName, redactBody, redactHeaders, redactUrl } from '../../../mcp/redact.ts';
 import type { ConsoleRow, NetDetail, NetRow, PanelReport, PanelRequest, PanelState, RecordingInfo } from '../panel/types.ts';
 import type { SpaceSummary } from '../../../shared/protocol.ts';
 
@@ -30,11 +30,11 @@ export interface HubEnv {
 let seq = 0;
 
 const preview = (a: { type?: string; value?: unknown; description?: string; unserializableValue?: string; preview?: { properties?: { name: string; value?: string }[]; subtype?: string } }): string => {
-  if (a.value !== undefined) return typeof a.value === 'string' ? a.value : JSON.stringify(a.value);
+  if (a.value !== undefined) return redactBody(typeof a.value === 'string' ? a.value : JSON.stringify(a.value)) ?? '';
   if (a.unserializableValue) return a.unserializableValue;
   if (a.preview?.properties && a.type === 'object') {
     const arr = a.preview.subtype === 'array';
-    const inner = a.preview.properties.slice(0, 8).map((p) => (arr ? p.value : `${p.name}: ${p.value}`)).join(', ');
+    const inner = a.preview.properties.slice(0, 8).map((p) => (arr ? p.value : `${p.name}: ${isSensitiveName(p.name) ? '[redacted]' : p.value}`)).join(', ');
     return arr ? `[${inner}]` : `{${inner}}`;
   }
   return a.description ?? String(a.type ?? '');
@@ -76,7 +76,7 @@ export class PanelHub {
         l.net.set(p.requestId, {
           id: p.requestId, method: p.request.method, url: redactUrl(p.request.url), type: p.type, startedAt: Date.now(), sessionId,
           requestHeaders: redactHeaders(p.request.headers) as Record<string, unknown>,
-          postData: typeof p.request.postData === 'string' ? redactBody(p.request.postData.slice(0, BODY_LIMIT), p.request.headers?.['Content-Type'] ?? p.request.headers?.['content-type']) : undefined,
+          postData: typeof p.request.postData === 'string' ? redactBody(p.request.postData, p.request.headers?.['Content-Type'] ?? p.request.headers?.['content-type'])?.slice(0, BODY_LIMIT) : undefined,
           ...(sessionId ? { frame: sessionId } : {}),
         });
         while (l.net.size > MAX_NET) l.net.delete(l.net.keys().next().value!);
@@ -172,7 +172,7 @@ export class PanelHub {
         this.#send(port);
         return;
       case 'detail':
-        reply({ type: 'panel:detail', detail: await this.#detail(m.tabId, m.id, !!m.body) });
+        reply({ type: 'panel:detail', tabId: m.tabId, id: m.id, detail: await this.#detail(m.tabId, m.id, !!m.body) });
         return;
       case 'clear': {
         const l = this.#tabs.get(m.tabId);
