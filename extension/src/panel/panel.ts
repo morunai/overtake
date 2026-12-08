@@ -347,4 +347,3 @@ function render() {
   if (tab === 'net') renderNet();
   if (tab === 'console') renderConsole();
 }
-
