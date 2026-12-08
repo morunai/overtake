@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { ffmpegArgs, frameSize, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
 
 test('idle gaps are shortened, and times map both ways', () => {
@@ -41,4 +43,38 @@ test('idle time is judged by actions, steps and requests, not by repaints', () =
   assert.deepEqual(moments({ frames, steps: [], actions: [] }), [0, 500, 1000, 1500], 'nothing else known: frames');
   assert.deepEqual(frameSize([{ file: '', t: 0, w: 1280, h: 747 }, ...frames], { w: 1, h: 1 }), { w: 1280, h: 717 }, 'the size most frames have');
   assert.deepEqual(frameSize([], { w: 1280, h: 800 }), { w: 1280, h: 800 });
+});
+
+
+test('render mode draws a still frame after asynchronous image decoding', async () => {
+  const template = readFileSync(new URL('../../mcp/recording-player.html', import.meta.url), 'utf8');
+  const html = playerHtml(template, {
+    render: true, live: true, durationMs: 1000, viewport: { w: 1280, h: 800 },
+    frames: [{ t: 0, w: 1280, h: 800, src: 'test-frame' }], actions: [], steps: [],
+  });
+  let drawn = 0;
+  const ctx = { fillRect() {}, drawImage() { drawn++; } };
+  const cv = { getContext: () => ctx };
+  const window: any = {};
+  class DeferredImage {
+    complete = false;
+    naturalWidth = 0;
+    naturalHeight = 0;
+    async decode() {
+      await Promise.resolve();
+      this.complete = true;
+      this.naturalWidth = 1280;
+      this.naturalHeight = 800;
+    }
+  }
+  runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)![1], {
+    window, document: { getElementById: () => cv, body: { classList: { add() {} } } },
+    location: { hash: '#render' }, Image: DeferredImage, Path2D: class {},
+  });
+  assert.equal(drawn, 0, 'initial draw runs before decoding');
+  await window.__overtake.preload();
+  assert.equal(window.__overtake.seek(0), true, 'first loaded frame must invalidate the placeholder');
+  assert.equal(drawn, 1);
+  assert.equal(window.__overtake.seek(0), false, 'a loaded unchanged frame can still be cached');
+  assert.equal(drawn, 1);
 });
