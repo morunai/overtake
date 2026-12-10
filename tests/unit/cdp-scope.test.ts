@@ -46,10 +46,13 @@ test('cdp scope: cookie writes, deletes and reads stay on the tab\'s host (repor
   assert.doesNotThrow(() => run('Network.getCookies', { urls: ['http://localhost:8790/a', 'https://localhost/'] }));
 });
 
-test('cdp scope: domain cookies may name a parent domain, never an unrelated or bare suffix', () => {
+test('cdp scope: cookie domains must be the tab\'s exact host, never a parent or public suffix', () => {
   const tab = 'https://shop.example.com/cart';
-  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.example.com' }, tab));
   assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'shop.example.com' }, tab));
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.shop.example.com' }, tab));
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.example.com' }, tab), denied, 'parent');
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'github.io' }, 'https://someone.github.io/'), denied, 'public suffix');
+  assert.throws(() => run('Network.deleteCookies', { name: 'a', domain: 'github.io' }, 'https://someone.github.io/'), denied, 'public suffix');
   assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.com' }, tab), denied);
   assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'ample.com' }, tab), denied, 'label boundary');
   assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'other.example.com' }, tab), denied, 'sibling');
@@ -69,6 +72,11 @@ test('cdp scope: IndexedDB, CacheStorage and DOMStorage ids must be the tab\'s o
   assert.throws(() => run('CacheStorage.requestCacheNames', { securityOrigin: OTHER }), denied);
   assert.throws(() => run('DOMStorage.clear', { storageId: { securityOrigin: OTHER, isLocalStorage: true } }), denied);
   assert.throws(() => run('DOMStorage.setDOMStorageItem', { key: 'k', value: 'v' }), denied);
+  // Chrome treats an empty securityOrigin or storageKey as omitted.
+  assert.doesNotThrow(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: 'http://localhost:8790', storageKey: '', isLocalStorage: true } }));
+  assert.doesNotThrow(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: '', storageKey: 'http://localhost:8790/', isLocalStorage: true } }));
+  assert.throws(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: '', storageKey: '', isLocalStorage: true } }), denied);
+  assert.throws(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: OTHER, storageKey: '', isLocalStorage: true } }), denied);
   assert.doesNotThrow(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: 'http://localhost:8790', isLocalStorage: true } }));
 });
 
@@ -111,10 +119,10 @@ test('cdp scope: setPermission checks embeddedOrigin too', () => {
 });
 
 test('cdp scope: cookie domains are canonicalized like Chrome (IDN, case)', () => {
-  const tab = 'https://shop.bücher.example/';
+  const tab = 'https://bücher.example/';
   assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'bücher.example' }, tab));
   assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.XN--BCHER-KVA.example' }, tab));
-  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', url: 'https://SHOP.bücher.example/x' }, tab));
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', url: 'https://BÜCHER.example/x' }, tab));
   assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'bucher.example' }, tab), denied);
   assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'a b' }, tab), denied, 'not a host');
 });

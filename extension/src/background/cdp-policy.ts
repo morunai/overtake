@@ -74,8 +74,9 @@ const byStorageKey = (key: string): ScopeCheck => (p, tab) => sameOrigin(key, st
 const byStorageId: ScopeCheck = (p, tab) => {
   const what = 'securityOrigin/storageKey/storageBucket';
   const given: (string | null)[] = [];
-  if (p.securityOrigin !== undefined) given.push(originOf(p.securityOrigin));
-  if (p.storageKey !== undefined) given.push(storageKeyOrigin(p.storageKey));
+  // Chrome treats an empty securityOrigin or storageKey as omitted.
+  if (p.securityOrigin !== undefined && p.securityOrigin !== '') given.push(originOf(p.securityOrigin));
+  if (p.storageKey !== undefined && p.storageKey !== '') given.push(storageKeyOrigin(p.storageKey));
   if (p.storageBucket !== undefined) {
     const b = p.storageBucket;
     given.push(b && typeof b === 'object' ? storageKeyOrigin((b as Params).storageKey) : null);
@@ -96,16 +97,17 @@ const byCacheId: ScopeCheck = (p, tab) => {
   return sameOrigin('cacheId', i > 0 ? storageKeyOrigin(id.slice(0, i)) : null, tab);
 };
 
-const isIp = (h: string) => /^\d+(\.\d+){3}$/.test(h) || h.startsWith('[') || h.includes(':');
-
-/** A cookie host matches the tab's host exactly or, for a domain cookie, is a parent domain of it. */
-function cookieHost(what: string, host: string, tab: URL, parentOk: boolean): string | null {
+/**
+ * A cookie url or domain must be the tab's own host. A parent domain is not accepted:
+ * without the public suffix list, github.io and example.com look alike, and Chrome
+ * accepts a host-only cookie on a public suffix through CDP.
+ */
+function cookieHost(what: string, host: string, tab: URL): string | null {
   // Canonicalize like Chrome does (IDN to punycode, case), so bücher.example matches xn--bcher-kva.example.
   let h = '';
   try { h = new URL(`http://${host.replace(/^\./, '')}/`).hostname; } catch { /* not a host */ }
   const t = tab.hostname.toLowerCase();
-  if (h && (h === t || (parentOk && !isIp(t) && h.includes('.') && t.endsWith('.' + h)))) return null;
-  return `${what} must be the tab's own site (${t})`;
+  return h && h === t ? null : `${what} must be the tab's own host (${t})`;
 }
 
 /** Cookie params (url and/or domain) must name the tab's host; one of them is required. */
@@ -119,10 +121,10 @@ function cookieTarget(c: unknown, tab: URL): string | null {
     let u: URL | null = null;
     try { u = typeof url === 'string' ? new URL(url) : null; } catch { /* invalid */ }
     if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:')) return 'a cookie url must be an http(s) URL of the tab\'s own site';
-    const r = cookieHost('a cookie url', u.hostname, tab, false);
+    const r = cookieHost('a cookie url', u.hostname, tab);
     if (r) return r;
   }
-  if (domain !== undefined) return typeof domain === 'string' ? cookieHost('a cookie domain', domain, tab, true) : 'a cookie domain must be a string';
+  if (domain !== undefined) return typeof domain === 'string' ? cookieHost('a cookie domain', domain, tab) : 'a cookie domain must be a string';
   return null;
 }
 
