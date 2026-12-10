@@ -371,6 +371,13 @@ test('network results mask credentials (headers, cookies, tokens, passwords)', a
     const json = JSON.stringify(v);
     for (const secret of secrets) assert.ok(!json.includes(secret), `${secret} leaked through ${what}`);
   }
+  // OAuth-style tokens in the URL fragment are masked in raw CDP results too.
+  await A.call('browser_evaluate', { tabId: space.tabId, expression: `location.hash = 'access_token=test-fragment-secret&state=keep-me'` });
+  const hist = await A.call('browser_cdp', { tabId: space.tabId, method: 'Page.getNavigationHistory' });
+  const histJson = JSON.stringify(hist);
+  assert.ok(!histJson.includes('test-fragment-secret'), 'fragment token leaked through Page.getNavigationHistory');
+  assert.ok(histJson.includes('#access_token=') && histJson.includes('state=keep-me'), 'the fragment stays readable');
+  await A.call('browser_evaluate', { tabId: space.tabId, expression: `history.replaceState(null, '', location.pathname + location.search)` });
 });
 
 test('11. blue shield and animated agent cursor are visible; human input is blocked', async () => {

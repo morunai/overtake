@@ -67,20 +67,35 @@ export function redactHeaders(headers: unknown): unknown {
   return out;
 }
 
-/** Masks sensitive query parameter values; leaves the rest of the URL intact. */
-export function redactUrl(url: string): string {
-  const q = url.indexOf('?');
-  if (q < 0) return url;
-  const hash = url.indexOf('#', q);
-  const query = url.slice(q + 1, hash < 0 ? undefined : hash);
-  const masked = query.split('&').map((pair) => {
+/** Masks the values of sensitive names in "a=1&b=2" parameter text. */
+function redactParams(params: string): string {
+  return params.split('&').map((pair) => {
     const i = pair.indexOf('=');
     if (i < 0) return pair;
     let name = pair.slice(0, i);
     try { name = decodeURIComponent(name); } catch { /* keep raw */ }
     return isSensitiveName(name) ? `${pair.slice(0, i)}=${encodeURIComponent(mask(pair.slice(i + 1)))}` : pair;
   }).join('&');
-  return url.slice(0, q + 1) + masked + (hash < 0 ? '' : url.slice(hash));
+}
+
+/**
+ * Masks sensitive parameters in a URL fragment (without the leading "#"). OAuth implicit flows put
+ * tokens there ("access_token=...&state=..."), and hash-routed apps put a query after the route
+ * ("/callback?token=..."). A plain anchor ("section-2") is left alone.
+ */
+export function redactFragment(fragment: string): string {
+  const q = fragment.indexOf('?');
+  if (q >= 0) return fragment.slice(0, q + 1) + redactParams(fragment.slice(q + 1));
+  return fragment.includes('=') ? redactParams(fragment) : fragment;
+}
+
+/** Masks sensitive query and fragment parameter values; leaves the rest of the URL intact. */
+export function redactUrl(url: string): string {
+  const hash = url.indexOf('#');
+  const head = hash < 0 ? url : url.slice(0, hash);
+  const q = head.indexOf('?');
+  const base = q < 0 ? head : head.slice(0, q + 1) + redactParams(head.slice(q + 1));
+  return hash < 0 ? base : `${base}#${redactFragment(url.slice(hash + 1))}`;
 }
 
 function redactJsonValue(v: unknown, depth = 0): unknown {
@@ -189,8 +204,11 @@ export function redactCdp(v: unknown, depth = 0): unknown {
       out[k] = Array.isArray(x) ? redactHeaderEntries(x) : redactHeaders(x);
     } else if (k === 'headersText' || k === 'requestHeadersText') {
       out[k] = typeof x === 'string' ? redactHeadersText(x) : x;
-    } else if ((k === 'url' || k === 'documentURL' || k === 'redirectURL') && typeof x === 'string') {
+    } else if ((/url$/i.test(k) || k === 'referrer') && typeof x === 'string') {
+      // url, documentURL, redirectURL, userTypedURL (navigation history), unreachableUrl, baseURL...
       out[k] = redactUrl(x);
+    } else if (k === 'urlFragment' && typeof x === 'string') {
+      out[k] = x.startsWith('#') ? `#${redactFragment(x.slice(1))}` : redactFragment(x);
     } else if (k === 'postData' && typeof x === 'string') {
       out[k] = redactBody(x);
     } else if (k === 'postDataEntries' && Array.isArray(x)) {
