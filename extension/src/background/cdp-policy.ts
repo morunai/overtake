@@ -25,10 +25,206 @@ const DENY: Record<string, string> = {
   'Page.setDownloadBehavior': 'changes the profile-wide download setting',
   'Browser.setDownloadBehavior': 'changes the profile-wide download setting',
   'SystemInfo.getProcessInfo': 'not needed for page automation',
+  'Network.setCookieControls': 'changes third-party cookie handling for the whole profile',
+  'Storage.getTrustTokens': 'reads Private State Tokens for every site in the user profile',
+  'Storage.clearTrustTokens': 'clears Private State Tokens at profile scope',
+  'Storage.runBounceTrackingMitigations': 'deletes state for many sites in the user profile',
+  'Browser.resetPermissions': 'resets site permissions for the whole user profile',
+  'ServiceWorker.stopAllWorkers': 'stops service workers of every site in the user profile',
 };
+
+// Raw CDP runs on the carrier tab, but some methods take an origin, storage key or
+// cookie domain as a parameter and act on that site's data anywhere in the profile.
+// Those may only name the carrier tab's own site. Domains that are mostly about
+// another origin's data allow only the methods listed here: anything else in them
+// (including methods Chrome adds later) is denied.
+
+type Params = Record<string, unknown>;
+/** Checks one call against the tab's current URL; returns why it is denied, or null. */
+type ScopeCheck = (p: Params, tab: URL) => string | null;
+
+/** Methods with no origin parameter in otherwise scoped domains. */
+const UNSCOPED = new Set([
+  'Storage.getStorageKeyForFrame', 'Storage.getStorageKey', 'Storage.getRelatedWebsiteSets',
+  'Storage.getAffectedUrlsForThirdPartyCookieMetadata', 'Storage.setInterestGroupTracking',
+  'Storage.setInterestGroupAuctionTracking', 'Storage.setSharedStorageTracking', 'Storage.setAttributionReportingTracking',
+  'IndexedDB.enable', 'IndexedDB.disable', 'DOMStorage.enable', 'DOMStorage.disable',
+  'ServiceWorker.enable', 'ServiceWorker.disable', 'ServiceWorker.setForceUpdateOnPageLoad',
+]);
+const SCOPED_DOMAINS = new Set(['Storage', 'IndexedDB', 'CacheStorage', 'DOMStorage', 'ServiceWorker', 'FileSystem']);
+
+function originOf(v: unknown): string | null {
+  if (typeof v !== 'string' || !v) return null;
+  try {
+    const u = new URL(v);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
+  } catch { return null; }
+}
+
+/** A serialized storage key is the origin with a trailing slash, then optional ^-separated partition parts. */
+const storageKeyOrigin = (v: unknown) => (typeof v === 'string' ? originOf(v.split('^')[0]) : null);
+
+const sameOrigin = (what: string, o: string | null, tab: URL) =>
+  o === tab.origin ? null : `${what} must be the tab's own origin (${tab.origin})`;
+
+const byOrigin = (key: string): ScopeCheck => (p, tab) => sameOrigin(key, originOf(p[key]), tab);
+const byStorageKey = (key: string): ScopeCheck => (p, tab) => sameOrigin(key, storageKeyOrigin(p[key]), tab);
+
+/** securityOrigin, storageKey or storageBucket.storageKey: every one given must be the tab's origin, and one is required. */
+const byStorageId: ScopeCheck = (p, tab) => {
+  const what = 'securityOrigin/storageKey/storageBucket';
+  const given: (string | null)[] = [];
+  // Chrome treats an empty securityOrigin or storageKey as omitted.
+  if (p.securityOrigin !== undefined && p.securityOrigin !== '') given.push(originOf(p.securityOrigin));
+  if (p.storageKey !== undefined && p.storageKey !== '') given.push(storageKeyOrigin(p.storageKey));
+  if (p.storageBucket !== undefined) {
+    const b = p.storageBucket;
+    given.push(b && typeof b === 'object' ? storageKeyOrigin((b as Params).storageKey) : null);
+  }
+  if (!given.length) return `${what} must name the tab's own origin (${tab.origin})`;
+  for (const o of given) { const r = sameOrigin(what, o, tab); if (r) return r; }
+  return null;
+};
+
+/** DOMStorage takes the same ids inside storageId. */
+const byDomStorageId: ScopeCheck = (p, tab) =>
+  p.storageId && typeof p.storageId === 'object' ? byStorageId(p.storageId as Params, tab) : 'storageId must name the tab\'s own origin';
+
+/** Cache ids are "<storage key or origin>|<cache name>". */
+const byCacheId: ScopeCheck = (p, tab) => {
+  const id = typeof p.cacheId === 'string' ? p.cacheId : '';
+  const i = id.indexOf('|');
+  return sameOrigin('cacheId', i > 0 ? storageKeyOrigin(id.slice(0, i)) : null, tab);
+};
+
+/**
+ * A cookie url or domain must be the tab's own host. A parent domain is not accepted:
+ * without the public suffix list, github.io and example.com look alike, and Chrome
+ * accepts a host-only cookie on a public suffix through CDP.
+ */
+function cookieHost(what: string, host: string, tab: URL): string | null {
+  // Canonicalize like Chrome does (IDN to punycode, case), so bücher.example matches xn--bcher-kva.example.
+  let h = '';
+  try { h = new URL(`http://${host.replace(/^\./, '')}/`).hostname; } catch { /* not a host */ }
+  const t = tab.hostname.toLowerCase();
+  return h && h === t ? null : `${what} must be the tab's own host (${t})`;
+}
+
+/** Cookie params (url and/or domain) must name the tab's host; one of them is required. */
+function cookieTarget(c: unknown, tab: URL): string | null {
+  if (!c || typeof c !== 'object') return 'cookie params must be an object';
+  // Chrome treats an empty url or domain as omitted.
+  const url = (c as Params).url === '' ? undefined : (c as Params).url;
+  const domain = (c as Params).domain === '' ? undefined : (c as Params).domain;
+  if (url === undefined && domain === undefined) return `a cookie url or domain is required and must be the tab's own site (${tab.hostname})`;
+  if (url !== undefined) {
+    let u: URL | null = null;
+    try { u = typeof url === 'string' ? new URL(url) : null; } catch { /* invalid */ }
+    if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:')) return 'a cookie url must be an http(s) URL of the tab\'s own site';
+    const r = cookieHost('a cookie url', u.hostname, tab);
+    if (r) return r;
+  }
+  if (domain !== undefined) return typeof domain === 'string' ? cookieHost('a cookie domain', domain, tab) : 'a cookie domain must be a string';
+  return null;
+}
+
+const SCOPED: Record<string, ScopeCheck> = {
+  'Network.setCookie': (p, tab) => cookieTarget(p, tab),
+  'Network.setCookies': (p, tab) => {
+    if (!Array.isArray(p.cookies) || !p.cookies.length) return 'cookies must be a non-empty array';
+    for (const c of p.cookies) { const r = cookieTarget(c, tab); if (r) return r; }
+    return null;
+  },
+  'Network.deleteCookies': (p, tab) => cookieTarget(p, tab),
+  // With urls Chrome returns any site's cookies (HttpOnly included). Without, the page's and
+  // every subframe's: checkCdpScope fills in the tab's own URL instead.
+  'Network.getCookies': (p, tab) => {
+    if (!Array.isArray(p.urls) || !p.urls.length) return 'urls must be a non-empty array';
+    for (const u of p.urls) { const r = cookieTarget({ url: u }, tab); if (r) return r; }
+    return null;
+  },
+  'Storage.clearDataForOrigin': byOrigin('origin'),
+  'Storage.getUsageAndQuota': byOrigin('origin'),
+  'Storage.overrideQuotaForOrigin': byOrigin('origin'),
+  'Storage.trackCacheStorageForOrigin': byOrigin('origin'),
+  'Storage.untrackCacheStorageForOrigin': byOrigin('origin'),
+  'Storage.trackIndexedDBForOrigin': byOrigin('origin'),
+  'Storage.untrackIndexedDBForOrigin': byOrigin('origin'),
+  'Storage.clearDataForStorageKey': byStorageKey('storageKey'),
+  'Storage.trackCacheStorageForStorageKey': byStorageKey('storageKey'),
+  'Storage.untrackCacheStorageForStorageKey': byStorageKey('storageKey'),
+  'Storage.trackIndexedDBForStorageKey': byStorageKey('storageKey'),
+  'Storage.untrackIndexedDBForStorageKey': byStorageKey('storageKey'),
+  'Storage.setStorageBucketTracking': byStorageKey('storageKey'),
+  'Storage.deleteStorageBucket': (p, tab) => {
+    const b = p.bucket;
+    return sameOrigin('bucket.storageKey', b && typeof b === 'object' ? storageKeyOrigin((b as Params).storageKey) : null, tab);
+  },
+  'Storage.getInterestGroupDetails': byOrigin('ownerOrigin'),
+  'Storage.getSharedStorageMetadata': byOrigin('ownerOrigin'),
+  'Storage.getSharedStorageEntries': byOrigin('ownerOrigin'),
+  'Storage.setSharedStorageEntry': byOrigin('ownerOrigin'),
+  'Storage.deleteSharedStorageEntry': byOrigin('ownerOrigin'),
+  'Storage.clearSharedStorageEntries': byOrigin('ownerOrigin'),
+  'Storage.resetSharedStorageBudget': byOrigin('ownerOrigin'),
+  'IndexedDB.clearObjectStore': byStorageId,
+  'IndexedDB.deleteDatabase': byStorageId,
+  'IndexedDB.deleteObjectStoreEntries': byStorageId,
+  'IndexedDB.getMetadata': byStorageId,
+  'IndexedDB.requestData': byStorageId,
+  'IndexedDB.requestDatabase': byStorageId,
+  'IndexedDB.requestDatabaseNames': byStorageId,
+  'CacheStorage.requestCacheNames': byStorageId,
+  'CacheStorage.deleteCache': byCacheId,
+  'CacheStorage.deleteEntry': byCacheId,
+  'CacheStorage.requestCachedResponse': byCacheId,
+  'CacheStorage.requestEntries': byCacheId,
+  'DOMStorage.clear': byDomStorageId,
+  'DOMStorage.getDOMStorageItems': byDomStorageId,
+  'DOMStorage.removeDOMStorageItem': byDomStorageId,
+  'DOMStorage.setDOMStorageItem': byDomStorageId,
+  'ServiceWorker.unregister': byOrigin('scopeURL'),
+  'ServiceWorker.skipWaiting': byOrigin('scopeURL'),
+  'ServiceWorker.startWorker': byOrigin('scopeURL'),
+  'ServiceWorker.updateRegistration': byOrigin('scopeURL'),
+  'ServiceWorker.deliverPushMessage': byOrigin('origin'),
+  'ServiceWorker.dispatchSyncEvent': byOrigin('origin'),
+  'ServiceWorker.dispatchPeriodicSyncEvent': byOrigin('origin'),
+  'FileSystem.getDirectory': (p, tab) => {
+    const loc = p.bucketFileSystemLocator;
+    return sameOrigin('bucketFileSystemLocator.storageKey', loc && typeof loc === 'object' ? storageKeyOrigin((loc as Params).storageKey) : null, tab);
+  },
+  'Browser.grantPermissions': byOrigin('origin'),
+  // embeddedOrigin is the permission's own origin when the page is embedded under origin.
+  'Browser.setPermission': (p, tab) => sameOrigin('origin', originOf(p.origin), tab)
+    ?? (p.embeddedOrigin === undefined ? null : sameOrigin('embeddedOrigin', originOf(p.embeddedOrigin), tab)),
+};
+
+/**
+ * Second check for methods that name a site: the carrier tab's current URL must be an
+ * http(s) page and every origin, storage key or cookie host in params must be its own.
+ * Returns the params to send (Network.getCookies without urls gets the tab's URL).
+ */
+export function checkCdpScope(method: string, params: Params, tabUrl: string | undefined): Params {
+  const check = SCOPED[method];
+  if (!check) return params;
+  let tab: URL | null = null;
+  try { tab = tabUrl ? new URL(tabUrl) : null; } catch { /* not a URL */ }
+  const web = !!tab && (tab.protocol === 'http:' || tab.protocol === 'https:');
+  const out = web && method === 'Network.getCookies' && params.urls === undefined
+    ? { ...params, urls: [tab!.href.split('#')[0]] }
+    : params;
+  const reason = web ? check(out, tab!) : 'the tab is not on an http(s) page, so it has no site of its own to act on';
+  if (reason) {
+    throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed: ${reason}. It acts on that site's data across the whole profile, not just this tab.`);
+  }
+  return out;
+}
 
 export interface PolicyResult {
   input: boolean;
+  /** Needs checkCdpScope with the tab's current URL right before it is sent. */
+  scoped: boolean;
 }
 
 export function checkCdpMethod(method: unknown, params: unknown): PolicyResult {
@@ -43,7 +239,11 @@ export function checkCdpMethod(method: unknown, params: unknown): PolicyResult {
   }
   const reason = DENY[method];
   if (reason) throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed: ${reason}.`);
-  return { input: INPUT_METHODS.has(method) };
+  const scoped = method in SCOPED;
+  if (!scoped && !UNSCOPED.has(method) && SCOPED_DOMAINS.has(method.split('.')[0])) {
+    throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed: it is not known to stay within the tab's own site.`);
+  }
+  return { input: INPUT_METHODS.has(method), scoped };
 }
 
 export const DENIED_METHODS = Object.keys(DENY);
