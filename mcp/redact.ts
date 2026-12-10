@@ -73,17 +73,24 @@ export function redactHeaders(headers: unknown): unknown {
  * may itself carry a query ("next=/cart?token=x"): its parameters are masked the same way.
  */
 function redactParams(params: string): string {
+  const decode = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
+  // Iterative on purpose: the text is page-controlled ("x=?x=?..." must not exhaust the stack).
   return params.split('&').map((pair) => {
-    const i = pair.indexOf('=');
-    if (i < 0) return pair;
-    const raw = pair.slice(0, i);
-    const route = raw.lastIndexOf('?') + 1;
-    let name = raw.slice(route);
-    try { name = decodeURIComponent(name); } catch { /* keep raw */ }
-    const value = pair.slice(i + 1);
-    if (isSensitiveName(name)) return `${raw}=${encodeURIComponent(mask(value))}`;
-    const q = value.indexOf('?');
-    return q < 0 ? pair : `${raw}=${value.slice(0, q + 1)}${redactParams(value.slice(q + 1))}`;
+    let out = '';
+    let c = 0;
+    for (;;) {
+      const eq = pair.indexOf('=', c);
+      if (eq < 0) return out + pair.slice(c);
+      const raw = pair.slice(c, eq);
+      // The whole name ("access_token?x" is a legal query name) or the part after a route's "?".
+      if (isSensitiveName(decode(raw)) || isSensitiveName(decode(raw.slice(raw.lastIndexOf('?') + 1)))) {
+        return `${out}${raw}=${encodeURIComponent(mask(pair.slice(eq + 1)))}`;
+      }
+      const q = pair.indexOf('?', eq + 1);
+      if (q < 0) return out + pair.slice(c);
+      out += pair.slice(c, q + 1);
+      c = q + 1;
+    }
   }).join('&');
 }
 

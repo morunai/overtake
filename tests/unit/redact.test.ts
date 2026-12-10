@@ -72,6 +72,15 @@ test('redact: sensitive fragment parameters (OAuth implicit flow, hash routes)',
     redactUrl(`https://a.test/login?next=/cart?session=${SECRET}`),
     `https://a.test/login?next=/cart?session=${R(SECRET.length)}`,
   );
+  // "?" is legal inside a query name: a sensitive name stays sensitive.
+  const named = redactUrl(`https://a.test/?access_token?ignored=${SECRET}`);
+  assert.ok(!named.includes(SECRET), named);
+  assert.ok(!JSON.stringify(redactCdp({ url: `https://a.test/?access_token?ignored=${SECRET}` })).includes(SECRET));
+  // A page-controlled chain of nested queries is handled without exhausting the stack.
+  const deep = `https://a.test/#${'x=?'.repeat(20000)}token=${SECRET}`;
+  const out = redactUrl(deep);
+  assert.ok(!out.includes(SECRET));
+  assert.ok(out.endsWith(`token=${R(SECRET.length)}`));
 });
 
 test('redact: JSON bodies, nested and in arrays', () => {
