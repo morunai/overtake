@@ -67,14 +67,23 @@ export function redactHeaders(headers: unknown): unknown {
   return out;
 }
 
-/** Masks the values of sensitive names in "a=1&b=2" parameter text. */
+/**
+ * Masks the values of sensitive names in "a=1&b=2" parameter text. A pair may start with a route
+ * ("/callback?token=x", in a hash-routed fragment): the name is what follows the last "?". A value
+ * may itself carry a query ("next=/cart?token=x"): its parameters are masked the same way.
+ */
 function redactParams(params: string): string {
   return params.split('&').map((pair) => {
     const i = pair.indexOf('=');
     if (i < 0) return pair;
-    let name = pair.slice(0, i);
+    const raw = pair.slice(0, i);
+    const route = raw.lastIndexOf('?') + 1;
+    let name = raw.slice(route);
     try { name = decodeURIComponent(name); } catch { /* keep raw */ }
-    return isSensitiveName(name) ? `${pair.slice(0, i)}=${encodeURIComponent(mask(pair.slice(i + 1)))}` : pair;
+    const value = pair.slice(i + 1);
+    if (isSensitiveName(name)) return `${raw}=${encodeURIComponent(mask(value))}`;
+    const q = value.indexOf('?');
+    return q < 0 ? pair : `${raw}=${value.slice(0, q + 1)}${redactParams(value.slice(q + 1))}`;
   }).join('&');
 }
 
@@ -84,8 +93,6 @@ function redactParams(params: string): string {
  * ("/callback?token=..."). A plain anchor ("section-2") is left alone.
  */
 export function redactFragment(fragment: string): string {
-  const q = fragment.indexOf('?');
-  if (q >= 0) return fragment.slice(0, q + 1) + redactParams(fragment.slice(q + 1));
   return fragment.includes('=') ? redactParams(fragment) : fragment;
 }
 

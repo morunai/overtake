@@ -58,6 +58,20 @@ test('redact: sensitive fragment parameters (OAuth implicit flow, hash routes)',
   const both = redactUrl(`https://a.test/cb?code=1&api_key=k123&page=2#access_token=${SECRET}&state=s`);
   assert.equal(both, `https://a.test/cb?code=1&api_key=${R(4)}&page=2#access_token=${R(SECRET.length)}&state=s`);
   assert.ok(!both.includes(SECRET) && !both.includes('k123'));
+  // A "?" inside a fragment value is not a route: the token before it is still masked.
+  assert.equal(
+    redactUrl(`https://a.test/cb#access_token=${SECRET}&state=/next?tab=1`),
+    `https://a.test/cb#access_token=${R(SECRET.length)}&state=/next?tab=1`,
+  );
+  // A value that carries its own query has its parameters masked too.
+  assert.equal(
+    redactUrl(`https://a.test/cb#state=/next?token=${SECRET}&page=2`),
+    `https://a.test/cb#state=/next?token=${R(SECRET.length)}&page=2`,
+  );
+  assert.equal(
+    redactUrl(`https://a.test/login?next=/cart?session=${SECRET}`),
+    `https://a.test/login?next=/cart?session=${R(SECRET.length)}`,
+  );
 });
 
 test('redact: JSON bodies, nested and in arrays', () => {
