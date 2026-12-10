@@ -81,6 +81,17 @@ test('redact: sensitive fragment parameters (OAuth implicit flow, hash routes)',
   const out = redactUrl(deep);
   assert.ok(!out.includes(SECRET));
   assert.ok(out.endsWith(`token=${R(SECRET.length)}`));
+  // The route is not part of the name: an undecodable route does not hide an encoded name,
+  // and safe names after a route stay readable.
+  assert.ok(!redactUrl(`https://a.test/#/bad%FF?%74oken?x=${SECRET}`).includes(SECRET));
+  assert.equal(redactUrl('https://a.test/#/callback?author=Alice'), 'https://a.test/#/callback?author=Alice');
+  assert.equal(redactUrl('https://a.test/#/callback?token_type=bearer'), 'https://a.test/#/callback?token_type=bearer');
+  assert.equal(redactUrl('https://a.test/#/auth/callback?code=1&page=2'), 'https://a.test/#/auth/callback?code=1&page=2');
+});
+
+test('redactCdp: page data with URL-like key names is left alone', () => {
+  const r = { result: { type: 'object', value: { curl: 'curl -H "#token=example" https://a.test/', referrer: 'not a url #token=x', title: 'x' } } };
+  assert.deepEqual(redactCdp(r), r);
 });
 
 test('redact: JSON bodies, nested and in arrays', () => {

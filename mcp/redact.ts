@@ -82,8 +82,9 @@ function redactParams(params: string): string {
       const eq = pair.indexOf('=', c);
       if (eq < 0) return out + pair.slice(c);
       const raw = pair.slice(c, eq);
-      // The whole name ("access_token?x" is a legal query name) or the part after a route's "?".
-      if (isSensitiveName(decode(raw)) || isSensitiveName(decode(raw.slice(raw.lastIndexOf('?') + 1)))) {
+      // "?" may join a hash route to the name ("/callback?token") or be part of a query name
+      // ("access_token?x"). Each part is decoded on its own; parts with "/" are routes.
+      if (raw.split('?').some((part) => !part.includes('/') && isSensitiveName(decode(part)))) {
         return `${out}${raw}=${encodeURIComponent(mask(pair.slice(eq + 1)))}`;
       }
       const q = pair.indexOf('?', eq + 1);
@@ -208,6 +209,10 @@ function redactBase64Body(b: string): string {
   return out === text ? b : b64encode(out ?? '');
 }
 
+/** Other CDP fields that hold a URL (navigation history, frames, scripts). Only values that start
+ *  with a scheme are treated as URLs, since redactCdp also walks page data returned by value. */
+const CDP_URL_KEYS = new Set(['userTypedURL', 'unreachableUrl', 'baseURL', 'referrer', 'sourceURL', 'sourceMapURL', 'openerUrl']);
+
 export function redactCdp(v: unknown, depth = 0): unknown {
   if (depth > 25 || v === null || typeof v !== 'object') return v;
   if (Array.isArray(v)) return v.map((x) => redactCdp(x, depth + 1));
@@ -218,8 +223,9 @@ export function redactCdp(v: unknown, depth = 0): unknown {
       out[k] = Array.isArray(x) ? redactHeaderEntries(x) : redactHeaders(x);
     } else if (k === 'headersText' || k === 'requestHeadersText') {
       out[k] = typeof x === 'string' ? redactHeadersText(x) : x;
-    } else if ((/url$/i.test(k) || k === 'referrer') && typeof x === 'string') {
-      // url, documentURL, redirectURL, userTypedURL (navigation history), unreachableUrl, baseURL...
+    } else if ((k === 'url' || k === 'documentURL' || k === 'redirectURL') && typeof x === 'string') {
+      out[k] = redactUrl(x);
+    } else if (CDP_URL_KEYS.has(k) && typeof x === 'string' && /^[a-z][a-z\d+.-]*:/i.test(x)) {
       out[k] = redactUrl(x);
     } else if (k === 'urlFragment' && typeof x === 'string') {
       out[k] = x.startsWith('#') ? `#${redactFragment(x.slice(1))}` : redactFragment(x);
