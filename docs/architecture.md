@@ -213,6 +213,7 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   `Input.setIgnoreInputEvents`.
 * CDP site scope: methods that take an origin, storage key or cookie url/domain
   (`Network.setCookie`, `Network.deleteCookies`, `Network.getCookies`, which gets the tab URL when urls is omitted,
+  `FileSystem.getDirectory`,
   `Storage.clearDataForOrigin`, IndexedDB, Cache Storage, DOMStorage, service workers,
   permissions) must name the carrier tab's own origin (cookies: its host, or a parent domain
   for `domain`). The check runs against the tab's URL right before the command is sent. Other

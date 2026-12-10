@@ -51,7 +51,7 @@ const UNSCOPED = new Set([
   'IndexedDB.enable', 'IndexedDB.disable', 'DOMStorage.enable', 'DOMStorage.disable',
   'ServiceWorker.enable', 'ServiceWorker.disable', 'ServiceWorker.setForceUpdateOnPageLoad',
 ]);
-const SCOPED_DOMAINS = new Set(['Storage', 'IndexedDB', 'CacheStorage', 'DOMStorage', 'ServiceWorker']);
+const SCOPED_DOMAINS = new Set(['Storage', 'IndexedDB', 'CacheStorage', 'DOMStorage', 'ServiceWorker', 'FileSystem']);
 
 function originOf(v: unknown): string | null {
   if (typeof v !== 'string' || !v) return null;
@@ -111,7 +111,9 @@ function cookieHost(what: string, host: string, tab: URL, parentOk: boolean): st
 /** Cookie params (url and/or domain) must name the tab's host; one of them is required. */
 function cookieTarget(c: unknown, tab: URL): string | null {
   if (!c || typeof c !== 'object') return 'cookie params must be an object';
-  const { url, domain } = c as Params;
+  // Chrome treats an empty url or domain as omitted.
+  const url = (c as Params).url === '' ? undefined : (c as Params).url;
+  const domain = (c as Params).domain === '' ? undefined : (c as Params).domain;
   if (url === undefined && domain === undefined) return `a cookie url or domain is required and must be the tab's own site (${tab.hostname})`;
   if (url !== undefined) {
     let u: URL | null = null;
@@ -186,6 +188,10 @@ const SCOPED: Record<string, ScopeCheck> = {
   'ServiceWorker.deliverPushMessage': byOrigin('origin'),
   'ServiceWorker.dispatchSyncEvent': byOrigin('origin'),
   'ServiceWorker.dispatchPeriodicSyncEvent': byOrigin('origin'),
+  'FileSystem.getDirectory': (p, tab) => {
+    const loc = p.bucketFileSystemLocator;
+    return sameOrigin('bucketFileSystemLocator.storageKey', loc && typeof loc === 'object' ? storageKeyOrigin((loc as Params).storageKey) : null, tab);
+  },
   'Browser.grantPermissions': byOrigin('origin'),
   // embeddedOrigin is the permission's own origin when the page is embedded under origin.
   'Browser.setPermission': (p, tab) => sameOrigin('origin', originOf(p.origin), tab)

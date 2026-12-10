@@ -119,6 +119,22 @@ test('cdp scope: cookie domains are canonicalized like Chrome (IDN, case)', () =
   assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'a b' }, tab), denied, 'not a host');
 });
 
+test('cdp scope: FileSystem.getDirectory names the tab\'s own storage key', () => {
+  const loc = (storageKey: unknown) => ({ bucketFileSystemLocator: { storageKey, pathComponents: [] } });
+  assert.throws(() => run('FileSystem.getDirectory', loc(`${OTHER}/`)), denied);
+  assert.throws(() => run('FileSystem.getDirectory', {}), denied);
+  assert.doesNotThrow(() => run('FileSystem.getDirectory', loc('http://localhost:8790/')));
+  assert.throws(() => checkCdpMethod('FileSystem.futureWipe', {}), denied, 'the domain fails closed');
+});
+
+test('cdp scope: an empty cookie url or domain counts as omitted, as in Chrome', () => {
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', url: TAB, domain: '' }));
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', url: '', domain: 'localhost' }));
+  assert.doesNotThrow(() => run('Network.deleteCookies', { name: 'a', url: TAB, domain: '' }));
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', url: '', domain: '' }), denied);
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', url: `${OTHER}/`, domain: '' }), denied);
+});
+
 test('cdp scope: a tab without an http(s) page has no site to act on', () => {
   for (const url of [undefined, '', 'about:blank', 'chrome://newtab/', 'file:///tmp/a.html', 'data:text/html,x']) {
     assert.throws(() => checkCdpScope('Network.setCookie', { name: 'a', value: '1', url: 'http://localhost/' }, url), denied, String(url));
