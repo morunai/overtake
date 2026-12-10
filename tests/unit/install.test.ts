@@ -1,10 +1,11 @@
 // Runs the installer against a temporary home and Chrome user-data dir whose
 // paths contain an apostrophe and a space, then checks that the generated
-// broker launcher is valid shell and really starts the broker.
+// broker launcher is valid shell and really starts the broker. It passes
+// --skip-build so the checkout's dist/extension (which Chrome may run) is untouched.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error plain .mjs helper without type declarations
@@ -24,9 +25,12 @@ test('shellQuote survives a round trip through sh', () => {
 test('installer writes a working launcher when paths contain an apostrophe', () => {
   const home = join(base, "quote's home");
   const profile = join(base, "quote's profile");
-  execFileSync(process.execPath, [join(root, 'scripts', 'install.mjs'), '--user-data-dir', profile, '--home', home], {
+  const dist = join(root, 'dist', 'extension', 'background.js');
+  const before = existsSync(dist) ? statSync(dist).mtimeMs : null;
+  execFileSync(process.execPath, [join(root, 'scripts', 'install.mjs'), '--user-data-dir', profile, '--home', home, '--skip-build'], {
     cwd: root, stdio: 'pipe',
   });
+  assert.equal(existsSync(dist) ? statSync(dist).mtimeMs : null, before, 'the checkout build Chrome loads is left alone');
 
   const launcher = join(home, 'bin', 'overtake-broker');
   const syntax = spawnSync('/bin/sh', ['-n', launcher], { encoding: 'utf8' });

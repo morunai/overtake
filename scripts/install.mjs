@@ -5,6 +5,7 @@
 //   node scripts/install.mjs                      # your Chrome (default profile dir)
 //   node scripts/install.mjs --user-data-dir DIR  # a specific Chrome user-data dir (tests)
 //   node scripts/install.mjs --home DIR           # alternative OVERTAKE_HOME (tests)
+//   node scripts/install.mjs --skip-build         # leave dist/extension untouched (tests)
 //   node scripts/install.mjs --uninstall
 
 import { mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
@@ -72,8 +73,9 @@ for (const d of hostDirs) {
   writeFileSync(join(d, `${HOST}.json`), JSON.stringify(manifest, null, 2) + '\n');
 }
 
-// 4. Build the extension.
-execFileSync(node, [join(root, 'scripts', 'build.mjs')], { stdio: 'inherit' });
+// 4. Build the extension. Tests skip this: Chrome may be running the unpacked
+//    build from this checkout, and a rebuild would swap it underneath.
+if (!args.includes('--skip-build')) execFileSync(node, [join(root, 'scripts', 'build.mjs')], { stdio: 'inherit' });
 
 // 5. Claude Code project MCP config.
 if (!userDataDir) {
