@@ -1103,13 +1103,13 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       }
       return gated(space, agentKey, method, async () => {
         // Checked against the tab's URL at send time, after any queued navigation ran.
-        if (policy.scoped) checkCdpScope(method, params, (await chrome.tabs.get(tabId)).url);
+        const sent = policy.scoped ? checkCdpScope(method, params, (await chrome.tabs.get(tabId)).url) : params;
         await dbg.ensureAttached(tabId);
         if (policy.input) {
           await runInputBurst(space, agentKey, tabId, [{ method: method as InputStep['method'], params, sessionId }]);
           return {};
         }
-        return dbg.send(tabId, method, params, sessionId);
+        return dbg.send(tabId, method, sent, sessionId);
       }, {
         tabId,
         pausedTimeoutMs: typeof args.pausedTimeoutMs === 'number' ? args.pausedTimeoutMs : undefined,

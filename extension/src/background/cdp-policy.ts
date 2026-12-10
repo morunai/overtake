@@ -100,7 +100,9 @@ const isIp = (h: string) => /^\d+(\.\d+){3}$/.test(h) || h.startsWith('[') || h.
 
 /** A cookie host matches the tab's host exactly or, for a domain cookie, is a parent domain of it. */
 function cookieHost(what: string, host: string, tab: URL, parentOk: boolean): string | null {
-  const h = host.toLowerCase().replace(/^\./, '');
+  // Canonicalize like Chrome does (IDN to punycode, case), so bücher.example matches xn--bcher-kva.example.
+  let h = '';
+  try { h = new URL(`http://${host.replace(/^\./, '')}/`).hostname; } catch { /* not a host */ }
   const t = tab.hostname.toLowerCase();
   if (h && (h === t || (parentOk && !isIp(t) && h.includes('.') && t.endsWith('.' + h)))) return null;
   return `${what} must be the tab's own site (${t})`;
@@ -130,10 +132,10 @@ const SCOPED: Record<string, ScopeCheck> = {
     return null;
   },
   'Network.deleteCookies': (p, tab) => cookieTarget(p, tab),
-  // Without urls Chrome returns the page's own cookies; with urls, any site's (HttpOnly included).
+  // With urls Chrome returns any site's cookies (HttpOnly included). Without, the page's and
+  // every subframe's: checkCdpScope fills in the tab's own URL instead.
   'Network.getCookies': (p, tab) => {
-    if (p.urls === undefined) return null;
-    if (!Array.isArray(p.urls)) return 'urls must be an array';
+    if (!Array.isArray(p.urls) || !p.urls.length) return 'urls must be a non-empty array';
     for (const u of p.urls) { const r = cookieTarget({ url: u }, tab); if (r) return r; }
     return null;
   },
@@ -185,24 +187,30 @@ const SCOPED: Record<string, ScopeCheck> = {
   'ServiceWorker.dispatchSyncEvent': byOrigin('origin'),
   'ServiceWorker.dispatchPeriodicSyncEvent': byOrigin('origin'),
   'Browser.grantPermissions': byOrigin('origin'),
-  'Browser.setPermission': byOrigin('origin'),
+  // embeddedOrigin is the permission's own origin when the page is embedded under origin.
+  'Browser.setPermission': (p, tab) => sameOrigin('origin', originOf(p.origin), tab)
+    ?? (p.embeddedOrigin === undefined ? null : sameOrigin('embeddedOrigin', originOf(p.embeddedOrigin), tab)),
 };
 
 /**
  * Second check for methods that name a site: the carrier tab's current URL must be an
  * http(s) page and every origin, storage key or cookie host in params must be its own.
+ * Returns the params to send (Network.getCookies without urls gets the tab's URL).
  */
-export function checkCdpScope(method: string, params: Params, tabUrl: string | undefined): void {
+export function checkCdpScope(method: string, params: Params, tabUrl: string | undefined): Params {
   const check = SCOPED[method];
-  if (!check) return;
+  if (!check) return params;
   let tab: URL | null = null;
   try { tab = tabUrl ? new URL(tabUrl) : null; } catch { /* not a URL */ }
-  const reason = !tab || (tab.protocol !== 'http:' && tab.protocol !== 'https:')
-    ? 'the tab is not on an http(s) page, so it has no site of its own to act on'
-    : check(params, tab);
+  const web = !!tab && (tab.protocol === 'http:' || tab.protocol === 'https:');
+  const out = web && method === 'Network.getCookies' && params.urls === undefined
+    ? { ...params, urls: [tab!.href.split('#')[0]] }
+    : params;
+  const reason = web ? check(out, tab!) : 'the tab is not on an http(s) page, so it has no site of its own to act on';
   if (reason) {
     throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed: ${reason}. It acts on that site's data across the whole profile, not just this tab.`);
   }
+  return out;
 }
 
 export interface PolicyResult {

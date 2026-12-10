@@ -543,7 +543,7 @@ server.registerTool('browser_debug', {
 }, wrap(async (a: { tabId: number; action: string } & Record<string, unknown>) => engine.debug(a.tabId, a as Parameters<Engine['debug']>[1])));
 
 server.registerTool('browser_cdp', {
-  description: 'Send any Chrome DevTools Protocol command to a tab you control (validated; Input.* goes through the input gate; profile-wide cookie/cache commands are denied, and commands that name an origin, storage key or cookie domain must name the tab's own site; credentials in results such as headers, cookie values and token fields are masked). Use sessionId (browser_frames) for out-of-process iframes. Events arrive in browser_events.',
+  description: 'Send any Chrome DevTools Protocol command to a tab you control (validated; Input.* goes through the input gate; profile-wide cookie/cache commands are denied, and commands that name an origin, storage key or cookie domain must name the tab\'s own site; credentials in results such as headers, cookie values and token fields are masked). Use sessionId (browser_frames) for out-of-process iframes. Events arrive in browser_events.',
   inputSchema: { tabId, method: z.string().regex(/^[A-Z][A-Za-z]+\.[a-z][A-Za-z]+$/), params: z.record(z.string(), z.unknown()).default({}), sessionId: z.string().optional() },
 }, wrap(async (a: { tabId: number; method: string; params: Record<string, unknown>; sessionId?: string }) => {
   if (a.method.startsWith('Network.') || a.method.startsWith('Runtime.') || a.method.startsWith('Page.')) await engine.ensureTab(a.tabId);

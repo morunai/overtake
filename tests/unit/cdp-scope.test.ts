@@ -92,6 +92,33 @@ test('cdp scope: unknown methods in storage domains fail closed; unscoped ones p
   assert.deepEqual(checkCdpMethod('Network.setCookie', {}), { input: false, scoped: true });
 });
 
+test('cdp scope: getCookies without urls reads only the tab\'s URL, not its subframes\' sites', () => {
+  const sent = checkCdpScope('Network.getCookies', {}, 'http://localhost:8790/checkout?x=1#frag');
+  assert.deepEqual(sent, { urls: ['http://localhost:8790/checkout?x=1'] });
+  assert.throws(() => checkCdpScope('Network.getCookies', { urls: [] }, TAB), denied, 'an empty list is not the tab\'s default');
+  const same = { urls: ['http://localhost:8790/'] };
+  assert.equal(checkCdpScope('Network.getCookies', same, TAB), same, 'explicit own urls are sent as given');
+  const other = { expression: '1' };
+  assert.equal(checkCdpScope('Runtime.evaluate', other, undefined), other);
+});
+
+test('cdp scope: setPermission checks embeddedOrigin too', () => {
+  const p = { permission: { name: 'camera' }, setting: 'granted', origin: 'http://localhost:8790' };
+  assert.doesNotThrow(() => run('Browser.setPermission', p));
+  assert.doesNotThrow(() => run('Browser.setPermission', { ...p, embeddedOrigin: 'http://localhost:8790' }));
+  assert.throws(() => run('Browser.setPermission', { ...p, embeddedOrigin: OTHER }), denied);
+  assert.throws(() => run('Browser.setPermission', { ...p, embeddedOrigin: 'not a url' }), denied);
+});
+
+test('cdp scope: cookie domains are canonicalized like Chrome (IDN, case)', () => {
+  const tab = 'https://shop.bücher.example/';
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'bücher.example' }, tab));
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.XN--BCHER-KVA.example' }, tab));
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', url: 'https://SHOP.bücher.example/x' }, tab));
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'bucher.example' }, tab), denied);
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'a b' }, tab), denied, 'not a host');
+});
+
 test('cdp scope: a tab without an http(s) page has no site to act on', () => {
   for (const url of [undefined, '', 'about:blank', 'chrome://newtab/', 'file:///tmp/a.html', 'data:text/html,x']) {
     assert.throws(() => checkCdpScope('Network.setCookie', { name: 'a', value: '1', url: 'http://localhost/' }, url), denied, String(url));
