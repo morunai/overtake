@@ -38,7 +38,7 @@ to do it yourself? See [Install by hand](#install-by-hand).
 </p>
 
 > [!NOTE]
-> **Early preview.** Overtake runs on macOS with Google Chrome only, and its tools and UI may still
+> **Early preview.** Overtake runs on macOS and Linux with Google Chrome only, and its tools and UI may still
 > change between versions. Bug reports and feedback are welcome in
 > [Issues](https://github.com/morunai/overtake/issues).
 
@@ -92,7 +92,8 @@ remote debugging port.
 
 ## Quick start
 
-Requirements: macOS, Google Chrome 125 or later, Node.js 24 or later.
+Requirements: macOS or Linux (an X11 session or Xvfb), Google Chrome 125 or later (stable channel),
+Node.js 24 or later.
 
 ### Let your agent set it up
 
@@ -105,7 +106,7 @@ Read INSTALL.md in that repo and follow it step by step.
 
 The agent checks the requirements, installs Overtake and registers the MCP server. It asks before
 installing anything else. One step is yours: Chrome only lets you load an extension by hand, so
-the agent puts the path on your clipboard, tells you where to click, and waits until the extension
+the agent gives you the path, tells you where to click, and waits until the extension
 connects. Restart the agent afterwards so it loads the tools.
 
 ### Install by hand
@@ -141,7 +142,9 @@ are in [docs/examples.md](docs/examples.md).
 ### What the installer changes
 
 - `~/.overtake/`: the access token (mode 0600), the bundled broker, the socket directory and logs.
-- `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.overtake.broker.json`.
+- `dev.overtake.broker.json` in Chrome's native messaging folder:
+  `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/` on macOS,
+  `~/.config/google-chrome/NativeMessagingHosts/` on Linux.
 - `.mcp.json` in this repository.
 
 Run `npm run doctor` at any time to check the install; every failed check says what to do next.
@@ -425,7 +428,10 @@ used. Human actions are simulated as trusted mouse and keyboard events.
   ([mkcert](https://github.com/FiloSottile/mkcert)) avoids the warning entirely.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
-- macOS only for now.
+- macOS and Linux only; no Windows yet. On Linux, Overtake is tested on Debian 13 (arm64) and
+  Ubuntu (x86_64) with Google Chrome stable under X11 and Xvfb. Untested there: Wayland sessions,
+  Chromium or other Chrome channels, the `*.manual.ts` scripts (they use macOS screen capture),
+  and real desktop sign-in flows (keyring prompts, password manager integration).
 
 ## Contributing
 
