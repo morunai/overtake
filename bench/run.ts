@@ -21,7 +21,7 @@ import { spawn, execSync, execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { cpus } from 'node:os';
+import { cpus, loadavg } from 'node:os';
 import { startQuizServer, checkpoints } from './site.mjs';
 import { OvertakeEnv, SNAP } from './overtake-env.ts';
 import { chromePath } from '../scripts/platform.mjs';
@@ -97,11 +97,11 @@ const policy = {
 // ---------------------------------------------------------------- clean-environment gate
 function envSnapshot() {
   const up = execSync('uptime').toString().trim();
-  const top = execSync('ps -Ao pcpu,comm -r | head -12').toString();
-  const load1 = Number(/load averages?: ([\d.]+)/.exec(up)?.[1] ?? 99);
+  const top = execSync(process.platform === 'linux' ? 'ps -Ao pcpu,comm --sort=-pcpu | head -12' : 'ps -Ao pcpu,comm -r | head -12').toString();
+  const [load1] = loadavg();
   const busy = top.split('\n').slice(1).map((l) => { const m = /^\s*([\d.]+)\s+(.*)$/.exec(l); return m ? { cpu: Number(m[1]), comm: m[2] } : null; }).filter(Boolean) as { cpu: number; comm: string }[];
   const ps = execSync('ps -Ao args').toString();
-  const otherTestChrome = ps.split('\n').filter((l) => /Google Chrome/.test(l) && /--user-data-dir=\S*(overtake-chrome-|rr-chrome-)/.test(l) && !l.includes('rr-chrome-') ).length;
+  const otherTestChrome = ps.split('\n').filter((l) => /Google Chrome|\/chrome(?: |$)/.test(l) && /--user-data-dir=\S*(overtake-chrome-|rr-chrome-)/.test(l) && !l.includes('rr-chrome-') ).length;
   const hot = busy.filter((b) => b.cpu > 60 && !/WindowServer|kernel_task/.test(b.comm));
   const cliCpu = busy.filter((b) => CLI_APP.test(b.comm)).reduce((n, b) => n + b.cpu, 0);
   return { uptime: up, load1, top: top.trim(), otherTestChrome, hot, cliCpu, clean: load1 <= MAX_LOAD && otherTestChrome === 0 && hot.length === 0 };

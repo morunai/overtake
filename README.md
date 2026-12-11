@@ -428,9 +428,9 @@ used. Human actions are simulated as trusted mouse and keyboard events.
   ([mkcert](https://github.com/FiloSottile/mkcert)) avoids the warning entirely.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
-- macOS and Linux only; no Windows yet. On Linux, Overtake is tested on Debian 13 (arm64) and
-  Ubuntu (x86_64) with Google Chrome stable under X11 and Xvfb. Untested there: Wayland sessions,
-  Chromium or other Chrome channels, the `*.manual.ts` scripts (they use macOS screen capture),
+- macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)
+  with Google Chrome stable on X11 or Xvfb. Untested there: Wayland sessions,
+  Chromium or other Chrome channels, the `*.manual.ts` scripts (some require macOS screen capture),
   and real desktop sign-in flows (keyring prompts, password manager integration).
 
 ## Contributing

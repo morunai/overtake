@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux x86_64 (unit + e2e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check Chrome stable and prepare Xvfb
+        run: |
+          # ubuntu-latest includes branded Chrome stable. Do not substitute Chromium.
+          test "$(dpkg --print-architecture)" = amd64
+          google-chrome-stable --version
+          if ! command -v xvfb-run || ! command -v xauth; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb xauth
+          fi
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+      - name: E2E (headless Chrome)
+        run: xvfb-run -a npm run test:e2e
+
+      - name: E2E (headful Chrome on Xvfb)
+        env:
+          E2E_HEADFUL: '1'
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
