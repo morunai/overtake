@@ -832,6 +832,11 @@ export class Engine {
         }
         break;
       }
+      case 'Page.frameStartedLoading':
+        // Some renderer navigations start loading before the request event reaches us.
+        // Only a subsequent main-frame commit is reported as a navigation.
+        if (!sessionId && p.frameId === t.mainFrameId) t.navRequestedAt = Date.now();
+        break;
       case 'Page.frameRequestedNavigation':
         // Sent while the click is being dispatched, before the input reply arrives,
         // so a click knows at once whether it started a navigation.
@@ -2062,12 +2067,12 @@ export class Engine {
       }
       await this.client.request('input.batch', { tabId, steps, label: opts.label || `click ${r.desc}`.slice(0, 60) });
       lap('input');
-      if (r.node?.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }).catch(() => {});
       const receipt = await this.#receiptAfter(t, navBefore);
       lap('receipt');
       // A checkbox, switch, toggle button or disclosure: its state after the click, so the
       // agent does not need another call to see whether it took.
       const state = r.node && !receipt.navigated ? await this.#controlState(tabId, r.node) : null;
+      if (r.node?.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }, r.node.sessionId).catch(() => {});
       const popups = await this.#popups(tabId, before).catch(() => []);
       lap('popups');
       this.#acted({ tabId, kind: 'click', at, desc: named, point: pt, ...(button !== 'left' ? { button } : {}), ...(count > 1 ? { count } : {}) });
@@ -2085,10 +2090,11 @@ export class Engine {
    *  inert region"), or null when it is enabled or the check fails. */
   async #disabled(tabId: number, node: RefTarget & { objectId?: string }): Promise<string | null> {
     const sid = node.sessionId;
-    const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
-    if (!res) return null;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
     const r = await this.cdp<{ result: { value?: string | null } }>(tabId, 'Runtime.callFunctionOn', {
-      objectId: res.object.objectId, returnByValue: true,
+      objectId, returnByValue: true,
       functionDeclaration: `function () {
         let e = this.nodeType === 1 ? this : this.parentElement;
         if (!e) return null;
@@ -2103,7 +2109,7 @@ export class Engine {
         return null;
       }`,
     }, sid).catch(() => null);
-    void this.cdp(tabId, 'Runtime.releaseObject', { objectId: res.object.objectId }, sid).catch(() => {});
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     return r?.result.value ?? null;
   }
 
@@ -2111,10 +2117,11 @@ export class Engine {
    *  is for), or null when it has none. */
   async #controlState(tabId: number, node: RefTarget & { objectId?: string }): Promise<Record<string, boolean | string> | null> {
     const sid = node.sessionId;
-    const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
-    if (!res) return null;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
     const r = await this.cdp<{ result: { value?: Record<string, boolean | string> | null } }>(tabId, 'Runtime.callFunctionOn', {
-      objectId: res.object.objectId, returnByValue: true,
+      objectId, returnByValue: true,
       functionDeclaration: `function () {
         if (!this.isConnected) return null; // replaced by the page: its state would be stale
         let e = this.nodeType === 1 ? this : this.parentElement;
@@ -2131,7 +2138,7 @@ export class Engine {
         return Object.keys(out).length ? out : null;
       }`,
     }, sid).catch(() => null);
-    void this.cdp(tabId, 'Runtime.releaseObject', { objectId: res.object.objectId }, sid).catch(() => {});
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     return r?.result.value ?? null;
   }
 
@@ -2318,7 +2325,8 @@ export class Engine {
       const pb = b.point ?? (await this.#pointFor(t, b.node!, true));
       const namedA = await this.#named(t, a);
       const namedB = await this.#named(t, b);
-      const steps: InputStep[] = this.#path(t, pa);
+      // Move to the handle once; interpolated moves belong to the drag itself.
+      const steps: InputStep[] = this.#jump(t, pa);
       steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pa.x, y: pa.y, button: 'left', clickCount: 1, buttons: 1 }, delayMs: 40 });
       // Short drags need only a few points to cross the drag threshold and reach the
       // destination. Every real move still goes through the full input gate.
