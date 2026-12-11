@@ -107,8 +107,8 @@ Two layers follow from that:
      text input follow focus through the same frame hierarchy. Captured pointer releases and
      ongoing touches follow their original document even if their coordinates leave it.
      Synthesized touch scrolls and pinches admit touch events along their translated paths.
-     A synthetic gesture permit can last through the command's deadline and is revoked when
-     the gesture returns or the agent loses control.
+     The worker renews a synthetic gesture's short-lived permit while the gesture is running,
+     the agent has control, and the command's deadline has not passed.
   2. CDP identifies the iframe by its owner element in the extension's isolated world. The
      destination content script supplies Chrome's document ID through extension messaging. The
      worker uses that ID for routing and caches the mapping for the current burst and execution

@@ -527,12 +527,16 @@ test('captured pointer drag releases in the cross-site frame after leaving its b
   assert.deepEqual(await inRemote('captureLog'), [[-120, 120]]);
 
   // Raw press and release may come through separate input bursts.
-  const raw = (params: Record<string, unknown>) => A.call('browser_cdp', { tabId, method: 'Input.dispatchMouseEvent', params });
-  await raw({ type: 'mousePressed', x: 250, y: 150, button: 'left', buttons: 1, clickCount: 1 });
-  await raw({ type: 'mouseMoved', x: 240, y: 155, button: 'left', buttons: 1 });
-  await raw({ type: 'mouseMoved', x: 60, y: 210, button: 'left', buttons: 1 });
-  await raw({ type: 'mouseReleased', x: 60, y: 210, button: 'left', clickCount: 1 });
-  assert.deepEqual(await inRemote('captureLog'), [[-120, 120], [-120, 120]]);
+  for (const pointerType of ['mouse', 'pen']) {
+    const raw = (params: Record<string, unknown>) => A.call('browser_cdp', {
+      tabId, method: 'Input.dispatchMouseEvent', params: { ...params, pointerType },
+    });
+    await raw({ type: 'mousePressed', x: 250, y: 150, button: 'left', buttons: 1, clickCount: 1 });
+    await raw({ type: 'mouseMoved', x: 240, y: 155, button: 'left', buttons: 1 });
+    await raw({ type: 'mouseMoved', x: 60, y: 210, button: 'left', buttons: 1 });
+    await raw({ type: 'mouseReleased', x: 60, y: 210, button: 'left', clickCount: 1 });
+  }
+  assert.deepEqual(await inRemote('captureLog'), [[-120, 120], [-120, 120], [-120, 120]]);
 });
 
 test('raw touch sequences and synthesized gestures stay in the initial cross-origin frame', async () => {

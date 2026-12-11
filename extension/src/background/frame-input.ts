@@ -1,6 +1,6 @@
 import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
 import type { DebuggerManager, OverlayContext } from './debugger.ts';
-import { askFrame, withFrameTimeout, type InputLocation, type Permit, type Point, type RouteReply } from './overlay-link.ts';
+import { askFrame, withFrameTimeout, type InputLocation, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
 export interface FrameRoute {
@@ -11,7 +11,7 @@ export interface FrameRoute {
 }
 type FrameDebugger = Pick<DebuggerManager, 'send' | 'childSessions' | 'overlayContexts'>;
 const TOP = { frameId: 0 };
-const CLEAR = { type: 'overtake:permit', permit: null } as const;
+const PERMIT_MS = 1500;
 
 function unavailable(): OvertakeError {
   return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Could not acknowledge input in the destination document. The frame may be unavailable or changing.');
@@ -19,14 +19,16 @@ function unavailable(): OvertakeError {
 
 export class FrameInput {
   #tabId: number;
+  #burstId: string;
   #debugger: FrameDebugger;
   #topFrameId: string | undefined;
   #owners = new Map<string, string>();
   #documents = new Map<string, string>();
   #pending: { target: Target; until: number } | undefined;
 
-  constructor(tabId: number, dbg: FrameDebugger) {
+  constructor(tabId: number, dbg: FrameDebugger, burstId: string) {
     this.#tabId = tabId;
+    this.#burstId = burstId;
     this.#debugger = dbg;
   }
 
@@ -93,8 +95,8 @@ export class FrameInput {
     return { documentId };
   }
 
-  async mouseCapture(route: FrameRoute): Promise<FrameRoute | undefined> {
-    return await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:mouse-capture' }) === true ? route : undefined;
+  async mouseCapture(route: FrameRoute, pointerType: PointerKind): Promise<FrameRoute | undefined> {
+    return await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:mouse-capture', pointerType }) === true ? route : undefined;
   }
 
   async afterPaint(route: FrameRoute): Promise<void> {
@@ -122,10 +124,10 @@ export class FrameInput {
       }
       if (captured && depth === captured.owners.length && 'documentId' in captured.target &&
           (!('documentId' in target) || target.documentId !== captured.target.documentId)) throw unavailable();
-      const until = deadline ?? Date.now() + 1500;
+      const until = Math.min(deadline ?? Infinity, Date.now() + PERMIT_MS);
       this.#pending = { target, until };
       const reply = await askFrame<RouteReply>(this.#tabId, target, {
-        type: 'overtake:route-input', location, root: depth === 0, permit, until,
+        type: 'overtake:route-input', location, root: depth === 0, permit, burstId: this.#burstId, until,
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
       });
       if (reply === 'ack') return { target, owners, dispatch };
@@ -139,10 +141,27 @@ export class FrameInput {
     throw unavailable();
   }
 
+  /** A long CDP gesture retains its original scope, renewing only while it is still live. */
+  renewUntil(deadline: number, stillRunning: () => boolean): () => void {
+    const pending = this.#pending;
+    let stopped = false;
+    const renew = async () => {
+      if (stopped || !pending || !stillRunning() || Date.now() >= deadline) return;
+      pending.until = Math.min(deadline, Date.now() + PERMIT_MS);
+      const ack = await askFrame(this.#tabId, pending.target, { type: 'overtake:renew-permit', burstId: this.#burstId, until: pending.until });
+      if (!stopped && ack === 'ack') timer = setTimeout(renew, 500);
+    };
+    let timer = setTimeout(renew, 500);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }
+
   async clear(): Promise<void> {
     const pending = this.#pending;
     this.#pending = undefined;
-    if (!pending || await askFrame(this.#tabId, pending.target, CLEAR) === 'ack') return;
+    if (!pending || await askFrame(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId }) === 'ack') return;
     const doc = 'documentId' in pending.target
       ? await chrome.webNavigation.getFrame({ tabId: this.#tabId, documentId: pending.target.documentId }).catch(() => undefined) : undefined;
     if (doc === null || (doc && doc.documentLifecycle !== 'active')) return;

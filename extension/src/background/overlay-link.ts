@@ -19,6 +19,7 @@ export interface OverlayState {
   recording: 'live' | 'clean' | null;
 }
 
+export type PointerKind = 'mouse' | 'pen';
 export interface Point { x: number; y: number }
 export type InputLocation = { points: Point[]; paths?: Point[][] } | { focus: true };
 
@@ -39,11 +40,12 @@ export interface Permit {
 
 export type OverlayMessage =
   | { type: 'overtake:state'; state: OverlayState }
-  | { type: 'overtake:pass'; pass: boolean; paint?: boolean } // agent burst in progress
-  | { type: 'overtake:permit'; permit: Permit | null } // native drop or revocation
-  | { type: 'overtake:mouse-capture' }
+  | { type: 'overtake:pass'; pass: boolean; burstId: string; paint?: boolean } // agent burst in progress
+  | { type: 'overtake:permit'; permit: Permit | null; burstId: string } // native drop or revocation
+  | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
+  | { type: 'overtake:renew-permit'; burstId: string; until: number }
   | { type: 'overtake:paint' }
-  | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; captured?: string | true; permit: Permit; until: number }
+  | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }
   | { type: 'overtake:busy'; busy: boolean; label?: string }

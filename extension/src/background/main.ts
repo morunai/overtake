@@ -322,7 +322,7 @@ function endRun(runKey: string) {
   }
 }
 
-function runGated<T>(s: Space, agentKey: string, label: string, fn: () => Promise<T>, opts: { tabId?: number; pausedTimeoutMs?: number; deadlineMs?: number; runKey?: string } = {}): Promise<T> {
+function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt: number) => Promise<T>, opts: { tabId?: number; pausedTimeoutMs?: number; deadlineMs?: number; runKey?: string } = {}): Promise<T> {
   const runKey = opts.runKey;
   if (runKey !== undefined) runOutstanding.set(runKey, (runOutstanding.get(runKey) ?? 0) + 1);
   const done = () => {
@@ -346,13 +346,14 @@ function runGated<T>(s: Space, agentKey: string, label: string, fn: () => Promis
       setBusy(s, true, label);
       lastAgentAt.set(s.id, Date.now());
       const deadline = opts.deadlineMs ?? COMMAND_DEADLINE_MS;
+      const deadlineAt = Date.now() + deadline;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
-          fn(),
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => reject(new OvertakeError(ErrorCode.TIMEOUT, `${label} did not finish within ${deadline} ms; the Space's queue was released.`)), deadline);
           }),
+          fn(deadlineAt),
         ]);
       } finally {
         clearTimeout(timer);
@@ -401,6 +402,7 @@ async function setNativeIgnore(tabId: number, ignore: boolean) {
 // Touch stays in the document where the sequence started. Chrome sends its end and
 // cancel steps without coordinates, so retain the last points and route.
 const activeTouches = new Map<number, { points: Point[]; sessionId?: string; route?: FrameRoute }>();
+const activeInputBursts = new Map<number, string>();
 const activeMousePresses = new Map<number, { step: InputStep; route: FrameRoute }>();
 
 function forgetInputRoutes(tabId: number) {
@@ -409,6 +411,7 @@ function forgetInputRoutes(tabId: number) {
 }
 
 function detachDebugger(tabId: number) {
+  activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
   return dbg.detach(tabId);
 }
@@ -430,9 +433,10 @@ async function overRemoteFrame(tabId: number, x: number, y: number): Promise<boo
 /** Native drags the page started during a drag burst (Input.dragIntercepted), by tab. */
 const dragWatch = new Map<number, (data: unknown) => void>();
 
-async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], label?: string, deadlineMs = COMMAND_DEADLINE_MS): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean }> {
-  const deadline = Date.now() + deadlineMs;
-  await dbg.ensureAttached(tabId);
+async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: number, label?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean }> {
+  if (Date.now() >= deadline) throw new OvertakeError(ErrorCode.TIMEOUT, 'The input burst expired before dispatch.');
+  const burstId = crypto.randomUUID();
+  activeInputBursts.set(tabId, burstId);
   // A drag burst intercepts native HTML5 drags only for its own duration: left on, the
   // interception would swallow the human's drags in this tab.
   const dragBurst = steps.some((st) => st.drag);
@@ -454,8 +458,10 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   let pressed: InputStep | null = null;
   let pressRoute: FrameRoute | undefined;
   const stillManaged = () => spaceOfTab(tabId) === s && s.tabs.get(tabId)?.managed;
+  const ownsGate = () => stillManaged() && activeInputBursts.get(tabId) === burstId;
   const checkControl = () => {
     if (!stillManaged()) throw new OvertakeError(ErrorCode.TAB_CLOSED, 'The tab left the Space during input.', { dispatched });
+    if (Date.now() >= deadline || activeInputBursts.get(tabId) !== burstId) throw new OvertakeError(ErrorCode.TIMEOUT, 'The input burst expired before dispatch.', { dispatched });
     const decision = gate(s.ctl, agentKey);
     if (!decision.run) {
       throw new OvertakeError(decision.wait ? ErrorCode.USER_IN_CONTROL : decision.code,
@@ -466,14 +472,20 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   const secret = crypto.randomUUID();
   try {
     // Set up inside the try, so the finally always undoes what was done.
+    await dbg.ensureAttached(tabId);
+    checkControl();
     if (dragBurst) {
       dragWatch.set(tabId, watcher);
       await dbg.send(tabId, 'Input.setInterceptDrags', { enabled: true });
+    } else if (dragWatch.delete(tabId)) {
+      await dbg.send(tabId, 'Input.setInterceptDrags', { enabled: false });
     }
+    checkControl();
     await setNativeIgnore(tabId, true);
+    checkControl();
     if (shield) {
-      routing = new FrameInput(tabId, dbg);
-      await sendTopAcked(tabId, { type: 'overtake:pass', pass: true, paint: dbg.childSessions(tabId).some((c) => c.type === 'iframe') });
+      routing = new FrameInput(tabId, dbg, burstId);
+      await sendTopAcked(tabId, { type: 'overtake:pass', pass: true, burstId, paint: dbg.childSessions(tabId).some((c) => c.type === 'iframe') });
     }
     for (let step of steps) {
       if (step.drag === 'pointer' && dragData) continue; // the page took it as a native drag
@@ -522,19 +534,20 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       const touch = step.method === 'Input.dispatchTouchEvent' ? activeTouches.get(tabId) : undefined;
       const activeTouch = touch?.sessionId === step.sessionId ? touch : undefined;
       let route: FrameRoute | undefined;
+      let stopRenewing: (() => void) | undefined;
+      const synthetic = isSyntheticGesture(step);
       try {
         if (shield && step.method === 'Input.dispatchDragEvent') {
-          if (isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit });
+          if (isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit, burstId });
         } else if (routing) {
           let captured = activeTouch?.route;
           if (step.method === 'Input.dispatchMouseEvent' && step.params.type === 'mouseReleased') {
             const press = activeMousePresses.get(tabId);
             if (press && press.step.sessionId === step.sessionId) {
-              captured = await routing.mouseCapture(press.route);
+              captured = await routing.mouseCapture(press.route, press.step.params.pointerType === 'pen' ? 'pen' : 'mouse');
             }
           }
           let scale = 1;
-          const synthetic = isSyntheticGesture(step);
           if (step.method === 'Input.emulateTouchFromMouseEvent' || (synthetic && step.params.gestureSourceType === 'touch')) {
             const [zoom, { cssVisualViewport }] = await Promise.all([
               chrome.tabs.getZoom(tabId),
@@ -543,7 +556,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             scale = zoom * cssVisualViewport.scale;
           }
           route = await routing.arm(locationFor(step, activeTouch?.points, scale), permit, {
-            sessionId: step.sessionId, captured, deadline: synthetic ? deadline : undefined,
+            sessionId: step.sessionId, captured, deadline,
           });
         }
         if (isDrop && step.drag === 'native') {
@@ -558,6 +571,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         checkControl();
         await setNativeIgnore(tabId, false);
         checkControl();
+        if (synthetic) stopRenewing = routing?.renewUntil(deadline, () => !!ownsGate() && gate(s.ctl, agentKey).run);
         const mouseDispatch = step.method === 'Input.dispatchMouseEvent' ? route?.dispatch : undefined;
         await dbg.send(tabId, step.method, mouseDispatch ? { ...step.params, ...mouseDispatch.point } : step.params,
           mouseDispatch?.sessionId ?? step.sessionId);
@@ -567,24 +581,23 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           if (step.params.type === 'mousePressed') {
             pressed = step;
             pressRoute = route;
-            if (route) activeMousePresses.set(tabId, { step, route });
+            if (route && ownsGate()) activeMousePresses.set(tabId, { step, route });
           }
           if (step.params.type === 'mouseReleased') {
             pressed = null;
             pressRoute = undefined;
-            activeMousePresses.delete(tabId);
+            if (ownsGate()) activeMousePresses.delete(tabId);
           }
         }
-        if (step.method === 'Input.dispatchTouchEvent') {
+        if (step.method === 'Input.dispatchTouchEvent' && ownsGate()) {
           if (step.params.type === 'touchEnd' || step.params.type === 'touchCancel') activeTouches.delete(tabId);
           else if (Array.isArray(step.params.touchPoints)) activeTouches.set(tabId, { points: step.params.touchPoints as Point[], sessionId: step.sessionId, route });
         }
       } finally {
-        if (stillManaged()) {
-          await setNativeIgnore(tabId, true).catch(() => {});
-          await routing?.clear();
-          if (shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null }).catch(() => 0);
-        }
+        stopRenewing?.();
+        if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
+        if (ownsGate()) await routing?.clear();
+        if (ownsGate() && shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null, burstId }).catch(() => 0);
       }
       dispatched++;
       if (isDrop) dropped = true;
@@ -592,34 +605,35 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     }
   } catch (e) {
     // Never leave a native drag or a held button in the page after an aborted burst.
-    if (dragData && !dropped && stillManaged()) {
+    if (dragData && !dropped && ownsGate()) {
       await setNativeIgnore(tabId, false).catch(() => {});
       await dbg.send(tabId, 'Input.dispatchDragEvent', { type: 'dragCancel', x: pressed?.params.x ?? last.x, y: pressed?.params.y ?? last.y, data: dragData }).catch(() => {});
     }
-    if (pressed && stillManaged()) {
+    if (pressed && ownsGate()) {
       const release: InputStep = { ...pressed, params: { ...pressed.params, type: 'mouseReleased', buttons: 0 } };
       await (async () => {
         // Use the press document even after the shield is lowered by a takeover.
         const route = await routing?.arm(locationFor(release), { types: ['pointerup', 'mouseup'], cleanup: true }, {
           sessionId: release.sessionId, captured: pressRoute,
         });
-        if (!stillManaged()) return;
+        if (!ownsGate()) return;
         await setNativeIgnore(tabId, false);
         const dispatch = route?.dispatch;
         await dbg.send(tabId, release.method, dispatch ? { ...release.params, ...dispatch.point } : release.params,
           dispatch?.sessionId ?? release.sessionId);
       })().catch(() => {});
-      await setNativeIgnore(tabId, true).catch(() => {});
-      await routing?.clear();
-      activeMousePresses.delete(tabId);
+      if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
+      if (ownsGate()) await routing?.clear();
+      if (ownsGate()) activeMousePresses.delete(tabId);
     }
     throw e;
   } finally {
-    if (dragBurst && dragWatch.get(tabId) === watcher) dragWatch.delete(tabId);
-    if (stillManaged()) {
-      if (shield) await sendTopAcked(tabId, { type: 'overtake:pass', pass: false });
-      await setNativeIgnore(tabId, false).catch(() => {});
-      if (dragBurst) await dbg.send(tabId, 'Input.setInterceptDrags', { enabled: false }).catch(() => {});
+    if (ownsGate() && shield) await sendTopAcked(tabId, { type: 'overtake:pass', pass: false, burstId });
+    if (ownsGate()) await setNativeIgnore(tabId, false).catch(() => {});
+    if (ownsGate() && dragBurst) await dbg.send(tabId, 'Input.setInterceptDrags', { enabled: false }).catch(() => {});
+    if (activeInputBursts.get(tabId) === burstId) {
+      if (dragWatch.get(tabId) === watcher) dragWatch.delete(tabId);
+      activeInputBursts.delete(tabId);
     }
   }
   return dragBurst ? { dispatched, nativeDrag: !!dragData, ...(crossFrame ? { crossFrame } : {}) } : { dispatched };
@@ -852,6 +866,7 @@ function onCdpEvent(tabId: number, sessionId: string | undefined, method: string
 const healing = new Map<number, number>(); // tabId -> recent auto re-attach count
 
 function onDebuggerDetach(tabId: number, reason: string) {
+  activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
   const s = spaceOfTab(tabId);
   if (!s) return;
@@ -942,7 +957,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
   // Commands made for a browser_run carry its runId. Once the run ends (run.cancel), any of
   // them still queued, for example behind a pause, is refused instead of running late.
   const runKey = typeof args.runId === 'string' ? `${agentKey}:${args.runId}` : undefined;
-  const gated = <T>(s: Space, key: string, label: string, fn: () => Promise<T>, opts: Parameters<typeof runGated>[4] = {}) => runGated(s, key, label, fn, { ...opts, runKey });
+  const gated = <T>(s: Space, key: string, label: string, fn: (deadlineAt: number) => Promise<T>, opts: Parameters<typeof runGated>[4] = {}) => runGated(s, key, label, fn, { ...opts, runKey });
   switch (op) {
     case 'run.cancel': {
       if (typeof args.runId !== 'string') throw new OvertakeError(ErrorCode.BAD_REQUEST, 'runId must be a string.');
@@ -1165,14 +1180,14 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         await dbg.ensureAttached(tabId);
         return dbg.send(tabId, method, params, sessionId);
       }
-      return gated(space, agentKey, method, async () => {
+      return gated(space, agentKey, method, async (deadlineAt) => {
         // Checked against the tab's URL at send time, after any queued navigation ran.
         const sent = policy.scoped ? checkCdpScope(method, params, (await chrome.tabs.get(tabId)).url) : params;
-        await dbg.ensureAttached(tabId);
         if (policy.input) {
-          await runInputBurst(space, agentKey, tabId, [{ method: method as InputStep['method'], params, sessionId }], undefined, deadlineMs);
+          await runInputBurst(space, agentKey, tabId, [{ method: method as InputStep['method'], params, sessionId }], deadlineAt);
           return {};
         }
+        await dbg.ensureAttached(tabId);
         return dbg.send(tabId, method, sent, sessionId);
       }, {
         tabId,
@@ -1194,7 +1209,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         }
       }
       const label = typeof args.label === 'string' ? args.label.slice(0, 80) : undefined;
-      return gated(space, agentKey, label || 'input', () => runInputBurst(space, agentKey, tabId, steps, label), { tabId });
+      return gated(space, agentKey, label || 'input', (deadlineAt) => runInputBurst(space, agentKey, tabId, steps, deadlineAt, label), { tabId });
     }
 
     case 'record.state': {

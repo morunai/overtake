@@ -55,7 +55,7 @@ test('a nested frame acknowledges and clears its own permit with document addres
     overlayContexts: () => contexts,
     childSessions: () => [{ targetId: 'leaf', type: 'iframe', sessionId: 'remote-session', url: '' }],
     send: <T>(tabId: number, method: string, params?: Record<string, unknown>) => send(tabId, method, params) as Promise<T>,
-  });
+  }, 'unit-burst');
   let original: Awaited<ReturnType<typeof routing.arm>> | undefined;
   for (let i = 0; i < 2; i++) {
     original = await routing.arm({ points: [{ x: 101, y: 92 }] }, { types: ['mousedown'] });
@@ -65,7 +65,7 @@ test('a nested frame acknowledges and clears its own permit with document addres
   assert.deepEqual(messages.mock.calls.map((c) => c.arguments[2]), [...targets, ...targets]);
   assert.deepEqual(messages.mock.calls[2].arguments[1], {
     type: 'overtake:route-input', location: { points: [{ x: 22, y: 19 }] },
-    root: false, permit: { types: ['mousedown'] },
+    root: false, permit: { types: ['mousedown'] }, burstId: 'unit-burst',
     until: (messages.mock.calls[2].arguments[1] as { until?: number }).until,
   });
   assert.equal(send.mock.calls.filter((c) => c.arguments[1] === 'DOM.describeNode').length, 2);
@@ -107,4 +107,41 @@ test('touch-scroll permits follow movement and overscroll with the browser slop'
   assert.equal(nearPath(25, 26, path), true);
   assert.equal(nearPath(37, 11, path), true);
   assert.equal(nearPath(40, 40, path), false);
+});
+
+test('a renewed gesture still clears within the short lease if its renderer cannot acknowledge revocation', async (t) => {
+  const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const sends = t.mock.fn(async (_tabId: number, message: { type: string; until?: number }) =>
+    message.type === 'overtake:permit' ? undefined : 'ack',
+  );
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: sends } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'chrome', previous);
+    else Reflect.deleteProperty(globalThis, 'chrome');
+  });
+  const routing = new FrameInput(87, {
+    childSessions: () => [],
+    overlayContexts: () => [],
+    send: async () => { assert.fail('top-only routing requires no CDP frame lookups'); },
+  }, 'gesture');
+  const deadline = Date.now() + 60_000;
+  await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['wheel'] }, { deadline });
+  const stop = routing.renewUntil(deadline, () => true);
+  t.mock.timers.tick(500);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  stop();
+  const renewal = sends.mock.calls.at(-1)?.arguments[1];
+  assert.equal(renewal?.type, 'overtake:renew-permit');
+  assert.equal(renewal?.until, Date.now() + 1500);
+
+  let cleared = false;
+  const clear = routing.clear().then(() => { cleared = true; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(cleared, false);
+  t.mock.timers.tick(1500);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(cleared, true);
+  await clear;
 });

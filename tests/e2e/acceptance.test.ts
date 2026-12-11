@@ -3,6 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { BrokerClient } from '../../mcp/broker-client.ts';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createServer as createHttpsServer } from 'node:https';
@@ -550,6 +551,50 @@ test('pause and takeover release an interrupted mouse press without activating t
     }
   } finally {
     await h.eval(human, 'abortEventsController.abort()');
+    await h.browser.send('Target.detachFromTarget', { sessionId: sw });
+  }
+});
+
+test('a timed-out input does not dispatch when its native gate later responds', async () => {
+  const client = new BrokerClient({
+    agentName: 'input deadline',
+    socketPath: join(h.home, 'run', 'broker.sock'),
+    token: readFileSync(join(h.home, 'token'), 'utf8').trim(),
+  });
+  const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
+    'spaces.create', { name: 'input deadline', url: `${SITE}/?input-deadline=1` },
+  );
+  const { targetInfos } = await h.browser.send('Target.getTargets');
+  const worker = targetInfos.find((t: { url: string; type: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
+  assert.ok(worker);
+  const { sessionId: sw } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+  try {
+    await h.eval(sw, `(() => {
+      const send = chrome.debugger.sendCommand;
+      globalThis.expiredInput = { presses: 0, restore: () => { chrome.debugger.sendCommand = send; } };
+      chrome.debugger.sendCommand = async (...args) => {
+        if (args[0].tabId === ${tabId} && args[1] === 'Input.setIgnoreInputEvents' && !args[2].ignore && !expiredInput.release) {
+          await new Promise(resolve => { expiredInput.release = resolve; });
+        }
+        if (args[0].tabId === ${tabId} && args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed') expiredInput.presses++;
+        return send.apply(chrome.debugger, args);
+      };
+    })()`);
+    const pending = client.request('cdp', {
+      tabId, method: 'Input.dispatchMouseEvent',
+      params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
+    });
+    void pending.catch(() => {});
+    for (let i = 0; i < 100 && !await h.eval(sw, '!!expiredInput.release'); i++) await sleep(10);
+    assert.ok(await h.eval(sw, '!!expiredInput.release'), 'the native gate command was waiting');
+    await assert.rejects(pending, (error: Error) => code(error) === 'TIMEOUT');
+    await h.eval(sw, 'expiredInput.release()');
+    await sleep(150);
+    assert.equal(await h.eval(sw, 'expiredInput.presses'), 0);
+  } finally {
+    await h.eval(sw, 'expiredInput.restore(); expiredInput.release?.(); delete globalThis.expiredInput');
+    await client.request('spaces.close', { spaceId }).catch(() => {});
+    client.close();
     await h.browser.send('Target.detachFromTarget', { sessionId: sw });
   }
 });

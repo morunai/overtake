@@ -29,7 +29,7 @@ interface OverlayState {
 }
 
 import { childAt, installFrameOwnerLookup, nearPath } from './frame-input.ts';
-import type { OverlayMessage, Permit } from '../background/overlay-link.ts';
+import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
@@ -42,6 +42,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   const isTop = window === window.top;
   let state: OverlayState | null = null;
   let pass = false;
+  let passBurst: string | undefined;
   let hidden = false;
   let busy = false;
   let alive = true;
@@ -56,11 +57,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   let host: HTMLElement | null = null;
 
   // Every document filters trusted input against its own current step.
-  let permit: (Permit & { until: number }) | null = null;
-  let mouseCaptured = false;
+  let permit: (Permit & { until: number; burstId: string }) | null = null;
+  const capturedPointers = new Set<PointerKind>();
 
   const onMouseCapture = (event: PointerEvent) => {
-    if (event.isTrusted && event.pointerType === 'mouse') mouseCaptured = event.type === 'gotpointercapture';
+    if (!event.isTrusted || (event.pointerType !== 'mouse' && event.pointerType !== 'pen')) return;
+    if (event.type === 'gotpointercapture') capturedPointers.add(event.pointerType);
+    else capturedPointers.delete(event.pointerType);
   };
   window.addEventListener('gotpointercapture', onMouseCapture, true);
   window.addEventListener('lostpointercapture', onMouseCapture, true);
@@ -728,7 +731,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     const wasShield = !!state?.shield;
     state = next;
     syncFrameSuppression();
-    if (!next.shield) pass = false;
+    if (!next.shield) {
+      pass = false;
+      passBurst = undefined;
+    }
     if (next.control !== 'AGENT_CONTROL' && !permit?.cleanup) permit = null;
     if (next.shield && !wasShield && isTop) raise();
     render();
@@ -756,8 +762,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       case 'overtake:pass':
+        if (!msg.pass && passBurst !== msg.burstId) {
+          sendResponse('ack');
+          return false;
+        }
         pass = !!msg.pass;
-        if (!pass) permit = null;
+        passBurst = pass ? msg.burstId : undefined;
+        if (!pass && permit?.burstId === msg.burstId) permit = null;
         if (host) host.inert = pass;
         // Chrome routes input to out-of-process iframes by the hit-test data of the last
         // painted frame, so until a frame without the blocker is painted, agent clicks into a
@@ -768,10 +779,16 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       case 'overtake:paint':
         return ackAfterPaint(sendResponse, 50);
       case 'overtake:mouse-capture':
-        sendResponse(mouseCaptured);
+        sendResponse(capturedPointers.has(msg.pointerType));
+        return false;
+      case 'overtake:renew-permit':
+        if (state?.control === 'AGENT_CONTROL' && permit?.burstId === msg.burstId && Date.now() <= permit.until) {
+          permit.until = Math.max(permit.until, msg.until);
+          sendResponse('ack');
+        }
         return false;
       case 'overtake:route-input': {
-        if (msg.until <= Date.now() || (isTop && !pass && !msg.permit.cleanup)) {
+        if (msg.until <= Date.now() || (isTop && passBurst !== msg.burstId && !msg.permit.cleanup)) {
           sendResponse('unavailable');
           return false;
         }
@@ -787,12 +804,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           sendResponse(child);
           return false;
         }
-        permit = { ...msg.permit, ...('points' in location ? location : {}), until: msg.until };
+        permit = { ...msg.permit, ...('points' in location ? location : {}), until: msg.until, burstId: msg.burstId };
         sendResponse('ack');
         return false;
       }
       case 'overtake:permit':
-        permit = msg.permit ? { ...msg.permit, until: Date.now() + 1500 } : null;
+        if (msg.permit) permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
+        else if (permit?.burstId === msg.burstId) permit = null;
         sendResponse('ack');
         return false;
       case 'overtake:hidden':
