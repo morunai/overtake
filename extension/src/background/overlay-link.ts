@@ -19,11 +19,13 @@ export interface OverlayState {
   recording: 'live' | 'clean' | null;
 }
 
-/** Trusted events the top frame should admit for the agent step being dispatched. */
+export interface Point { x: number; y: number }
+export type InputLocation = { points: Point[] } | { focus: true };
+
+/** Trusted events the destination document should admit for the current agent step. */
 export interface Permit {
-  types: string[]; // DOM event types, or ['*']
-  x?: number; // mouse: viewport coordinates of the agent event
-  y?: number;
+  types: string[]; // DOM event types
+  points?: Point[]; // viewport coordinates in the recipient document
   key?: string; // keyboard: KeyboardEvent.key
   /** Types admitted without the coordinate check: dragstart, which Chrome fires at the press
    *  origin when a held-button move starts a native drag. */
@@ -34,17 +36,26 @@ export interface Permit {
 
 export type OverlayMessage =
   | { type: 'overtake:state'; state: OverlayState }
-  | { type: 'overtake:pass'; pass: boolean } // agent burst in progress
-  | { type: 'overtake:permit'; permit: Permit | null } // admit exactly the next step's events; null revokes
+  | { type: 'overtake:pass'; pass: boolean; paint?: boolean } // agent burst in progress
+  | { type: 'overtake:permit'; permit: Permit | null } // native drop or revocation
+  | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; permit: Permit; until: number }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }
   | { type: 'overtake:busy'; busy: boolean; label?: string }
   | { type: 'overtake:purge' }; // remove foreign extension frames now (acknowledged)
 
+export type RouteReply = 'ack' | 'unavailable' | { ownerKey: string; location: InputLocation };
+
 const FRAME_TIMEOUT_MS = 400;
 
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
-  return Promise.race([p, new Promise<undefined>((r) => setTimeout(() => r(undefined), ms))]);
+export function askFrame<T>(tabId: number, target: { frameId: number } | { documentId: string }, msg: OverlayMessage): Promise<T | undefined> {
+  return withFrameTimeout(chrome.tabs.sendMessage(tabId, msg, target).catch(() => undefined));
+}
+
+export function withFrameTimeout<T>(p: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([p, new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), FRAME_TIMEOUT_MS); })])
+    .finally(() => clearTimeout(timer));
 }
 
 async function frameIds(tabId: number): Promise<number[]> {
@@ -59,29 +70,12 @@ async function frameIds(tabId: number): Promise<number[]> {
 /** Send to every frame and wait for each live content script to acknowledge. */
 export async function sendAllFramesAcked(tabId: number, msg: OverlayMessage): Promise<number> {
   const ids = await frameIds(tabId);
-  const acks = await Promise.all(
-    ids.map((frameId) =>
-      withTimeout(
-        chrome.tabs.sendMessage(tabId, msg, { frameId }).then(
-          (r) => r === 'ack',
-          () => false,
-        ),
-        FRAME_TIMEOUT_MS,
-      ),
-    ),
-  );
-  return acks.filter(Boolean).length;
+  const acks = await Promise.all(ids.map((frameId) => askFrame(tabId, { frameId }, msg)));
+  return acks.filter((ack) => ack === 'ack').length;
 }
 
 export async function sendTopAcked(tabId: number, msg: OverlayMessage): Promise<boolean> {
-  const r = await withTimeout(
-    chrome.tabs.sendMessage(tabId, msg, { frameId: 0 }).then(
-      (v) => v === 'ack',
-      () => false,
-    ),
-    FRAME_TIMEOUT_MS,
-  );
-  return r === true;
+  return await askFrame(tabId, { frameId: 0 }, msg) === 'ack';
 }
 
 /** Fire-and-forget to the top frame (cursor animation must never delay actions). */

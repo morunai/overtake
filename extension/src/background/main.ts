@@ -5,7 +5,8 @@
 import { DebuggerManager } from './debugger.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
-import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Permit } from './overlay-link.ts';
+import { FrameInput } from './frame-input.ts';
+import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type InputLocation, type OverlayState, type Permit, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
 import {
@@ -376,8 +377,8 @@ function setBusy(s: Space, busy: boolean, label?: string) {
 // Between actions the in-page shield blocks human input but keeps the dock
 // clickable. For an agent burst:
 //   1. Input.setIgnoreInputEvents(true): Chrome drops human input for the page
-//   2. tell every frame's shield to let input pass (acknowledged per frame)
-//   3. per step: re-check control, open the native gate, dispatch, close it
+//   2. lower the top document's hit-test blocker (acknowledged)
+//   3. per step: acknowledge a permit in the destination, check control, dispatch
 //   4. restore shields, reopen native input
 // If the debugger detaches at any point, Chrome resets the ignore flag, so a
 // crash cannot leave the page locked.
@@ -403,11 +404,11 @@ const MOUSE_TYPES: Record<string, string[]> = {
 /** The DOM events one input step will cause, so the in-page shield admits exactly those. */
 function permitFor(step: InputStep, held: boolean): Permit {
   const p = step.params as Record<string, unknown>;
-  if (step.method === 'Input.dispatchMouseEvent' && typeof p.x === 'number' && typeof p.y === 'number' && !step.sessionId) {
+  if (step.method === 'Input.dispatchMouseEvent' && typeof p.x === 'number' && typeof p.y === 'number') {
     // A move with the agent's button held can start a native drag: Chrome fires dragstart
     // at the press origin, not at this point.
     const loose = (held || (typeof p.buttons === 'number' && p.buttons > 0)) && p.type === 'mouseMoved' ? ['dragstart'] : undefined;
-    return { types: MOUSE_TYPES[String(p.type)] || [], x: p.x, y: p.y, ...(loose ? { loose } : {}) };
+    return { types: MOUSE_TYPES[String(p.type)] || [], loose };
   }
   if (step.method === 'Input.dispatchDragEvent') {
     // Only drop is blocked by the shield (enter, over, leave and end are not). Native drag
@@ -416,15 +417,39 @@ function permitFor(step: InputStep, held: boolean): Permit {
     // step sent to a child frame's session has that frame's coordinates: no point check.
     if (p.type !== 'drop') return { types: [] };
     const mark = (p.data as { items?: { mimeType: string; data: string }[] } | undefined)?.items?.find((i) => i?.mimeType === DRAG_MARK);
-    const at = typeof p.x === 'number' && typeof p.y === 'number' && !step.sessionId ? { x: p.x, y: p.y } : {};
+    const at = typeof p.x === 'number' && typeof p.y === 'number' && !step.sessionId ? { points: [{ x: p.x, y: p.y }] } : {};
     return { types: mark ? ['drop'] : [], ...at, drop: mark ? [{ mimeType: DRAG_MARK, data: mark.data }] : [] };
   }
   if (step.method === 'Input.dispatchKeyEvent') {
-    return { types: ['keydown', 'keyup', 'keypress', 'beforeinput', 'input', 'paste', 'cut'], key: typeof p.key === 'string' ? p.key : undefined };
+    return { types: p.type === 'keyUp' ? ['keyup'] : ['keydown', 'keypress', 'beforeinput', 'input', 'paste', 'cut'], key: typeof p.key === 'string' ? p.key : undefined };
   }
-  if (step.method === 'Input.insertText' || step.method === 'Input.imeSetComposition') return { types: ['beforeinput', 'input', 'keydown', 'keyup'] };
-  return { types: ['*'] };
+  if (step.method === 'Input.insertText' || step.method === 'Input.imeSetComposition') return { types: ['beforeinput', 'input'] };
+  if (step.method === 'Input.dispatchTouchEvent') {
+    const types = {
+      touchStart: ['touchstart', 'pointerdown'],
+      touchMove: ['touchmove', 'pointermove'],
+      touchEnd: ['touchend', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu'],
+      touchCancel: ['touchcancel', 'pointercancel'],
+    };
+    return { types: types[p.type as keyof typeof types] ?? [] };
+  }
+  return { types: ['wheel', 'touchstart', 'touchmove', 'touchend', 'pointerdown', 'pointerup'] };
 }
+
+function locationFor(step: InputStep, touchPoints?: Point[]): InputLocation {
+  const { x, y, type } = step.params;
+  if ((step.method === 'Input.dispatchMouseEvent' || step.method === 'Input.synthesizeScrollGesture') && typeof x === 'number' && typeof y === 'number') return { points: [{ x, y }] };
+  if (step.method === 'Input.dispatchTouchEvent') {
+    if (type === 'touchEnd' || type === 'touchCancel') return touchPoints?.length ? { points: touchPoints } : { focus: true };
+    const points = step.params.touchPoints as Point[] | undefined;
+    if (points?.length) return { points };
+  }
+  return { focus: true };
+}
+
+// Chrome sends touchEnd and touchCancel without coordinates. Retain the last points
+// from the same CDP session so their permits use the same coordinate space.
+const activeTouches = new Map<number, { points: Point[]; sessionId?: string }>();
 
 /** Every agent drag event carries this type with a fresh secret per burst, and the shield
  *  admits a drop only when it carries the current one: payload matching alone cannot tell the
@@ -473,8 +498,16 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     pushUi();
   }
   const shield = shieldActive(s.ctl);
+  let routing: FrameInput | undefined;
   let dispatched = 0;
-  let pressed: { x: number; y: number; button: string } | null = null;
+  let pressed: InputStep | null = null;
+  const checkControl = () => {
+    const decision = gate(s.ctl, agentKey);
+    if (!decision.run) {
+      throw new OvertakeError(decision.wait ? ErrorCode.USER_IN_CONTROL : decision.code,
+        decision.wait ? 'The human paused the agent mid-action.' : decision.message, { dispatched });
+    }
+  };
   const watcher = (data: unknown) => (dragData ??= data);
   const secret = crypto.randomUUID();
   try {
@@ -484,7 +517,10 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       await dbg.send(tabId, 'Input.setInterceptDrags', { enabled: true });
     }
     await setNativeIgnore(tabId, true);
-    if (shield) await sendAllFramesAcked(tabId, { type: 'overtake:pass', pass: true });
+    if (shield) {
+      routing = new FrameInput(tabId, dbg);
+      await sendTopAcked(tabId, { type: 'overtake:pass', pass: true, paint: dbg.childSessions(tabId).some((c) => c.type === 'iframe') });
+    }
     for (let step of steps) {
       if (step.drag === 'pointer' && dragData) continue; // the page took it as a native drag
       if (step.drag === 'native') {
@@ -493,8 +529,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         if (!nativeWaited) {
           nativeWaited = true;
           for (let i = 0; i < 10 && !dragData; i++) {
-            const g = gate(s.ctl, agentKey);
-            if (!g.run) throw new OvertakeError(g.wait ? ErrorCode.USER_IN_CONTROL : g.code, g.wait ? 'The human paused the agent mid-action.' : g.message, { dispatched });
+            checkControl();
             await new Promise((r) => setTimeout(r, 15));
           }
         }
@@ -504,26 +539,22 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         // A drag started inside a cross-site iframe cannot be completed from the top page.
         if (!sourceChecked) {
           sourceChecked = true;
-          if (pressed && (await overRemoteFrame(tabId, pressed.x, pressed.y))) {
+          const pressPoint = pressed?.params as { x: number; y: number } | undefined;
+          if (pressPoint && (await overRemoteFrame(tabId, pressPoint.x, pressPoint.y))) {
             crossFrame = true;
-            step = { ...step, params: { ...step.params, type: 'dragCancel', x: pressed.x, y: pressed.y } };
+            step = { ...step, params: { ...step.params, type: 'dragCancel', x: pressPoint.x, y: pressPoint.y } };
           }
         }
       }
       if (step.method === 'Input.dispatchDragEvent') step = { ...step, params: markDrag(step.params, secret) };
       if (step.delayMs) await new Promise((r) => setTimeout(r, Math.min(step.delayMs!, 2000)));
       if (step.drag === 'pointer' && dragData) continue; // intercepted during the delay
-      const d = gate(s.ctl, agentKey);
-      if (!d.run) {
-        throw new OvertakeError(d.wait ? ErrorCode.USER_IN_CONTROL : d.code, d.wait ? 'The human paused the agent mid-action.' : d.message, { dispatched });
-      }
+      checkControl();
       if (step.method === 'Input.dispatchMouseEvent') {
-        const p = step.params as { type: string; x: number; y: number; button?: string };
+        const p = step.params as { type: string; x: number; y: number };
         if (typeof p.x === 'number' && typeof p.y === 'number' && !step.sessionId) {
           sendTop(tabId, { type: 'overtake:cursor', x: p.x, y: p.y, kind: p.type, label });
         }
-        if (p.type === 'mousePressed') pressed = { x: p.x, y: p.y, button: p.button || 'left' };
-        if (p.type === 'mouseReleased') pressed = null;
       }
       if (step.method === 'Input.dispatchDragEvent') {
         const p = step.params as { type: string; x: number; y: number };
@@ -532,26 +563,39 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           last = { x: p.x, y: p.y };
         }
       }
-      // Tell the top frame exactly which trusted events this step will produce. A native drop
-      // bypasses Chrome's input gate, so its permit goes to every frame (the drop may land in
-      // an iframe) and is revoked right after the dispatch.
-      const isDrop = step.method === 'Input.dispatchDragEvent' && (step.params as { type?: string }).type === 'drop';
+      const isDrop = step.method === 'Input.dispatchDragEvent' && step.params.type === 'drop';
       const permit = permitFor(step, pressed !== null);
-      if (shield) await (isDrop ? sendAllFramesAcked(tabId, { type: 'overtake:permit', permit }) : sendTopAcked(tabId, { type: 'overtake:permit', permit }));
-      if (isDrop && step.drag === 'native') {
-        // Checked right before dispatch: an iframe may have moved under the point meanwhile.
-        const p = step.params as { x: number; y: number };
-        if (await overRemoteFrame(tabId, p.x, p.y)) {
-          // Cancel at the press origin: a drag event sent over the remote frame goes nowhere.
-          crossFrame = true;
-          step = { ...step, params: { ...step.params, type: 'dragCancel', x: pressed?.x ?? p.x, y: pressed?.y ?? p.y } };
-        }
-      }
-      await setNativeIgnore(tabId, false);
       try {
+        if (shield && step.method === 'Input.dispatchDragEvent') {
+          if (isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit });
+        } else if (routing) {
+          const touch = activeTouches.get(tabId);
+          await routing.arm(locationFor(step, touch?.sessionId === step.sessionId ? touch?.points : undefined), permit, step.sessionId);
+        }
+        if (isDrop && step.drag === 'native') {
+          // Checked right before dispatch: an iframe may have moved under the point meanwhile.
+          const p = step.params as { x: number; y: number };
+          if (await overRemoteFrame(tabId, p.x, p.y)) {
+            // Cancel at the press origin: a drag event sent over the remote frame goes nowhere.
+            crossFrame = true;
+            step = { ...step, params: { ...step.params, type: 'dragCancel', x: pressed?.params.x ?? p.x, y: pressed?.params.y ?? p.y } };
+          }
+        }
+        checkControl();
+        await setNativeIgnore(tabId, false);
+        checkControl();
         await dbg.send(tabId, step.method, step.params, step.sessionId);
+        if (step.method === 'Input.dispatchMouseEvent') {
+          if (step.params.type === 'mousePressed') pressed = step;
+          if (step.params.type === 'mouseReleased') pressed = null;
+        }
+        if (step.method === 'Input.dispatchTouchEvent') {
+          if (step.params.type === 'touchEnd' || step.params.type === 'touchCancel') activeTouches.delete(tabId);
+          else if (Array.isArray(step.params.touchPoints)) activeTouches.set(tabId, { points: step.params.touchPoints as Point[], sessionId: step.sessionId });
+        }
       } finally {
         await setNativeIgnore(tabId, true).catch(() => {});
+        await routing?.clear();
         if (shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null }).catch(() => 0);
       }
       dispatched++;
@@ -561,15 +605,21 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     // Never leave a native drag or a held button in the page after an aborted burst.
     if (dragData && !dropped) {
       await setNativeIgnore(tabId, false).catch(() => {});
-      await dbg.send(tabId, 'Input.dispatchDragEvent', { type: 'dragCancel', x: pressed?.x ?? last.x, y: pressed?.y ?? last.y, data: dragData }).catch(() => {});
+      await dbg.send(tabId, 'Input.dispatchDragEvent', { type: 'dragCancel', x: pressed?.params.x ?? last.x, y: pressed?.params.y ?? last.y, data: dragData }).catch(() => {});
     }
     if (pressed) {
-      await setNativeIgnore(tabId, false).catch(() => {});
-      await dbg.send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: pressed.x, y: pressed.y, button: pressed.button, clickCount: 1 }).catch(() => {});
+      const release: InputStep = { ...pressed, params: { ...pressed.params, type: 'mouseReleased', buttons: 0 } };
+      await (async () => {
+        await routing?.arm(locationFor(release), permitFor(release, false), release.sessionId);
+        await setNativeIgnore(tabId, false);
+        await dbg.send(tabId, release.method, release.params, release.sessionId);
+      })().catch(() => {});
+      await setNativeIgnore(tabId, true).catch(() => {});
+      await routing?.clear();
     }
     throw e;
   } finally {
-    if (shield) await sendAllFramesAcked(tabId, { type: 'overtake:pass', pass: false }).catch(() => 0);
+    if (shield) await sendTopAcked(tabId, { type: 'overtake:pass', pass: false });
     await setNativeIgnore(tabId, false).catch(() => {});
     if (dragBurst) {
       if (dragWatch.get(tabId) === watcher) dragWatch.delete(tabId);
@@ -733,6 +783,7 @@ chrome.tabs.onDetached.addListener((tabId, info) => {
 const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (tabs.close)
 
 chrome.tabs.onRemoved.addListener((tabId, info) => {
+  activeTouches.delete(tabId);
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
   const s = spaceOfTab(tabId);
@@ -801,6 +852,7 @@ function onCdpEvent(tabId: number, sessionId: string | undefined, method: string
 const healing = new Map<number, number>(); // tabId -> recent auto re-attach count
 
 function onDebuggerDetach(tabId: number, reason: string) {
+  activeTouches.delete(tabId);
   const s = spaceOfTab(tabId);
   if (!s) return;
   if (s.ctl.owner) emit(s.ctl.owner, { type: 'debugger-detached', tabId, reason });
@@ -1272,6 +1324,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // content scripts report the web page's URL and never our origin.
   const fromExtensionPage = sender.id === chrome.runtime.id && typeof sender.url === 'string' && sender.url.startsWith(EXTENSION_ORIGIN);
   const tabId = sender.tab?.id;
+  if (msg.type === 'overtake:document-id' && sender.id === chrome.runtime.id && tabId !== undefined && !fromExtensionPage && sender.documentLifecycle === 'active') {
+    sendResponse(sender.documentId);
+    return false;
+  }
   if (msg.type === 'overtake:hello') {
     sendResponse(overlayStateFor(tabId !== undefined && !fromExtensionPage ? spaceOfTab(tabId) : undefined));
     return false;

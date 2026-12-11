@@ -6,6 +6,7 @@ import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
 export type CdpEventListener = (tabId: number, sessionId: string | undefined, method: string, params: unknown) => void;
 export type DetachListener = (tabId: number, reason: string) => void;
 export type AttachListener = (tabId: number) => void;
+export interface OverlayContext { id: number; uniqueId: string; frameId: string; sessionId?: string }
 
 const PROTECTED_RE = /^(chrome|chrome-extension|devtools|edge|about:(?!blank)|view-source|chrome-search|chrome-untrusted):/i;
 
@@ -13,6 +14,7 @@ export class DebuggerManager {
   #attached = new Set<number>();
   #attaching = new Map<number, Promise<void>>();
   #childSessions = new Map<number, Map<string, { targetId: string; type: string; url: string }>>();
+  #overlayContexts = new Map<number, Map<string, OverlayContext>>();
   #onEvent: CdpEventListener;
   #onDetach: DetachListener;
 
@@ -26,7 +28,21 @@ export class DebuggerManager {
       const tabId = source.tabId;
       if (tabId === undefined || !this.#attached.has(tabId)) return;
       const sessionId = (source as { sessionId?: string }).sessionId;
-      if (method === 'Target.attachedToTarget') {
+      if (method === 'Runtime.executionContextCreated') {
+        const { context } = params as { context: { id: number; uniqueId: string; origin: string; auxData?: { frameId?: string; type?: string } } };
+        const frameId = context.auxData?.frameId;
+        if (frameId && context.auxData?.type === 'isolated' && context.origin === `chrome-extension://${chrome.runtime.id}`) {
+          let contexts = this.#overlayContexts.get(tabId);
+          if (!contexts) this.#overlayContexts.set(tabId, (contexts = new Map()));
+          contexts.set(context.uniqueId, { id: context.id, uniqueId: context.uniqueId, frameId, sessionId });
+        }
+      } else if (method === 'Runtime.executionContextsCleared') {
+        this.#clearContexts(tabId, sessionId);
+      } else if (method === 'Runtime.executionContextDestroyed') {
+        const p = params as { executionContextUniqueId?: string; executionContextId: number };
+        if (p.executionContextUniqueId) this.#overlayContexts.get(tabId)?.delete(p.executionContextUniqueId);
+        else this.#clearContexts(tabId, sessionId, p.executionContextId);
+      } else if (method === 'Target.attachedToTarget') {
         const p = params as { sessionId: string; targetInfo: { targetId: string; type: string; url: string } };
         let m = this.#childSessions.get(tabId);
         if (!m) this.#childSessions.set(tabId, (m = new Map()));
@@ -36,6 +52,7 @@ export class DebuggerManager {
       } else if (method === 'Target.detachedFromTarget') {
         const p = params as { sessionId: string };
         this.#childSessions.get(tabId)?.delete(p.sessionId);
+        this.#clearContexts(tabId, p.sessionId);
       }
       this.#onEvent(tabId, sessionId, method, params);
     });
@@ -44,8 +61,21 @@ export class DebuggerManager {
       if (tabId === undefined) return;
       const was = this.#attached.delete(tabId);
       this.#childSessions.delete(tabId);
+      this.#overlayContexts.delete(tabId);
       if (was) this.#onDetach(tabId, reason);
     });
+  }
+
+  #clearContexts(tabId: number, sessionId: string | undefined, id?: number) {
+    const contexts = this.#overlayContexts.get(tabId);
+    if (!contexts) return;
+    for (const [key, ctx] of contexts) {
+      if (ctx.sessionId === sessionId && (id === undefined || ctx.id === id)) contexts.delete(key);
+    }
+  }
+
+  overlayContexts(tabId: number): OverlayContext[] {
+    return [...(this.#overlayContexts.get(tabId)?.values() ?? [])];
   }
 
   isAttached(tabId: number): boolean {
@@ -125,6 +155,7 @@ export class DebuggerManager {
     if (!this.#attached.has(tabId)) return;
     this.#attached.delete(tabId);
     this.#childSessions.delete(tabId);
+    this.#overlayContexts.delete(tabId);
     await chrome.debugger.detach({ tabId }).catch(() => {});
   }
 
@@ -133,7 +164,9 @@ export class DebuggerManager {
     const target: chrome.debugger.Debuggee & { sessionId?: string } = { tabId };
     if (sessionId) target.sessionId = sessionId;
     try {
-      return (await chrome.debugger.sendCommand(target, method, params)) as T;
+      const result = (await chrome.debugger.sendCommand(target, method, params)) as T;
+      if (method === 'Runtime.disable') this.#clearContexts(tabId, sessionId);
+      return result;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (!this.#attached.has(tabId)) throw new OvertakeError(ErrorCode.DEBUGGER_DETACHED, `Debugger detached from tab ${tabId} during ${method}.`);

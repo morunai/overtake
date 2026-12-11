@@ -3,7 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
-import { Harness, SITE, pngSize, type Agent } from './harness.ts';
+import { Harness, SITE, pngSize, sleep, type Agent } from './harness.ts';
 import { startTestServer } from '../../test-site/server.mjs';
 
 const h = new Harness();
@@ -412,4 +412,101 @@ test('browser_frames keeps refs a snapshot made for iframes', async () => {
   const fr = await A.call('browser_frames', { tabId });
   assert.ok(fr.frames.some((f: { owner?: string }) => f.owner === ref), 'the same ref');
   await A.call('browser_click', { tabId, target: ref });
+});
+
+test('a nested frame alone admits the trusted input at its translated point', async () => {
+  const setup = (expression: string, frameId?: string) => A.call('browser_evaluate', { tabId, frameId, expression });
+  const frames = async () => (await A.call('browser_frames', { tabId })).frames as { url: string; frameId: string; outOfProcess: boolean; sessionId?: string }[];
+  const frame = async (name: string) => {
+    for (let i = 0; i < 100; i++) {
+      for (const candidate of await frames()) {
+        const url = candidate.url || (candidate.sessionId && (await setup('location.href', candidate.frameId).catch(() => null))?.value);
+        if (typeof url === 'string' && url.endsWith(`?permit=${name}`)) return candidate;
+      }
+      await sleep(20);
+    }
+    assert.fail(`frame ${name} missing: ${JSON.stringify(await frames())}`);
+  };
+  const { targetInfos } = await h.browser.send('Target.getTargets');
+  const worker = targetInfos.find((t: { url: string; type: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
+  assert.ok(worker);
+  const { sessionId: sw } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+  try {
+    for (const remote of [false, true]) {
+      await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?permit=top` });
+      await setup(`document.body.innerHTML = \`
+        <iframe src="http://127.0.0.1:${ALT_PORT}/frame.html?permit=parent"
+                style="position:fixed;left:80px;top:120px;width:400px;height:230px;border:5px solid;transform:scale(.8,.7);transform-origin:0 0"></iframe>
+        <iframe src="http://127.0.0.1:${ALT2_PORT}/frame.html?permit=sibling"
+                style="position:fixed;left:500px;top:120px;width:300px;height:200px;border:0"></iframe>\`;`);
+      const parent = await frame('parent');
+      await setup(`document.body.innerHTML = \`
+        <iframe src="http://${remote ? 'localhost' : '127.0.0.1'}:${ALT2_PORT}/frame.html?permit=leaf"
+                style="position:fixed;left:35px;top:40px;width:240px;height:120px;border:4px solid;transform:scale(.75,1.25);transform-origin:0 0"></iframe>\`;`, parent.frameId);
+      const leaf = await frame('leaf');
+      const sibling = await frame('sibling');
+      assert.equal(leaf.outOfProcess, remote);
+      const log = `window.permitEvents = [];
+        for (const type of ['mousedown', 'mouseup', 'click', 'keydown', 'wheel']) {
+          window.addEventListener(type, e => { if (e.isTrusted) permitEvents.push(e.type); }, true);
+        }`;
+      for (const f of [parent, leaf, sibling]) await setup(log, f.frameId);
+      await setup(log);
+
+      const root = await h.humanSession('iframe-app.html?permit=top');
+      const at = (x: number, y: number) => ({
+        x: 80 + .8 * (5 + 35 + .75 * (4 + x)),
+        y: 120 + .7 * (5 + 40 + 1.25 * (4 + y)),
+      });
+      const target = at(30, 18);
+      const miss = at(180, 88);
+      // Hold the real dispatch after the permit is acknowledged and the browser gate opens.
+      // The second CDP connection can now send trusted competing input deterministically.
+      assert.equal(await h.eval(sw, `(() => {
+        const send = chrome.debugger.sendCommand;
+        globalThis.permitTest = { restore: () => { chrome.debugger.sendCommand = send; } };
+        chrome.debugger.sendCommand = async (...args) => {
+          if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed' && !permitTest.resume) {
+            await new Promise(resolve => { permitTest.resume = resolve; });
+          }
+          return send.apply(chrome.debugger, args);
+        };
+        return true;
+      })()`), true);
+      const agent = A.call('browser_click', { tabId, target: `${target.x},${target.y}` });
+      void agent.catch(() => {});
+      try {
+        for (let i = 0; i < 100 && !await h.eval(sw, '!!permitTest.resume'); i++) await sleep(10);
+        assert.ok(await h.eval(sw, '!!permitTest.resume'), 'the agent armed a permit and opened the gate');
+        await h.humanClick(root, 530, 138);
+        await h.humanClick(root, miss.x, miss.y);
+        await h.browser.send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...target, deltaX: 0, deltaY: 8 }, root);
+        await h.humanClick(root, 102, 142); // inside the outer frame, outside its child
+        await h.humanClick(root, 30, 220);
+      } finally {
+        await h.eval(sw, 'permitTest.restore(); permitTest.resume?.(); delete globalThis.permitTest');
+        await agent;
+      }
+      for (const f of [parent, sibling, undefined]) {
+        assert.deepEqual((await setup('permitEvents', f?.frameId)).value, [], f?.url ?? 'top');
+      }
+      assert.deepEqual((await setup('permitEvents', leaf.frameId)).value, ['mousedown', 'mouseup', 'click']);
+      assert.equal((await setup('document.querySelector("#innerOut").textContent', leaf.frameId)).value, 'inner: 1');
+
+      await A.call('browser_cdp', { tabId, method: 'Input.dispatchMouseEvent',
+        params: { type: 'mouseWheel', ...target, deltaX: 0, deltaY: 8 } });
+      assert.deepEqual((await setup('permitEvents.slice(-1)', leaf.frameId)).value, ['wheel']);
+      // Focus following uses the same destination rule and keeps keyboard-generated clicks.
+      await A.call('browser_press', { tabId, keys: 'Enter' });
+      assert.equal((await setup('document.querySelector("#innerOut").textContent', leaf.frameId)).value, 'inner: 2');
+      if (leaf.sessionId) {
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await A.call('browser_cdp', { tabId, sessionId: leaf.sessionId, method: 'Input.dispatchMouseEvent', params: { type, x: 30, y: 18, button: 'left', clickCount: 1 } });
+        }
+        assert.equal((await setup('document.querySelector("#innerOut").textContent', leaf.frameId)).value, 'inner: 3');
+      }
+    }
+  } finally {
+    await h.browser.send('Target.detachFromTarget', { sessionId: sw });
+  }
 });

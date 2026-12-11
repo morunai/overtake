@@ -8,7 +8,7 @@
 // Every frame: capture-phase listeners that cancel trusted human input while the
 // shield is up. During an agent burst the service worker sets `pass`, the host
 // becomes `inert` (excluded from hit-testing) so CDP clicks reach the page; Chrome
-// itself drops human input during that window (Input.setIgnoreInputEvents).
+// covers the gaps between steps with Input.setIgnoreInputEvents.
 //
 // Fail-open: if the extension disappears or stops answering, the shield removes itself.
 
@@ -28,6 +28,8 @@ interface OverlayState {
   recording?: 'live' | 'clean' | null;
 }
 
+import { childAt, installFrameOwnerLookup } from './frame-input.ts';
+import type { OverlayMessage, Permit } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
@@ -35,6 +37,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   const w = window as unknown as { __overtakeOverlay?: boolean };
   if (w.__overtakeOverlay) return;
   w.__overtakeOverlay = true;
+  installFrameOwnerLookup();
 
   const isTop = window === window.top;
   let state: OverlayState | null = null;
@@ -52,11 +55,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   ];
   let host: HTMLElement | null = null;
 
-  // During an agent burst the top frame keeps filtering: only trusted events that
-  // match the permit for the step being dispatched (type + coordinates or key)
-  // pass. Subframes cannot see the top frame's permit and pass during bursts;
-  // Chrome's own input gate covers them outside the per-step dispatch window.
-  let permit: { types: string[]; x?: number; y?: number; key?: string; loose?: string[]; drop?: { mimeType: string; data?: string }[]; until: number } | null = null;
+  // Every document filters trusted input against its own current step.
+  let permit: (Permit & { until: number }) | null = null;
 
   function permitted(e: Event): boolean {
     if (!permit || Date.now() > permit.until) return false;
@@ -65,11 +65,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     // submission), make Chrome fire a click of its own: trusted, with no pointer (detail 0).
     // Blocking it would leave a key that the page saw but that did nothing.
     if (e.type === 'click' && (permit.key === 'Enter' || permit.key === ' ') && (e as MouseEvent).detail === 0) return true;
-    if (!permit.types.includes('*') && !permit.types.includes(e.type)) return false;
-    // Subframes have their own coordinates; only drop permits reach them.
-    if (isTop && permit.x !== undefined && 'clientX' in e) {
-      const me = e as MouseEvent;
-      if (Math.abs(me.clientX - permit.x) > 2 || Math.abs(me.clientY - permit.y!) > 2) return false;
+    if (!permit.types.includes(e.type)) return false;
+    // Native drops still carry top-level coordinates. Every ordinary permit uses local points.
+    const points = permit.points;
+    if (points && (isTop || e.type !== 'drop')) {
+      const near = (x: number, y: number) => points.some((p) => Math.abs(x - p.x) <= 2 && Math.abs(y - p.y) <= 2);
+      if (e instanceof TouchEvent && !Array.from(e.changedTouches).every((t) => near(t.clientX, t.clientY))) return false;
+      if ('clientX' in e && !near((e as MouseEvent).clientX, (e as MouseEvent).clientY)) return false;
     }
     if (permit.key !== undefined && e instanceof KeyboardEvent && e.key !== permit.key && e.key.toLowerCase() !== permit.key.toLowerCase()) return false;
     if (e.type === 'drop') {
@@ -89,11 +91,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   function onInput(e: Event) {
     if (!alive || !state?.shield || !e.isTrusted) return;
     if (host && e.composedPath().includes(host)) return; // the dock stays usable
-    // Native drag events bypass Chrome's input gate, so a drop passes only with a permit, in
-    // every frame, and independently of pass: a frame created mid-burst missed the pass
-    // message but still gets the drop permit. Other events: subframes rely on Chrome's gate
-    // during a burst.
-    if (e.type === 'drop' ? permitted(e) : pass && (!isTop || permitted(e))) return;
+    // Only the top document has a hit-test blocker to lower. A native drop can reach a
+    // frame created mid-burst and has its own one-use permit.
+    if ((!isTop || pass || e.type === 'drop') && permitted(e)) return;
     e.preventDefault();
     e.stopImmediatePropagation();
   }
@@ -706,12 +706,16 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     const wasShield = !!state?.shield;
     state = next;
     syncFrameSuppression();
-    if (!next.shield) pass = false;
+    if (!next.shield) {
+      pass = false;
+      permit = null;
+    }
     if (next.shield && !wasShield && isTop) raise();
     render();
   }
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((msg: OverlayMessage, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id || sender.tab) return false;
     if (!msg || typeof msg.type !== 'string') return false;
     switch (msg.type) {
       case 'overtake:state':
@@ -725,7 +729,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         // Chrome routes input to out-of-process iframes by the hit-test data of the last
         // painted frame, so until a frame without the blocker is painted, agent clicks into a
         // cross-site iframe still land on the blocker. Wait for that frame when there are frames.
-        if (pass && host && document.querySelector('iframe')) {
+        if (pass && host && (msg.paint || document.querySelector('iframe'))) {
           let done = false;
           const finish = () => {
             if (!done) {
@@ -739,6 +743,25 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         }
         sendResponse('ack');
         return false;
+      case 'overtake:route-input': {
+        if (msg.until <= Date.now() || (isTop && !pass)) {
+          sendResponse('unavailable');
+          return false;
+        }
+        // CDP root coordinates start at the visual viewport; DOM client coordinates start
+        // at the layout viewport. Child-frame points already use the layout viewport.
+        const location = msg.root && 'points' in msg.location && window.visualViewport
+          ? { points: msg.location.points.map(({ x, y }) => ({ x: x + visualViewport!.offsetLeft, y: y + visualViewport!.offsetTop })) }
+          : msg.location;
+        const child = childAt(location);
+        if (child) {
+          sendResponse(child);
+          return false;
+        }
+        permit = { ...msg.permit, ...('points' in location ? { points: location.points } : {}), until: msg.until };
+        sendResponse('ack');
+        return false;
+      }
       case 'overtake:permit':
         permit = msg.permit ? { ...msg.permit, until: Date.now() + 1500 } : null;
         sendResponse('ack');

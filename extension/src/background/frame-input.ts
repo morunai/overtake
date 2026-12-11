@@ -1,0 +1,125 @@
+import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
+import type { DebuggerManager, OverlayContext } from './debugger.ts';
+import { askFrame, withFrameTimeout, type InputLocation, type Permit, type RouteReply } from './overlay-link.ts';
+
+type Target = { frameId: number } | { documentId: string };
+type FrameDebugger = Pick<DebuggerManager, 'send' | 'childSessions' | 'overlayContexts'>;
+const TOP = { frameId: 0 };
+const CLEAR = { type: 'overtake:permit', permit: null } as const;
+
+function unavailable(): OvertakeError {
+  return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Could not acknowledge input in the destination document. The frame may be unavailable or changing.');
+}
+
+export class FrameInput {
+  #tabId: number;
+  #debugger: FrameDebugger;
+  #topFrameId: string | undefined;
+  #owners = new Map<string, string>();
+  #documents = new Map<string, string>();
+  #pending: { target: Target; until: number } | undefined;
+
+  constructor(tabId: number, dbg: FrameDebugger) {
+    this.#tabId = tabId;
+    this.#debugger = dbg;
+  }
+
+  async #send<T = unknown>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+    const result = await withFrameTimeout(this.#debugger.send<T>(this.#tabId, method, params, sessionId));
+    if (result === undefined) throw unavailable();
+    return result;
+  }
+
+  async #context(frameId: string, parentSession?: string): Promise<OverlayContext> {
+    const session = () => this.#debugger.childSessions(this.#tabId).find((c) => c.type === 'iframe' && c.targetId === frameId)?.sessionId ?? parentSession;
+    const find = () => {
+      const sessionId = session();
+      return this.#debugger.overlayContexts(this.#tabId).findLast((c) => c.frameId === frameId && c.sessionId === sessionId);
+    };
+    const known = find();
+    if (known) return known;
+    await this.#send('Runtime.enable', {}, session());
+    const discovered = find();
+    if (!discovered) throw unavailable();
+    return discovered;
+  }
+
+  async #child(ownerKey: string, parent?: OverlayContext): Promise<OverlayContext> {
+    if (!parent) {
+      if (!this.#topFrameId) {
+        const { frameTree } = await this.#send<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
+        this.#topFrameId = frameTree.frame.id;
+      }
+      parent = await this.#context(this.#topFrameId);
+    }
+    let frameId = this.#owners.get(ownerKey);
+    if (!frameId) {
+      const { result } = await this.#send<{ result: { objectId?: string } }>('Runtime.evaluate', {
+        uniqueContextId: parent.uniqueId, expression: `globalThis.__overtakeInputFrameOwner(${JSON.stringify(ownerKey)})`,
+      }, parent.sessionId);
+      if (!result.objectId) throw unavailable();
+      try {
+        const { node } = await this.#send<{ node: { frameId?: string } }>('DOM.describeNode', { objectId: result.objectId }, parent.sessionId);
+        frameId = node.frameId;
+        if (!frameId) throw unavailable();
+        this.#owners.set(ownerKey, frameId);
+      } finally {
+        void this.#debugger.send(this.#tabId, 'Runtime.releaseObject', { objectId: result.objectId }, parent.sessionId).catch(() => {});
+      }
+    }
+    return this.#context(frameId, parent.sessionId);
+  }
+
+  async #target(context: OverlayContext): Promise<Target> {
+    // Chrome attaches its document ID to the content script's own message. Cache only
+    // for this execution context, so a navigation gets a fresh document target.
+    let documentId = this.#documents.get(context.uniqueId);
+    if (!documentId) {
+      const { result } = await this.#send<{ result: { value?: string } }>('Runtime.evaluate', {
+        uniqueContextId: context.uniqueId, expression: "chrome.runtime.sendMessage({ type: 'overtake:document-id' })",
+        awaitPromise: true, returnByValue: true,
+      }, context.sessionId);
+      documentId = result.value;
+      if (!documentId) throw unavailable();
+      this.#documents.set(context.uniqueId, documentId);
+    }
+    return { documentId };
+  }
+
+  /** Each ancestor only hit-tests. The final document installs and acknowledges the permit. */
+  async arm(location: InputLocation, permit: Permit, sessionId?: string): Promise<void> {
+    let context: OverlayContext | undefined;
+    if (sessionId) {
+      const child = this.#debugger.childSessions(this.#tabId).find((c) => c.sessionId === sessionId && c.type === 'iframe');
+      if (!child) throw unavailable();
+      context = await this.#context(child.targetId, sessionId);
+    }
+    for (let depth = 0; depth < 32; depth++) {
+      const target = context ? await this.#target(context) : TOP;
+      const until = Date.now() + 1500;
+      this.#pending = { target, until };
+      const reply = await askFrame<RouteReply>(this.#tabId, target, {
+        type: 'overtake:route-input', location, root: depth === 0, permit, until,
+      });
+      if (reply === 'ack') return;
+      if (!reply) throw unavailable();
+      this.#pending = undefined;
+      if (reply === 'unavailable') throw unavailable();
+      context = await this.#child(reply.ownerKey, context);
+      location = reply.location;
+    }
+    throw unavailable();
+  }
+
+  async clear(): Promise<void> {
+    const pending = this.#pending;
+    this.#pending = undefined;
+    if (!pending || await askFrame(this.#tabId, pending.target, CLEAR) === 'ack') return;
+    const doc = 'documentId' in pending.target
+      ? await chrome.webNavigation.getFrame({ tabId: this.#tabId, documentId: pending.target.documentId }).catch(() => undefined) : undefined;
+    if (doc === null || (doc && doc.documentLifecycle !== 'active')) return;
+    // Keep Chrome's gate closed until a permit we could not revoke expires.
+    const remaining = pending.until - Date.now();
+    if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+  }
+}
