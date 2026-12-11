@@ -679,7 +679,17 @@ export class Engine {
         return;
       }
       case 'extension':
-        for (const t of this.#tabs.values()) t.enabled = false;
+        if (!e.connected) {
+          // Chrome can reuse tab ids on the next run. No refs, sessions, captured
+          // data or interception rules may carry over to a different page.
+          this.#tabs.clear();
+          this.#spaces.clear();
+          this.#tabSpace.clear();
+          this.#gone.clear();
+          this.#screencasts.clear();
+          this.#overlayHidden.clear();
+          for (const w of this.#controlWaiters) w();
+        }
         return;
       case 'cdp':
         if (e.method === 'Page.screencastFrame') {

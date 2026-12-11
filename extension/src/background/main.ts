@@ -2,6 +2,7 @@
 // every CDP command: space and ownership are validated here before any agent CDP
 // message reaches a tab.
 
+import { reclaimFor, mayReclaim, restorableUrl, type Reclaim, type SavedSpace, type SpaceCheckpoint } from './space-recovery.ts';
 import { DebuggerManager } from './debugger.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
@@ -34,6 +35,9 @@ interface Space {
    *  the agent cursor; the input shield stays). Cleared when the agent goes away. */
   recording?: 'live' | 'clean' | null;
   recordingAt?: number;
+  ownerProof?: string;
+  /** Every recovered Space requires its original private proof or a human assignment. */
+  reclaim?: Reclaim;
 }
 
 interface PersistedSpace extends Omit<Space, 'tabs'> {
@@ -42,7 +46,7 @@ interface PersistedSpace extends Omit<Space, 'tabs'> {
 
 const spaces = new Map<number, Space>();
 const executors = new Map<number, SpaceExecutor>();
-const agents = new Map<string, { name: string; connected: boolean }>();
+const agents = new Map<string, { name: string; connected: boolean; reconnectProof?: string }>();
 let nextSpaceId = 1;
 let strictInputGate: boolean | null = null; // Input.setIgnoreInputEvents usable via chrome.debugger?
 const busyTimers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -56,34 +60,96 @@ const dbg = new DebuggerManager(onCdpEvent, onDebuggerDetach, (tabId) => {
 });
 
 // ---------------------------------------------------------------------------
-// Persistence (survives service-worker restarts within a browser session)
-
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
+// Persistence: local holds minimal durable metadata; session binds Chrome ids to
+// this browser run. Ids from a previous run are never used to adopt existing tabs.
+let restoring = true;
+let epoch = '';
+let lastCheckpoint = '';
+let saving: Promise<void> = Promise.resolve();
 function persist() {
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    const data: PersistedSpace[] = [...spaces.values()].map((s) => ({ ...s, tabs: [...s.tabs.values()] }));
-    void chrome.storage.session.set({ spaces: data, nextSpaceId });
-  }, 50);
+  if (restoring) return;
+  const data: SpaceCheckpoint = {
+    version: 1, epoch, nextSpaceId,
+    spaces: [...spaces.values()].map((s) => ({
+      id: s.id, name: s.name, windowId: s.windowId, createdBy: s.createdBy, createdAt: s.createdAt,
+      reclaim: reclaimFor(s.ctl, s.ownerProof, s.reclaim),
+      tabs: [...s.tabs.values()]
+        .sort((a, b) => (tabInfo.get(a.tabId)?.index ?? 0) - (tabInfo.get(b.tabId)?.index ?? 0))
+        .map((t) => ({ ...t, url: restorableUrl(tabInfo.get(t.tabId)?.url), active: tabInfo.get(t.tabId)?.active === true })),
+    })),
+  };
+  const json = JSON.stringify(data);
+  if (json === lastCheckpoint) return;
+  lastCheckpoint = json;
+  saving = saving.catch(() => {}).then(() => chrome.storage.local.set({ spaceCheckpoint: data }));
+  // Event listeners have no response to reject. Requests await the same promise.
+  void saving.catch(() => { lastCheckpoint = ''; console.error('Space checkpoint could not be saved'); });
 }
 
 async function restore() {
-  const { spaces: saved = [], nextSpaceId: n = 1 } = (await chrome.storage.session.get(['spaces', 'nextSpaceId'])) as { spaces?: PersistedSpace[]; nextSpaceId?: number };
-  nextSpaceId = n;
+  // Restrict durable URLs and private ownership verifiers to trusted extension contexts.
+  await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+  const local = await chrome.storage.local.get('spaceCheckpoint');
+  const session = await chrome.storage.session.get(['spaceEpoch', 'spaces', 'nextSpaceId']);
+  epoch = typeof session.spaceEpoch === 'string' ? session.spaceEpoch : crypto.randomUUID();
+  await chrome.storage.session.set({ spaceEpoch: epoch });
+  const checkpoint = local.spaceCheckpoint as SpaceCheckpoint | undefined;
+  const sameRun = checkpoint?.epoch === epoch;
+  // Migrate old session-only metadata without inventing proof of ownership.
+  const saved: SavedSpace[] = checkpoint?.version === 1 ? checkpoint.spaces :
+    ((session.spaces ?? []) as PersistedSpace[]).map((s) => ({
+      id: s.id, name: s.name, windowId: s.windowId, createdBy: s.createdBy, createdAt: s.createdAt,
+      reclaim: { agentKey: null, proof: null },
+      tabs: s.tabs.map((t) => ({ ...t, url: 'about:blank', active: false })),
+    }));
+  nextSpaceId = Math.max(checkpoint?.nextSpaceId ?? (typeof session.nextSpaceId === 'number' ? session.nextSpaceId : 1), ...saved.map((s) => s.id + 1));
   const windows = new Set((await chrome.windows.getAll()).map((w) => w.id));
+  // A surviving debugger can carry Fetch pauses, breakpoints, emulation and a native
+  // input gate. Detach only this extension's old Space targets before reconnecting.
+  for (const target of await chrome.debugger.getTargets()) {
+    if (target.tabId !== undefined && target.attached && (sameRun || !checkpoint) && saved.some((s) => s.tabs.some((t) => t.tabId === target.tabId))) {
+      await chrome.debugger.detach({ tabId: target.tabId }).catch(() => {});
+    }
+  }
   for (const s of saved) {
-    if (s.windowId === null || !windows.has(s.windowId)) continue;
-    const space: Space = { ...s, recording: null, tabs: new Map(s.tabs.map((t) => [t.tabId, t])) };
-    // Agents are unknown after a restart: never come back up in an agent state.
-    if (space.ctl.owner) {
-      const r = transition(space.ctl, { type: 'AGENT_DISCONNECTED', agent: space.ctl.owner });
-      if (r.ok) space.ctl = r.state;
+    const live = (sameRun || !checkpoint) && s.windowId !== null && windows.has(s.windowId);
+    if ((sameRun || !checkpoint) && !live) continue; // closed while worker was absent
+    const space: Space = {
+      id: s.id, name: s.name, windowId: live ? s.windowId : null, groupId: null,
+      createdBy: s.createdBy, createdAt: s.createdAt, ctl: { ...initialControl(null), userReason: 'released' },
+      ownerName: null, statusText: '', error: null, tabs: new Map(), reclaim: s.reclaim,
+    };
+    if (live) {
+      for (const t of s.tabs) addTab(space, { tabId: t.tabId, openedBy: t.openedBy, managed: t.managed });
+    } else {
+      // Never match URLs or stale Chrome ids to the user's tabs. New dedicated
+      // windows avoid turning an unrelated, identical URL into an agent tab.
+      const tabs = s.tabs.length ? s.tabs : [{ tabId: 0, openedBy: 'user' as const, managed: false, url: 'about:blank', active: true }];
+      // Create an inert first tab, then use only ids returned by our own creates.
+      // A human tab inserted during recovery must never inherit saved provenance.
+      const win = await chrome.windows.create({ url: 'about:blank', focused: false });
+      const firstId = win?.tabs?.[0]?.id;
+      if (win?.id === undefined || firstId === undefined) throw new Error('Chrome did not restore a Space window');
+      space.windowId = win.id;
+      let activeId = firstId;
+      for (const [i, t] of tabs.entries()) {
+        const url = restorableUrl(t.url);
+        const liveTab = i === 0 ? await chrome.tabs.update(firstId, { url }) : await chrome.tabs.create({ windowId: win.id, url, active: false, index: i });
+        if (liveTab?.id === undefined) throw new Error('Chrome did not restore a Space tab');
+        addTab(space, { tabId: liveTab.id!, openedBy: t.openedBy, managed: t.managed });
+        if (t.active) activeId = liveTab.id!;
+      }
+      await chrome.tabs.update(activeId, { active: true });
     }
     spaces.set(space.id, space);
     await reconcileTabs(space);
     pushOverlay(space);
   }
+  await chrome.storage.session.remove(['spaces', 'nextSpaceId']);
+  restoring = false;
+  persist();
+  await saving;
+  pushUi();
 }
 
 // ---------------------------------------------------------------------------
@@ -110,7 +176,7 @@ function summary(s: Space): SpaceSummary {
   };
 }
 
-const tabInfo = new Map<number, { url?: string; title?: string; active?: boolean }>();
+const tabInfo = new Map<number, { url?: string; title?: string; active?: boolean; index?: number }>();
 
 function overlayStateFor(s: Space | undefined): OverlayState {
   if (!s) {
@@ -185,7 +251,7 @@ function uiSnapshot() {
   return {
     type: 'overtake:spaces',
     spaces: [...spaces.values()].map((s) => ({ ...summary(s), activityAt: s.activityAt ?? s.createdAt })),
-    agents: [...agents.entries()].map(([agentKey, a]) => ({ agentKey, ...a })),
+    agents: [...agents.entries()].map(([agentKey, a]) => ({ agentKey, name: a.name, connected: a.connected })),
     brokerConnected: brokerPort !== null,
     strictInputGate,
   };
@@ -194,12 +260,22 @@ function uiSnapshot() {
 /** Commit a control transition: persist, update overlays, wake the executor, tell agents and UI. */
 function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; code: string; message: string } {
   const prevOwner = s.ctl.owner;
+  if ('agent' in ev && ev.type !== 'AGENT_DISCONNECTED' && s.reclaim && s.ctl.owner === ev.agent && !mayReclaim(s.reclaim, ev.agent, agents.get(ev.agent)?.reconnectProof)) {
+    return { ok: false, code: ErrorCode.NOT_OWNER, message: 'This session cannot control the restored Space.' };
+  }
+  if (s.reclaim && ev.type === 'AGENT_CLAIM' && !mayReclaim(s.reclaim, ev.agent, agents.get(ev.agent)?.reconnectProof)) {
+    return { ok: false, code: ErrorCode.NOT_OWNER, message: 'This restored Space is with the human. Only its original session can reclaim it; ask the human to assign another agent in the overview.' };
+  }
   const r = transition(s.ctl, ev);
   if (!r.ok) return r;
   s.ctl = r.state;
+  if (ev.type === 'HUMAN_ASSIGN') s.reclaim = undefined;
+  else if (s.reclaim && ev.type === 'HUMAN_GIVE_BACK') s.reclaim = reclaimFor(s.ctl, agents.get(s.ctl.owner!)?.reconnectProof);
+  else if (s.reclaim && (ev.type === 'HUMAN_STOP' || ev.type === 'HUMAN_TAKEOVER' || ev.type === 'AGENT_RELEASE')) s.reclaim = { agentKey: null, proof: null };
+  if (s.ctl.owner) s.ownerProof = agents.get(s.ctl.owner)?.reconnectProof;
   if (prevOwner !== s.ctl.owner || !s.ctl.ownerConnected) s.recording = null;
   if (s.ctl.owner) s.ownerName = agents.get(s.ctl.owner)?.name || s.ownerName;
-  if (r.changed) {
+  if (r.changed || s.reclaim && ev.type === 'HUMAN_TAKEOVER') {
     s.activityAt = Date.now();
     persist();
     pushOverlay(s);
@@ -274,7 +350,7 @@ function spaceOfWindow(windowId: number): Space | undefined {
 }
 
 function requireOwner(s: Space, agentKey: string) {
-  if (s.ctl.owner === agentKey) return;
+  if (s.ctl.owner === agentKey && (!s.reclaim || mayReclaim(s.reclaim, agentKey, agents.get(agentKey)?.reconnectProof))) return;
   if (s.ctl.control === 'STOPPED') throw new OvertakeError(ErrorCode.STOPPED, `The human stopped the agent in Space ${s.id}. Claim it again only if the user asks.`);
   throw new OvertakeError(ErrorCode.NOT_OWNER, `Space ${s.id} is not owned by this agent. Use space_claim first.`);
 }
@@ -609,8 +685,12 @@ async function reconcileTabs(s: Space) {
   for (const id of [...s.tabs.keys()]) if (!live.has(id)) s.tabs.delete(id);
   for (const t of tabs) {
     if (!s.tabs.has(t.id!)) addTab(s, { tabId: t.id!, openedBy: 'user', managed: false });
-    tabInfo.set(t.id!, { url: t.url || t.pendingUrl, title: t.title, active: t.active });
+    tabInfo.set(t.id!, { url: t.pendingUrl || t.url, title: t.title, active: t.active, index: t.index });
   }
+}
+
+function refreshTabs(s: Space) {
+  void reconcileTabs(s).then(() => { if (spaces.get(s.id) === s) { persist(); pushUi(); } }).catch(() => {});
 }
 
 async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: string | null, url?: string): Promise<Space> {
@@ -636,6 +716,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
     createdBy,
     ctl: initialControl(agentKey),
     ownerName: agentKey ? agents.get(agentKey)?.name || null : null,
+    ownerProof: agentKey ? agents.get(agentKey)?.reconnectProof : undefined,
     statusText: agentKey ? 'Starting' : '',
     error: null,
     tabs: new Map(),
@@ -644,7 +725,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
   };
   if (tab?.id !== undefined) {
     addTab(s, { tabId: tab.id, openedBy: createdBy, managed: createdBy === 'agent' });
-    tabInfo.set(tab.id, { url: tab.pendingUrl || tab.url, title: tab.title, active: true });
+    tabInfo.set(tab.id, { url: tab.pendingUrl || tab.url, title: tab.title, active: true, index: tab.index });
   }
   spaces.set(s.id, s);
   await ensureGroup(s, [...s.tabs.keys()]);
@@ -680,6 +761,7 @@ async function detachSpaceDebuggers(s: Space) {
 }
 
 chrome.tabs.onCreated.addListener((tab) => {
+  if (restoring) return;
   if (tab.id === undefined) return;
   const s = spaceOfWindow(tab.windowId);
   if (!s || s.tabs.has(tab.id)) return;
@@ -689,8 +771,9 @@ chrome.tabs.onCreated.addListener((tab) => {
   const agentPopup = !!opener?.managed && s.ctl.control === 'AGENT_CONTROL' && !/^(chrome|edge|about:(?!blank)|chrome-extension):/i.test(url);
   const byAgent = pendingAgentTabs.has(tab.id) || agentPopup;
   addTab(s, { tabId: tab.id, openedBy: byAgent ? 'agent' : 'user', managed: byAgent });
-  tabInfo.set(tab.id, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active });
+  tabInfo.set(tab.id, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
   void ensureGroup(s, [tab.id]);
+  refreshTabs(s);
   persist();
   pushOverlay(s);
   pushUi();
@@ -711,21 +794,25 @@ chrome.downloads.onCreated.addListener((item) => {
 });
 
 chrome.tabs.onAttached.addListener((tabId, info) => {
+  if (restoring) return;
   const s = spaceOfWindow(info.newWindowId);
   if (!s || s.tabs.has(tabId)) return;
   addTab(s, { tabId, openedBy: 'user', managed: false });
   void ensureGroup(s, [tabId]);
+  refreshTabs(s);
   persist();
   broadcastState(tabId, overlayStateFor(s));
   pushUi();
 });
 
 chrome.tabs.onDetached.addListener((tabId, info) => {
+  if (restoring) return;
   const s = spaceOfWindow(info.oldWindowId);
   if (!s || !s.tabs.has(tabId)) return;
   s.tabs.delete(tabId);
   void dbg.detach(tabId);
   broadcastState(tabId, overlayStateFor(undefined));
+  refreshTabs(s);
   persist();
   pushUi();
 });
@@ -733,6 +820,7 @@ chrome.tabs.onDetached.addListener((tabId, info) => {
 const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (tabs.close)
 
 chrome.tabs.onRemoved.addListener((tabId, info) => {
+  if (restoring) return;
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
   const s = spaceOfTab(tabId);
@@ -754,16 +842,26 @@ chrome.tabs.onRemoved.addListener((tabId, info) => {
     endSpace(s, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);
     return;
   }
+  if (!info.isWindowClosing) refreshTabs(s);
   persist();
   pushUi();
 });
 
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (restoring) return;
   if (!spaceOfTab(tabId)) return;
   if (change.url || change.title || change.status) {
-    tabInfo.set(tabId, { url: tab.url, title: tab.title, active: tab.active });
+    tabInfo.set(tabId, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
+    persist();
     pushUi();
   }
+});
+
+chrome.tabs.onMoved.addListener(async (tabId) => {
+  const s = spaceOfTab(tabId);
+  if (!s || restoring) return;
+  await reconcileTabs(s);
+  persist();
 });
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
@@ -774,10 +872,12 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
     const info = tabInfo.get(id) || {};
     tabInfo.set(id, { ...info, active: id === tabId });
   }
+  persist();
   pushUi();
 });
 
 chrome.windows.onRemoved.addListener((windowId) => {
+  if (restoring) return;
   const s = spaceOfWindow(windowId);
   if (!s) return;
   const closing = closingSpaces.get(s.id);
@@ -1044,7 +1144,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         pendingAgentTabs.add(tab.id!);
         setTimeout(() => pendingAgentTabs.delete(tab.id!), 5000);
         addTab(s, { tabId: tab.id!, openedBy: 'agent', managed: true });
-        tabInfo.set(tab.id!, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active });
+        tabInfo.set(tab.id!, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
         await ensureGroup(s, [tab.id!]);
         persist();
         broadcastState(tab.id!, overlayStateFor(s));
@@ -1294,10 +1394,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       spaceId = spaceOfTab(tabId)?.id;
       if (spaceId === undefined) return false;
     }
-    handleHuman(msg.action, spaceId, msg.extra || {}).then(
-      (result) => sendResponse({ ok: true, result }),
-      (e) => sendResponse({ ok: false, error: toWireError(e) }),
-    );
+    void ready.then(() => handleHuman(msg.action, spaceId, msg.extra || {})).then(async (result) => {
+      await saving; sendResponse({ ok: true, result });
+    }).catch((e) => sendResponse({ ok: false, error: toWireError(e) }));
     return true;
   }
   return false;
@@ -1416,12 +1515,11 @@ function connectBroker() {
   port.onMessage.addListener((msg: BrokerToExtension) => {
     brokerBackoff = 1000;
     if (msg.t === 'ping') brokerSend({ t: 'pong', n: msg.n });
-    else if (msg.t === 'agent') onAgent(msg.agentKey, msg.agentName, msg.connected);
+    else if (msg.t === 'agent') onAgent(msg.agentKey, msg.agentName, msg.connected, msg.reconnectProof);
     else if (msg.t === 'req') {
-      handleRequest(msg.agentKey, msg.op, msg.args || {}).then(
-        (result) => brokerSend({ t: 'res', id: msg.id, ok: true, result }),
-        (e) => brokerSend({ t: 'res', id: msg.id, ok: false, error: toWireError(e) }),
-      );
+      void handleRequest(msg.agentKey, msg.op, msg.args || {}).then(async (result) => {
+        await saving; brokerSend({ t: 'res', id: msg.id, ok: true, result });
+      }).catch((e) => brokerSend({ t: 'res', id: msg.id, ok: false, error: toWireError(e) }));
     }
   });
   port.onDisconnect.addListener(() => {
@@ -1440,10 +1538,11 @@ function scheduleReconnect() {
   brokerBackoff = Math.min(brokerBackoff * 2, 30_000);
 }
 
-function onAgent(agentKey: string, name: string, connected: boolean) {
-  agents.set(agentKey, { name, connected });
+function onAgent(agentKey: string, name: string, connected: boolean, reconnectProof?: string) {
+  agents.set(agentKey, { name, connected, reconnectProof: connected ? reconnectProof : agents.get(agentKey)?.reconnectProof });
   for (const s of spaces.values()) {
     if (s.ctl.owner !== agentKey) continue;
+    if (connected && s.reclaim && !mayReclaim(s.reclaim, agentKey, reconnectProof)) continue;
     if (!connected) {
       applyControl(s, { type: 'AGENT_DISCONNECTED', agent: agentKey });
       executors.get(s.id)?.cancelQueued(ErrorCode.USER_IN_CONTROL, 'The owning agent disconnected.');
@@ -1462,7 +1561,7 @@ function onAgent(agentKey: string, name: string, connected: boolean) {
 chrome.alarms.create('overtake-keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'overtake-keepalive') {
-    if (!brokerPort) connectBroker();
+    if (!brokerPort) void ready.then(connectBroker);
     else brokerSend({ t: 'pong', n: Date.now() });
   }
 });
@@ -1497,7 +1596,8 @@ async function openOverview() {
 // ---------------------------------------------------------------------------
 // Boot
 
-void restore().then(() => {
+const ready = restore();
+void ready.then(() => {
   connectBroker();
   updateBadge();
-});
+}).catch(() => { console.error('Space recovery failed; agent bridge remains disconnected'); });

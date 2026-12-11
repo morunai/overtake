@@ -198,8 +198,11 @@ export class Recorder {
       r.actions.push({ ...rest, ...(rest.url ? { url: redactUrl(rest.url) } : {}), t: at - r.startedAt, tEnd: endedAt - r.startedAt, says: describeAction(e) });
     });
     engine.subscribe((e) => {
+      if (e.type === 'extension' && !e.connected) {
+        for (const r of this.#active.values()) void this.#finish(r.tabId, 'the browser connection was lost', true).catch(() => {});
+      }
       if (e.type === 'tab-closed') void this.#finish(e.tabId, 'the tab was closed').catch(() => {});
-      if (e.type === 'space-closed') for (const r of this.#active.values()) void this.#engine.spaceOf(r.tabId).catch(() => this.#finish(r.tabId, 'the Space was closed'));
+      if (e.type === 'space-closed') for (const r of this.#active.values()) void this.#engine.spaceOf(r.tabId).catch(() => this.#finish(r.tabId, 'the Space was closed')).catch(() => {});
     });
   }
 
@@ -297,10 +300,10 @@ export class Recorder {
   }
 
   /** A frame of the page as it is, when the screencast has sent none yet. */
-  async #firstFrame(r: Rec) {
-    if (r.frames.length || r.pending) return;
+  async #firstFrame(r: Rec, finishing = false) {
+    if ((r.stopping && !finishing) || !this.#active.has(r.tabId) || r.frames.length || r.pending) return;
     const shot = await this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }).catch(() => null);
-    if (!shot?.data || r.frames.length || r.pending) return;
+    if (!shot?.data || (r.stopping && !finishing) || !this.#active.has(r.tabId) || r.frames.length || r.pending) return;
     this.#write(r, { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: 1, deviceWidth: r.viewport.w, deviceHeight: r.viewport.h, scrollOffsetX: 0, scrollOffsetY: 0 } });
   }
 
@@ -314,15 +317,17 @@ export class Recorder {
     if (r.bytes > MAX_BYTES) void this.#finish(r.tabId, `the ${MAX_BYTES / 1048576} MB limit`).catch(() => {});
   }
 
-  #finish(tabId: number, by: string): Promise<Timeline> {
+  #finish(tabId: number, by: string, disconnected = false): Promise<Timeline> {
     const r = this.#active.get(tabId);
     if (!r) return Promise.reject(new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is not being recorded.`));
     if (r.stopping) return r.stopping;
     r.stopping = (async () => {
       clearTimeout(r.limitTimer);
-      if (!r.frames.length && !r.pending) await this.#firstFrame(r);
-      await this.#engine.stopScreencast(tabId);
-      await this.#engine.recordState(tabId, null).catch(() => {});
+      if (!disconnected) {
+        if (!r.frames.length && !r.pending) await this.#firstFrame(r, true);
+        await this.#engine.stopScreencast(tabId);
+        await this.#engine.recordState(tabId, null).catch(() => {});
+      }
       if (r.flushTimer) clearTimeout(r.flushTimer);
       if (r.pending) {
         // #frame drops frames once stopping is set; this one was already taken.
@@ -346,7 +351,7 @@ export class Recorder {
       await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
       this.#active.delete(tabId);
       this.#stopped.set(tabId, tl);
-      void this.#engine.panelData(tabId, { recording: { id: tl.id, dir: r.dir, seconds: Math.round(tl.durationMs / 1000), stoppedBy: by } }).catch(() => {});
+      if (!disconnected) void this.#engine.panelData(tabId, { recording: { id: tl.id, dir: r.dir, seconds: Math.round(tl.durationMs / 1000), stoppedBy: by } }).catch(() => {});
       return tl;
     })();
     return r.stopping;

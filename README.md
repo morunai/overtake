@@ -59,6 +59,7 @@ remote debugging port.
 - **Your real browser.** Agents work inside your own Chrome profile, so sites you are signed in
   to just work. An optional isolated profile is available when you want a clean identity.
 - **Spaces.** One window per task, with an overview page of live previews for every Space.
+  Windows, tab URLs, names and tab provenance survive Chrome and service-worker restarts.
 - **Explicit control.** Take over, pause, resume, stop and give back from a dock on the page,
   the toolbar icon or a hotkey. Human input is blocked while the agent drives, and agent
   commands are refused while you drive.
@@ -397,7 +398,15 @@ used. Human actions are simulated as trusted mouse and keyboard events.
   they can include a little of the page around the iframe's corners.
 - Commands to a tab run one at a time, so a frame that is busy running script delays the tab's
   next commands until it answers.
-- Spaces end when Chrome closes and are not restored.
+- Spaces restore released under human control. The original MCP server process can explicitly
+  reclaim an eligible Space when it reconnects; a new process, even with the same agent name,
+  needs a human assignment in the overview. A prior takeover, pause or stop also needs human
+  assignment. Recordings stop and reports stop collecting when the browser connection is lost.
+- Across Chrome restarts, Spaces reopen their URLs in new dedicated windows. Chrome's own
+  "Continue where you left off" may also reopen the old windows; those copies remain ordinary
+  human tabs. Overtake never matches a user's tabs by URL or reuses ids from a previous run.
+  Page history, form contents and inline `data:`/`blob:` pages are not restored. URLs are kept
+  locally in extension storage and may contain sensitive query strings.
 - Certificate errors cannot be bypassed from an extension. On an untrusted certificate (such as a
   local dev server) the agent gets `CERT_ERROR` and hands off; click **Advanced**, then **Proceed**
   once and Chrome remembers it for that site until it restarts. A trusted local certificate
@@ -408,7 +417,7 @@ used. Human actions are simulated as trusted mouse and keyboard events.
 
 ## Roadmap
 
-- Restore Spaces across Chrome restarts.
+- [x] Restore Spaces across Chrome restarts.
 - Per-frame input permits for cross-origin iframes.
 
 ## Contributing

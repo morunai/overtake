@@ -78,3 +78,41 @@ test('render mode draws a still frame after asynchronous image decoding', async 
   assert.equal(window.__overtake.seek(0), false, 'a loaded unchanged frame can still be cached');
   assert.equal(drawn, 1);
 });
+
+test('disconnect finalizes captured recording frames without reconnecting to any page', async () => {
+  const { Recorder } = await import('../../mcp/recorder.ts');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  let listener: (e: any) => void = () => {};
+  let frame: (f: any) => void = () => {};
+  let disconnected = false;
+  let rejectSpace: ((e: Error) => void) | undefined;
+  let browserCalls = 0;
+  const browserCall = async () => { if (disconnected) browserCalls++; };
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {},
+    onFrame: (fn: typeof frame) => { frame = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600, url: 'https://example.test/', title: 'Test' } }),
+    recordState: browserCall, startScreencast: browserCall, stopScreencast: browserCall, panelData: browserCall, cdp: browserCall,
+    overlayHiddenAt: () => false,
+    spaceOf: () => new Promise((_, reject) => { rejectSpace = reject; }),
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'record-restart-unit-'));
+  try {
+    const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
+    const started = await recorder.start(1, {});
+    frame({ tabId: 1, data: Buffer.from('captured frame').toString('base64'), receivedAt: Date.now(), metadata: { deviceWidth: 800, deviceHeight: 600 } });
+    listener({ type: 'space-closed', spaceId: 1 });
+    disconnected = true;
+    listener({ type: 'extension', connected: false });
+    const stopped = await recorder.stop(1);
+    const timeline = JSON.parse(await readFile(join(dir, started.recording, 'timeline.json'), 'utf8'));
+    assert.equal(stopped.frames, 1);
+    assert.equal(timeline.stoppedBy, 'the browser connection was lost');
+    assert.equal(recorder.active(1), false);
+    rejectSpace!(new Error('late Space close after recording finalized'));
+    await new Promise(resolve => setTimeout(resolve, 450)); // delayed first-frame fallback must also stop
+    assert.equal(browserCalls, 0);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
