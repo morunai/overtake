@@ -26,15 +26,17 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Check Chrome stable and prepare Xvfb
+      - name: Install current Google Chrome stable and prepare Xvfb
         run: |
-          # ubuntu-latest includes branded Chrome stable. Do not substitute Chromium.
+          # The runner image can lag the stable release used on the Debian VM.
           test "$(dpkg --print-architecture)" = amd64
+          curl --fail --location --silent --show-error --retry 3 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o "$RUNNER_TEMP/chrome.deb"
+          sudo apt-get install -y "$RUNNER_TEMP/chrome.deb" xvfb xauth
           google-chrome-stable --version
-          if ! command -v xvfb-run || ! command -v xauth; then
-            sudo apt-get update
-            sudo apt-get install -y xvfb xauth
-          fi
+          printf 'Available CPUs: '; nproc
+          free -h
+          df -h /dev/shm
+          uptime
 
       - run: npm ci
       - run: npm run typecheck
