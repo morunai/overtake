@@ -118,6 +118,8 @@ export interface HelloMessage {
   token: string;
   agentKey: string;
   agentName: string;
+  /** Private per-process reconnect secret. Never returned in summaries or logs. */
+  reconnectSecret?: string;
 }
 
 export type ClientMessage = HelloMessage | RequestMessage;
@@ -193,7 +195,7 @@ export const OPERATIONS: readonly Operation[] = [
 
 export type BrokerToExtension =
   | { t: 'req'; id: number; agentKey: string; op: Operation; args: Record<string, unknown> }
-  | { t: 'agent'; agentKey: string; agentName: string; connected: boolean }
+  | { t: 'agent'; agentKey: string; agentName: string; connected: boolean; reconnectProof?: string }
   | { t: 'ping'; n: number };
 
 export type ExtensionToBroker =

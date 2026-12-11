@@ -78,3 +78,133 @@ test('render mode draws a still frame after asynchronous image decoding', async 
   assert.equal(window.__overtake.seek(0), false, 'a loaded unchanged frame can still be cached');
   assert.equal(drawn, 1);
 });
+
+test('disconnect finalizes captured recording frames without reconnecting to any page', async () => {
+  const { Recorder } = await import('../../mcp/recorder.ts');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  let listener: (e: any) => void = () => {};
+  let frame: (f: any) => void = () => {};
+  let disconnected = false;
+  let rejectSpace: ((e: Error) => void) | undefined;
+  let browserCalls = 0;
+  const browserCall = async () => { if (disconnected) browserCalls++; };
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {},
+    onFrame: (fn: typeof frame) => { frame = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600, url: 'https://example.test/', title: 'Test' } }),
+    recordState: browserCall, startScreencast: browserCall, stopScreencast: browserCall, panelData: browserCall, cdp: browserCall,
+    overlayHiddenAt: () => false,
+    spaceOf: () => new Promise((_, reject) => { rejectSpace = reject; }),
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'record-restart-unit-'));
+  try {
+    const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
+    const started = await recorder.start(1, {});
+    frame({ tabId: 1, data: Buffer.from('captured frame').toString('base64'), receivedAt: Date.now(), metadata: { deviceWidth: 800, deviceHeight: 600 } });
+    listener({ type: 'space-closed', spaceId: 1 });
+    disconnected = true;
+    listener({ type: 'extension', connected: false });
+    const stopped = await recorder.stop(1);
+    const timeline = JSON.parse(await readFile(join(dir, started.recording, 'timeline.json'), 'utf8'));
+    assert.equal(stopped.frames, 1);
+    assert.equal(timeline.stoppedBy, 'the browser connection was lost');
+    assert.equal(recorder.active(1), false);
+    rejectSpace!(new Error('late Space close after recording finalized'));
+    await new Promise(resolve => setTimeout(resolve, 450)); // delayed first-frame fallback must also stop
+    assert.equal(browserCalls, 0);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
+  test(`disconnect cancels a recording start pending in ${phase} without disturbing a fresh start`, async () => {
+    const { Recorder } = await import('../../mcp/recorder.ts');
+    const { mkdtemp, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    let listener: (e: any) => void = () => {};
+    let reached!: () => void, release!: () => void;
+    const ready = new Promise<void>(resolve => { reached = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let blocked = false;
+    const calls: string[] = [];
+    const wait = async (at: string) => {
+      calls.push(at);
+      if (phase === at && !blocked) { blocked = true; reached(); await held; }
+    };
+    const engine = {
+      wantsActionNames: () => false, onAction: () => {}, onFrame: () => {},
+      subscribe: (fn: typeof listener) => { listener = fn; },
+      evaluate: async () => { await wait('evaluate'); return { ok: true, value: { w: 800, h: 600 } }; },
+      recordState: async (_tabId: number, mode: unknown) => { await wait(mode ? 'recordState' : 'clearState'); },
+      startScreencast: async () => { await wait('startScreencast'); },
+      stopScreencast: async () => {}, panelData: async () => {}, cdp: async () => null,
+    };
+    const dir = await mkdtemp(join(tmpdir(), 'record-pending-disconnect-'));
+    const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
+    try {
+      const pending = recorder.start(1);
+      const rejected = assert.rejects(pending, /browser disconnected while the recording was starting/);
+      await ready;
+      listener({ type: 'extension', connected: false });
+      if (recorder.active(1)) await recorder.stop(1);
+      // The reconnected owner can start a new recording before the old call unwinds.
+      await recorder.start(1);
+      const before = calls.length;
+      release();
+      await rejected;
+      assert.equal(calls.length, before, 'the cancelled start makes no more browser calls');
+      assert.equal(recorder.active(1), true, 'the stale start cannot delete a new recording');
+      await recorder.stop(1);
+    } finally {
+      release();
+      if (recorder.active(1)) await recorder.stop(1).catch(() => {});
+      await new Promise(resolve => setTimeout(resolve, 450));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('screencast setup cannot continue after ensureTab spans a browser disconnect', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { Engine } = await import('../../mcp/engine.ts');
+  const client = new EventEmitter();
+  const requests: string[] = [];
+  Object.assign(client, { request: async (_op: string, args: any) => { requests.push(args.method); return {}; } });
+  const engine = new Engine(client as any);
+  let reached!: () => void, release!: () => void;
+  const ready = new Promise<void>(resolve => { reached = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  engine.ensureTab = async () => { reached(); await held; return {} as any; };
+  const pending = engine.startScreencast(1, { format: 'jpeg' });
+  const rejected = assert.rejects(pending, /browser disconnected while the screencast was starting/);
+  await ready;
+  client.emit('event', { type: 'extension', connected: false });
+  release();
+  await rejected;
+  assert.deepEqual(requests, []);
+  client.emit('event', { type: 'debugger-attached', tabId: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [], 'cancelled screencasts are not restarted on debugger attachment');
+});
+
+test('a debugger reattachment cannot revive a screencast after browser disconnect', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { Engine } = await import('../../mcp/engine.ts');
+  const client = new EventEmitter();
+  const requests: string[] = [];
+  Object.assign(client, { request: async (_op: string, args: any) => { requests.push(args.method); return {}; } });
+  const engine = new Engine(client as any);
+  engine.ensureTab = async () => ({} as any);
+  await engine.startScreencast(1, { format: 'jpeg' });
+  requests.length = 0;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  engine.ensureTab = async () => { await held; return {} as any; };
+  client.emit('event', { type: 'debugger-attached', tabId: 1 });
+  client.emit('event', { type: 'extension', connected: false });
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, []);
+});

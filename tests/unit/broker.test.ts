@@ -134,3 +134,18 @@ test('unknown operations are rejected by the broker', async () => {
   await assert.rejects(a.request('shell.exec' as never, {}), (e: Error & { code: string }) => e.code === 'BAD_REQUEST');
   a.close();
 });
+
+test('reconnect proof is derived from a private secret and never sent to other clients', async () => {
+  const { createHash } = await import('node:crypto');
+  const secret = 's'.repeat(43);
+  const raw = net.connect(sock);
+  await new Promise((r) => raw.on('connect', r));
+  raw.write(JSON.stringify({ t: 'hello', protocol: 1, token: TOKEN, agentKey: 'proofagent_1', agentName: 'proof', reconnectSecret: secret, reconnectProof: 'forged' }) + '\n');
+  const welcome = await new Promise<string>((r) => raw.once('data', (d) => r(String(d))));
+  const announced = await nextMsg((m) => m.t === 'agent' && m.agentKey === 'proofagent_1' && m.connected === true);
+  assert.equal(announced.reconnectProof, createHash('sha256').update(secret).digest('hex'));
+  assert.doesNotMatch(JSON.stringify(announced) + welcome, new RegExp(secret));
+  assert.doesNotMatch(welcome, /reconnectProof|reconnectSecret/);
+  raw.destroy();
+  await nextMsg((m) => m.t === 'agent' && m.agentKey === 'proofagent_1' && m.connected === false);
+});

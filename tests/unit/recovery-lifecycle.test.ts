@@ -1,0 +1,98 @@
+// Exercise the actual background bootstrap with Chrome held at its final storage
+// await. Human tab moves in this interval must not be dropped or become managed.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+function event() {
+  const listeners: ((...args: any[]) => any)[] = [];
+  return { addListener: (fn: (...args: any[]) => any) => listeners.push(fn), fire: (...args: any[]) => listeners.map(fn => fn(...args)) };
+}
+
+test('tab movement and creation during recovery cannot leave agent access outside a Space', async () => {
+  const tabs = new Map<number, any>([
+    [11, { id: 11, windowId: 1, index: 0, url: 'https://one.test/', active: true }],
+    [22, { id: 22, windowId: 2, index: 0, url: 'https://two.test/', active: true }],
+  ]);
+  const saved = [1, 2].map(id => ({
+    id, name: `Space ${id}`, windowId: id, createdBy: 'agent', createdAt: id,
+    reclaim: { agentKey: 'original-owner', proof: 'private-proof' },
+    tabs: [{ tabId: id * 11, openedBy: 'agent', managed: true, url: `https://${id}.test/`, active: true }],
+  }));
+  let dock: any;
+  let checkpoint: any = { version: 1, epoch: 'same-run', nextSpaceId: 3, spaces: saved };
+  let atFinalAwait!: () => void, finishRecovery!: () => void, booted!: () => void;
+  const reached = new Promise<void>(resolve => { atFinalAwait = resolve; });
+  const held = new Promise<void>(resolve => { finishRecovery = resolve; });
+  const ready = new Promise<void>(resolve => { booted = resolve; });
+  const replies: any[] = [];
+  let debuggerAttachments = 0;
+  const port = { onMessage: event(), onDisconnect: event(), postMessage: (msg: any) => { replies.push(msg); if (msg.t === 'ready') booted(); } };
+  const fake = {
+    storage: {
+      local: { setAccessLevel: async () => {}, get: async (key: string) => key === 'spaceCheckpoint' ? { spaceCheckpoint: checkpoint } : { 'overtake.dockPos': dock }, set: async (v: any) => { if ('spaceCheckpoint' in v) checkpoint = v.spaceCheckpoint; if ('overtake.dockPos' in v) dock = v['overtake.dockPos']; } },
+      session: { get: async () => ({ spaceEpoch: 'same-run' }), set: async () => {}, remove: async () => { atFinalAwait(); await held; } },
+    },
+    tabs: {
+      onCreated: event(), onAttached: event(), onDetached: event(), onRemoved: event(), onUpdated: event(), onMoved: event(), onActivated: event(),
+      query: async ({ windowId }: any) => [...tabs.values()].filter(t => t.windowId === windowId),
+      sendMessage: async () => 'ack',
+    },
+    windows: { getAll: async () => [{ id: 1 }, { id: 2 }], onRemoved: event() },
+    debugger: { onEvent: event(), onDetach: event(), getTargets: async () => [], attach: async () => { debuggerAttachments++; } },
+    runtime: { id: 'unit-extension', onMessage: event(), onConnect: event(), connectNative: () => port, getManifest: () => ({ version: 'test' }) },
+    action: { onClicked: event(), setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    commands: { onCommand: event() }, downloads: { onCreated: event() },
+    alarms: { create: () => {}, onAlarm: event() },
+    webNavigation: { getAllFrames: async () => [{ frameId: 0 }], getFrame: async () => ({ frameId: 0 }), onCommitted: event() },
+  };
+  const previous = (globalThis as any).chrome;
+  (globalThis as any).chrome = fake;
+  try {
+    await import('../../extension/src/background/main.ts');
+    await reached;
+    tabs.get(11).windowId = 3;
+    fake.tabs.onDetached.fire(11, { oldWindowId: 1, oldPosition: 0 });
+    fake.tabs.onAttached.fire(11, { newWindowId: 3, newPosition: 0 });
+    const human = { id: 33, windowId: 1, index: 0, url: 'https://human.test/', active: true };
+    tabs.set(33, human);
+    fake.tabs.onCreated.fire(human);
+    finishRecovery();
+    await ready;
+    const snapshot = () => {
+      let value: any;
+      fake.runtime.onMessage.fire({ type: 'overtake:ui:get' }, {}, (v: any) => { value = v; });
+      return value;
+    };
+    const space = snapshot().spaces.find((s: any) => s.spaceId === 1);
+    assert.deepEqual(space.tabs.map((t: any) => [t.tabId, t.openedBy, t.managed]), [[33, 'user', false]]);
+    port.onMessage.fire({ t: 'agent', agentKey: 'original-owner', agentName: 'owner', connected: true, reconnectProof: 'private-proof' });
+    port.onMessage.fire({ t: 'req', id: 1, agentKey: 'original-owner', op: 'space.claim', args: { spaceId: 1 } });
+    port.onMessage.fire({ t: 'req', id: 2, agentKey: 'original-owner', op: 'cdp', args: { tabId: 11, method: 'Runtime.evaluate', params: { expression: '1' } } });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(replies.find(m => m.t === 'res' && m.id === 1).ok, true);
+    assert.equal(replies.find(m => m.t === 'res' && m.id === 2).error.code, 'TAB_NOT_IN_SPACE');
+    assert.equal(debuggerAttachments, 0);
+    assert.ok(!checkpoint.spaces[0].tabs.some((t: any) => t.tabId === 11));
+    // An old native host with no connection proof cannot authorize a restored Space.
+    port.onMessage.fire({ t: 'agent', agentKey: 'old-host-client', agentName: 'legacy', connected: true });
+    const refused: any = await new Promise(resolve => fake.runtime.onMessage.fire(
+      { type: 'overtake:human', action: 'assign', spaceId: 1, extra: { agentKey: 'old-host-client' } },
+      { id: 'unit-extension', url: 'chrome-extension://unit-extension/overview.html' }, resolve,
+    ));
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error.code, 'UNAUTHORIZED');
+    assert.equal(snapshot().spaces[0].owner, 'original-owner');
+    assert.equal(snapshot().spaces[0].tabs[0].managed, false);
+    const preference = (msg: any) => new Promise<any>(resolve => fake.runtime.onMessage.fire(
+      { type: 'overtake:dock', ...msg }, { id: 'unit-extension', tab: { id: 33 }, frameId: 0 }, resolve,
+    ));
+    assert.equal((await preference({ action: 'set', position: { x: NaN, y: 10 } })).ok, false);
+    assert.equal((await preference({ action: 'set', position: { x: 120, y: 80, stash: 'left', spaceCheckpoint: 'cannot overwrite' } })).ok, true);
+    assert.deepEqual(await preference({ action: 'get', key: 'spaceCheckpoint' }), { x: 120, y: 80, stash: 'left' });
+    assert.ok(checkpoint.spaces, 'dock writes cannot replace the checkpoint');
+  } finally {
+    finishRecovery();
+    await new Promise(resolve => setTimeout(resolve, 450));
+    (globalThis as any).chrome = previous;
+  }
+});

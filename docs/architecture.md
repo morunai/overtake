@@ -214,8 +214,63 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   isolation, `scripts/isolated-chrome.mjs <name>` runs a **separate Chrome process with its
   own profile**: same extension, its own broker and socket, controlled over
   `--remote-debugging-pipe` (no port). The isolation E2E test verifies it shares nothing.
-* State lives in `chrome.storage.session`, so it survives service-worker restarts. After a
-  restart, no Space comes back in an agent state.
+* A versioned checkpoint in `chrome.storage.local` stores only Space ids, names, creation
+  provenance/time, window ids, ordered tab ids/URLs/active flags, `openedBy`, `managed`, and
+  private reclaim verifiers. It stores no cookies, page storage, titles, screenshots, network
+  captures, reports or recording frames. Only `http(s)` URLs and `about:blank` are kept;
+  `data:`, `blob:`, `file:`, `chrome:` and executable URLs become `about:blank`, and sensitive
+  query and fragment parameters are masked with the same rules as network results. A stored
+  checkpoint is validated entry by entry when read: malformed Spaces or tabs are dropped, and
+  recovery failures never keep the broker connection closed. Storage is restricted to
+  trusted extension contexts; verifiers never enter summaries, UI messages or logs.
+  Content scripts read and save only validated dock preferences through a dedicated background
+  message handler, without direct access to checkpoint storage.
+* A random epoch in `chrome.storage.session` binds saved Chrome ids to one browser run.
+  On a worker restart, existing Space windows are reconciled by their live ids. Missing tabs
+  are removed and unknown tabs are human-owned and unmanaged. Lifecycle events arriving
+  during recovery are queued and replayed before the bridge opens, including moves out of a
+  Space after its initial reconciliation. On a new Chrome run, ids are untrusted and saved
+  Spaces become dormant: no window opens on launch. A dormant Space is listed under Saved
+  Spaces in the overview (name and tab count only) and reopens in a new dedicated window when
+  its original session reconnects with a matching proof, or when the human restores it.
+  Reopening keeps tab order, active tab, name, `openedBy` and `managed`; a page Chrome refuses
+  to open becomes a blank tab. Dormant Spaces expire after 7 days or when forgotten. No URL
+  matching or adoption of existing human tabs occurs, so Chrome's own session restore can
+  leave ordinary windows with the human. When the extension reloads while Chrome keeps
+  running (`runtime.onInstalled` without `onStartup`), a saved Space is adopted only if its
+  window id still exists and holds every saved tab id with the same masked URL; otherwise it
+  becomes dormant. History and form contents are not saved. Closing a Space or its last agent
+  tab explicitly still ends it.
+* All recovered Spaces start `USER_CONTROL(released)`, owner cleared, visible in the overview.
+  Reconnecting never claims a Space automatically. Each MCP process generates a private
+  256-bit reconnect secret in addition to its public process-lifetime agentKey. The
+  authenticated broker hashes that secret and stamps its verifier on connection notices;
+  a client cannot supply the verifier directly. Recovery permits an explicit `space_claim`
+  only with both the original key and verifier. Another process, including one copying the
+  public key or agent name, cannot claim or operate it. Legacy clients without a secret
+  require human assignment for their current connection; the broker gives them a random
+  connection-only proof that changes on reconnect. These reservations continue after reclaim,
+  assignment and disconnect. Human assignment replaces the reservation with the assigned
+  connection's proof. A native host too old to send proofs must be updated before assigning a
+  restored Space. CDP events are also delivered only to a connected, proof-matched owner.
+* A prior human takeover, pause, stop, an unowned Space, or an explicit release has no
+  reclaim right after recovery. The human must assign a connected agent in the overview.
+  Human assignment authorizes the whole Space as usual, while `openedBy: user` still prevents
+  agent closure of human tabs. Taking over a recovered Space revokes reclaim until a human
+  Give back or assignment. New MCP processes do not inherit an old process's secret.
+* Before recovery exposes the bridge, old Space debugger attachments are detached, resetting
+  breakpoints, Fetch interception, emulation, screencasts and the native input gate. No debugger
+  is attached automatically. All overlays receive released state with the input shield off;
+  the existing dead-runtime heartbeat also fails open. CDP attaches lazily after authorized
+  reclaim and the engine builds fresh domain state, refs and child sessions.
+* Browser connection loss stops active recordings, finalizing already captured frames to the
+  existing owner-only recording directory when the MCP process survives. It also cancels
+  recording starts still awaiting setup, even if the owner reconnects and reclaims before
+  that setup returns. Starting a recording again requires a new request. Reports freeze for
+  export, and engine refs, captured browser state and interception rules are dropped. The panel's
+  transient report/recording data is not recovered. Existing exported files and recordings
+  remain under their normal retention policy. If the MCP process also exits, unfinished
+  in-memory reports are lost; no report or recording is automatically resumed.
 
 ## Security model
 
@@ -257,5 +312,7 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 | Debugger re-attached (e.g. after Stop) | `debugger-attached` event → the engine rebuilds domain state and child sessions |
 | Agent process exits | broker → extension: Space goes to `USER_CONTROL(agent-disconnected)`, shield removed, queue rejected |
 | Extension reloaded or removed | content scripts detect a dead runtime → shield removes itself (fail-open heartbeat, 2 s) |
-| Service worker restarts | the native port keeps it alive; if it restarts anyway, Spaces restore without agent control |
+| Service worker restarts | live windows reconcile, old debuggers detach, Spaces restore released; original session may explicitly reclaim |
+| Chrome quits and starts | Spaces wait as Saved Spaces; the original session reconnecting or the human reopens each in a dedicated window, released; stale ids never authorize existing tabs |
+| Extension reloaded while Chrome runs | a Space window still holding the same tabs and pages is adopted, released; others wait as Saved Spaces |
 | Protected page | `PROTECTED_PAGE`, never a fake success |

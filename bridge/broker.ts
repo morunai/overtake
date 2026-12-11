@@ -15,7 +15,7 @@
 
 import net from 'node:net';
 import { appendFileSync, unlinkSync, chmodSync, existsSync } from 'node:fs';
-import { timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 import { ensureHome, readOrCreateToken, paths } from './paths.ts';
 import { NativeReader, writeNative } from './native-io.ts';
 import { PROTOCOL_VERSION, ErrorCode, OPERATIONS } from '../shared/protocol.ts';
@@ -41,6 +41,7 @@ interface Client {
   sock: net.Socket;
   agentKey: string | null;
   agentName: string;
+  reconnectProof?: string;
   buf: string;
 }
 
@@ -94,9 +95,14 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
     }
     c.agentKey = msg.agentKey;
     c.agentName = String(msg.agentName || 'agent').replace(/[^\w .:@#()-]/g, '').slice(0, 64) || 'agent';
+    // Legacy clients can be assigned for this connection, but cannot inherit a
+    // previous connection's reservation by copying its public key.
+    const secret = typeof msg.reconnectSecret === 'string' && /^[A-Za-z0-9_-]{43}$/.test(msg.reconnectSecret)
+      ? msg.reconnectSecret : randomBytes(32).toString('base64url');
+    c.reconnectProof = createHash('sha256').update(secret).digest('hex');
     byAgent.set(c.agentKey, c);
     log('agent connected', c.agentName, c.agentKey.slice(0, 6));
-    sendToExtension({ t: 'agent', agentKey: c.agentKey, agentName: c.agentName, connected: true });
+    sendToExtension({ t: 'agent', agentKey: c.agentKey, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
     sendToClient(c, { t: 'welcome', agentKey: c.agentKey, extensionReady });
     return;
   }
@@ -131,7 +137,7 @@ function onExtensionMessage(msg: ExtensionToBroker) {
       extensionReady = true;
       log('extension ready', msg.extensionVersion);
       // Re-announce agents that connected before the extension finished starting.
-      for (const c of byAgent.values()) sendToExtension({ t: 'agent', agentKey: c.agentKey!, agentName: c.agentName, connected: true });
+      for (const c of byAgent.values()) sendToExtension({ t: 'agent', agentKey: c.agentKey!, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
       for (const c of byAgent.values()) sendToClient(c, { t: 'evt', event: { type: 'extension', connected: true } });
       return;
     case 'res': {

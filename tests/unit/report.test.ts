@@ -157,3 +157,81 @@ test('metadata is masked and the open step keeps captured evidence after tab clo
     assert.match(md, /redacted/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('browser disconnect freezes reports for export and an explicit new report starts fresh', async () => {
+  const { Reports } = await import('../../mcp/report.ts');
+  let listener: (e: any) => void = () => {};
+  let onAction: (e: any) => void = () => {};
+  let entries: any[] = [];
+  const engine = {
+    wantsActionNames: () => false,
+    onAction: (fn: typeof onAction) => { onAction = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => ({ ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: 'https://shop.test/' } }),
+    requestEntries: () => entries, panelData: async () => {},
+  };
+  const reports = new Reports(engine as any, () => 'test');
+  await reports.start(1, { title: 'Before restart' });
+  await reports.step(1, { title: 'Old step' });
+  entries = [{ requestId: 'old', url: 'https://shop.test/api/old', method: 'GET', type: 'Fetch', status: 200, startedAt: Date.now() }];
+  listener({ type: 'cdp', tabId: 1, method: 'Network.loadingFinished' });
+  entries = [];
+  listener({ type: 'extension', connected: false });
+  await assert.rejects(reports.step(1, { title: 'Cannot continue' }), /TAB_CLOSED|browser connection was lost/);
+  onAction({ kind: 'click', tabId: 1, at: Date.now(), endedAt: Date.now(), target: 'late action' });
+  const frozen = reports.get(1);
+  assert.equal(frozen.steps[0].requests[0].requestId, 'old');
+  assert.equal(frozen.steps[0].actions.length, 0);
+  await reports.start(1, { title: 'Explicit new report' });
+  assert.equal(reports.get(1).steps.length, 0);
+});
+
+test('an in-flight report step cannot overwrite frozen evidence or append after disconnect', async () => {
+  const { Reports } = await import('../../mcp/report.ts');
+  let listener: (e: any) => void = () => {};
+  let entries: any[] = [];
+  let finishSettle!: () => void;
+  let screenshots = 0;
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => ({ ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: 'https://shop.test/' } }),
+    requestEntries: () => entries, panelData: async () => {},
+    settle: () => new Promise<void>(resolve => { finishSettle = resolve; }),
+    screenshot: async () => { screenshots++; return {}; },
+  };
+  const reports = new Reports(engine as any, () => 'test');
+  await reports.start(1, { title: 'Interrupted report' });
+  await reports.step(1, { title: 'Step one' });
+  entries = [{ requestId: 'saved', url: 'https://shop.test/api', method: 'GET', type: 'Fetch', status: 200, startedAt: Date.now() }];
+  listener({ type: 'cdp', tabId: 1, method: 'Network.loadingFinished' });
+  const pending = reports.step(1, { title: 'Must not append' });
+  listener({ type: 'extension', connected: false });
+  entries = [];
+  finishSettle();
+  await assert.rejects(pending, /browser connection was lost/);
+  const report = reports.get(1);
+  assert.equal(report.steps.length, 1);
+  assert.equal(report.steps[0].requests[0].requestId, 'saved');
+  assert.equal(screenshots, 0);
+});
+
+test('a pending report start cannot replace frozen evidence or enable steps after disconnect', async () => {
+  const { Reports } = await import('../../mcp/report.ts');
+  let listener: (e: any) => void = () => {};
+  let finishEvaluate!: (value: any) => void;
+  const env = { ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: 'https://shop.test/' } };
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => env, requestEntries: () => [], panelData: async () => {},
+  };
+  const reports = new Reports(engine as any, () => 'test');
+  await reports.start(1, { title: 'Preserved report' });
+  await reports.step(1, { title: 'Preserved step' });
+  engine.evaluate = () => new Promise(resolve => { finishEvaluate = resolve; });
+  const pending = reports.start(1, { title: 'Must not replace' });
+  listener({ type: 'extension', connected: false });
+  finishEvaluate(env);
+  await assert.rejects(pending, /browser disconnected while the report was starting/);
+  assert.equal(reports.get(1).title, 'Preserved report');
+  assert.equal(reports.get(1).steps.length, 1);
+  await assert.rejects(reports.step(1, { title: 'Must not append' }), /browser connection was lost/);
+});

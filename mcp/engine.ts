@@ -469,6 +469,7 @@ function inFlight(e: NetEntry, now: number) {
 
 export class Engine {
   readonly client: BrokerClient;
+  #disconnectGeneration = 0;
   #tabs = new Map<number, TabState>();
   #spaces = new Map<number, SpaceSummary>();
   #mutex = new KeyedMutex();
@@ -545,12 +546,14 @@ export class Engine {
 
   /** Start the page screencast; it is started again if the debugger re-attaches. */
   async startScreencast(tabId: number, params: { format: 'jpeg' | 'png'; quality?: number; maxWidth?: number; maxHeight?: number }) {
+    const generation = this.#disconnectGeneration;
     await this.ensureTab(tabId);
+    if (generation !== this.#disconnectGeneration) throw new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'The browser disconnected while the screencast was starting.');
     this.#screencasts.set(tabId, { ...params, everyNthFrame: 1 });
     try {
       await this.cdp(tabId, 'Page.startScreencast', this.#screencasts.get(tabId));
     } catch (e) {
-      this.#screencasts.delete(tabId);
+      if (generation === this.#disconnectGeneration) this.#screencasts.delete(tabId);
       throw e;
     }
   }
@@ -674,12 +677,25 @@ export class Engine {
         else if (e.type === 'debugger-attached' && this.#screencasts.has(e.tabId)) {
           // A fresh debugger session has no screencast: start it again for the recording.
           const params = this.#screencasts.get(e.tabId)!;
-          void this.ensureTab(e.tabId).then(() => this.cdp(e.tabId, 'Page.startScreencast', params)).catch(() => {});
+          void this.ensureTab(e.tabId).then(() => {
+            if (this.#screencasts.get(e.tabId) === params) return this.cdp(e.tabId, 'Page.startScreencast', params);
+          }).catch(() => {});
         }
         return;
       }
       case 'extension':
-        for (const t of this.#tabs.values()) t.enabled = false;
+        if (!e.connected) {
+          this.#disconnectGeneration++;
+          // Chrome can reuse tab ids on the next run. No refs, sessions, captured
+          // data or interception rules may carry over to a different page.
+          this.#tabs.clear();
+          this.#spaces.clear();
+          this.#tabSpace.clear();
+          this.#gone.clear();
+          this.#screencasts.clear();
+          this.#overlayHidden.clear();
+          for (const w of this.#controlWaiters) w();
+        }
         return;
       case 'cdp':
         if (e.method === 'Page.screencastFrame') {

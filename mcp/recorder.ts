@@ -178,6 +178,7 @@ const findChrome = () => {
 
 export class Recorder {
   #active = new Map<number, Rec>();
+  #disconnectGeneration = 0;
   readonly #engine: Engine;
   readonly #reports: Reports;
   readonly #agent: () => string;
@@ -198,8 +199,12 @@ export class Recorder {
       r.actions.push({ ...rest, ...(rest.url ? { url: redactUrl(rest.url) } : {}), t: at - r.startedAt, tEnd: endedAt - r.startedAt, says: describeAction(e) });
     });
     engine.subscribe((e) => {
+      if (e.type === 'extension' && !e.connected) {
+        this.#disconnectGeneration++;
+        for (const r of this.#active.values()) void this.#finish(r.tabId, 'the browser connection was lost', true).catch(() => {});
+      }
       if (e.type === 'tab-closed') void this.#finish(e.tabId, 'the tab was closed').catch(() => {});
-      if (e.type === 'space-closed') for (const r of this.#active.values()) void this.#engine.spaceOf(r.tabId).catch(() => this.#finish(r.tabId, 'the Space was closed'));
+      if (e.type === 'space-closed') for (const r of this.#active.values()) void this.#engine.spaceOf(r.tabId).catch(() => this.#finish(r.tabId, 'the Space was closed')).catch(() => {});
     });
   }
 
@@ -209,32 +214,47 @@ export class Recorder {
 
   async start(tabId: number, o: { live?: boolean; maxMinutes?: number } = {}) {
     if (this.#active.has(tabId)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is already being recorded (${this.#active.get(tabId)!.id}). Stop it first.`);
+    const generation = this.#disconnectGeneration;
+    let r: Rec | undefined;
+    const checkStarting = () => {
+      if (generation !== this.#disconnectGeneration) throw new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'The browser disconnected while the recording was starting.');
+      if (r && (r.stopping || this.#active.get(tabId) !== r)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The recording was stopped while it was starting.');
+    };
     await this.#cleanup();
+    checkStarting();
     const env = await this.#engine.evaluate(tabId, '({ w: innerWidth, h: innerHeight, url: location.href, title: document.title })').catch(() => null);
+    checkStarting();
     const v = (env?.ok ? env.value : null) as { w: number; h: number; url: string; title: string } | null;
     const viewport = { w: v?.w || 1280, h: v?.h || 800 };
     const live = o.live ?? true;
     const id = `${stamp()}-${Math.random().toString(36).slice(2, 6).padEnd(4, '0')}`;
     const dir = join(this.root, id);
-    await mkdir(join(dir, 'frames'), { recursive: true, mode: 0o700 });
     const minutes = Math.min(Math.max(o.maxMinutes ?? 5, 0.1), 15);
-    const r: Rec = {
-      id, tabId, dir, live, startedAt: Date.now(), frames: [], actions: [], bytes: 0, lastWritten: 0, pending: null, flushTimer: null, writing: Promise.resolve(),
-      limitTimer: setTimeout(() => void this.#finish(tabId, `the ${minutes}-minute limit`).catch(() => {}), minutes * 60_000),
-      url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, stopping: null,
-    };
-    this.#active.set(tabId, r);
     try {
+      await mkdir(join(dir, 'frames'), { recursive: true, mode: 0o700 });
+      checkStarting();
+      r = {
+        id, tabId, dir, live, startedAt: Date.now(), frames: [], actions: [], bytes: 0, lastWritten: 0, pending: null, flushTimer: null, writing: Promise.resolve(),
+        limitTimer: setTimeout(() => void this.#finish(tabId, `the ${minutes}-minute limit`).catch(() => {}), minutes * 60_000),
+        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, stopping: null,
+      };
+      this.#active.set(tabId, r);
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
+      checkStarting();
       // CSS pixels: sharp enough to read, small enough to keep minutes of it.
       await this.#engine.startScreencast(tabId, { format: 'jpeg', quality: live ? 60 : 70, maxWidth: Math.min(viewport.w, 1920), maxHeight: Math.min(viewport.h, 1200) });
+      checkStarting();
       // Chrome sends frames only when the page paints: a still page needs a first one.
-      setTimeout(() => void this.#firstFrame(r), 400);
+      const started = r;
+      setTimeout(() => void this.#firstFrame(started), 400);
     } catch (e) {
-      clearTimeout(r.limitTimer);
-      this.#active.delete(tabId);
-      await this.#engine.recordState(tabId, null).catch(() => {});
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      if (r) clearTimeout(r.limitTimer);
+      if (!r?.stopping) {
+        const ownsRecording = r && this.#active.get(tabId) === r;
+        if (ownsRecording) this.#active.delete(tabId);
+        if (ownsRecording && generation === this.#disconnectGeneration) await this.#engine.recordState(tabId, null).catch(() => {});
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+      }
       throw e;
     }
     return {
@@ -297,10 +317,10 @@ export class Recorder {
   }
 
   /** A frame of the page as it is, when the screencast has sent none yet. */
-  async #firstFrame(r: Rec) {
-    if (r.frames.length || r.pending) return;
+  async #firstFrame(r: Rec, finishing = false) {
+    if ((r.stopping && !finishing) || !this.#active.has(r.tabId) || r.frames.length || r.pending) return;
     const shot = await this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }).catch(() => null);
-    if (!shot?.data || r.frames.length || r.pending) return;
+    if (!shot?.data || (r.stopping && !finishing) || !this.#active.has(r.tabId) || r.frames.length || r.pending) return;
     this.#write(r, { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: 1, deviceWidth: r.viewport.w, deviceHeight: r.viewport.h, scrollOffsetX: 0, scrollOffsetY: 0 } });
   }
 
@@ -314,15 +334,17 @@ export class Recorder {
     if (r.bytes > MAX_BYTES) void this.#finish(r.tabId, `the ${MAX_BYTES / 1048576} MB limit`).catch(() => {});
   }
 
-  #finish(tabId: number, by: string): Promise<Timeline> {
+  #finish(tabId: number, by: string, disconnected = false): Promise<Timeline> {
     const r = this.#active.get(tabId);
     if (!r) return Promise.reject(new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is not being recorded.`));
     if (r.stopping) return r.stopping;
     r.stopping = (async () => {
       clearTimeout(r.limitTimer);
-      if (!r.frames.length && !r.pending) await this.#firstFrame(r);
-      await this.#engine.stopScreencast(tabId);
-      await this.#engine.recordState(tabId, null).catch(() => {});
+      if (!disconnected) {
+        if (!r.frames.length && !r.pending) await this.#firstFrame(r, true);
+        await this.#engine.stopScreencast(tabId);
+        await this.#engine.recordState(tabId, null).catch(() => {});
+      }
       if (r.flushTimer) clearTimeout(r.flushTimer);
       if (r.pending) {
         // #frame drops frames once stopping is set; this one was already taken.
@@ -346,7 +368,7 @@ export class Recorder {
       await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
       this.#active.delete(tabId);
       this.#stopped.set(tabId, tl);
-      void this.#engine.panelData(tabId, { recording: { id: tl.id, dir: r.dir, seconds: Math.round(tl.durationMs / 1000), stoppedBy: by } }).catch(() => {});
+      if (!disconnected) void this.#engine.panelData(tabId, { recording: { id: tl.id, dir: r.dir, seconds: Math.round(tl.durationMs / 1000), stoppedBy: by } }).catch(() => {});
       return tl;
     })();
     return r.stopping;

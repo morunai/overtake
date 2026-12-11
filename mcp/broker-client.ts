@@ -32,6 +32,7 @@ export class BrokerClient extends EventEmitter {
   #nextId = 1;
   #buf = '';
   #closed = false;
+  readonly #reconnectSecret = randomBytes(32).toString('base64url');
 
   constructor(opts: BrokerClientOptions = {}) {
     super();
@@ -57,7 +58,7 @@ export class BrokerClient extends EventEmitter {
       let welcomed = false;
       sock.setEncoding('utf8');
       sock.on('connect', () => {
-        sock.write(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token, agentKey: this.agentKey, agentName: this.agentName }) + '\n');
+        sock.write(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token, agentKey: this.agentKey, agentName: this.agentName, reconnectSecret: this.#reconnectSecret }) + '\n');
       });
       sock.on('data', (chunk: string) => {
         this.#buf += chunk;

@@ -82,21 +82,38 @@ export class Harness {
     this.profile = mkdtempSync(join(tmpdir(), 'overtake-chrome-'));
     this.home = mkdtempSync(join(tmpdir(), 'overtake-home-'));
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--user-data-dir', this.profile, '--home', this.home], { stdio: 'pipe' });
+    await this.launchChrome(headful);
+    const sock = join(this.home, 'run', 'broker.sock');
+    for (let i = 0; i < 100 && !existsSync(sock); i++) await sleep(100);
+    if (!existsSync(sock)) throw new Error('broker did not start (native messaging)');
+  }
+
+  /** Relaunch only the throwaway Chrome, keeping its profile and MCP processes. */
+  async launchChrome(headful = process.env.E2E_HEADFUL === '1') {
+    const portFile = join(this.profile, 'DevToolsActivePort');
+    rmSync(portFile, { force: true });
     const args = [
       `--user-data-dir=${this.profile}`, '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', '--no-first-run',
       '--no-default-browser-check', '--disable-search-engine-choice-screen', '--window-size=1280,860', '--force-device-scale-factor=1', 'about:blank',
     ];
     if (!headful) args.unshift('--headless=new');
     this.chrome = spawn(CHROME, args, { stdio: 'ignore' });
-    const portFile = join(this.profile, 'DevToolsActivePort');
     for (let i = 0; i < 100 && !existsSync(portFile); i++) await sleep(100);
     const [port, path] = readFileSync(portFile, 'utf8').trim().split('\n');
     this.browser = await Cdp.connect(`ws://127.0.0.1:${port}${path}`);
-    const r = await this.browser.send<{ id: string }>('Extensions.loadUnpacked', { path: join(ROOT, 'dist', 'extension') });
-    if (r.id !== this.extensionId) throw new Error(`unexpected extension id ${r.id}`);
-    const sock = join(this.home, 'run', 'broker.sock');
-    for (let i = 0; i < 100 && !existsSync(sock); i++) await sleep(100);
-    if (!existsSync(sock)) throw new Error('broker did not start (native messaging)');
+    const { targetInfos } = await this.browser.send('Target.getTargets');
+    if (!targetInfos.some((t: any) => t.url === `chrome-extension://${this.extensionId}/background.js`)) {
+      const r = await this.browser.send<{ id: string }>('Extensions.loadUnpacked', { path: join(ROOT, 'dist', 'extension') });
+      if (r.id !== this.extensionId) throw new Error(`unexpected extension id ${r.id}`);
+    }
+  }
+
+  async quitChrome() {
+    const exited = new Promise<void>((resolve) => this.chrome.once('exit', () => resolve()));
+    await this.browser.send('Browser.close');
+    await exited;
+    this.browser.close();
+    await sleep(300);
   }
 
   async agent(name: string, home = this.home): Promise<Agent> {

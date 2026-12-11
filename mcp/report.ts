@@ -392,6 +392,7 @@ const trunc = (s: string | undefined, n: number) => (s && s.length > n ? `${s.sl
 
 export class Reports {
   #byTab = new Map<number, Report>();
+  #disconnectGeneration = 0;
   readonly #engine: Engine;
   readonly #agent: () => string;
 
@@ -400,12 +401,33 @@ export class Reports {
     this.#agent = agentName;
     engine.wantsActionNames = (tabId) => this.#byTab.has(tabId);
     engine.onAction((e) => {
+      if (this.#gone.has(e.tabId)) return;
       const r = this.#byTab.get(e.tabId);
       const s = r?.steps.at(-1);
       if (s && s.actions.length < MAX_ACTIONS) s.actions.push({ ...e, ...(e.url ? { url: redactUrl(e.url) } : {}) });
       if (r) this.#push(e.tabId);
     });
     engine.subscribe((e) => {
+      if (e.type === 'extension' && !e.connected) {
+        this.#disconnectGeneration++;
+        for (const [tabId, r] of this.#byTab) {
+          this.#gone.set(tabId, 'The browser connection was lost.');
+          const step = r.steps.at(-1);
+          if (step && !step.endedAt) {
+            step.endedAt = Date.now();
+            const entries = this.#lastEntries.get(tabId) ?? [];
+            this.#collect(r, step, entries);
+            for (const q of step.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || (q.method !== 'GET' && q.method !== 'HEAD')).slice(0, MAX_DETAILS_PER_STEP)) {
+              const raw = entries.find((x) => x.requestId === q.requestId);
+              if (raw && !r.details.has(q.requestId)) this.#saveDetail(r, q, redactNetworkEntry({ ...raw }));
+            }
+          }
+          this.#lastEntries.delete(tabId);
+          const timer = this.#pushTimers.get(tabId);
+          if (timer) clearTimeout(timer);
+          this.#pushTimers.delete(tabId);
+        }
+      }
       if (e.type === 'cdp' && e.method.startsWith('Network.') && this.#byTab.has(e.tabId)) {
         // The engine drops its tab state before the close notification. Keep the last
         // captured entries so an open step remains exportable after the tab disappears.
@@ -417,7 +439,7 @@ export class Reports {
         if (r && s && (!s.endedAt || (s.actions.at(-1)?.endedAt ?? 0) > s.endedAt)) {
           s.endedAt = Date.now();
           this.#collect(r, s, this.#lastEntries.get(e.tabId) ?? []);
-          for (const q of s.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || q.method !== 'GET').slice(0, MAX_DETAILS_PER_STEP)) {
+          for (const q of s.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || (q.method !== 'GET' && q.method !== 'HEAD')).slice(0, MAX_DETAILS_PER_STEP)) {
             const raw = this.#lastEntries.get(e.tabId)?.find((x) => x.requestId === q.requestId);
             if (raw && !r.details.has(q.requestId)) this.#saveDetail(r, q, redactNetworkEntry({ ...raw }));
           }
@@ -442,7 +464,7 @@ export class Reports {
 
   /** Show the report in the side panel (soon, once per burst of changes). Best effort. */
   #push(tabId: number) {
-    if (this.#pushTimers.has(tabId)) return;
+    if (this.#gone.has(tabId) || this.#pushTimers.has(tabId)) return;
     this.#pushTimers.set(tabId, setTimeout(() => {
       this.#pushTimers.delete(tabId);
       const r = this.#byTab.get(tabId);
@@ -465,8 +487,12 @@ export class Reports {
   async start(tabId: number, o: Partial<Pick<Report, 'title' | 'bugId' | 'environment' | 'preconditions' | 'expected' | 'actual' | 'attempts' | 'hypothesis'>>) {
     if (!o.title) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'start needs a title.');
     const gone = this.#gone.get(tabId);
-    if (gone) throw new OvertakeError(ErrorCode.TAB_CLOSED, gone);
+    const generation = this.#disconnectGeneration;
     const env = await this.#engine.evaluate(tabId, '({ ua: navigator.userAgent, w: innerWidth, h: innerHeight, url: location.href })').catch(() => null);
+    if (generation !== this.#disconnectGeneration) throw new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'The browser disconnected while the report was starting.');
+    if (gone && !env?.ok) throw new OvertakeError(ErrorCode.TAB_CLOSED, gone);
+    this.#gone.delete(tabId);
+    this.#lastEntries.delete(tabId);
     const v = (env?.ok ? env.value : null) as { ua: string; w: number; h: number; url: string } | null;
     const chrome = v ? /Chrome\/(\d+)/.exec(v.ua)?.[1] : undefined;
     const r: Report = {
@@ -494,6 +520,7 @@ export class Reports {
     if (r.steps.length >= MAX_STEPS) throw new OvertakeError(ErrorCode.BAD_REQUEST, `A report holds at most ${MAX_STEPS} steps.`);
     const prev = r.steps.at(-1);
     const closed = prev ? await this.#close(r, prev) : undefined;
+    if (this.#open(tabId) !== r) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The report was replaced while the step was pending.');
     const s: Step = { n: r.steps.length + 1, title: o.title, how: o.how, expect: o.expect, notes: [], startedAt: Date.now(), actions: [], requests: [], others: {} };
     r.steps.push(s);
     this.#push(tabId);
@@ -507,13 +534,16 @@ export class Reports {
     const last = s.actions.at(-1)?.endedAt ?? s.startedAt;
     if (s.endedAt && last <= s.endedAt) return this.#summary(r, s);
     await this.#engine.settle(r.tabId, last).catch(() => {});
+    if (this.#gone.has(r.tabId) || this.#byTab.get(r.tabId) !== r) return this.#summary(r, s);
     s.endedAt = Date.now();
     this.#collect(r, s, this.#engine.requestEntries(r.tabId));
     // Details now, while the page still has the bodies: anything that writes or failed.
     const worth = s.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || (q.method !== 'GET' && q.method !== 'HEAD')).slice(0, MAX_DETAILS_PER_STEP);
     for (const q of worth) await this.#detail(r, q);
+    if (this.#gone.has(r.tabId) || this.#byTab.get(r.tabId) !== r) return this.#summary(r, s);
     try {
       const shot = await this.#engine.screenshot(r.tabId, { format: 'png' });
+      if (this.#gone.has(r.tabId) || this.#byTab.get(r.tabId) !== r) return this.#summary(r, s);
       if (shot.data) s.screenshot = Buffer.from(shot.data, 'base64');
       s.screenshotError = undefined;
     } catch (e) {
@@ -548,9 +578,9 @@ export class Reports {
   }
 
   async #detail(r: Report, q: ReqRow) {
-    if (r.details.has(q.requestId)) return;
+    if (this.#gone.has(r.tabId) || r.details.has(q.requestId)) return;
     const d = await this.#engine.networkDetail(r.tabId, q.requestId, true).catch(() => null) as (Record<string, unknown> & { requestHeaders?: Record<string, unknown>; responseHeaders?: Record<string, unknown> }) | null;
-    if (!d) return;
+    if (!d || this.#gone.has(r.tabId) || this.#byTab.get(r.tabId) !== r) return;
     this.#saveDetail(r, q, d);
   }
 

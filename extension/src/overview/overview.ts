@@ -7,7 +7,7 @@ type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stoppe
 type Filter = 'all' | 'needs' | 'paused';
 interface Act { action: string; label: string; icon?: string }
 
-let snap: Snapshot = { spaces: [], agents: [], brokerConnected: false, strictInputGate: null };
+let snap: Snapshot = { spaces: [], agents: [], saved: [], brokerConnected: false, strictInputGate: null };
 const previews: Record<number, { dataUrl: string; at: number }> = {};
 const busy = new Set<number>();
 let selected: number | null = null;
@@ -517,7 +517,24 @@ function render() {
   const none = $('none');
   none.hidden = !has || list.length > 0;
   none.textContent = filter === 'needs' ? 'Nothing needs you right now.' : 'No paused Spaces.';
+  renderSaved();
   renderPanel();
+}
+
+/** Spaces saved before Chrome restarted: nothing opens until the user restores one. */
+function renderSaved() {
+  const saved = snap.saved ?? [];
+  const box = $('saved');
+  box.hidden = saved.length === 0;
+  const items = saved.map((d) => {
+    const restore = el('button', { class: 'primary', 'data-restore': String(d.spaceId) }, 'Restore');
+    const forget = el('button', { class: 'secondary', 'data-forget': String(d.spaceId) }, 'Forget');
+    restore.addEventListener('click', () => void act('restore', d.spaceId));
+    forget.addEventListener('click', () => void act('forget', d.spaceId));
+    return el('li', { 'data-saved': String(d.spaceId) }, el('b', {}, d.name),
+      el('span', {}, `${d.tabCount} tab${d.tabCount === 1 ? '' : 's'} · saved ${ago(d.savedAt)}`), restore, forget);
+  });
+  $('savedList').replaceChildren(...items);
 }
 
 // "2s ago" keeps counting without re-rendering the cards.
