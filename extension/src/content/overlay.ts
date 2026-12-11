@@ -111,6 +111,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   }
 
   const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
+  // When this document last let a permitted event through, for steps that must see it arrive.
+  let permittedAt = 0;
+  const permittedWaiters = new Set<() => void>();
 
   function onInput(e: Event) {
     if (!alive || !e.isTrusted) return;
@@ -131,7 +134,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       // even when the background could not revoke it.
       setTimeout(() => { if (permit === cleanup) permit = null; }, abortedClick ? 0 : 100);
     }
-    if (!abortedClick && (!state?.shield || ((!isTop || pass || e.type === 'drop') && permitted(e)))) return;
+    if (!abortedClick && !state?.shield) return;
+    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e)) {
+      permittedAt = Date.now();
+      for (const wake of permittedWaiters) wake();
+      return;
+    }
     e.preventDefault();
     e.stopImmediatePropagation();
   }
@@ -752,6 +760,22 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     render();
   }
 
+  function ackAfterPermitted(sendResponse: (response: string) => void, since: number, timeout: number): true {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      permittedWaiters.delete(check);
+      clearTimeout(timer);
+      sendResponse('ack');
+    };
+    const check = () => { if (permittedAt >= since) finish(); };
+    const timer = setTimeout(finish, timeout);
+    permittedWaiters.add(check);
+    check();
+    return true;
+  }
+
   function ackAfterPaint(sendResponse: (response: string) => void, timeout: number): true {
     let done = false;
     const finish = () => {
@@ -789,6 +813,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       case 'overtake:paint':
+        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, 350);
         return ackAfterPaint(sendResponse, 50);
       case 'overtake:mouse-capture':
         sendResponse(capturedPointers.has(msg.pointerType));

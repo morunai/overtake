@@ -127,8 +127,10 @@ export class FrameInput {
     return await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:mouse-capture', pointerType }) === true ? route : undefined;
   }
 
-  async afterPaint(route: FrameRoute): Promise<void> {
-    await askFrame(this.#tabId, route.target, { type: 'overtake:paint' });
+  /** Wait until the destination saw input that its permit admitted since `since`, or painted
+   *  twice when no time is given. The frame answers within the frame timeout either way. */
+  async afterPaint(route: FrameRoute, since?: number): Promise<void> {
+    await askFrame(this.#tabId, route.target, { type: 'overtake:paint', since });
   }
 
   /** Dragstart fires in the press document, even when the triggering move leaves it. */

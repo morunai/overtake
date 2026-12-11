@@ -16,6 +16,10 @@ before(async () => {
   human = await h.humanSession('?dock=persistence');
   // Only reads storage; keep the Space tab in front so the human drags it as on a desktop.
   ext = await h.extensionPage('overview.html', { background: true });
+  // A person's press activates the window before the page sees it. Presses sent over CDP do
+  // not, so activate it here: on X11 with a window manager, activation in mid-press makes
+  // Chrome report the idle X pointer, which ends the dock drag's pointer capture.
+  await h.browser.send('Page.bringToFront', {}, human);
   await sleep(300);
 });
 after(() => h.stop());

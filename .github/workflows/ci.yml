@@ -17,7 +17,7 @@ jobs:
   linux:
     name: Linux x86_64 (unit + e2e)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -32,7 +32,7 @@ jobs:
           test "$(dpkg --print-architecture)" = amd64
           curl --fail --location --silent --show-error --retry 3 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o "$RUNNER_TEMP/chrome.deb"
           sudo apt-get update
-          sudo apt-get install -y "$RUNNER_TEMP/chrome.deb" xvfb xauth
+          sudo apt-get install -y "$RUNNER_TEMP/chrome.deb" xvfb xauth openbox
           google-chrome-stable --version
           printf 'Available CPUs: '; nproc
           free -h
@@ -50,3 +50,10 @@ jobs:
         env:
           E2E_HEADFUL: '1'
         run: xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
+
+      # A desktop session has a window manager: windows get activated, and the X pointer
+      # rests over them. Openbox is a small one that behaves that way.
+      - name: E2E (headful Chrome on Xvfb with a window manager)
+        env:
+          E2E_HEADFUL: '1'
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" sh -c 'openbox & sleep 1; npm run test:e2e'
