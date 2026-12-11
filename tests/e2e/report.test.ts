@@ -93,3 +93,37 @@ test('after the tab closes, the report can be exported but not extended', async 
   const x = await A.call('browser_report', { tabId: sp.tabId, action: 'export', dir: out });
   assert.ok(existsSync(join(x.dir, 'report.md')));
 });
+
+test('typing classification precedes scripts that remove a password and follows untargeted focus', async () => {
+  const sp = await A.call('spaces_create', { name: 'Sensitive typing', url: `${SITE}/shop?token=test-only-url-secret` });
+  await A.call('browser_wait', { tabId: sp.tabId, selector: '#add' });
+  await A.call('browser_report', { tabId: sp.tabId, action: 'start', title: 'Sensitive typing' });
+  await A.call('browser_report', { tabId: sp.tabId, action: 'step', step: 'Enter test credentials' });
+  await A.call('browser_evaluate', { tabId: sp.tabId, expression: `(() => { const p = document.createElement('input'); p.id = 'access'; p.type = 'password'; p.setAttribute('aria-label', 'Access code'); p.oninput = () => p.remove(); document.body.prepend(p); return true; })()` });
+  await A.call('browser_type', { tabId: sp.tabId, target: '#access', text: 'test-only-password-secret', submit: true });
+  await A.call('browser_evaluate', { tabId: sp.tabId, expression: `(() => { const p = document.createElement('input'); p.name = 'otp'; p.id = 'otp'; document.body.prepend(p); p.focus(); return true; })()` });
+  await A.call('browser_type', { tabId: sp.tabId, text: 'test-only-otp-secret' });
+  await A.call('browser_evaluate', { tabId: sp.tabId, expression: `(() => { const p = document.createElement('input'); p.type = 'password'; p.setAttribute('aria-label', 'Access code'); document.body.prepend(p); p.focus(); return true; })()` });
+  await A.call('browser_type', { tabId: sp.tabId, text: 'test-only-focused-password-secret' });
+  const draft = await A.call('browser_report', { tabId: sp.tabId, action: 'get' });
+  assert.doesNotMatch(JSON.stringify(draft), /test-only-(?:url|password|focused-password|otp)-secret/);
+  assert.ok(draft.steps[0].actions.filter((a: string) => a.includes('(value hidden)')).length >= 3, JSON.stringify(draft));
+  const exported = await A.call('browser_report', { tabId: sp.tabId, action: 'export', dir: out });
+  assert.doesNotMatch(readFileSync(join(exported.dir, 'report.json'), 'utf8'), /test-only-(?:url|password|focused-password|otp)-secret/);
+  await A.call('spaces_close', { spaceId: sp.spaceId });
+});
+
+test('closing a tab keeps requests from the unclosed final step', async () => {
+  const sp = await A.call('spaces_create', { name: 'Closed evidence', url: `${SITE}/shop` });
+  await A.call('browser_wait', { tabId: sp.tabId, selector: '#add' });
+  await A.call('browser_report', { tabId: sp.tabId, action: 'start', title: 'Closed evidence' });
+  await A.call('browser_report', { tabId: sp.tabId, action: 'step', step: 'Send failing request' });
+  await A.call('browser_evaluate', { tabId: sp.tabId, expression: `fetch('/missing-close-evidence', {method: 'POST', body: 'password=test-only-close-secret'}).then(r => r.status)` });
+  const requests = await A.call('browser_network', { tabId: sp.tabId, urlIncludes: 'missing-close-evidence' });
+  assert.ok(JSON.stringify(requests).includes('404'), JSON.stringify(requests));
+  await A.call('spaces_close', { spaceId: sp.spaceId });
+  const exported = await A.call('browser_report', { tabId: sp.tabId, action: 'export', dir: out });
+  const json = JSON.parse(readFileSync(join(exported.dir, 'report.json'), 'utf8'));
+  assert.ok(json.steps[0].requests.some((q: { url: string; status: number }) => q.url.includes('missing-close-evidence') && q.status === 404), JSON.stringify(json));
+  assert.doesNotMatch(JSON.stringify(json), /test-only-close-secret/);
+});

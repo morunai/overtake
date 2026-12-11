@@ -154,7 +154,9 @@ const D = /*__OVERTAKE_DATA__*/null;
     const cur = D.live ? null : cursorAt(tIn), rip = D.live ? [] : ripplesAt(tIn);
     const sig = [fi, step && step.n, act && act.t, reqs.map((q) => q.t).join(','), cur && [Math.round(cur.x), Math.round(cur.y), Math.round(cur.alpha * 10)].join(':'), rip.map((r) => Math.round(r.u * 20)).join(',')].join('|');
     if (!force && sig === lastSig) return false;
-    lastSig = sig;
+    // An undecoded frame is only a placeholder, not a cached rendered picture.
+    // The exporter's first seek after preload must redraw even at the same time.
+    lastSig = img.complete && img.naturalWidth ? sig : '';
     ctx.fillStyle = '#17181c'; ctx.fillRect(0, 0, W, H);
     // Top-left at the page's own scale: when the viewport changes (Chrome's debugging bar, the
     // side panel opening), the page keeps its size. Only a frame wider than the video shrinks.

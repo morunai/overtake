@@ -9,6 +9,7 @@ import { Harness, SITE, type Agent } from './harness.ts';
 const h = new Harness();
 let A: Agent;
 let tabId: number;
+let spaceId: number;
 let P: string; // the panel page
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const text = (sel: string) => h.eval<string>(P, `[...document.querySelectorAll(${JSON.stringify(sel)})].map((e) => e.textContent).join('\\n')`);
@@ -27,6 +28,7 @@ before(async () => {
   A = await h.agent('claude-code-panel');
   const sp = await A.call('spaces_create', { name: 'Panel', url: `${SITE}/shop` });
   tabId = sp.tabId;
+  spaceId = sp.spaceId;
   await A.call('browser_wait', { tabId, selector: '#add' });
   P = await h.extensionPage(`panel.html?windowId=${sp.windowId}`);
 });
@@ -80,4 +82,27 @@ test('panel buttons: save the report, stop the recording', async () => {
   assert.match(done, /stopped by you/);
   const r = await A.call('browser_record', { tabId, action: 'stop' });
   assert.equal(r.stoppedBy, 'the user', 'the agent learns the user stopped it');
+});
+
+test('network details reset when switching to another tab', async () => {
+  await h.eval(P, `document.querySelector('[data-tab=net]').click()`);
+  await until(() => text('#netList'), (t) => /api\/session/.test(t));
+  await h.eval(P, `[...document.querySelectorAll('.nrow')].find((r) => r.textContent.includes('/api/session')).click()`);
+  assert.match(await until(() => text('#netDetail'), (t) => /Response headers/.test(t)), /api\/session/);
+  const other = await A.call('browser_tabs', { action: 'new', spaceId, url: `${SITE}/inputs` });
+  try {
+    await A.call('browser_evaluate', { tabId: other.tabId, expression: `fetch('/api/data?panelOther=1')` });
+    assert.match(await until(() => text('#netList'), (t) => /panelOther/.test(t)), /panelOther/);
+    assert.equal(await h.eval<boolean>(P, `document.getElementById('netDetail').hidden`), true);
+    assert.equal(await text('#netDetail'), '', 'the previous tab details must be discarded');
+    await h.eval(P, `document.querySelector('.nrow').click()`);
+    assert.match(await until(() => text('#netDetail'), (t) => /Response headers/.test(t)), /panelOther/);
+    await A.call('browser_tabs', { action: 'select', tabId });
+    await until(() => text('#netList'), (t) => /api\/session/.test(t));
+    assert.equal(await h.eval<boolean>(P, `document.getElementById('netDetail').hidden`), true);
+    assert.equal(await text('#netDetail'), '', 'switching back also clears the selected request');
+  } finally {
+    await A.call('browser_tabs', { action: 'close', tabId: other.tabId });
+    await A.call('browser_tabs', { action: 'select', tabId });
+  }
 });

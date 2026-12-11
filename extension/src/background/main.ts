@@ -3,7 +3,7 @@
 // message reaches a tab.
 
 import { DebuggerManager } from './debugger.ts';
-import { checkCdpMethod } from './cdp-policy.ts';
+import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Permit } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
@@ -1096,7 +1096,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const params = (args.params as Record<string, unknown> | undefined) || {};
       const sessionId = typeof args.sessionId === 'string' ? args.sessionId : undefined;
       const policy = checkCdpMethod(method, params);
-      if (IMMEDIATE.has(method)) {
+      if (IMMEDIATE.has(method) && !policy.scoped) {
         // Unblocking commands bypass the FIFO (they resolve work the queue head may be
         // waiting on, e.g. a paused fetch or breakpoint) but are still ownership-gated.
         const d = gate(space.ctl, agentKey);
@@ -1105,12 +1105,14 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         return dbg.send(tabId, method, params, sessionId);
       }
       return gated(space, agentKey, method, async () => {
+        // Checked against the tab's URL at send time, after any queued navigation ran.
+        const sent = policy.scoped ? checkCdpScope(method, params, (await chrome.tabs.get(tabId)).url) : params;
         await dbg.ensureAttached(tabId);
         if (policy.input) {
           await runInputBurst(space, agentKey, tabId, [{ method: method as InputStep['method'], params, sessionId }]);
           return {};
         }
-        return dbg.send(tabId, method, params, sessionId);
+        return dbg.send(tabId, method, sent, sessionId);
       }, {
         tabId,
         pausedTimeoutMs: typeof args.pausedTimeoutMs === 'number' ? args.pausedTimeoutMs : undefined,
