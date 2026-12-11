@@ -104,6 +104,43 @@ test('redact: JSON bodies, nested and in arrays', () => {
   assert.equal(out.max_tokens, 1024, 'token counts are not secrets');
 });
 
+test('redact: everything under a sensitive JSON key is masked, arrays and objects included', () => {
+  const body = JSON.stringify({ token: [SECRET, 'two'], nested: { password: { value: SECRET, n: 123456 } }, session: [{ id: SECRET, active: true }], keep: 'visible' });
+  const out = JSON.parse(redactBody(body, 'application/json')!);
+  assert.deepEqual(out.token, [`[redacted ${SECRET.length} chars]`, '[redacted 3 chars]'], 'shape kept, every item masked');
+  assert.deepEqual(out.nested.password, { value: `[redacted ${SECRET.length} chars]`, n: '[redacted 6 chars]' });
+  assert.deepEqual(out.session, [{ id: `[redacted ${SECRET.length} chars]`, active: true }]);
+  assert.equal(out.keep, 'visible');
+  assert.ok(!JSON.stringify(out).includes(SECRET));
+  assert.ok(!JSON.stringify(out).includes('123456'));
+  const entry = redactNetworkEntry({ requestId: '1', url: 'https://a.test/api', method: 'POST', mimeType: 'application/json', requestHeaders: {}, postData: body, responseBody: body });
+  assert.ok(!JSON.stringify(entry).includes(SECRET), 'network entries use the same masking');
+});
+
+test('redact: JSON nested deeper than the walk limit is masked, not passed through', () => {
+  let deep: unknown = { secret_note: SECRET };
+  for (let i = 0; i < 30; i++) deep = { level: deep };
+  const out = redactBody(JSON.stringify(deep))!;
+  assert.ok(!out.includes(SECRET), out.slice(0, 200));
+  let underKey: unknown = SECRET;
+  for (let i = 0; i < 30; i++) underKey = [underKey];
+  assert.ok(!redactBody(JSON.stringify({ token: underKey }))!.includes(SECRET));
+});
+
+test('redact: form bodies with bracketed and dotted field names', () => {
+  for (const ct of [undefined, 'application/x-www-form-urlencoded']) {
+    for (const name of ['password[]', 'user[password]', 'user%5Bpassword%5D', 'user[pass]', 'user[token][0]', 'auth.token']) {
+      const out = redactBody(`${name}=${SECRET}&page=2`, ct)!;
+      assert.ok(!out.includes(SECRET), `${name} (${ct ?? 'no content type'}): ${out}`);
+      assert.ok(out.startsWith(`${name}=`) && out.endsWith('&page=2'), out);
+    }
+  }
+  assert.equal(redactBody('user[name]=alice&page=2'), 'user[name]=alice&page=2');
+  assert.equal(isSensitiveName('user[pass]'), true);
+  assert.equal(isSensitiveName('oauth[token_type]'), true, 'any sensitive part counts');
+  assert.equal(isSensitiveName('user[author]'), false);
+  assert.equal(isSensitiveName('usage.total_tokens'), false);});
+
 test('redact: form bodies; plain text and invalid JSON pass through', () => {
   assert.equal(redactBody('username=moru&password=hunter2', 'application/x-www-form-urlencoded'), `username=moru&password=${encodeURIComponent('[redacted 7 chars]')}`);
   assert.equal(redactBody('hello world'), 'hello world');

@@ -23,7 +23,17 @@ const SENSITIVE_NAME = /(passw(or)?d|passphrase|^pass$|^pwd$|secret|token|api[-_
 /** Names that look sensitive but are routinely harmless and useful for debugging. */
 const SAFE_NAME = /^(author|authors|authority|authored|token_type|expires_in|session_state)$|(^|[-_])(max|input|output|total|completion|prompt)[-_]?tokens?$/i;
 
-export const isSensitiveName = (name: string) => !SAFE_NAME.test(name) && SENSITIVE_NAME.test(name);
+const isSensitivePart = (name: string) => !SAFE_NAME.test(name) && SENSITIVE_NAME.test(name);
+
+/**
+ * Form-style nested names ("user[pass]", "auth.token") are judged part by part, so a sensitive
+ * part anywhere counts and a harmless one ("user[author]") does not.
+ */
+export const isSensitiveName = (name: string) => {
+  if (!/[[\].]/.test(name)) return isSensitivePart(name);
+  const parts = name.split(/[[\].]+/).filter(Boolean);
+  return parts.length ? parts.some(isSensitivePart) : isSensitivePart(name);
+};
 
 /** A request or response header whose value is a credential. */
 export const isSensitiveHeader = (name: string) => SENSITIVE_HEADERS.has(name.toLowerCase()) || isSensitiveName(name.toLowerCase());
@@ -113,12 +123,28 @@ export function redactUrl(url: string): string {
   return hash < 0 ? base : `${base}#${redactFragment(url.slice(hash + 1))}`;
 }
 
+/**
+ * Everything under a sensitive key is a secret: arrays and objects keep their shape so the agent
+ * can still see what was sent, but every string and number inside is masked. Too deep to walk
+ * means fully masked, never passed through.
+ */
+function maskJsonSubtree(v: unknown, depth: number): unknown {
+  if (typeof v === 'string' || typeof v === 'number') return mask(String(v));
+  if (v === null || typeof v !== 'object') return v;
+  if (depth > 20) return mask(JSON.stringify(v) ?? '');
+  if (Array.isArray(v)) return v.map((x) => maskJsonSubtree(x, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) out[k] = maskJsonSubtree(x, depth + 1);
+  return out;
+}
+
 function redactJsonValue(v: unknown, depth = 0): unknown {
-  if (depth > 20 || v === null || typeof v !== 'object') return v;
+  if (v === null || typeof v !== 'object') return v;
+  if (depth > 20) return mask(JSON.stringify(v) ?? '');
   if (Array.isArray(v)) return v.map((x) => redactJsonValue(x, depth + 1));
   const out: Record<string, unknown> = {};
   for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-    out[k] = isSensitiveName(k) && (typeof x === 'string' || typeof x === 'number') ? mask(String(x)) : redactJsonValue(x, depth + 1);
+    out[k] = isSensitiveName(k) ? maskJsonSubtree(x, depth + 1) : redactJsonValue(x, depth + 1);
   }
   return out;
 }
@@ -137,7 +163,7 @@ export function redactBody(body: string | undefined, contentType?: string): stri
       return body;
     }
   }
-  const looksForm = /x-www-form-urlencoded/i.test(contentType ?? '') || /^[\w.%-]+=[^\s]*(&[\w.%-]+=[^\s]*)*$/.test(body);
+  const looksForm = /x-www-form-urlencoded/i.test(contentType ?? '') || /^[\w.%[\]-]+=[^\s]*(&[\w.%[\]-]+=[^\s]*)*$/.test(body);
   if (looksForm) return redactUrl(`?${body}`).slice(1);
   return body;
 }
