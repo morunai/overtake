@@ -295,7 +295,9 @@ test('browser_run stops at once when the human stops the agent, even if the scri
     timeoutMs: 20_000,
     script: `for (let i = 0; i < 200; i++) { try { await click('#btn'); await sleep(50); } catch (e) { log('caught', e.code); } }`,
   });
-  await sleep(1500);
+  // Stop once the script is visibly running (a few clicks in), however fast the machine clicks.
+  const clicks = () => h.eval<string>(page, `document.getElementById('count').dataset.count`).then((n) => Number(n) || 0);
+  for (let end = Date.now() + 15_000; (await clicks()) <= 3 && Date.now() < end;) await sleep(100);
   await h.humanAction(ext, 'stop', s.spaceId);
   const r = await run;
   assert.ok(r.isError, 'a hard stop is a tool error');
