@@ -121,9 +121,11 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     // Only the top document has a hit-test blocker to lower. A native drop can reach a
     // frame created mid-burst and has its own one-use permit.
     let cleanup = permit?.cleanup && Date.now() <= permit.until ? permit : null;
-    if (cleanup && (e.type === 'pointerdown' || e.type === 'mousedown')) {
-      // A cleanup permit only releases a press that is already down. A new press is the
-      // person's own, so the interrupted one is over: never eat the click it leads to.
+    if (cleanup && !state?.shield && (e.type === 'pointerdown' || e.type === 'mousedown')) {
+      // A cleanup permit only releases a press that is already down. With the shield down, a
+      // new press is the person's own, so the interrupted one is over: never eat the click it
+      // leads to. While the shield is up the press is blocked anyway, and the agent's release
+      // still needs the permit.
       permit = null;
       cleanup = null;
     }
