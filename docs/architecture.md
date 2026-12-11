@@ -209,11 +209,12 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 * Human actions come only from the extension's own pages, or from a content script acting
   on its own tab's Space. Dock buttons ignore untrusted (script-generated) clicks.
 * CDP deny-list: profile-wide cookie reads and writes, cache clearing, browser close/crash,
-  target creation and closing, download behaviour, and the gate's own
-  `Input.setIgnoreInputEvents`.
+  target creation and closing, download behaviour and cancelling, and the gate's own
+  `Input.setIgnoreInputEvents`. Whole domains are denied when every method acts on the profile
+  or browser: `BackgroundService`, `PWA`, `Extensions`, `Tethering`.
 * CDP site scope: methods that take an origin, storage key or cookie url/domain
   (`Network.setCookie`, `Network.deleteCookies`, `Network.getCookies`, which gets the tab URL when urls is omitted,
-  `FileSystem.getDirectory`,
+  `FileSystem.getDirectory`, `Network.loadNetworkResource` (it sends the named url's cookies and skips CORS),
   `Storage.clearDataForOrigin`, IndexedDB, Cache Storage, DOMStorage, service workers,
   permissions) must name the carrier tab's own origin (cookies: its exact host; a parent
   domain is refused because public suffixes cannot be told apart without the suffix list). The check runs against the tab's URL right before the command is sent. Other
