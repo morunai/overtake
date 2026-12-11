@@ -3,7 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
-import { Harness, SITE, pngSize, type Agent } from './harness.ts';
+import { Harness, SITE, pngSize, sleep, type Agent } from './harness.ts';
 import { startTestServer } from '../../test-site/server.mjs';
 
 const h = new Harness();
@@ -412,4 +412,290 @@ test('browser_frames keeps refs a snapshot made for iframes', async () => {
   const fr = await A.call('browser_frames', { tabId });
   assert.ok(fr.frames.some((f: { owner?: string }) => f.owner === ref), 'the same ref');
   await A.call('browser_click', { tabId, target: ref });
+});
+
+test('a nested frame alone admits the trusted input at its translated point', async () => {
+  const setup = (expression: string, frameId?: string) => A.call('browser_evaluate', { tabId, frameId, expression });
+  const frames = async () => (await A.call('browser_frames', { tabId })).frames as { url: string; frameId: string; outOfProcess: boolean; sessionId?: string }[];
+  const frame = async (name: string) => {
+    for (let i = 0; i < 100; i++) {
+      for (const candidate of await frames()) {
+        const url = candidate.url || (candidate.sessionId && (await setup('location.href', candidate.frameId).catch(() => null))?.value);
+        if (typeof url === 'string' && url.endsWith(`?permit=${name}`)) return candidate;
+      }
+      await sleep(20);
+    }
+    assert.fail(`frame ${name} missing: ${JSON.stringify(await frames())}`);
+  };
+  const { targetInfos } = await h.browser.send('Target.getTargets');
+  const worker = targetInfos.find((t: { url: string; type: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
+  assert.ok(worker);
+  const { sessionId: sw } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+  try {
+    for (const remote of [false, true]) {
+      await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?permit=top` });
+      await setup(`document.body.innerHTML = \`
+        <iframe src="http://127.0.0.1:${ALT_PORT}/frame.html?permit=parent"
+                style="position:fixed;left:80px;top:120px;width:400px;height:230px;border:5px solid;transform:scale(.8,.7);transform-origin:0 0"></iframe>
+        <iframe src="http://127.0.0.1:${ALT2_PORT}/frame.html?permit=sibling"
+                style="position:fixed;left:500px;top:120px;width:300px;height:200px;border:0"></iframe>\`;`);
+      const parent = await frame('parent');
+      await setup(`document.body.innerHTML = \`
+        <iframe src="http://${remote ? 'localhost' : '127.0.0.1'}:${ALT2_PORT}/frame.html?permit=leaf"
+                style="position:fixed;left:35px;top:40px;width:240px;height:120px;border:4px solid;transform:scale(.75,1.25);transform-origin:0 0"></iframe>\`;`, parent.frameId);
+      const leaf = await frame('leaf');
+      const sibling = await frame('sibling');
+      assert.equal(leaf.outOfProcess, remote);
+      const log = `window.permitEvents = [];
+        for (const type of ['mousedown', 'mouseup', 'click', 'keydown', 'wheel']) {
+          window.addEventListener(type, e => { if (e.isTrusted) permitEvents.push(e.type); }, true);
+        }`;
+      for (const f of [parent, leaf, sibling]) await setup(log, f.frameId);
+      await setup(log);
+
+      const root = await h.humanSession('iframe-app.html?permit=top');
+      const at = (x: number, y: number) => ({
+        x: 80 + .8 * (5 + 35 + .75 * (4 + x)),
+        y: 120 + .7 * (5 + 40 + 1.25 * (4 + y)),
+      });
+      const target = at(30, 18);
+      const miss = at(180, 88);
+      // Hold the real dispatch after the permit is acknowledged and the browser gate opens.
+      // The second CDP connection can now send trusted competing input deterministically.
+      assert.equal(await h.eval(sw, `(() => {
+        const send = chrome.debugger.sendCommand;
+        globalThis.permitTest = { restore: () => { chrome.debugger.sendCommand = send; } };
+        chrome.debugger.sendCommand = async (...args) => {
+          if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed' && !permitTest.resume) {
+            await new Promise(resolve => { permitTest.resume = resolve; });
+          }
+          return send.apply(chrome.debugger, args);
+        };
+        return true;
+      })()`), true);
+      const agent = A.call('browser_click', { tabId, target: `${target.x},${target.y}` });
+      void agent.catch(() => {});
+      try {
+        for (let i = 0; i < 100 && !await h.eval(sw, '!!permitTest.resume'); i++) await sleep(10);
+        assert.ok(await h.eval(sw, '!!permitTest.resume'), 'the agent armed a permit and opened the gate');
+        await h.humanClick(root, 530, 138);
+        await h.humanClick(root, miss.x, miss.y);
+        await h.browser.send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...target, deltaX: 0, deltaY: 8 }, root);
+        await h.humanClick(root, 102, 142); // inside the outer frame, outside its child
+        await h.humanClick(root, 30, 220);
+      } finally {
+        await h.eval(sw, 'permitTest.restore(); permitTest.resume?.(); delete globalThis.permitTest');
+        await agent;
+      }
+      for (const f of [parent, sibling, undefined]) {
+        assert.deepEqual((await setup('permitEvents', f?.frameId)).value, [], f?.url ?? 'top');
+      }
+      assert.deepEqual((await setup('permitEvents', leaf.frameId)).value, ['mousedown', 'mouseup', 'click']);
+      assert.equal((await setup('document.querySelector("#innerOut").textContent', leaf.frameId)).value, 'inner: 1');
+
+      await A.call('browser_cdp', { tabId, method: 'Input.dispatchMouseEvent',
+        params: { type: 'mouseWheel', ...target, deltaX: 0, deltaY: 8 } });
+      assert.deepEqual((await setup('permitEvents.slice(-1)', leaf.frameId)).value, ['wheel']);
+      // Focus following uses the same destination rule and keeps keyboard-generated clicks.
+      await A.call('browser_press', { tabId, keys: 'Enter' });
+      assert.equal((await setup('document.querySelector("#innerOut").textContent', leaf.frameId)).value, 'inner: 2');
+      if (leaf.sessionId) {
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await A.call('browser_cdp', { tabId, sessionId: leaf.sessionId, method: 'Input.dispatchMouseEvent', params: { type, x: 30, y: 18, button: 'left', clickCount: 1 } });
+        }
+        assert.equal((await setup('document.querySelector("#innerOut").textContent', leaf.frameId)).value, 'inner: 3');
+      }
+    }
+  } finally {
+    await h.browser.send('Target.detachFromTarget', { sessionId: sw });
+  }
+});
+
+test('captured pointer drag releases in the cross-site frame after leaving its bounds', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?capture=1` });
+  await A.call('browser_wait', { tabId, selector: 'text=Run remote query' });
+  await A.call('browser_evaluate', { tabId, expression: `
+    document.getElementById('feature').remove();
+    document.getElementById('remote').style.cssText = 'position:fixed;left:180px;top:90px;width:350px;height:260px;border:0';
+  ` });
+  await inRemote(`document.body.innerHTML = '<div style="position:fixed;left:10px;top:10px;width:240px;height:200px;background:green">drag</div>';
+    window.captureLog = [];
+    window.addEventListener('pointerdown', e => e.target.setPointerCapture(e.pointerId));
+    window.addEventListener('pointerup', e => captureLog.push([e.clientX, e.clientY]));`);
+  const result = await A.call('browser_drag', { tabId, from: '250,150', to: '60,210' });
+  assert.equal(result.kind, 'pointer');
+  assert.deepEqual(await inRemote('captureLog'), [[-120, 120]]);
+
+  // Raw press and release may come through separate input bursts.
+  for (const pointerType of ['mouse', 'pen']) {
+    const raw = (params: Record<string, unknown>) => A.call('browser_cdp', {
+      tabId, method: 'Input.dispatchMouseEvent', params: { ...params, pointerType },
+    });
+    await raw({ type: 'mousePressed', x: 250, y: 150, button: 'left', buttons: 1, clickCount: 1 });
+    await raw({ type: 'mouseMoved', x: 240, y: 155, button: 'left', buttons: 1 });
+    await raw({ type: 'mouseMoved', x: 60, y: 210, button: 'left', buttons: 1 });
+    await raw({ type: 'mouseReleased', x: 60, y: 210, button: 'left', clickCount: 1 });
+  }
+  assert.deepEqual(await inRemote('captureLog'), [[-120, 120], [-120, 120], [-120, 120]]);
+});
+
+test('HTML5 dragstart stays in its press document when the first move crosses an iframe edge', async () => {
+  const origin = SITE;
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?drag-edge=1` });
+  await A.call('browser_evaluate', { tabId, expression: `
+    document.body.innerHTML = '<iframe id="dragFrame" src="${origin}/frame.html?drag-source=1" style="position:fixed;left:180px;top:90px;width:200px;height:200px;border:0"></iframe><div id="topSource" draggable="true" style="position:fixed;left:380px;top:90px;width:170px;height:200px;background:green">Source</div><div id="topDrop" style="position:fixed;left:550px;top:90px;width:200px;height:200px;background:orange">Drop</div>';
+    window.dragDrops = [];
+    topSource.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'from-top'));
+    topDrop.addEventListener('dragover', e => e.preventDefault());
+    topDrop.addEventListener('drop', e => { e.preventDefault(); dragDrops.push(e.dataTransfer.getData('text/plain')); });
+  ` });
+  await A.call('browser_wait', { tabId, selector: '#inner' });
+  const frame = (await A.call('browser_frames', { tabId })).frames.find((f: { url: string }) => f.url === `${origin}/frame.html?drag-source=1`);
+  assert.ok(frame);
+  assert.equal(frame.outOfProcess, false);
+  const inSource = async (expression: string) => (await A.call('browser_evaluate', { tabId, frameId: frame.frameId, expression })).value;
+  await inSource(`
+    document.body.innerHTML = '<div id="sourceBox" draggable="true" style="position:fixed;inset:0;background:green">Source and drop</div>';
+    window.dragStarts = 0; window.dragDrops = [];
+    sourceBox.addEventListener('dragstart', e => { dragStarts++; e.dataTransfer.setData('text/plain', 'from-frame'); });
+    sourceBox.addEventListener('dragover', e => e.preventDefault());
+    sourceBox.addEventListener('drop', e => { e.preventDefault(); dragDrops.push(e.dataTransfer.getData('text/plain')); });
+  `);
+  const outward = await A.call('browser_drag', { tabId, from: '379,150', to: '600,150' });
+  assert.equal(outward.kind, 'html5', origin);
+  assert.equal(await inSource('dragStarts'), 1);
+  assert.deepEqual((await A.call('browser_evaluate', { tabId, expression: 'dragDrops' })).value, ['from-frame'], origin);
+  const inward = await A.call('browser_drag', { tabId, from: '381,250', to: '250,250' });
+  assert.equal(inward.kind, 'html5', origin);
+  assert.deepEqual(await inSource('dragDrops'), ['from-top']);
+});
+
+test('raw touch sequences and synthesized gestures stay in the initial cross-origin frame', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?alt=${ALT_PORT}&only=alt&touch=1` });
+  await A.call('browser_wait', { tabId, selector: 'text=Run alt query' });
+  await A.call('browser_evaluate', { tabId, expression: `
+    document.getElementById('alt').style.cssText = 'position:fixed;left:60px;top:120px;width:300px;height:260px;border:0';
+  ` });
+  const f = (await A.call('browser_frames', { tabId })).frames.find((frame: { name?: string }) => frame.name === 'alt');
+  assert.ok(f);
+  const inAlt = async (expression: string) => (await A.call('browser_evaluate', { tabId, frameId: f.frameId, expression })).value;
+  await inAlt(`document.documentElement.style.touchAction = 'none';
+    document.body.innerHTML = '<div style="position:fixed;inset:0;">touch</div>';
+    window.touchLog = [];
+    for (const type of ['touchstart', 'touchmove', 'touchend']) {
+      window.addEventListener(type, e => touchLog.push([e.type, e.changedTouches[0].clientX, e.changedTouches[0].clientY]));
+    }`);
+  const raw = (method: string, params: Record<string, unknown>) => A.call('browser_cdp', { tabId, method, params });
+  await raw('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 100, y: 160 }] });
+  await raw('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 430, y: 160 }] });
+  await raw('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  assert.deepEqual(await inAlt('touchLog'), [['touchstart', 40, 40], ['touchmove', 370, 40], ['touchend', 370, 40]]);
+
+  await inAlt('touchLog.length = 0');
+  await raw('Input.synthesizeScrollGesture', {
+    gestureSourceType: 'touch', x: 150, y: 270, yDistance: -100, speed: 60,
+  });
+  const scroll = await inAlt('touchLog') as [string, number, number][];
+  assert.deepEqual(scroll[0], ['touchstart', 90, 150]);
+  assert.ok(scroll.some(([type, x, y]) => type === 'touchmove' && x === 90 && y < 140), JSON.stringify(scroll));
+  assert.equal(scroll.at(-1)?.[0], 'touchend', JSON.stringify(scroll));
+
+  await inAlt('touchLog.length = 0');
+  await raw('Input.synthesizePinchGesture', { gestureSourceType: 'touch', x: 150, y: 245, scaleFactor: 1.15 });
+  const pinch = await inAlt('touchLog') as [string, number, number][];
+  assert.equal(pinch.filter(([type]) => type === 'touchstart').length, 2, JSON.stringify(pinch));
+  assert.ok(pinch.some(([type]) => type === 'touchmove'), JSON.stringify(pinch));
+  assert.equal(pinch.filter(([type]) => type === 'touchend').length, 2, JSON.stringify(pinch));
+
+  await inAlt('touchLog.length = 0');
+  await raw('Input.synthesizeTapGesture', { gestureSourceType: 'touch', x: 150, y: 270 });
+  assert.deepEqual(await inAlt('touchLog'), [['touchstart', 90, 150], ['touchend', 90, 150]]);
+
+  await inAlt(`window.legacyLog = [];
+    for (const type of ['pointerdown', 'pointerup']) {
+      window.addEventListener(type, e => legacyLog.push([e.type, e.clientX, e.clientY]));
+    }`);
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await raw('Input.emulateTouchFromMouseEvent', { type, x: 150, y: 270, button: 'left', clickCount: 1 });
+  }
+  assert.deepEqual(await inAlt('legacyLog'), [['pointerdown', 90, 150], ['pointerup', 90, 150]]);
+
+  await inAlt(`window.captureLog = [];
+    window.addEventListener('pointerdown', e => e.target.setPointerCapture(e.pointerId));
+    window.addEventListener('pointerup', e => captureLog.push([e.clientX, e.clientY]));`);
+  await raw('Input.dispatchMouseEvent', { type: 'mousePressed', x: 100, y: 160, button: 'left', buttons: 1, clickCount: 1 });
+  await raw('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 105, y: 165, button: 'left', buttons: 1 });
+  await A.call('browser_evaluate', { tabId, expression: "document.getElementById('alt').style.left = '500px'" });
+  await raw('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 100, y: 160, button: 'left', clickCount: 1 });
+  assert.deepEqual(await inAlt('captureLog'), [[-400, 40]]);
+
+});
+
+test('iframe permits work on an insecure HTTP page', async () => {
+  const origin = 'http://overtake-frame.test:8765';
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?insecure-test=1` });
+  const root = await h.humanSession('?insecure-test=1');
+  const fulfill = (event: any) => {
+    if (event.sessionId !== root || event.method !== 'Fetch.requestPaused') return;
+    const child = new URL(event.params.request.url).pathname === '/child';
+    const html = child
+      ? `<!doctype html><button id="child" onclick="this.textContent = 'clicked'">Child</button>`
+      : '<!doctype html><iframe id="frame" src="/child"></iframe>';
+    void h.browser.send('Fetch.fulfillRequest', {
+      requestId: event.params.requestId, responseCode: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64'),
+    }, root);
+  };
+  h.browser.listeners.add(fulfill);
+  try {
+    await h.browser.send('Fetch.enable', { patterns: [{ urlPattern: `${origin}/*` }] }, root);
+    await A.call('browser_navigate', { tabId, url: origin });
+    assert.equal(await h.eval(root, 'isSecureContext'), false);
+    await A.call('browser_click', { tabId, target: '#child' });
+    assert.equal(await h.eval(root, 'document.querySelector("#frame").contentDocument.querySelector("#child").textContent'), 'clicked');
+  } finally {
+    await h.browser.send('Fetch.disable', {}, root);
+    h.browser.listeners.delete(fulfill);
+  }
+});
+
+test('transferring and adopting a tab discards its previous touch route', async () => {
+  const url = `${SITE}/iframe-app.html?alt=${ALT_PORT}&only=alt&transfer=1`;
+  const source = await A.call('spaces_create', { name: 'touch route source', url });
+  const next = await h.agent('touch route destination');
+  const dest = await next.call('spaces_create', { name: 'touch route destination' });
+  const ext = await h.extensionPage('overview.html');
+  try {
+    await A.call('browser_wait', { tabId: source.tabId, selector: 'text=Run alt query' });
+    await A.call('browser_evaluate', { tabId: source.tabId, expression: `
+      document.getElementById('alt').style.cssText = 'position:fixed;left:60px;top:120px;width:300px;height:260px;border:0';
+      window.transferredTouches = 0;
+      window.addEventListener('touchstart', () => transferredTouches++);
+    ` });
+    const start = (agent: Agent, x: number, y: number) => agent.call('browser_cdp', {
+      tabId: source.tabId, method: 'Input.dispatchTouchEvent', params: { type: 'touchStart', touchPoints: [{ x, y }] },
+    });
+    await start(A, 100, 160);
+    // End Chromium's physical sequence through the same debugger attachment while
+    // leaving the worker's remembered route intact until tab detachment.
+    await h.eval(ext, `chrome.debugger.sendCommand({tabId:${source.tabId}}, 'Input.dispatchTouchEvent', {type:'touchCancel',touchPoints:[]})`);
+    await h.eval(ext, `chrome.tabs.get(${dest.tabId}).then(({windowId}) => chrome.tabs.move(${source.tabId}, {windowId, index:-1}))`);
+    for (let i = 0; i < 100; i++) {
+      const tabs = await next.call('browser_tabs', { action: 'list', spaceId: dest.spaceId });
+      if (tabs.tabs.some((tab: { tabId: number }) => tab.tabId === source.tabId)) break;
+      await sleep(20);
+    }
+    await next.call('browser_tabs', { action: 'adopt', tabId: source.tabId });
+    await start(next, 30, 440);
+    await next.call('browser_cdp', {
+      tabId: source.tabId, method: 'Input.dispatchTouchEvent', params: { type: 'touchEnd', touchPoints: [] },
+    });
+    const touched = await next.call('browser_evaluate', { tabId: source.tabId, expression: 'transferredTouches' });
+    assert.equal(touched.value, 1);
+  } finally {
+    await next.call('spaces_close', { spaceId: dest.spaceId }).catch(() => {});
+    await A.call('spaces_close', { spaceId: source.spaceId }).catch(() => {});
+    await h.browser.send('Target.detachFromTarget', { sessionId: ext });
+  }
 });

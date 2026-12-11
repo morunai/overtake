@@ -99,14 +99,30 @@ Two layers follow from that:
   included, and capture-phase listeners in every frame cancel trusted pointer, keyboard,
   wheel, touch, clipboard and `beforeinput` events. The dock is exempt, so Take over is
   always clickable.
-* **During an agent burst** (`input.batch`), for each step:
-  1. `setIgnoreInputEvents(true)`: Chrome drops human input.
-  2. All frames are told to pass input (acknowledged). The top frame makes the overlay
-     `inert`, so CDP clicks hit page elements.
-  3. The top frame receives an acknowledged **permit** that names the DOM event types and
-     coordinates (or key) this step will produce; only matching trusted events pass.
-  4. The gate opens, the step is dispatched, and the gate closes.
-  5. When the burst ends, the shields are restored and the native gate reopens.
+* **During an agent burst** (`input.batch`), Chrome's native gate closes and the top document
+  acknowledges making its hit-test blocker inert. Each input step then works as follows.
+
+  1. For pointer input, the content script hit-tests the current document, including shadow
+     roots, and translates viewport coordinates through each iframe's content box. Keyboard and
+     text input follow focus through the same frame hierarchy. Captured pointer releases and
+     ongoing touches follow their original document even if their coordinates leave it.
+     Synthesized touch scrolls and pinches admit touch events along their translated paths.
+     The worker renews a synthetic gesture's short-lived permit while the gesture is running,
+     the agent has control, and the command's deadline has not passed.
+  2. CDP identifies the iframe by its owner element in the extension's isolated world. The
+     destination content script supplies Chrome's document ID through extension messaging. The
+     worker uses that ID for routing and caches the mapping for the current burst and execution
+     context. Sibling frames can load identical URLs, and a replacement document has a new ID.
+  3. Only the destination installs and acknowledges a short-lived **permit** for the step's
+     event types and local coordinates or key. The other documents keep filtering trusted input.
+  4. The worker rechecks Space control, opens the native gate for the dispatch, closes it and
+     revokes the permit. At the end of the burst, the worker restores the top hit-test blocker
+     and reopens native input. When an interrupted burst must release a pressed button,
+     its cleanup permit allows the release events and shields against click activation at
+     the release point even after Take over lowers the ordinary shield.
+
+Top-document steps use the same acknowledgement path without CDP frame lookups. A destination that
+cannot acknowledge the permit within the message timeout leaves the step undispatched.
 
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would
@@ -114,10 +130,13 @@ swallow the human's drags). If the page starts a native drag during the pointer 
 reports `Input.dragIntercepted` with the page's drag data; the burst skips its remaining
 pointer steps and runs `Input.dispatchDragEvent` steps (enter, over, drop) with that data
 instead. The permit admits `dragstart` at the press origin rather than the move's point.
+If a held-button move crosses into another document, the press document acknowledges a
+separate `dragstart`-only permit. The worker revokes both after dispatch before restoring
+ordinary native input; unrelated input in the source document stays shielded.
 Native drag events reach the page even while Chrome ignores input, so the agent's drag events
 carry an extra `application/x-overtake-drag` item with a fresh secret per burst, and the
 shield admits a `drop`, in any frame, only while the agent's drop is dispatched, once, and
-carrying that secret. A human's drop during the burst is cancelled, even with the same data. A burst aborted mid-drag sends `dragCancel`, so
+carrying that secret. The worker still sends native drop permits to every frame. A human's drop during the burst is cancelled, even with the same data. A burst aborted mid-drag sends `dragCancel`, so
 the page gets `dragend` and no drop. Drag events go to the top page's process and cannot
 reach a cross-site (out-of-process) iframe, so a native drag with either end in one is
 cancelled the same way and reported as `ELEMENT_NOT_ACTIONABLE`. The extension hit-tests
@@ -135,9 +154,10 @@ Dismissing Chrome's debugging infobar ("Cancel") is treated as a Take over.
 Limits (stated, not hidden):
 * The overlay lives inside the page. It cannot cover browser chrome, and DevTools or the
   omnibox remain usable.
-* Subframes cannot see the top frame's permit, so during a burst they rely on the native
-  gate alone. That leaves a residual window of about 1 ms per step, and only for input
-  that targets an iframe.
+* The shield filters trusted events by their kind and coordinates or key. A competing event
+  that matches the active permit in its destination frame is indistinguishable at this layer.
+* Pointer routing supports 2D iframe transforms. A 3D or perspective transform can prevent the
+  shield from resolving the frame's local coordinates, so those steps fail.
 * Page top-layer content (modal `<dialog>`, fullscreen) is answered by re-raising the
   overlay popover, but a page that hostilely fights the top layer can cover the dock. The
   toolbar icon and keyboard escape routes still work.

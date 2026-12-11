@@ -68,7 +68,7 @@ test('a bad checkpoint still connects the bridge; saved Spaces wait until reclai
     action: { onClicked: event(), setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
     commands: { onCommand: event() }, downloads: { onCreated: event() },
     alarms: { create: () => {}, onAlarm: event() },
-    webNavigation: { getAllFrames: async () => [{ frameId: 0 }] },
+    webNavigation: { getAllFrames: async () => [{ frameId: 0 }], getFrame: async () => ({ frameId: 0 }), onCommitted: event() },
   };
   const previous = (globalThis as any).chrome;
   (globalThis as any).chrome = fake;
