@@ -60,3 +60,15 @@ test('one click on a card opens its Space, even while updates stream in', async 
   assert.deepEqual(sent.filter((a) => a === 'switch'), ['switch'], `one click, one switch (sent: ${sent.join(',')})`);
   assert.equal(await h.eval(ext, `document.querySelector('.card[data-space="${spaceId}"]').classList.contains('sel')`), true);
 });
+
+test('an overview tab inside a Space window does not keep its agent from closing the Space', async () => {
+  const { spaceId: sid, tabId } = await A.call('spaces_create', { name: 'Closable', url: `${SITE}/` });
+  const extra: number = await h.eval(ext, `chrome.tabs.get(${tabId}).then((t) => chrome.tabs.create({ windowId: t.windowId, url: chrome.runtime.getURL('overview.html'), active: false })).then((t) => t.id)`);
+  await sleep(500);
+  const listed = (await A.call('spaces_list')).spaces.find((s: { spaceId: number }) => s.spaceId === sid);
+  assert.ok(listed.tabs.some((t: { tabId: number; openedBy: string }) => t.tabId === extra && t.openedBy === 'user'), 'the overview tab counts as opened by the user');
+  const r = await A.call('spaces_close', { spaceId: sid });
+  assert.equal(r.closed, true, JSON.stringify(r));
+  await sleep(300);
+  assert.equal(await h.eval(ext, `chrome.tabs.get(${extra}).then(() => 'open', () => 'gone')`), 'gone');
+});

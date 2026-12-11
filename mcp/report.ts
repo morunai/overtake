@@ -79,7 +79,7 @@ export interface Report {
 /** What the side panel shows for a report (no screenshots, bodies or headers). */
 export interface PanelRow {
   requestId: string; method: string; path: string; status: string; code?: number; ms?: number; failed: boolean; fromCache?: boolean;
-  purpose?: string; note?: string; fields?: Field[];
+  purpose?: string; note?: string; fields?: Field[]; repeats?: number;
 }
 export interface PanelReport {
   title: string; bugId?: string; environment?: string; auto: Report['auto']; preconditions: string[]; expected?: string; actual?: string;
@@ -172,7 +172,7 @@ export function describeAction(e: ActionEvent): string {
     case 'scroll': return `Scroll ${e.desc || 'down'}`;
     case 'drag': return `Drag ${target(e.desc)} onto ${target(e.to)}`;
     case 'upload': return `Upload ${(e.files ?? []).join(', ')}`;
-    case 'navigate': return `Open ${redactUrl(e.url ?? '')}`;
+    case 'navigate': return e.reload ? 'Reload the page' : `Open ${redactUrl(e.url ?? '')}`;
     case 'dialog': return `${e.accept ? 'Accept' : 'Dismiss'} the ${e.desc || 'browser'} dialog`;
   }
 }
@@ -217,6 +217,28 @@ function cell(s: string): string {
   return s.replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ');
 }
 
+/** A step's requests with repeats folded: rows with the same method, URL and status (a page
+ *  polling for news, for one) show once, at the first, with how many there were. Rows a note
+ *  refers to always show on their own. */
+export function foldRepeats<T extends { method: string; url: string; status?: number; failed?: string | boolean; requestId: string }>(rows: T[], keep: (q: T) => boolean = () => false): { row: T; repeats: number }[] {
+  const out: { row: T; repeats: number }[] = [];
+  const at = new Map<string, number>();
+  for (const q of rows) {
+    if (keep(q)) {
+      out.push({ row: q, repeats: 1 });
+      continue;
+    }
+    const k = `${q.method} ${q.url} ${q.status ?? ''} ${q.failed ?? ''}`;
+    const i = at.get(k);
+    if (i !== undefined) out[i].repeats++;
+    else {
+      at.set(k, out.length);
+      out.push({ row: q, repeats: 1 });
+    }
+  }
+  return out;
+}
+
 function code(s: string): string {
   return `\`${s.replace(/`/g, "'")}\``;
 }
@@ -258,19 +280,21 @@ export function purposes(r: Report): (q: ReqRow) => string | undefined {
 /** The report as the side panel shows it. openRows: the open step's requests so far. */
 export function panelReport(r: Report, openRows: (s: Step) => ReqRow[]): PanelReport {
   const purposeOf = purposes(r);
-  const row = (q: ReqRow): PanelRow => {
+  const row = ({ row: q, repeats }: { row: ReqRow; repeats: number }): PanelRow => {
     const n = r.notes.get(q.requestId);
     return {
       requestId: q.requestId, method: q.method, path: shortUrl(q.url, r.auto.url, 90), status: statusText(q, r.auto.url), code: q.status, ms: q.ms,
       failed: !!q.failed || (q.status ?? 0) >= 400, fromCache: q.fromCache, purpose: purposeOf(q), note: n?.note,
       fields: n?.fields?.map((f) => ({ ...f, expected: f.expected && shortenTokens(f.expected), actual: f.actual && shortenTokens(f.actual) })),
+      ...(repeats > 1 ? { repeats } : {}),
     };
   };
+  const noted = (q: ReqRow) => r.notes.has(q.requestId);
   return {
     title: r.title, bugId: r.bugId, environment: r.environment, auto: r.auto, preconditions: r.preconditions, expected: r.expected, actual: r.actual, attempts: r.attempts, hypothesis: r.hypothesis,
     steps: r.steps.map((s) => ({
       n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, open: !s.endedAt, actions: instructions(s.actions),
-      requests: (s.endedAt ? s.requests : openRows(s)).map(row), others: Object.values(s.others).reduce((a, b) => a + b, 0),
+      requests: foldRepeats(s.endedAt ? s.requests : openRows(s), noted).map(row), others: Object.values(s.others).reduce((a, b) => a + b, 0),
     })),
     markdown: renderMarkdown(r, new Map()),
     exported: r.exported,
@@ -302,9 +326,9 @@ export function renderMarkdown(r: Report, shots: Map<number, string>): string {
     const shot = shots.get(s.n);
     if (shot) blocks.push(`![After step ${s.n}](${shot})`);
     if (s.requests.length) {
-      blocks.push(['| Request | Status | Time | What it does |', '|---|---|---|---|', ...s.requests.map((q) => {
+      blocks.push(['| Request | Status | Time | What it does |', '|---|---|---|---|', ...foldRepeats(s.requests, (q) => r.notes.has(q.requestId)).map(({ row: q, repeats }) => {
         const purpose = purposeOf(q) ?? '';
-        return `| ${code(`${q.method} ${shortUrl(q.url, base)}`)} | ${cell(statusText(q, base))} | ${duration(q.ms)} | ${cell(purpose)} |`;
+        return `| ${code(`${q.method} ${shortUrl(q.url, base)}`)}${repeats > 1 ? ` ×${repeats}` : ''} | ${cell(statusText(q, base))} | ${duration(q.ms)} | ${cell(purpose)} |`;
       })].join('\n'));
     }
     const others = othersLine(s.others);
@@ -487,10 +511,17 @@ export class Reports {
   #summary(r: Report, s: Step) {
     return {
       n: s.n, title: s.title, actions: instructions(s.actions),
-      requests: s.requests.map((q) => ({ requestId: q.requestId, request: `${q.method} ${shortUrl(q.url, r.auto.url)}`, status: statusText(q, r.auto.url) })),
+      requests: this.#rows(r, s.requests),
       otherRequests: Object.values(s.others).reduce((a, b) => a + b, 0),
       screenshot: s.screenshot ? 'taken' : s.screenshotError ? `not taken: ${s.screenshotError}` : 'not taken',
     };
+  }
+
+  /** A step's requests for the agent, repeats folded (repeats: how many identical ones). */
+  #rows(r: Report, rows: ReqRow[]) {
+    return foldRepeats(rows, (q) => r.notes.has(q.requestId)).map(({ row: q, repeats }) => ({
+      requestId: q.requestId, request: `${q.method} ${shortUrl(q.url, r.auto.url)}`, status: statusText(q, r.auto.url), ...(repeats > 1 ? { repeats } : {}),
+    }));
   }
 
   async #detail(r: Report, q: ReqRow) {
@@ -582,7 +613,7 @@ export class Reports {
     const live = (s: Step) => {
       if (s.endedAt) return this.#summary(r, s);
       const rows = this.#engine.requestEntries(tabId).filter((e) => e.startedAt >= s.startedAt && isRelevant(e)).map(rowOf);
-      return { n: s.n, title: s.title, open: true, actions: instructions(s.actions), requests: rows.map((q) => ({ requestId: q.requestId, request: `${q.method} ${shortUrl(q.url, r.auto.url)}`, status: statusText(q, r.auto.url) })) };
+      return { n: s.n, title: s.title, open: true, actions: instructions(s.actions), requests: this.#rows(r, rows) };
     };
     return {
       title: r.title, bugId: r.bugId, environment: r.environment, auto: r.auto, preconditions: r.preconditions, expected: r.expected, actual: r.actual, attempts: r.attempts, hypothesis: r.hypothesis,

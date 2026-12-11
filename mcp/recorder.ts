@@ -391,10 +391,15 @@ export class Recorder {
         ? await Promise.all(tl.frames.map(async (f) => ({ ...f, src: `data:image/jpeg;base64,${(await readFile(join(dir, f.file))).toString('base64')}` })))
         : tl.frames.map((f) => ({ ...f, src: f.file }));
       const file = join(dir, 'recording.html');
-      await writeFile(file, playerHtml(template, { ...base, frames }), { mode: 0o600 });
+      const html = playerHtml(template, { ...base, frames });
+      await writeFile(file, html, { mode: 0o600 });
+      const mb = (n: number) => Math.max(0.1, +(n / 1048576).toFixed(1));
       return {
-        file, megabytes: +((embed ? total * 1.34 : 0) / 1048576 + 0.1).toFixed(1), selfContained: embed,
-        ...(embed ? {} : { note: 'Too large to embed: recording.html reads the frames/ folder next to it; share the whole folder.' }),
+        file, megabytes: mb(Buffer.byteLength(html)), selfContained: embed,
+        ...(embed ? {} : {
+          framesMegabytes: mb(total),
+          note: `The frames (${mb(total)} MB) are over the ${EMBED_LIMIT / 1048576} MB embed limit, so recording.html reads the frames/ folder next to it: share the whole folder ${dir}.`,
+        }),
       };
     }
     const ffmpeg = findFfmpeg();

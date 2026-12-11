@@ -61,6 +61,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   function permitted(e: Event): boolean {
     if (!permit || Date.now() > permit.until) return false;
     if (permit.loose?.includes(e.type)) return true;
+    // Enter or Space on a button, link or checkbox, and Enter in a form field (implicit
+    // submission), make Chrome fire a click of its own: trusted, with no pointer (detail 0).
+    // Blocking it would leave a key that the page saw but that did nothing.
+    if (e.type === 'click' && (permit.key === 'Enter' || permit.key === ' ') && (e as MouseEvent).detail === 0) return true;
     if (!permit.types.includes('*') && !permit.types.includes(e.type)) return false;
     // Subframes have their own coordinates; only drop permits reach them.
     if (isTop && permit.x !== undefined && 'clientX' in e) {

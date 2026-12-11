@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { describeAction, instructions, isRelevant, renderMarkdown, shortUrl, shortenTokens, statusText, toCurl, type Report } from '../../mcp/report.ts';
+import { describeAction, foldRepeats, instructions, isRelevant, renderMarkdown, shortUrl, shortenTokens, statusText, toCurl, type Report } from '../../mcp/report.ts';
 import type { ActionEvent } from '../../mcp/engine.ts';
 
 const act = (a: Partial<ActionEvent> & Pick<ActionEvent, 'kind'>): ActionEvent => ({ tabId: 1, at: 0, endedAt: 0, ...a });
@@ -94,4 +94,22 @@ test('the Markdown report has the steps, key requests and who wrote what', () =>
   assert.match(md, /## Likely cause \(hypothesis\)[\s\S]*seen in 3 of 3 attempts\. For a developer to confirm\./);
   assert.match(md, /written by Claude Code/);
   assert.doesNotMatch(md, /—/, 'no em dashes');
+});
+
+test('a reload reads as one, and repeated polls fold into one row', () => {
+  assert.equal(describeAction(act({ kind: 'navigate', url: 'https://shop.test/p/42', reload: true })), 'Reload the page');
+  assert.equal(describeAction(act({ kind: 'navigate', url: 'https://shop.test/p/42' })), 'Open https://shop.test/p/42');
+  const poll = (id: string, status = 200) => ({ requestId: id, method: 'GET', url: 'https://shop.test/api/logs?after=3', status, startedAt: 0 });
+  const rows = [poll('1'), { requestId: 'x', method: 'POST', url: 'https://shop.test/cart/add', status: 500, startedAt: 0 }, poll('2'), poll('3'), poll('4', 502), poll('5')];
+  const folded = foldRepeats(rows);
+  assert.deepEqual(folded.map((f) => [f.row.requestId, f.repeats]), [['1', 4], ['x', 1], ['4', 1]], 'same method, URL and status fold, at the first; another status stays apart');
+  assert.deepEqual(foldRepeats(rows, (q) => q.requestId === '3').map((f) => [f.row.requestId, f.repeats]), [['1', 3], ['x', 1], ['3', 1], ['4', 1]], 'a noted request keeps its own row');
+  const r: Report = {
+    tabId: 1, title: 'Logs', auto: { url: 'https://shop.test/admin/logs', date: '2026-12-06', agent: 'Claude Code' }, preconditions: [], startedAt: 0,
+    notes: new Map(), rows: new Map(), details: new Map(),
+    steps: [{ n: 1, title: 'Read the error log', notes: [], startedAt: 0, endedAt: 1, actions: [], others: {}, requests: [poll('1'), poll('2'), poll('3')] }],
+  };
+  const md = renderMarkdown(r, new Map());
+  assert.match(md, /\| `GET \/api\/logs\?after=3` ×3 \| 200 \|/);
+  assert.equal(md.match(/api\/logs/g)?.length, 1);
 });

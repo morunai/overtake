@@ -916,10 +916,13 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'spaces.close': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
-      const userTabs = [...s.tabs.values()].filter((t) => t.openedBy === 'user');
+      // Overtake's own pages (the overview, for one) hold nothing of the user's: they do not
+      // keep a Space from closing.
+      const ownPage = (id: number) => (tabInfo.get(id)?.url ?? '').startsWith(chrome.runtime.getURL(''));
+      const userTabs = [...s.tabs.values()].filter((t) => t.openedBy === 'user' && !ownPage(t.tabId));
       if (userTabs.length && s.windowId !== null) {
-        // Human tabs are protected: close only the agent's tabs and release the space.
-        const agentTabs = [...s.tabs.values()].filter((t) => t.openedBy === 'agent').map((t) => t.tabId);
+        // Human tabs are protected: close only the agent's tabs (and Overtake pages) and release the space.
+        const agentTabs = [...s.tabs.values()].filter((t) => t.openedBy === 'agent' || ownPage(t.tabId)).map((t) => t.tabId);
         executorFor(s).cancelQueued(ErrorCode.SPACE_CLOSED, 'The space is being closed.');
         for (const id of agentTabs) {
           agentClosingTabs.add(id);
@@ -1296,7 +1299,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
     return;
   }
   if (command === 'open-overview') {
-    await chrome.tabs.create({ url: chrome.runtime.getURL('overview.html') });
+    await openOverview();
     return;
   }
   if (command === 'toggle-control') {
@@ -1455,8 +1458,31 @@ chrome.alarms.onAlarm.addListener((a) => {
 });
 
 chrome.action.onClicked.addListener(() => {
-  void chrome.tabs.create({ url: chrome.runtime.getURL('overview.html') });
+  void openOverview();
 });
+
+/** Show the overview, never inside a Space window: a tab opened there would count as the
+ *  user's and keep the agent from closing its Space. An open overview outside Spaces is
+ *  focused; otherwise it opens in the last focused normal window that is not a Space, or in
+ *  a new window when every window is a Space. */
+async function openOverview() {
+  const url = chrome.runtime.getURL('overview.html');
+  const open = (await chrome.tabs.query({ url }).catch(() => [])).find((t) => t.id !== undefined && !spaceOfWindow(t.windowId));
+  if (open?.id !== undefined) {
+    await chrome.tabs.update(open.id, { active: true }).catch(() => {});
+    await chrome.windows.update(open.windowId, { focused: true }).catch(() => {});
+    return;
+  }
+  const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => undefined);
+  const others = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [] as chrome.windows.Window[]);
+  const home = [last, ...others].find((w): w is chrome.windows.Window => w?.id !== undefined && !w.incognito && !spaceOfWindow(w.id));
+  if (home?.id !== undefined) {
+    await chrome.tabs.create({ windowId: home.id, url, active: true });
+    await chrome.windows.update(home.id, { focused: true }).catch(() => {});
+  } else {
+    await chrome.windows.create({ url, focused: true });
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Boot

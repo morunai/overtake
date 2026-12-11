@@ -108,6 +108,7 @@ h1 { font-size: 16px; line-height: 1.3; margin: 0 0 10px; font-weight: 650; }
 .req:hover { border-color: #34343a; }
 .req .m { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .req .p { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.req .rep { color: var(--muted); font-size: 11px; }
 .req .t { font-family: var(--mono); font-size: 11px; color: var(--faint); text-align: right; min-width: 44px; }
 .req .why { grid-column: 2 / -1; color: var(--muted); font-size: 12px; margin-top: -2px; }
 .chip { font-family: var(--mono); font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; }
