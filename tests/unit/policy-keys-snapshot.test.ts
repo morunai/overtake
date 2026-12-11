@@ -5,8 +5,8 @@ import { chordSteps, typeSteps } from '../../mcp/keys.ts';
 import { buildSnapshot, frameKey, type AXNode } from '../../mcp/snapshot.ts';
 
 test('cdp policy: valid methods pass, input methods are flagged for the gate', () => {
-  assert.deepEqual(checkCdpMethod('Runtime.evaluate', { expression: '1' }), { input: false });
-  assert.deepEqual(checkCdpMethod('Input.dispatchMouseEvent', {}), { input: true });
+  assert.deepEqual(checkCdpMethod('Runtime.evaluate', { expression: '1' }), { input: false, scoped: false });
+  assert.deepEqual(checkCdpMethod('Input.dispatchMouseEvent', {}), { input: true, scoped: false });
 });
 
 test('cdp policy: denies profile-wide and gate-owned methods', () => {

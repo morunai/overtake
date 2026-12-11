@@ -23,7 +23,17 @@ const SENSITIVE_NAME = /(passw(or)?d|passphrase|^pass$|^pwd$|secret|token|api[-_
 /** Names that look sensitive but are routinely harmless and useful for debugging. */
 const SAFE_NAME = /^(author|authors|authority|authored|token_type|expires_in|session_state)$|(^|[-_])(max|input|output|total|completion|prompt)[-_]?tokens?$/i;
 
-export const isSensitiveName = (name: string) => !SAFE_NAME.test(name) && SENSITIVE_NAME.test(name);
+const isSensitivePart = (name: string) => !SAFE_NAME.test(name) && SENSITIVE_NAME.test(name);
+
+/**
+ * Form-style nested names ("user[pass]", "auth.token") are judged part by part, so a sensitive
+ * part anywhere counts and a harmless one ("user[author]") does not.
+ */
+export const isSensitiveName = (name: string) => {
+  if (!/[[\].]/.test(name)) return isSensitivePart(name);
+  const parts = name.split(/[[\].]+/).filter(Boolean);
+  return parts.length ? parts.some(isSensitivePart) : isSensitivePart(name);
+};
 
 /** A request or response header whose value is a credential. */
 export const isSensitiveHeader = (name: string) => SENSITIVE_HEADERS.has(name.toLowerCase()) || isSensitiveName(name.toLowerCase());
@@ -67,28 +77,74 @@ export function redactHeaders(headers: unknown): unknown {
   return out;
 }
 
-/** Masks sensitive query parameter values; leaves the rest of the URL intact. */
-export function redactUrl(url: string): string {
-  const q = url.indexOf('?');
-  if (q < 0) return url;
-  const hash = url.indexOf('#', q);
-  const query = url.slice(q + 1, hash < 0 ? undefined : hash);
-  const masked = query.split('&').map((pair) => {
-    const i = pair.indexOf('=');
-    if (i < 0) return pair;
-    let name = pair.slice(0, i);
-    try { name = decodeURIComponent(name); } catch { /* keep raw */ }
-    return isSensitiveName(name) ? `${pair.slice(0, i)}=${encodeURIComponent(mask(pair.slice(i + 1)))}` : pair;
+/**
+ * Masks the values of sensitive names in "a=1&b=2" parameter text. A pair may start with a route
+ * ("/callback?token=x", in a hash-routed fragment): the name is what follows the last "?". A value
+ * may itself carry a query ("next=/cart?token=x"): its parameters are masked the same way.
+ */
+function redactParams(params: string): string {
+  const decode = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
+  // Iterative on purpose: the text is page-controlled ("x=?x=?..." must not exhaust the stack).
+  return params.split('&').map((pair) => {
+    let out = '';
+    let c = 0;
+    for (;;) {
+      const eq = pair.indexOf('=', c);
+      if (eq < 0) return out + pair.slice(c);
+      const raw = pair.slice(c, eq);
+      // "?" may join a hash route to the name ("/callback?token") or be part of a query name
+      // ("access_token?x"). Each part is decoded on its own; parts with "/" are routes.
+      if (raw.split('?').some((part) => !part.includes('/') && isSensitiveName(decode(part)))) {
+        return `${out}${raw}=${encodeURIComponent(mask(pair.slice(eq + 1)))}`;
+      }
+      const q = pair.indexOf('?', eq + 1);
+      if (q < 0) return out + pair.slice(c);
+      out += pair.slice(c, q + 1);
+      c = q + 1;
+    }
   }).join('&');
-  return url.slice(0, q + 1) + masked + (hash < 0 ? '' : url.slice(hash));
+}
+
+/**
+ * Masks sensitive parameters in a URL fragment (without the leading "#"). OAuth implicit flows put
+ * tokens there ("access_token=...&state=..."), and hash-routed apps put a query after the route
+ * ("/callback?token=..."). A plain anchor ("section-2") is left alone.
+ */
+export function redactFragment(fragment: string): string {
+  return fragment.includes('=') ? redactParams(fragment) : fragment;
+}
+
+/** Masks sensitive query and fragment parameter values; leaves the rest of the URL intact. */
+export function redactUrl(url: string): string {
+  const hash = url.indexOf('#');
+  const head = hash < 0 ? url : url.slice(0, hash);
+  const q = head.indexOf('?');
+  const base = q < 0 ? head : head.slice(0, q + 1) + redactParams(head.slice(q + 1));
+  return hash < 0 ? base : `${base}#${redactFragment(url.slice(hash + 1))}`;
+}
+
+/**
+ * Everything under a sensitive key is a secret: arrays and objects keep their shape so the agent
+ * can still see what was sent, but every string and number inside is masked. Too deep to walk
+ * means fully masked, never passed through.
+ */
+function maskJsonSubtree(v: unknown, depth: number): unknown {
+  if (typeof v === 'string' || typeof v === 'number') return mask(String(v));
+  if (v === null || typeof v !== 'object') return v;
+  if (depth > 20) return mask(JSON.stringify(v) ?? '');
+  if (Array.isArray(v)) return v.map((x) => maskJsonSubtree(x, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) out[k] = maskJsonSubtree(x, depth + 1);
+  return out;
 }
 
 function redactJsonValue(v: unknown, depth = 0): unknown {
-  if (depth > 20 || v === null || typeof v !== 'object') return v;
+  if (v === null || typeof v !== 'object') return v;
+  if (depth > 20) return mask(JSON.stringify(v) ?? '');
   if (Array.isArray(v)) return v.map((x) => redactJsonValue(x, depth + 1));
   const out: Record<string, unknown> = {};
   for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-    out[k] = isSensitiveName(k) && (typeof x === 'string' || typeof x === 'number') ? mask(String(x)) : redactJsonValue(x, depth + 1);
+    out[k] = isSensitiveName(k) ? maskJsonSubtree(x, depth + 1) : redactJsonValue(x, depth + 1);
   }
   return out;
 }
@@ -107,7 +163,7 @@ export function redactBody(body: string | undefined, contentType?: string): stri
       return body;
     }
   }
-  const looksForm = /x-www-form-urlencoded/i.test(contentType ?? '') || /^[\w.%-]+=[^\s]*(&[\w.%-]+=[^\s]*)*$/.test(body);
+  const looksForm = /x-www-form-urlencoded/i.test(contentType ?? '') || /^[\w.%[\]-]+=[^\s]*(&[\w.%[\]-]+=[^\s]*)*$/.test(body);
   if (looksForm) return redactUrl(`?${body}`).slice(1);
   return body;
 }
@@ -179,6 +235,10 @@ function redactBase64Body(b: string): string {
   return out === text ? b : b64encode(out ?? '');
 }
 
+/** Other CDP fields that hold a URL (navigation history, frames, scripts). Only values that start
+ *  with a scheme are treated as URLs, since redactCdp also walks page data returned by value. */
+const CDP_URL_KEYS = new Set(['userTypedURL', 'unreachableUrl', 'baseURL', 'referrer', 'sourceURL', 'sourceMapURL', 'openerUrl']);
+
 export function redactCdp(v: unknown, depth = 0): unknown {
   if (depth > 25 || v === null || typeof v !== 'object') return v;
   if (Array.isArray(v)) return v.map((x) => redactCdp(x, depth + 1));
@@ -191,6 +251,10 @@ export function redactCdp(v: unknown, depth = 0): unknown {
       out[k] = typeof x === 'string' ? redactHeadersText(x) : x;
     } else if ((k === 'url' || k === 'documentURL' || k === 'redirectURL') && typeof x === 'string') {
       out[k] = redactUrl(x);
+    } else if (CDP_URL_KEYS.has(k) && typeof x === 'string' && /^[a-z][a-z\d+.-]*:/i.test(x)) {
+      out[k] = redactUrl(x);
+    } else if (k === 'urlFragment' && typeof x === 'string') {
+      out[k] = x.startsWith('#') ? `#${redactFragment(x.slice(1))}` : redactFragment(x);
     } else if (k === 'postData' && typeof x === 'string') {
       out[k] = redactBody(x);
     } else if (k === 'postDataEntries' && Array.isArray(x)) {
