@@ -1,7 +1,7 @@
 // Where Google Chrome stable lives on each supported platform (macOS and Linux).
 // Used by the installer, doctor, isolated mode and the e2e harness.
 
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
@@ -51,7 +51,16 @@ export function nativeHostsDir(os = platform(), home = homedir(), env = process.
 }
 
 /** A stable path to the running node binary. Homebrew's Cellar path changes on `brew upgrade`,
- *  so prefer its symlink when there is one. Elsewhere (Linux, nvm, Volta) keep execPath. */
-export function stableNodePath(execPath = process.execPath) {
-  return ['/opt/homebrew/bin/node', '/usr/local/bin/node'].find((p) => execPath.includes('/Cellar/') && existsSync(p)) || execPath;
+ *  so prefer the symlink in the same Homebrew prefix (/opt/homebrew, /usr/local or
+ *  /home/linuxbrew/.linuxbrew), and only when it points at this very node. Elsewhere
+ *  (nvm, Volta, distro packages) keep execPath. */
+export function stableNodePath(execPath = process.execPath, real = realpathSync) {
+  const cellar = execPath.indexOf('/Cellar/');
+  if (cellar < 0) return execPath;
+  const link = `${execPath.slice(0, cellar)}/bin/node`;
+  try {
+    return real(link) === real(execPath) ? link : execPath;
+  } catch {
+    return execPath;
+  }
 }

@@ -53,7 +53,7 @@ else fail(`Node.js ${process.versions.node}`, 'Overtake needs Node.js 24 or late
 const chromeVersion = readChromeVersion();
 if (!chromeVersion) fail('Google Chrome', `Google Chrome was not found at ${chromePath() ?? 'its standard location'} (CHROME_PATH overrides it). Ask the user to install Google Chrome stable.`);
 else if (Number(chromeVersion.split('.')[0]) < 125) fail(`Google Chrome ${chromeVersion}`, 'Overtake needs Chrome 125 or later. Ask the user to update Chrome.');
-else ok('Google Chrome', chromeVersion);
+else ok('Google Chrome', process.env.CHROME_PATH ? `${chromeVersion} (CHROME_PATH: ${process.env.CHROME_PATH})` : chromeVersion);
 
 // 2. What `npm run install:host` sets up.
 const needInstall = 'Run `npm install` and `npm run install:host` in the Overtake folder.';

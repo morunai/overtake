@@ -220,8 +220,14 @@ export class Harness {
   }
 
   /** Open an extension page (overview) and act like the human clicking its buttons. */
-  async extensionPage(path: string): Promise<string> {
-    const { targetId } = await this.browser.send<{ targetId: string }>('Target.createTarget', { url: `chrome-extension://${this.extensionId}/${path}` });
+  /**
+   * Open an extension page. `background` keeps the current tab in front: on an X server
+   * with no window manager (Xvfb), a page brought to the front makes Chrome report the
+   * idle X pointer to the tab behind it during the next press, which ends that press's
+   * pointer capture. Use it when a test only reads state through the page.
+   */
+  async extensionPage(path: string, { background = false } = {}): Promise<string> {
+    const { targetId } = await this.browser.send<{ targetId: string }>('Target.createTarget', { url: `chrome-extension://${this.extensionId}/${path}`, background });
     const { sessionId } = await this.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
     await sleep(500);
     return sessionId;

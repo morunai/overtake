@@ -35,3 +35,18 @@ test('chrome path: CHROME_PATH wins, else a standard location per platform', () 
 test('stable node path keeps non-Homebrew paths as they are', () => {
   assert.equal(stableNodePath('/home/a/.nvm/versions/node/v24.0.0/bin/node'), '/home/a/.nvm/versions/node/v24.0.0/bin/node');
 });
+
+test('node path: a Homebrew Cellar node uses the bin symlink of its own prefix only when it resolves to it', () => {
+  const links: Record<string, string> = {
+    '/opt/homebrew/bin/node': '/opt/homebrew/Cellar/node/24.1.0/bin/node',
+    '/home/linuxbrew/.linuxbrew/bin/node': '/home/linuxbrew/.linuxbrew/Cellar/node/24.1.0/bin/node',
+  };
+  const real = (p: string) => links[p] ?? p;
+  assert.equal(stableNodePath('/opt/homebrew/Cellar/node/24.1.0/bin/node', real), '/opt/homebrew/bin/node');
+  assert.equal(stableNodePath('/home/linuxbrew/.linuxbrew/Cellar/node/24.1.0/bin/node', real), '/home/linuxbrew/.linuxbrew/bin/node');
+  // A keg-only or older Cellar node whose prefix symlink points elsewhere keeps its own path.
+  assert.equal(stableNodePath('/opt/homebrew/Cellar/node@22/22.9.0/bin/node', real), '/opt/homebrew/Cellar/node@22/22.9.0/bin/node');
+  // No symlink at all.
+  const missing = (p: string) => { if (p.endsWith('/usr/local/bin/node')) throw new Error('ENOENT'); return p; };
+  assert.equal(stableNodePath('/usr/local/Cellar/node/24.1.0/bin/node', missing), '/usr/local/Cellar/node/24.1.0/bin/node');
+});

@@ -2329,13 +2329,16 @@ export class Engine {
       const steps: InputStep[] = this.#jump(t, pa);
       steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pa.x, y: pa.y, button: 'left', clickCount: 1, buttons: 1 }, delayMs: 40 });
       // Short drags need only a few points to cross the drag threshold and reach the
-      // destination. Every real move still goes through the full input gate.
+      // destination. Every real move still goes through the full input gate. The button
+      // stays down as long as with 12 moves (about 216 ms), so pages that start a drag
+      // only after a press delay (sortable lists, touch-style handles) still get one.
       const n = Math.max(3, Math.min(12, Math.ceil(Math.hypot(pb.x - pa.x, pb.y - pa.y) / 24)));
+      const moveDelay = Math.ceil(216 / n);
       const at = (i: number) => ({ x: pa.x + ((pb.x - pa.x) * i) / n, y: pa.y + ((pb.y - pa.y) * i) / n });
       // Pointer moves first. If the page starts a native HTML5 drag on one of them, the
       // extension intercepts it, skips the remaining pointer steps and runs the native ones
       // (drag events with the page's own drag data) instead; otherwise those are skipped.
-      for (let i = 1; i <= n; i++) steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', ...at(i), button: 'left', buttons: 1 }, delayMs: 18, drag: 'pointer' });
+      for (let i = 1; i <= n; i++) steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', ...at(i), button: 'left', buttons: 1 }, delayMs: moveDelay, drag: 'pointer' });
       steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: pb.x, y: pb.y, button: 'left', clickCount: 1 }, delayMs: 40, drag: 'pointer' });
       steps.push({ method: 'Input.dispatchDragEvent', params: { type: 'dragEnter', ...at(1) }, drag: 'native' });
       for (let i = 2; i <= n; i++) steps.push({ method: 'Input.dispatchDragEvent', params: { type: 'dragOver', ...at(i) }, delayMs: 18, drag: 'native' });
