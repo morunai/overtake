@@ -844,8 +844,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       case 'overtake:busy':
-        busy = !!msg.busy;
-        render();
+        // Every broker command signals activity. Only the busy CSS class depends on
+        // this message; don't rebuild the dock or read page styles on every command.
+        if (busy !== msg.busy) {
+          busy = msg.busy;
+          el.wrap?.classList.toggle('busy', busy && state?.control === 'AGENT_CONTROL');
+        }
         return false;
     }
     return false;
