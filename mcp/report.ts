@@ -516,6 +516,7 @@ export class Reports {
     if (r.steps.length >= MAX_STEPS) throw new OvertakeError(ErrorCode.BAD_REQUEST, `A report holds at most ${MAX_STEPS} steps.`);
     const prev = r.steps.at(-1);
     const closed = prev ? await this.#close(r, prev) : undefined;
+    if (this.#open(tabId) !== r) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The report was replaced while the step was pending.');
     const s: Step = { n: r.steps.length + 1, title: o.title, how: o.how, expect: o.expect, notes: [], startedAt: Date.now(), actions: [], requests: [], others: {} };
     r.steps.push(s);
     this.#push(tabId);
@@ -529,13 +530,16 @@ export class Reports {
     const last = s.actions.at(-1)?.endedAt ?? s.startedAt;
     if (s.endedAt && last <= s.endedAt) return this.#summary(r, s);
     await this.#engine.settle(r.tabId, last).catch(() => {});
+    if (this.#gone.has(r.tabId) || this.#byTab.get(r.tabId) !== r) return this.#summary(r, s);
     s.endedAt = Date.now();
     this.#collect(r, s, this.#engine.requestEntries(r.tabId));
     // Details now, while the page still has the bodies: anything that writes or failed.
     const worth = s.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || (q.method !== 'GET' && q.method !== 'HEAD')).slice(0, MAX_DETAILS_PER_STEP);
     for (const q of worth) await this.#detail(r, q);
+    if (this.#gone.has(r.tabId) || this.#byTab.get(r.tabId) !== r) return this.#summary(r, s);
     try {
       const shot = await this.#engine.screenshot(r.tabId, { format: 'png' });
+      if (this.#gone.has(r.tabId) || this.#byTab.get(r.tabId) !== r) return this.#summary(r, s);
       if (shot.data) s.screenshot = Buffer.from(shot.data, 'base64');
       s.screenshotError = undefined;
     } catch (e) {
@@ -572,7 +576,7 @@ export class Reports {
   async #detail(r: Report, q: ReqRow) {
     if (this.#gone.has(r.tabId) || r.details.has(q.requestId)) return;
     const d = await this.#engine.networkDetail(r.tabId, q.requestId, true).catch(() => null) as (Record<string, unknown> & { requestHeaders?: Record<string, unknown>; responseHeaders?: Record<string, unknown> }) | null;
-    if (!d) return;
+    if (!d || this.#gone.has(r.tabId) || this.#byTab.get(r.tabId) !== r) return;
     this.#saveDetail(r, q, d);
   }
 

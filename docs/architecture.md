@@ -202,7 +202,9 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   trusted extension contexts; verifiers never enter summaries, UI messages or logs.
 * A random epoch in `chrome.storage.session` binds saved Chrome ids to one browser run.
   On a worker restart, existing Space windows are reconciled by their live ids. Missing tabs
-  are removed and unknown tabs are human-owned and unmanaged. On a new Chrome run, ids are
+  are removed and unknown tabs are human-owned and unmanaged. Lifecycle events arriving
+  during recovery are queued and replayed before the bridge opens, including moves out of a
+  Space after its initial reconciliation. On a new Chrome run, ids are
   untrusted and every saved Space is recreated in a new dedicated window from its URLs,
   retaining tab order, active tab, name, `openedBy` and `managed`. No URL matching or adoption
   of existing human tabs occurs. Chrome's own session restore can leave duplicate ordinary
@@ -215,7 +217,11 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   a client cannot supply the verifier directly. Recovery permits an explicit `space_claim`
   only with both the original key and verifier. Another process, including one copying the
   public key or agent name, cannot claim or operate it. Legacy clients without a secret
-  require human assignment. These reservations continue after reclaim and disconnect.
+  require human assignment for their current connection; the broker gives them a random
+  connection-only proof that changes on reconnect. These reservations continue after reclaim,
+  assignment and disconnect. Human assignment replaces the reservation with the assigned
+  connection's proof. A native host too old to send proofs must be updated before assigning a
+  restored Space. CDP events are also delivered only to a connected, proof-matched owner.
 * A prior human takeover, pause, stop, an unowned Space, or an explicit release has no
   reclaim right after recovery. The human must assign a connected agent in the overview.
   Human assignment authorizes the whole Space as usual, while `openedBy: user` still prevents

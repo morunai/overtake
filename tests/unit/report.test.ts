@@ -184,3 +184,32 @@ test('browser disconnect freezes reports for export and an explicit new report s
   await reports.start(1, { title: 'Explicit new report' });
   assert.equal(reports.get(1).steps.length, 0);
 });
+
+test('an in-flight report step cannot overwrite frozen evidence or append after disconnect', async () => {
+  const { Reports } = await import('../../mcp/report.ts');
+  let listener: (e: any) => void = () => {};
+  let entries: any[] = [];
+  let finishSettle!: () => void;
+  let screenshots = 0;
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => ({ ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: 'https://shop.test/' } }),
+    requestEntries: () => entries, panelData: async () => {},
+    settle: () => new Promise<void>(resolve => { finishSettle = resolve; }),
+    screenshot: async () => { screenshots++; return {}; },
+  };
+  const reports = new Reports(engine as any, () => 'test');
+  await reports.start(1, { title: 'Interrupted report' });
+  await reports.step(1, { title: 'Step one' });
+  entries = [{ requestId: 'saved', url: 'https://shop.test/api', method: 'GET', type: 'Fetch', status: 200, startedAt: Date.now() }];
+  listener({ type: 'cdp', tabId: 1, method: 'Network.loadingFinished' });
+  const pending = reports.step(1, { title: 'Must not append' });
+  listener({ type: 'extension', connected: false });
+  entries = [];
+  finishSettle();
+  await assert.rejects(pending, /browser connection was lost/);
+  const report = reports.get(1);
+  assert.equal(report.steps.length, 1);
+  assert.equal(report.steps[0].requests[0].requestId, 'saved');
+  assert.equal(screenshots, 0);
+});

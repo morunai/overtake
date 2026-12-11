@@ -161,5 +161,38 @@ test('a legacy connection copying the reclaimed owner key cannot inherit its cac
       assert.equal(reply.ok, false, String(op));
       assert.equal(reply.error.code, 'NOT_OWNER', String(op));
     }
+    const human = await h.humanSession('?restore=worker');
+    await h.eval(human, "console.log('private worker activity after disconnect')");
+    await sleep(250);
+    assert.ok(!messages.some(m => m.t === 'evt' && m.event.type === 'cdp' && m.event.tabId === s.tabs[0].tabId), 'unverified connection receives no page events');
+    // Explicit human assignment of a legacy connection creates its own reservation.
+    assert.equal((await h.humanAction(ext, 'assign', s.spaceId, { agentKey: list.you })).ok, true);
+    raw.write(JSON.stringify({ t: 'req', id: 99, op: 'cdp', args: { tabId: s.tabs[0].tabId, method: 'Runtime.evaluate', params: { expression: '2+2', returnByValue: true } } }) + '\n');
+    const allowed = await eventually<any>(async () => messages.find(m => m.t === 'res' && m.id === 99), Boolean);
+    assert.equal(allowed.result.result.value, 4);
   } finally { raw.destroy(); }
+});
+
+test('human assignment preserves proof protection, and a human may explicitly authorize a copied-key connection', async () => {
+  const list = await B.call('spaces_list');
+  const space = list.spaces.find((s: any) => s.name === 'Human takeover');
+  const tabId = space.tabs[0].tabId;
+  await B.close();
+  await eventually(ui, (state) => state.spaces.find((s: any) => s.spaceId === space.spaceId)?.ownerConnected === false);
+  const copy = new BrokerClient({ socketPath: join(h.home, 'run', 'broker.sock'), token: readFileSync(join(h.home, 'token'), 'utf8').trim(), agentKey: list.you });
+  const events: any[] = [];
+  copy.on('event', e => events.push(e));
+  try {
+    await copy.connect();
+    await assert.rejects(copy.request('space.claim', { spaceId: space.spaceId }), /restored Space|human/);
+    await assert.rejects(copy.request('cdp', { tabId, method: 'Runtime.evaluate', params: { expression: '1' } }), /not owned/);
+    const human = await h.humanSession('?restore=takeover');
+    await h.eval(human, "console.log('private assigned-owner activity')");
+    await sleep(250);
+    assert.ok(!events.some(e => e.type === 'cdp' && e.tabId === tabId));
+    // Assignment to the same public key must replace the old proof and report success accurately.
+    assert.equal((await h.humanAction(ext, 'assign', space.spaceId, { agentKey: list.you })).ok, true);
+    const allowed: any = await copy.request('cdp', { tabId, method: 'Runtime.evaluate', params: { expression: '3+3', returnByValue: true } });
+    assert.equal(allowed.result.value, 6);
+  } finally { copy.close(); }
 });
