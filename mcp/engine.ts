@@ -231,6 +231,10 @@ const FRAME_DOCS = (function frameDocs() {
  *  single match, or { count } when there are none or several. Visible matches in the top
  *  document come first, then visible ones in iframes, then hidden ones anywhere. With `all`,
  *  returns every match in every document. */
+// A target the page removed or replaced. Chrome may or may not still resolve its node,
+// so every path that finds it gone reports it the same way.
+const STALE_ELEMENT = 'The element is no longer in the page (it was removed or re-rendered, so this ref is stale). Take a new browser_snapshot.';
+
 const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, docs: Document[] | (() => Document[]), visibleOnly = false) {
       const deepAll = (root: Document | ShadowRoot, css: string): Element[] => {
         const out = [...root.querySelectorAll(css)];
@@ -1662,7 +1666,7 @@ export class Engine {
     let objectId = node.objectId;
     if (!objectId || sid) {
       const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
-      if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, 'The element is no longer in the document. Take a new snapshot.');
+      if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
       objectId = res.object.objectId;
     }
     const check = await this.cdp<{ result: { value: { ok: boolean; reason?: string; top?: string; disabled?: boolean; detached?: boolean; inFrame?: boolean; cx?: number; cy?: number } } }>(tabId, 'Runtime.callFunctionOn', {
@@ -1712,7 +1716,7 @@ export class Engine {
     }, sid);
     const v = check.result.value;
     // Pages that re-render replace their elements: an old ref then points at a removed one.
-    if (v.detached) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, 'The element is no longer in the page (it was removed or re-rendered, so this ref is stale). Take a new browser_snapshot.');
+    if (v.detached) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
     if (!force) {
       if (v.reason) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Cannot act on the element: ${v.reason}.`);
       if (!v.ok) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${v.top} at its center. Close the covering element or pass force:true.`);
@@ -2158,7 +2162,7 @@ export class Engine {
       let objectId = sid ? undefined : r.node.objectId;
       if (!objectId) {
         const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: r.node.backendNodeId }, sid).catch(() => null);
-        if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, 'The element is no longer in the document. Take a new snapshot.');
+        if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
         objectId = res.object.objectId;
       }
       const want = (Array.isArray(values) ? values : [values]).map(String);

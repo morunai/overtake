@@ -431,7 +431,9 @@ used. Human actions are simulated as trusted mouse and keyboard events.
 - macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)
   with Google Chrome stable on X11 or Xvfb. Untested there: Wayland sessions,
   Chromium or other Chrome channels, the `*.manual.ts` scripts (some require macOS screen capture),
-  and real desktop sign-in flows (keyring prompts, password manager integration).
+  and real desktop sign-in flows (keyring prompts, password manager integration). Window manager
+  behaviour is tested with openbox only, not a full desktop such as GNOME or KDE. On Linux, Chrome
+  brings a Space window to the front when the agent clicks in it, so that window takes focus.
 
 ## Contributing
 
