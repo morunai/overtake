@@ -231,7 +231,7 @@ const FRAME_DOCS = (function frameDocs() {
  *  single match, or { count } when there are none or several. Visible matches in the top
  *  document come first, then visible ones in iframes, then hidden ones anywhere. With `all`,
  *  returns every match in every document. */
-const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, docs: Document[], visibleOnly = false) {
+const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, docs: Document[] | (() => Document[]), visibleOnly = false) {
       const deepAll = (root: Document | ShadowRoot, css: string): Element[] => {
         const out = [...root.querySelectorAll(css)];
         for (const e of root.querySelectorAll('*')) if (e.shadowRoot) out.push(...deepAll(e.shadowRoot, css));
@@ -257,7 +257,8 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
         }
         return m;
       };
-      if (all) return docs.flatMap(inDoc);
+      const documents = () => typeof docs === 'function' ? docs() : docs;
+      if (all) return documents().flatMap(inDoc);
       // Visible, and so is every iframe it sits in (as far up as this document can see).
       const shown = (e: Element) => {
         if (!((e as HTMLElement).checkVisibility?.({ visibilityProperty: true }) ?? true)) return false;
@@ -272,10 +273,10 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
         return true;
       };
       // The top document first: frames are searched only when it has no visible match.
-      const top = inDoc(docs[0]);
+      const top = inDoc(document);
       const topVis = top.filter(shown);
       if (topVis.length) return topVis.length === 1 ? topVis[0] : { count: topVis.length };
-      const inFrames = docs.slice(1).flatMap(inDoc);
+      const inFrames = documents().slice(1).flatMap(inDoc);
       const frameVis = inFrames.filter(shown);
       const pick = frameVis.length ? frameVis : visibleOnly ? [] : [...top, ...inFrames];
       if (pick.length === 1) return pick[0];
@@ -319,7 +320,7 @@ function frameGone(e: unknown) {
 
 /** Page-side expression: the single match for a selector as a node, or "count:N". */
 function finderExpr(sel: string, kind: string, ownDocOnly = false, visibleOnly = false) {
-  return `(() => { const r = (${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, false, ${ownDocOnly ? '[document]' : `(${FRAME_DOCS})()`}, ${visibleOnly}); return r && r.nodeType ? r : 'count:' + r.count; })()`;
+  return `(() => { const r = (${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, false, ${ownDocOnly ? '[document]' : `(${FRAME_DOCS})`}, ${visibleOnly}); return r && r.nodeType ? r : 'count:' + r.count; })()`;
 }
 
 /** A document the top document's script cannot reach, to search on its own. */
@@ -2319,7 +2320,9 @@ export class Engine {
       const namedB = await this.#named(t, b);
       const steps: InputStep[] = this.#path(t, pa);
       steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pa.x, y: pa.y, button: 'left', clickCount: 1, buttons: 1 }, delayMs: 40 });
-      const n = 12;
+      // Short drags need only a few points to cross the drag threshold and reach the
+      // destination. Every real move still goes through the full input gate.
+      const n = Math.max(3, Math.min(12, Math.ceil(Math.hypot(pb.x - pa.x, pb.y - pa.y) / 24)));
       const at = (i: number) => ({ x: pa.x + ((pb.x - pa.x) * i) / n, y: pa.y + ((pb.y - pa.y) * i) / n });
       // Pointer moves first. If the page starts a native HTML5 drag on one of them, the
       // extension intercepts it, skips the remaining pointer steps and runs the native ones
