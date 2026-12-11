@@ -218,9 +218,9 @@ export class AgentField {
 
   #frame(now: number) {
     this.#raf = 0;
-    const dt = this.#last ? Math.min(0.05, (now - this.#last) / 1000) : 1 / 60;
+    const elapsed = this.#last ? (now - this.#last) / 1000 : 1 / 60;
     this.#last = now;
-    const active = this.#step(now, dt);
+    const active = this.#step(now, elapsed);
     const ambientOnly = !this.#trail.length && !this.#ripples.length && this.#vel.x === 0 && this.#vel.y === 0;
     const fading = this.#glow !== (this.#visible ? 1 : 0);
     // Always paint the final state, even if it falls inside the 30 fps throttle.
@@ -233,16 +233,18 @@ export class AgentField {
   }
 
   /** Advance physics; returns whether another frame is needed. */
-  #step(now: number, dt: number): boolean {
-    // Presence fade.
+  #step(now: number, elapsed: number): boolean {
+    // Springs need a bounded integration step. Exponential fades are stable over
+    // wall time: a slow software-rendered frame should not stretch their duration.
+    const dt = Math.min(0.05, elapsed);
     const goal = this.#visible ? 1 : 0;
-    this.#glow += (goal - this.#glow) * (1 - Math.exp(-dt * (goal ? 6 : 9)));
+    this.#glow += (goal - this.#glow) * (1 - Math.exp(-elapsed * (goal ? 6 : 9)));
     if (Math.abs(goal - this.#glow) < 0.004) this.#glow = goal;
     // Ambient field: full while the agent drives, dimmed and frozen while paused,
     // gone (fast fade) when the human has the page.
     const animating = this.#visible && this.#tone === 'agent' && !this.#reduced;
     const aGoal = !this.#visible ? 0 : this.#tone === 'paused' ? 0.6 : 1;
-    this.#ambient += (aGoal - this.#ambient) * (1 - Math.exp(-dt * (aGoal > this.#ambient ? 3 : 10)));
+    this.#ambient += (aGoal - this.#ambient) * (1 - Math.exp(-elapsed * (aGoal > this.#ambient ? 3 : 10)));
     if (Math.abs(aGoal - this.#ambient) < 0.003) this.#ambient = aGoal;
     if (animating) this.#clock += dt;
 

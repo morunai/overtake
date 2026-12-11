@@ -75,6 +75,11 @@ export class Harness {
   server!: { close: () => void };
   extensionId = readFileSync(join(ROOT, 'keys', 'extension-id.txt'), 'utf8').trim();
   agents: Agent[] = [];
+  softwareWebGL: boolean;
+
+  constructor({ softwareWebGL = false } = {}) {
+    this.softwareWebGL = softwareWebGL;
+  }
 
   async start({ headful = process.env.E2E_HEADFUL === '1' } = {}) {
     // Reuse a test site that is already running (e.g. `npm run test-site`).
@@ -98,6 +103,10 @@ export class Harness {
       '--no-default-browser-check', '--disable-search-engine-choice-screen', '--window-size=1280,860', '--force-device-scale-factor=1', 'about:blank',
     ];
     if (!headful) args.unshift('--headless=new');
+    // Linux VMs and CI runners have no GPU, and Chrome no longer falls back to software WebGL
+    // by itself. Tests that need WebGL allow the SwiftShader fallback in this throwaway browser.
+    // Off by default: software WebGL for every Space's overlay would load the CPU.
+    if (this.softwareWebGL && process.platform === 'linux') args.push('--enable-unsafe-swiftshader');
     this.chrome = spawn(CHROME, args, { stdio: 'ignore' });
     for (let i = 0; i < 100 && !existsSync(portFile); i++) await sleep(100);
     const [port, path] = readFileSync(portFile, 'utf8').trim().split('\n');

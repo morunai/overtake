@@ -6,7 +6,7 @@ import { build } from 'esbuild';
 import { join } from 'node:path';
 import { Harness, SITE, sleep } from './harness.ts';
 
-const h = new Harness();
+const h = new Harness({ softwareWebGL: true }); // the webgl case needs WebGL on GPU-less Linux too
 let bundle: string;
 const OUT = join(import.meta.dirname, '../../artifacts/field');
 

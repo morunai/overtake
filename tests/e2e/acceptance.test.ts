@@ -973,9 +973,14 @@ test('human input during an agent burst is dropped by the browser-level gate', a
     }
     return n;
   })();
-  await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'x'.repeat(60), slowly: true });
-  stop = true;
-  const humanClicks = await spam;
+  let humanClicks: number;
+  try {
+    await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'x'.repeat(60), slowly: true });
+  } finally {
+    // A failed burst must not keep clicking the page during the next test.
+    stop = true;
+    humanClicks = await spam;
+  }
   assert.ok(humanClicks > 5, `human clicked ${humanClicks} times during the burst`);
   console.log(`  ${humanClicks} human click attempts during a ${60 * 2}-event agent burst`);
   assert.equal(await count(), before, 'no human click landed during agent control');

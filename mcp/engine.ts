@@ -1662,7 +1662,9 @@ export class Engine {
     const check = await this.cdp<{ result: { value: { ok: boolean; reason?: string; top?: string; disabled?: boolean; detached?: boolean; inFrame?: boolean; cx?: number; cy?: number } } }>(tabId, 'Runtime.callFunctionOn', {
       objectId,
       returnByValue: true,
-      functionDeclaration: `function(){
+      // Drag and other force callers only use this probe to reject stale targets.
+      // The point still comes from CDP's content quad, not the renderer hit test.
+      functionDeclaration: force ? 'function () { return { detached: !this.isConnected }; }' : `function(){
         if (!this.isConnected) return { ok: false, detached: true };
         const r = this.getBoundingClientRect();
         if (!r.width || !r.height) return { ok: false, reason: 'the element has no size (hidden?)' };

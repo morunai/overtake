@@ -579,11 +579,15 @@ test('raw touch sequences and synthesized gestures stay in the initial cross-ori
   const f = (await A.call('browser_frames', { tabId })).frames.find((frame: { name?: string }) => frame.name === 'alt');
   assert.ok(f);
   const inAlt = async (expression: string) => (await A.call('browser_evaluate', { tabId, frameId: f.frameId, expression })).value;
+  // Use a touch surface that consumes the gesture instead of letting Chrome handle scrolling.
   await inAlt(`document.documentElement.style.touchAction = 'none';
-    document.body.innerHTML = '<div style="position:fixed;inset:0;">touch</div>';
+    document.body.innerHTML = '<div style="position:fixed;inset:0;touch-action:none;">touch</div>';
     window.touchLog = [];
     for (const type of ['touchstart', 'touchmove', 'touchend']) {
-      window.addEventListener(type, e => touchLog.push([e.type, e.changedTouches[0].clientX, e.changedTouches[0].clientY]));
+      document.body.firstElementChild.addEventListener(type, e => {
+        e.preventDefault();
+        touchLog.push([e.type, e.changedTouches[0].clientX, e.changedTouches[0].clientY]);
+      }, { passive: false });
     }`);
   const raw = (method: string, params: Record<string, unknown>) => A.call('browser_cdp', { tabId, method, params });
   await raw('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 100, y: 160 }] });
@@ -667,7 +671,9 @@ test('transferring and adopting a tab discards its previous touch route', async 
   const dest = await next.call('spaces_create', { name: 'touch route destination' });
   const ext = await h.extensionPage('overview.html');
   try {
-    await A.call('browser_wait', { tabId: source.tabId, selector: 'text=Run alt query' });
+    await A.call('spaces_switch', { spaceId: source.spaceId });
+    await A.call('browser_tabs', { action: 'select', tabId: source.tabId });
+    await A.call('browser_wait', { tabId: source.tabId, selector: 'text=Run alt query', function: "document.visibilityState === 'visible'" });
     await A.call('browser_evaluate', { tabId: source.tabId, expression: `
       document.getElementById('alt').style.cssText = 'position:fixed;left:60px;top:120px;width:300px;height:260px;border:0';
       window.transferredTouches = 0;
@@ -687,6 +693,10 @@ test('transferring and adopting a tab discards its previous touch route', async 
       await sleep(20);
     }
     await next.call('browser_tabs', { action: 'adopt', tabId: source.tabId });
+    // Moving and adopting the tab does not select it in Chrome.
+    await next.call('spaces_switch', { spaceId: dest.spaceId });
+    await next.call('browser_tabs', { action: 'select', tabId: source.tabId });
+    await next.call('browser_wait', { tabId: source.tabId, function: "document.visibilityState === 'visible'" });
     await start(next, 30, 440);
     await next.call('browser_cdp', {
       tabId: source.tabId, method: 'Input.dispatchTouchEvent', params: { type: 'touchEnd', touchPoints: [] },
