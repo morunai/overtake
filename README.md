@@ -23,8 +23,18 @@
   <a href="docs/architecture.md">Architecture</a>
 </p>
 
+**Quick start: give this to your agent** (Claude Code, Codex or any coding agent)
+
+```text
+Set up Overtake for me: https://github.com/morunai/overtake
+Read INSTALL.md in that repo and follow it step by step.
+```
+
+The agent installs everything and asks you for one click: loading the extension in Chrome. Prefer
+to do it yourself? See [Install by hand](#install-by-hand).
+
 <p align="center">
-  <img src="docs/screenshots/demo.gif" alt="Two agents open Spaces from the overview; Claude Code works in its own Chrome window, the human takes over and gives control back" width="860">
+  <img src="docs/screenshots/demo.gif" alt="Agents open Spaces from the overview; a person takes over Claude Code's Space and gives control back" width="860">
 </p>
 
 > [!NOTE]
@@ -71,17 +81,33 @@ remote debugging port.
   unix socket and Chrome native messaging.
 
 <p align="center">
-  <img src="docs/screenshots/overview.png" alt="Spaces overview with five Spaces in different states" width="860">
+  <img src="docs/screenshots/overview.jpg" alt="Spaces overview with five Spaces: agent driving, needs you, paused and you have control" width="860">
   <br><sub>The Spaces overview: every task in its own window, with a live preview, its state and who is driving it.</sub>
 </p>
 
 | Agent at work | Needs you | You have control | Paused |
 |---|---|---|---|
-| ![Agent at work](docs/screenshots/agent.png) | ![Hand-off to sign in](docs/screenshots/handoff.png) | ![Human in control](docs/screenshots/human.png) | ![Paused](docs/screenshots/paused.png) |
+| ![Agent at work](docs/screenshots/agent.jpg) | ![Hand-off to sign in](docs/screenshots/handoff.jpg) | ![Human in control](docs/screenshots/human.jpg) | ![Paused](docs/screenshots/paused.jpg) |
 
 ## Quick start
 
 Requirements: macOS, Google Chrome 125 or later, Node.js 24 or later.
+
+### Let your agent set it up
+
+Paste this into Claude Code, Codex or any coding agent:
+
+```text
+Set up Overtake for me: https://github.com/morunai/overtake
+Read INSTALL.md in that repo and follow it step by step.
+```
+
+The agent checks the requirements, installs Overtake and registers the MCP server. It asks before
+installing anything else. One step is yours: Chrome only lets you load an extension by hand, so
+the agent puts the path on your clipboard, tells you where to click, and waits until the extension
+connects. Restart the agent afterwards so it loads the tools.
+
+### Install by hand
 
 ```bash
 git clone https://github.com/morunai/overtake.git
@@ -117,6 +143,7 @@ are in [docs/examples.md](docs/examples.md).
 - `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.overtake.broker.json`.
 - `.mcp.json` in this repository.
 
+Run `npm run doctor` at any time to check the install; every failed check says what to do next.
 Run `node scripts/install.mjs --uninstall` to remove the native host registration.
 
 ### Isolated profile (optional)
@@ -135,7 +162,7 @@ It prints the `claude mcp add` command for that instance.
 | Area | Tools |
 |---|---|
 | Spaces and control | `spaces_list` `spaces_create` `spaces_close` `spaces_switch` `spaces_rename` `space_claim` `space_release` `space_handoff` `space_resume` `space_wait_for_control` `space_status` `space_mark_error` |
-| Tabs and navigation | `browser_tabs` `browser_navigate` `browser_wait` |
+| Tabs and navigation | `browser_tabs` `browser_navigate` (also `reload: true`) `browser_wait` |
 | Observation | `browser_snapshot` `browser_screenshot` `browser_evaluate` `browser_network` `browser_console` `browser_events` `browser_frames` |
 | Input | `browser_click` `browser_hover` `browser_type` `browser_select` `browser_press` `browser_scroll` `browser_drag` `browser_dialog` |
 | Files and popups | `browser_upload` `browser_downloads` (popups opened by a click join the agent's Space) |
@@ -153,7 +180,10 @@ page; `browser_frames` gives each frame's `<iframe>` as an `@ref` (`owner`) for 
 after an action repeats the URL and title only when they changed.
 
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
-A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`.
+A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
+and a click on a disabled control returns `disabled: true`, since the page most likely ignored it.
+In a repro report, identical reads (GET or HEAD) in one step, such as a page polling for news, show as one row with
+a count.
 
 To check that an action worked, the input tools take `waitForText` (for example `"Saved"`): it
 waits for that text to appear because of the action, so a "Saved" left over from an earlier save
@@ -346,7 +376,7 @@ used. Human actions are simulated as trusted mouse and keyboard events.
 | `bridge/` | Native messaging broker |
 | `mcp/` | MCP server and automation engine |
 | `shared/` | Protocol types shared by all parts |
-| `scripts/` | Build, install and isolated profile scripts |
+| `scripts/` | Build, install, doctor and isolated profile scripts |
 | `demo/` | Fernway, a demo shop with bugs to reproduce |
 | `tests/` | Unit and end-to-end tests |
 | `bench/` | Benchmark harness and results |

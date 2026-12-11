@@ -65,6 +65,8 @@ export interface ActionEvent {
   to?: string;
   files?: string[];
   url?: string;
+  /** navigate: a reload of the page that was open. */
+  reload?: boolean;
   accept?: boolean;
   button?: string;
   count?: number;
@@ -182,6 +184,20 @@ export const DEVICES: Record<string, { width: number; height: number; deviceScal
   iPad: { width: 820, height: 1180, deviceScaleFactor: 2, mobile: true, userAgent: 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1' },
   'Desktop 1440': { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false },
 };
+
+/** The error for a target the page could not parse, with the syntaxes that work and, for the
+ *  usual mix-ups (Playwright chains, :has-text), what to write instead. */
+export function badSelector(target: string): OvertakeError {
+  const hints: string[] = [];
+  if (/>>|\bnth=/.test(target)) hints.push('chains (>>) and nth= are Playwright syntax, not supported here: take a browser_snapshot and use the @ref, or CSS :nth-of-type()');
+  if (/:has-text\(|:text\(|:visible\b/.test(target)) hints.push(':has-text(), :text() and :visible are Playwright syntax: use "text=..." or a @ref');
+  if (/^(text|xpath|css)=/.test(target) === false && /^\/\//.test(target)) hints.push('an XPath needs the xpath= prefix');
+  return new OvertakeError(ErrorCode.BAD_REQUEST, [
+    `Invalid selector ${target}.`,
+    ...hints.map((h) => `Hint: ${h}.`),
+    'Targets: a snapshot ref "@12", "text=Sign in" (visible text), "xpath=//button[2]", a CSS selector ("button.primary", "#save"), or viewport coordinates "x,y".',
+  ].join(' '));
+}
 
 /** Split an element target into its kind: css (default), text= or xpath=. */
 function parseSelector(target: string): { kind: 'css' | 'text' | 'xpath'; sel: string } {
@@ -988,6 +1004,44 @@ export class Engine {
 
   /** Poll readyState: survives a dropped/re-attached debugger session, where the
    *  load event can be lost. Resolves false on timeout. */
+  /** Reload the tab, as a person pressing the reload button would, and wait for the new
+   *  document to load. ignoreCache: like a hard reload. */
+  async reload(tabId: number, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string; ignoreCache?: boolean } = {}) {
+    return this.action(tabId, async (t) => {
+      const timeoutMs = opts.timeoutMs ?? 30_000;
+      const started = Date.now();
+      // A new document has a new time origin: that tells the reloaded page from the old one
+      // without touching the page.
+      const origin = async () => (await this.cdp<{ result: { value?: { o: number; state: string; href: string } } }>(tabId, 'Runtime.evaluate', {
+        expression: '({ o: performance.timeOrigin, state: document.readyState, href: location.href })', returnByValue: true,
+      }, undefined, 5000).catch(softFail(null)))?.result.value;
+      const before = (await origin())?.o;
+      await this.cdp(tabId, 'Page.reload', { ignoreCache: !!opts.ignoreCache }, undefined, timeoutMs + 5000);
+      let loaded = opts.waitUntil === 'none';
+      const deadline = started + timeoutMs;
+      if (!loaded) {
+        await sleep(100);
+        while (Date.now() < deadline) {
+          const v = await origin();
+          if (v && v.o !== before && (opts.waitUntil === 'commit' || v.state === 'complete')) {
+            loaded = true;
+            break;
+          }
+          await sleep(200);
+        }
+      }
+      if (opts.waitFor) {
+        const left = deadline - Date.now();
+        if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Reload used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
+        await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+      }
+      const info = await this.pageInfo(tabId);
+      this.#saw(t, info);
+      this.#acted({ tabId, kind: 'navigate', at: started, url: info.url, reload: true });
+      return { ...info, reloaded: true, loaded, ...(opts.waitFor ? { found: opts.waitFor } : {}) };
+    });
+  }
+
   async #pollLoaded(tabId: number, url: string, timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     const target = url.split('#')[0];
@@ -1282,7 +1336,7 @@ export class Engine {
           const answers: ({ v?: V; bad?: boolean } | undefined)[] = new Array(docs.length + 1);
           const decide = (): boolean | undefined => {
             const top = answers[0];
-            if (top?.bad && cond.selector) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Invalid selector ${cond.selector}`);
+            if (top?.bad && cond.selector) throw badSelector(cond.selector);
             const done = answers.filter((a) => a).length;
             const pending = docs.length + 1 - done;
             const known = answers.filter((a) => a?.v).map((a) => a!.v!);
@@ -1490,7 +1544,7 @@ export class Engine {
         await sleep(300);
         return find();
       });
-      if (r.exceptionDetails) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Invalid selector ${target}`);
+      if (r.exceptionDetails) throw badSelector(target);
       if (r.result.subtype === 'node' && r.result.objectId) {
         const d = await this.cdp<{ node: { backendNodeId: number; nodeName: string } }>(tabId, 'DOM.describeNode', { objectId: r.result.objectId });
         return { node: { backendNodeId: d.node.backendNodeId, role: d.node.nodeName.toLowerCase(), name: '', objectId: r.result.objectId }, desc: target };
@@ -1970,6 +2024,9 @@ export class Engine {
       const pt = r.point ?? (await this.#pointFor(t, r.node!, opts.force));
       lap('point');
       const named = await this.#named(t, r);
+      // Checked before the click, as the page had it: a disabled control takes the click
+      // without doing anything, and the receipt would otherwise read as a success.
+      const disabled = r.node ? await this.#disabled(tabId, r.node) : null;
       const navBefore = Date.now();
       const before = await this.#tabsBefore(tabId);
       lap('tabs');
@@ -1997,8 +2054,38 @@ export class Engine {
       this.#acted({ tabId, kind: 'click', at, desc: named, point: pt, ...(button !== 'left' ? { button } : {}), ...(count > 1 ? { count } : {}) });
       // Click timings only when asked for (benchmarks): in every receipt they cost tokens, and
       // their "popups" step was read as a popup count.
-      return { clicked: r.desc, at: pt, ...receipt, ...(popups.length ? { popups } : {}), ...(state ? { state } : {}), ...(process.env.OVERTAKE_TIMING ? { timingMs: tm } : {}) };
+      return {
+        clicked: r.desc, at: pt,
+        ...(disabled ? { disabled: true, note: `The element was disabled (${disabled}) when clicked, so the page most likely ignored the click.` } : {}),
+        ...receipt, ...(popups.length ? { popups } : {}), ...(state ? { state } : {}), ...(process.env.OVERTAKE_TIMING ? { timingMs: tm } : {}),
+      };
     });
+  }
+
+  /** Why the control at a node is disabled ("disabled attribute", "aria-disabled", "inside an
+   *  inert region"), or null when it is enabled or the check fails. */
+  async #disabled(tabId: number, node: RefTarget & { objectId?: string }): Promise<string | null> {
+    const sid = node.sessionId;
+    const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
+    if (!res) return null;
+    const r = await this.cdp<{ result: { value?: string | null } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId: res.object.objectId, returnByValue: true,
+      functionDeclaration: `function () {
+        let e = this.nodeType === 1 ? this : this.parentElement;
+        if (!e) return null;
+        const lab = e.closest('label');
+        // A link or button inside a label acts on its own: it does not activate the label's control.
+        const own = e.closest('a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]');
+        if (lab && lab.control && !(own && own !== lab.control && lab.contains(own))) e = lab.control;
+        e = e.closest('button, input, select, textarea, option, optgroup, fieldset, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]') || e;
+        if (e.matches(':disabled')) return 'disabled attribute';
+        if (e.closest('[aria-disabled=true]')) return 'aria-disabled';
+        if (e.closest('[inert]')) return 'inside an inert region';
+        return null;
+      }`,
+    }, sid).catch(() => null);
+    void this.cdp(tabId, 'Runtime.releaseObject', { objectId: res.object.objectId }, sid).catch(() => {});
+    return r?.result.value ?? null;
   }
 
   /** The checked / pressed / expanded / selected state of a control (or of the control a label

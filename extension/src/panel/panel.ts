@@ -184,7 +184,7 @@ function stepEl(r: PanelReport, s: PanelReport['steps'][number]): HTMLElement {
 }
 
 function reqEl(q: PanelRow): HTMLElement {
-  const row = el('div', { class: 'req', title: 'Show in Network' }, el('span', { class: 'm' }, q.method), el('span', { class: 'p' }, q.path), chip(q.status, q.code, q.failed), el('span', { class: 't' }, fmtMs(q.ms)));
+  const row = el('div', { class: 'req', title: 'Show in Network' }, el('span', { class: 'm' }, q.method), el('span', { class: 'p' }, q.path, q.repeats ? el('small', { class: 'rep', title: `${q.repeats} identical requests` }, ` ×${q.repeats}`) : null), chip(q.status, q.code, q.failed), el('span', { class: 't' }, fmtMs(q.ms)));
   if (q.purpose) row.append(el('span', { class: 'why' }, q.purpose));
   row.addEventListener('click', () => openRequest(q.requestId));
   return row;

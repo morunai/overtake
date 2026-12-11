@@ -250,14 +250,22 @@ server.registerTool('browser_tabs', {
 }));
 
 server.registerTool('browser_navigate', {
-  description: 'Navigate a tab and wait for load. Apps often keep changing after load (redirects, client rendering): pass waitFor with a selector to also wait until that element is visible.',
+  description: 'Navigate a tab to url, or reload it (reload: true, no url), and wait for load. A reload shows as "Reload the page" in a browser_report. Apps often keep changing after load (redirects, client rendering): pass waitFor with a selector to also wait until that element is visible.',
   inputSchema: {
-    tabId, url: z.string(), waitUntil: z.enum(['load', 'commit', 'none']).default('load'), timeoutMs: z.number().int().max(120_000).default(30_000),
+    tabId, url: z.string().optional().describe('Where to go. Leave out with reload.'),
+    reload: z.boolean().optional().describe('Reload the current page instead of opening url, like the reload button.'),
+    ignoreCache: z.boolean().optional().describe('reload: bypass the cache (a hard reload).'),
+    waitUntil: z.enum(['load', 'commit', 'none']).default('load'), timeoutMs: z.number().int().max(120_000).default(30_000),
     waitFor: z.string().optional().describe('Selector or "text=..." that must be visible before this returns, e.g. "#add-card-btn". Fails with TIMEOUT if it does not appear within timeoutMs.'),
     ...snapshotOpts,
   },
-}, wrap(async (a: { tabId: number; url: string; waitUntil: 'load' | 'commit' | 'none'; timeoutMs: number; waitFor?: string } & SnapshotOpts) => {
+}, wrap(async (a: { tabId: number; url?: string; reload?: boolean; ignoreCache?: boolean; waitUntil: 'load' | 'commit' | 'none'; timeoutMs: number; waitFor?: string } & SnapshotOpts) => {
   const t0 = Date.now();
+  if (a.reload) {
+    if (a.url) throw new OvertakeError('BAD_REQUEST', 'Pass url or reload, not both.');
+    return afterAction(a.tabId, await engine.reload(a.tabId, a), a, t0);
+  }
+  if (!a.url) throw new OvertakeError('BAD_REQUEST', 'url is required (or reload: true to reload the current page).');
   return afterAction(a.tabId, await engine.navigate(a.tabId, a.url, a), a, t0);
 }));
 
@@ -319,7 +327,7 @@ server.registerTool('browser_run', {
     'Run a whole flow from one script in this tab, so you are in the loop only at the start and the end. The preferred way to do multi-step tasks: one call, and only the result you return comes back. Write the script to a file once (file), then re-run it after fixes; or pass a short one inline (script).',
     'The script is the body of an async function. Each call uses the same real input and checks as the tools:',
     'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
-    'navigate(url, {waitFor, waitUntil, timeoutMs}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
+    'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
     'assert(condition, message), log(...values), console.log, args (your input), step(title, {how, expect}) to mark a step of a browser_report started on this tab. Targets are the same as the tools: @refs, CSS, "text=...", "xpath=...".',
     'Errors are thrown into the script (e.code, e.message) and may be caught. Uncaught ones fail the run with the step, the script line and a snapshot of the page.',
     'USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the script at once, cannot be caught, and come back as a tool error. The return value of the script is returned as result.',
@@ -441,7 +449,7 @@ server.registerTool('browser_record', {
     'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and, with a browser_report on the same tab, its steps and requests as captions.',
     'start: begin on this tab. The Overtake dock and visual effects are hidden while recording. live (default true) keeps your real cursor in the recording; live false hides it too and draws a cursor and clicks at export. maxMinutes: stops by itself after it (default 5, max 15).',
     'stop: end it; returns the recording id. status: frames and size so far.',
-    'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs.',
+    'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; frames up to 60 MB are embedded (one file to share), above that the page reads the frames/ folder next to it (selfContained false: share the whole folder); mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs.',
     'Recordings are kept 7 days in ~/.overtake/recordings. Page content in the frames is not masked: record test accounts.',
   ].join(' '),
   inputSchema: {
@@ -468,7 +476,7 @@ server.registerTool('browser_record', {
 }));
 
 server.registerTool('browser_click', {
-  description: 'Click an element with real CDP mouse input (the visible agent cursor glides there). Verifies the element is the top hit target unless force. Returns navigation, popups and dialogs observed.',
+  description: 'Click an element with real CDP mouse input (the visible agent cursor glides there). Verifies the element is the top hit target unless force. Returns navigation, popups and dialogs observed, and disabled: true when the element was disabled (the page most likely ignored the click).',
   inputSchema: {
     tabId, target, button: z.enum(['left', 'right', 'middle']).default('left'), clickCount: z.number().int().min(1).max(3).default(1), force: z.boolean().default(false),
     humanlike: z.boolean().default(false).describe('Also send real pointer moves along the path (slower; for pages that react to hover on the way).'),

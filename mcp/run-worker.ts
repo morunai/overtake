@@ -93,6 +93,7 @@ function start(m: Start) {
     upload: (target: string, files: string[]) => call('upload', target, files),
     dialog: (accept: boolean, promptText?: string) => call('dialog', accept, promptText),
     navigate: (url: string, opts?: object) => call('navigate', url, opts),
+    reload: (opts?: object) => call('reload', opts),
     wait: (cond: unknown) => call('wait', cond),
     sleep: (ms: number) => call('sleep', ms),
     snapshot: (opts?: object) => call('snapshot', opts),

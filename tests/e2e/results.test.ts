@@ -137,3 +137,68 @@ test('a page too big to read in full does not prove text gone', async () => {
   await A.call('browser_evaluate', { tabId, expression: `(() => { const host = document.createElement('div'); host.attachShadow({ mode: 'open' }).innerHTML = '<slot></slot>'; for (let i = 0; i < 25000; i++) { const s = document.createElement('span'); s.textContent = 'x'; host.append(s); } const p = document.createElement('p'); p.textContent = 'Big status'; host.append(p); document.body.append(host); return 1; })()` });
   await assert.rejects(A.call('browser_wait', { tabId, textGone: 'Big status', timeoutMs: 500 }), (e: Error) => code(e) === 'TIMEOUT');
 });
+
+test('a click on a disabled control says so; a bad selector lists the syntaxes', async () => {
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    for (const id of ['offA', 'offB']) document.getElementById(id)?.remove();
+    const a = Object.assign(document.createElement('button'), { id: 'offA', textContent: 'Buy now', disabled: true });
+    const b = Object.assign(document.createElement('div'), { id: 'offB', textContent: 'Pay' });
+    b.setAttribute('role', 'button'); b.setAttribute('aria-disabled', 'true');
+    document.body.prepend(a, b);
+    return 1;
+  })()` });
+  let r = await A.call('browser_click', { tabId, target: '#offA' });
+  assert.equal(r.disabled, true);
+  assert.match(r.note, /disabled attribute/);
+  r = await A.call('browser_click', { tabId, target: '#offB' });
+  assert.equal(r.disabled, true);
+  assert.match(r.note, /aria-disabled/);
+  await A.call('browser_evaluate', { tabId, expression: `document.getElementById('offA').disabled = false` });
+  r = await A.call('browser_click', { tabId, target: '#offA' });
+  assert.equal(r.disabled, undefined, 'enabled again: no flag');
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    document.getElementById('offL')?.remove();
+    const l = document.createElement('label');
+    l.id = 'offL';
+    l.innerHTML = '<input type="checkbox" disabled> <span id="offT">I agree to the</span> <a id="offLink" href="#terms">terms</a>';
+    document.body.prepend(l);
+    return 1;
+  })()` });
+  r = await A.call('browser_click', { tabId, target: '#offT' });
+  assert.equal(r.disabled, true, 'label text activates the disabled checkbox');
+  r = await A.call('browser_click', { tabId, target: '#offLink' });
+  assert.equal(r.disabled, undefined, 'a link inside the label acts on its own');
+  await assert.rejects(A.call('browser_click', { tabId, target: '#offA, #offB >> nth=1' }), (e: Error) => code(e) === 'BAD_REQUEST' && /Playwright syntax/.test(e.message) && /"text=Sign in"/.test(e.message));
+});
+
+test('reload loads a new document and reads as "Reload the page" in a report', async () => {
+  await A.call('browser_report', { tabId, action: 'start', title: 'Reload check' });
+  await A.call('browser_report', { tabId, action: 'step', step: 'Reload' });
+  await A.call('browser_evaluate', { tabId, expression: 'window.__before = 1' });
+  const r = await A.call('browser_navigate', { tabId, reload: true });
+  assert.equal(r.reloaded, true);
+  assert.equal(r.loaded, true);
+  assert.equal((await A.call('browser_evaluate', { tabId, expression: 'typeof window.__before' })).value, 'undefined', 'a new document');
+  await assert.rejects(A.call('browser_navigate', { tabId }), (e: Error) => code(e) === 'BAD_REQUEST');
+  const rep = await A.call('browser_report', { tabId, action: 'get' });
+  assert.deepEqual(rep.steps.at(-1).actions, ['Reload the page']);
+});
+
+test('Enter submits a form, and Space presses a focused button (the click Chrome makes passes the shield)', async () => {
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    document.getElementById('kf')?.remove();
+    const f = document.createElement('form');
+    f.id = 'kf';
+    f.innerHTML = '<input id="kfa"><input id="kfb" type="password"><button id="kfgo">Go</button><button type="button" id="kfbtn">Press</button>';
+    document.body.prepend(f);
+    window.__kf = [];
+    f.addEventListener('submit', (e) => { e.preventDefault(); window.__kf.push('submit'); });
+    document.getElementById('kfbtn').addEventListener('click', () => window.__kf.push('pressed'));
+    return 1;
+  })()` });
+  await A.call('browser_type', { tabId, target: '#kfa', text: 'demo' });
+  await A.call('browser_type', { tabId, target: '#kfb', text: 'secret', submit: true });
+  await A.call('browser_evaluate', { tabId, expression: `document.getElementById('kfbtn').focus()` });
+  await A.call('browser_press', { tabId, keys: 'Space' });
+  assert.deepEqual((await A.call('browser_evaluate', { tabId, expression: 'window.__kf' })).value, ['submit', 'pressed']);
+});

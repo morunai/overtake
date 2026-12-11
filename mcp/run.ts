@@ -168,6 +168,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     upload: (target: string, files: string[]) => acting(() => engine.upload(tabId, target, files)),
     dialog: (accept: boolean, promptText?: string) => engine.dialog(tabId, !!accept, promptText),
     navigate: (url: string, opts: Opts) => acting(() => engine.navigate(tabId, url, opts ?? {})),
+    reload: (opts: Opts) => acting(() => engine.reload(tabId, opts ?? {})),
     wait: (cond: unknown) => {
       if (typeof cond === 'number') return engine.wait(tabId, { delayMs: cond });
       if (typeof cond === 'string') return engine.wait(tabId, { selector: cond, state: 'visible' });
