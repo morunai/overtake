@@ -535,7 +535,7 @@ test('captured pointer drag releases in the cross-site frame after leaving its b
   assert.deepEqual(await inRemote('captureLog'), [[-120, 120], [-120, 120]]);
 });
 
-test('raw touch sequences and synthesized touch scroll stay in the initial cross-origin frame', async () => {
+test('raw touch sequences and synthesized gestures stay in the initial cross-origin frame', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?alt=${ALT_PORT}&only=alt&touch=1` });
   await A.call('browser_wait', { tabId, selector: 'text=Run alt query' });
   await A.call('browser_evaluate', { tabId, expression: `
@@ -558,10 +558,109 @@ test('raw touch sequences and synthesized touch scroll stay in the initial cross
 
   await inAlt('touchLog.length = 0');
   await raw('Input.synthesizeScrollGesture', {
-    gestureSourceType: 'touch', x: 150, y: 270, yDistance: -100, speed: 300,
+    gestureSourceType: 'touch', x: 150, y: 270, yDistance: -100, speed: 60,
   });
   const scroll = await inAlt('touchLog') as [string, number, number][];
   assert.deepEqual(scroll[0], ['touchstart', 90, 150]);
   assert.ok(scroll.some(([type, x, y]) => type === 'touchmove' && x === 90 && y < 140), JSON.stringify(scroll));
   assert.equal(scroll.at(-1)?.[0], 'touchend', JSON.stringify(scroll));
+
+  await inAlt('touchLog.length = 0');
+  await raw('Input.synthesizePinchGesture', { gestureSourceType: 'touch', x: 150, y: 245, scaleFactor: 1.15 });
+  const pinch = await inAlt('touchLog') as [string, number, number][];
+  assert.equal(pinch.filter(([type]) => type === 'touchstart').length, 2, JSON.stringify(pinch));
+  assert.ok(pinch.some(([type]) => type === 'touchmove'), JSON.stringify(pinch));
+  assert.equal(pinch.filter(([type]) => type === 'touchend').length, 2, JSON.stringify(pinch));
+
+  await inAlt('touchLog.length = 0');
+  await raw('Input.synthesizeTapGesture', { gestureSourceType: 'touch', x: 150, y: 270 });
+  assert.deepEqual(await inAlt('touchLog'), [['touchstart', 90, 150], ['touchend', 90, 150]]);
+
+  await inAlt(`window.legacyLog = [];
+    for (const type of ['pointerdown', 'pointerup']) {
+      window.addEventListener(type, e => legacyLog.push([e.type, e.clientX, e.clientY]));
+    }`);
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await raw('Input.emulateTouchFromMouseEvent', { type, x: 150, y: 270, button: 'left', clickCount: 1 });
+  }
+  assert.deepEqual(await inAlt('legacyLog'), [['pointerdown', 90, 150], ['pointerup', 90, 150]]);
+
+  await inAlt(`window.captureLog = [];
+    window.addEventListener('pointerdown', e => e.target.setPointerCapture(e.pointerId));
+    window.addEventListener('pointerup', e => captureLog.push([e.clientX, e.clientY]));`);
+  await raw('Input.dispatchMouseEvent', { type: 'mousePressed', x: 100, y: 160, button: 'left', buttons: 1, clickCount: 1 });
+  await raw('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 105, y: 165, button: 'left', buttons: 1 });
+  await A.call('browser_evaluate', { tabId, expression: "document.getElementById('alt').style.left = '500px'" });
+  await raw('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 100, y: 160, button: 'left', clickCount: 1 });
+  assert.deepEqual(await inAlt('captureLog'), [[-400, 40]]);
+
+});
+
+test('iframe permits work on an insecure HTTP page', async () => {
+  const origin = 'http://overtake-frame.test:8765';
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?insecure-test=1` });
+  const root = await h.humanSession('?insecure-test=1');
+  const fulfill = (event: any) => {
+    if (event.sessionId !== root || event.method !== 'Fetch.requestPaused') return;
+    const child = new URL(event.params.request.url).pathname === '/child';
+    const html = child
+      ? `<!doctype html><button id="child" onclick="this.textContent = 'clicked'">Child</button>`
+      : '<!doctype html><iframe id="frame" src="/child"></iframe>';
+    void h.browser.send('Fetch.fulfillRequest', {
+      requestId: event.params.requestId, responseCode: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+      body: Buffer.from(html).toString('base64'),
+    }, root);
+  };
+  h.browser.listeners.add(fulfill);
+  try {
+    await h.browser.send('Fetch.enable', { patterns: [{ urlPattern: `${origin}/*` }] }, root);
+    await A.call('browser_navigate', { tabId, url: origin });
+    assert.equal(await h.eval(root, 'isSecureContext'), false);
+    await A.call('browser_click', { tabId, target: '#child' });
+    assert.equal(await h.eval(root, 'document.querySelector("#frame").contentDocument.querySelector("#child").textContent'), 'clicked');
+  } finally {
+    await h.browser.send('Fetch.disable', {}, root);
+    h.browser.listeners.delete(fulfill);
+  }
+});
+
+test('transferring and adopting a tab discards its previous touch route', async () => {
+  const url = `${SITE}/iframe-app.html?alt=${ALT_PORT}&only=alt&transfer=1`;
+  const source = await A.call('spaces_create', { name: 'touch route source', url });
+  const next = await h.agent('touch route destination');
+  const dest = await next.call('spaces_create', { name: 'touch route destination' });
+  const ext = await h.extensionPage('overview.html');
+  try {
+    await A.call('browser_wait', { tabId: source.tabId, selector: 'text=Run alt query' });
+    await A.call('browser_evaluate', { tabId: source.tabId, expression: `
+      document.getElementById('alt').style.cssText = 'position:fixed;left:60px;top:120px;width:300px;height:260px;border:0';
+      window.transferredTouches = 0;
+      window.addEventListener('touchstart', () => transferredTouches++);
+    ` });
+    const start = (agent: Agent, x: number, y: number) => agent.call('browser_cdp', {
+      tabId: source.tabId, method: 'Input.dispatchTouchEvent', params: { type: 'touchStart', touchPoints: [{ x, y }] },
+    });
+    await start(A, 100, 160);
+    // End Chromium's physical sequence through the same debugger attachment while
+    // leaving the worker's remembered route intact until tab detachment.
+    await h.eval(ext, `chrome.debugger.sendCommand({tabId:${source.tabId}}, 'Input.dispatchTouchEvent', {type:'touchCancel',touchPoints:[]})`);
+    await h.eval(ext, `chrome.tabs.get(${dest.tabId}).then(({windowId}) => chrome.tabs.move(${source.tabId}, {windowId, index:-1}))`);
+    for (let i = 0; i < 100; i++) {
+      const tabs = await next.call('browser_tabs', { action: 'list', spaceId: dest.spaceId });
+      if (tabs.tabs.some((tab: { tabId: number }) => tab.tabId === source.tabId)) break;
+      await sleep(20);
+    }
+    await next.call('browser_tabs', { action: 'adopt', tabId: source.tabId });
+    await start(next, 30, 440);
+    await next.call('browser_cdp', {
+      tabId: source.tabId, method: 'Input.dispatchTouchEvent', params: { type: 'touchEnd', touchPoints: [] },
+    });
+    const touched = await next.call('browser_evaluate', { tabId: source.tabId, expression: 'transferredTouches' });
+    assert.equal(touched.value, 1);
+  } finally {
+    await next.call('spaces_close', { spaceId: dest.spaceId }).catch(() => {});
+    await A.call('spaces_close', { spaceId: source.spaceId }).catch(() => {});
+    await h.browser.send('Target.detachFromTarget', { sessionId: ext });
+  }
 });

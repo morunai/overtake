@@ -58,7 +58,8 @@ export class FrameInput {
       }
       parent = await this.#context(this.#topFrameId);
     }
-    let frameId = this.#owners.get(ownerKey);
+    const cacheKey = `${parent.uniqueId}:${ownerKey}`;
+    let frameId = this.#owners.get(cacheKey);
     if (!frameId) {
       const { result } = await this.#send<{ result: { objectId?: string } }>('Runtime.evaluate', {
         uniqueContextId: parent.uniqueId, expression: `globalThis.__overtakeInputFrameOwner(${JSON.stringify(ownerKey)})`,
@@ -68,7 +69,7 @@ export class FrameInput {
         const { node } = await this.#send<{ node: { frameId?: string } }>('DOM.describeNode', { objectId: result.objectId }, parent.sessionId);
         frameId = node.frameId;
         if (!frameId) throw unavailable();
-        this.#owners.set(ownerKey, frameId);
+        this.#owners.set(cacheKey, frameId);
       } finally {
         void this.#debugger.send(this.#tabId, 'Runtime.releaseObject', { objectId: result.objectId }, parent.sessionId).catch(() => {});
       }
@@ -96,8 +97,13 @@ export class FrameInput {
     return await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:mouse-capture' }) === true ? route : undefined;
   }
 
+  async afterPaint(route: FrameRoute): Promise<void> {
+    await askFrame(this.#tabId, route.target, { type: 'overtake:paint' });
+  }
+
   /** Each ancestor only hit-tests. The final document installs and acknowledges the permit. */
-  async arm(location: InputLocation, permit: Permit, sessionId?: string, captured?: FrameRoute): Promise<FrameRoute> {
+  async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; deadline?: number } = {}): Promise<FrameRoute> {
+    const { sessionId, captured, deadline } = options;
     const owners: string[] = [];
     let dispatch: FrameRoute['dispatch'];
     let context: OverlayContext | undefined;
@@ -116,7 +122,7 @@ export class FrameInput {
       }
       if (captured && depth === captured.owners.length && 'documentId' in captured.target &&
           (!('documentId' in target) || target.documentId !== captured.target.documentId)) throw unavailable();
-      const until = Date.now() + 1500;
+      const until = deadline ?? Date.now() + 1500;
       this.#pending = { target, until };
       const reply = await askFrame<RouteReply>(this.#tabId, target, {
         type: 'overtake:route-input', location, root: depth === 0, permit, until,

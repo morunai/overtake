@@ -71,12 +71,12 @@ test('a nested frame acknowledges and clears its own permit with document addres
   assert.equal(send.mock.calls.filter((c) => c.arguments[1] === 'DOM.describeNode').length, 2);
 
   assert.ok(original);
-  const captured = await routing.arm({ points: [{ x: 101, y: 92 }] }, { types: ['pointerup'] }, undefined, original);
+  const captured = await routing.arm({ points: [{ x: 101, y: 92 }] }, { types: ['pointerup'] }, { captured: original });
   assert.deepEqual(captured.dispatch, { sessionId: 'remote-session', point: { x: 22, y: 19 } });
   await routing.clear();
 
   contexts[2] = { ...contexts[2], uniqueId: 'replacement-context' };
-  await assert.rejects(routing.arm({ points: [{ x: 101, y: 92 }] }, { types: ['pointerup'] }, undefined, original), /could not acknowledge/i);
+  await assert.rejects(routing.arm({ points: [{ x: 101, y: 92 }] }, { types: ['pointerup'] }, { captured: original }), /could not acknowledge/i);
   assert.ok(!messages.mock.calls.some((c) => c.arguments[2].documentId === 'replacement-document'));
 
 
@@ -101,9 +101,10 @@ test('touch-scroll permits follow movement and overscroll with the browser slop'
   const location = locationFor({ method: 'Input.synthesizeScrollGesture', params: {
     gestureSourceType: 'touch', x: 25, y: 50, yDistance: -30, xOverscroll: -15,
   } }, undefined, 1.5);
-  assert.ok('points' in location && location.path);
-  assert.deepEqual(location.path, [{ x: 25, y: 50 }, { x: 25, y: 10 }, { x: 40, y: 10 }]);
-  assert.equal(nearPath(25, 26, location.path), true);
-  assert.equal(nearPath(37, 11, location.path), true);
-  assert.equal(nearPath(40, 40, location.path), false);
+  assert.ok('points' in location && location.paths);
+  const [path] = location.paths;
+  assert.deepEqual(path, [{ x: 25, y: 50 }, { x: 25, y: 10 }, { x: 40, y: 10 }]);
+  assert.equal(nearPath(25, 26, path), true);
+  assert.equal(nearPath(37, 11, path), true);
+  assert.equal(nearPath(40, 40, path), false);
 });

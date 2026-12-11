@@ -2,6 +2,7 @@ import type { InputLocation, Point } from '../background/overlay-link.ts';
 
 const ownerKeys = new WeakMap<Element, string>();
 const owners = new Map<string, WeakRef<Element>>();
+let nextOwnerKey = 0;
 const collectOwner = new FinalizationRegistry<string>((key) => owners.delete(key));
 
 // Read by CDP in this document's extension world so it can identify the iframe owner
@@ -15,7 +16,7 @@ export function installFrameOwnerLookup(): void {
 function ownerKey(element: Element): string {
   let key = ownerKeys.get(element);
   if (!key) {
-    key = crypto.randomUUID();
+    key = String(++nextOwnerKey);
     ownerKeys.set(element, key);
     owners.set(key, new WeakRef(element));
     collectOwner.register(element, key);
@@ -126,9 +127,9 @@ export function childAt(location: InputLocation, captured?: string | true): { ow
     if (!captured && outside) return location.points.length > 1 ? 'unavailable' : null;
     points.push(local);
   }
-  const path = location.path?.map(translate);
-  if (path?.some((point) => point === null)) return 'unavailable';
-  return { ownerKey: ownerKey(el), location: { points, path: path?.filter((point) => point !== null) } };
+  const paths = location.paths?.map((path) => path.map(translate));
+  if (paths?.some((path) => path.includes(null))) return 'unavailable';
+  return { ownerKey: ownerKey(el), location: { points, paths: paths?.map((path) => path.filter((point) => point !== null)) } };
 }
 
 /** Distance to a swept scroll segment, including the rounded ends. */

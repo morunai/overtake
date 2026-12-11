@@ -8,6 +8,19 @@ const MOUSE_TYPES: Record<string, string[]> = {
   mouseWheel: ['wheel'],
 };
 
+const TOUCH_TYPES: Record<string, string[]> = {
+  touchStart: ['touchstart', 'pointerdown'],
+  touchMove: ['touchmove', 'pointermove'],
+  touchEnd: ['touchend', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu'],
+  touchCancel: ['touchcancel', 'pointercancel'],
+};
+
+export function isSyntheticGesture(step: InputStep): boolean {
+  return step.method === 'Input.synthesizeScrollGesture'
+    || step.method === 'Input.synthesizePinchGesture'
+    || step.method === 'Input.synthesizeTapGesture';
+}
+
 /** The DOM events one input step will cause, so the in-page shield admits exactly those. */
 export function permitFor(step: InputStep, held: boolean): Permit {
   const p = step.params as Record<string, unknown>;
@@ -39,23 +52,22 @@ export function permitFor(step: InputStep, held: boolean): Permit {
     }
   }
   if (step.method === 'Input.insertText' || step.method === 'Input.imeSetComposition') return { types: ['beforeinput', 'input'] };
-  if (step.method === 'Input.dispatchTouchEvent') {
-    const types = {
-      touchStart: ['touchstart', 'pointerdown'],
-      touchMove: ['touchmove', 'pointermove'],
-      touchEnd: ['touchend', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu'],
-      touchCancel: ['touchcancel', 'pointercancel'],
-    };
-    return { types: eventTypes(types, p.type), touch: true };
-  }
+  if (step.method === 'Input.dispatchTouchEvent') return { types: eventTypes(TOUCH_TYPES, p.type), touch: true };
   if (typeof p.x !== 'number' || typeof p.y !== 'number') return { types: [] };
-  switch (p.gestureSourceType) {
-    case 'touch': return { types: ['touchstart', 'touchmove', 'touchend', 'pointerdown', 'pointerup'], touch: true };
-    case undefined:
-    case 'default':
-    case 'mouse': return { types: ['wheel'] };
-    default: return { types: [] };
+  if (step.method === 'Input.emulateTouchFromMouseEvent') {
+    // The legacy command sends mouse-shaped input with Chromium's touch pointer type.
+    const touchType = p.type === 'mousePressed' ? 'touchStart' : p.type === 'mouseReleased' ? 'touchEnd' : p.type === 'mouseMoved' ? 'touchMove' : undefined;
+    return { types: [...new Set([...eventTypes(MOUSE_TYPES, p.type), ...eventTypes(TOUCH_TYPES, touchType)])] };
   }
+  if (p.gestureSourceType === 'touch') {
+    if (step.method === 'Input.synthesizeTapGesture') {
+      return { types: [...new Set([...TOUCH_TYPES.touchStart, ...TOUCH_TYPES.touchEnd])], touch: true };
+    }
+    return { types: ['touchstart', 'touchmove', 'touchend', 'pointerdown', 'pointerup'], touch: true };
+  }
+  if (p.gestureSourceType !== undefined && p.gestureSourceType !== 'default' && p.gestureSourceType !== 'mouse') return { types: [] };
+  return step.method === 'Input.synthesizeTapGesture'
+    ? { types: [...MOUSE_TYPES.mousePressed, ...MOUSE_TYPES.mouseReleased] } : { types: ['wheel'] };
 }
 
 function eventTypes(types: Record<string, string[]>, type: unknown): string[] {
@@ -64,18 +76,33 @@ function eventTypes(types: Record<string, string[]>, type: unknown): string[] {
 
 export function locationFor(step: InputStep, touchPoints?: Point[], scale = 1): InputLocation {
   const { x, y, type } = step.params;
-  if ((step.method === 'Input.dispatchMouseEvent' || step.method === 'Input.synthesizeScrollGesture') && typeof x === 'number' && typeof y === 'number') {
-    const anchor = { x, y };
-    if (step.method === 'Input.synthesizeScrollGesture' && step.params.gestureSourceType === 'touch') {
-      const { xDistance = 0, yDistance = 0, xOverscroll = 0, yOverscroll = 0 } = step.params as Record<string, number>;
-      const distance = Math.hypot(xDistance, yDistance);
-      // Chromium adds the desktop touch slop (15 DIP) along the first move segment.
-      const factor = distance ? 1 + 15 / (distance * scale) : 1;
-      const end = { x: x + xDistance * factor, y: y + yDistance * factor };
-      const overscroll = { x: end.x - xOverscroll, y: end.y - yOverscroll };
-      return { points: [anchor], path: [anchor, end, overscroll] };
+  if (typeof x === 'number' && typeof y === 'number') {
+    if (step.method === 'Input.emulateTouchFromMouseEvent') return { points: [{ x: x / scale, y: y / scale }] };
+    if (step.method === 'Input.dispatchMouseEvent' || isSyntheticGesture(step)) {
+      const anchor = { x, y };
+      if (step.method === 'Input.synthesizeScrollGesture' && step.params.gestureSourceType === 'touch') {
+        const { xDistance = 0, yDistance = 0, xOverscroll = 0, yOverscroll = 0 } = step.params as Record<string, number>;
+        const distance = Math.hypot(xDistance, yDistance);
+        // Chromium adds the desktop touch slop (15 DIP) along the first move segment.
+        const factor = distance ? 1 + 15 / (distance * scale) : 1;
+        const end = { x: x + xDistance * factor, y: y + yDistance * factor };
+        const overscroll = { x: end.x - xOverscroll, y: end.y - yOverscroll };
+        return { points: [anchor], paths: [[anchor, end, overscroll]] };
+      }
+      if (step.method === 'Input.synthesizePinchGesture' && step.params.gestureSourceType === 'touch') {
+        const factor = step.params.scaleFactor;
+        if (typeof factor === 'number' && factor > 0 && factor !== 1) {
+          // Chromium's desktop minimum pinch span is 125 DIP with 15 DIP of slop per contact.
+          const halfSpan = 125 / (2 * scale);
+          const slop = 15 / scale;
+          const start = factor > 1 ? halfSpan : halfSpan / factor + slop;
+          const end = factor > 1 ? (halfSpan + slop) * factor : halfSpan;
+          const paths = [-1, 1].map((sign) => [{ x, y: y + sign * start }, { x, y: y + sign * end }]);
+          return { points: paths.map((path) => path[0]), paths };
+        }
+      }
+      return { points: [anchor] };
     }
-    return { points: [anchor] };
   }
   if (step.method === 'Input.dispatchTouchEvent') {
     if (type === 'touchEnd' || type === 'touchCancel') return touchPoints?.length ? { points: touchPoints } : { focus: true };

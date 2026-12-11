@@ -65,6 +65,19 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   window.addEventListener('gotpointercapture', onMouseCapture, true);
   window.addEventListener('lostpointercapture', onMouseCapture, true);
 
+  function matchesPoint(e: Event, scope: Permit): boolean {
+    // Native drops still carry top-level coordinates. Every ordinary permit uses local points.
+    const { points, paths } = scope;
+    if (points && (isTop || e.type !== 'drop')) {
+      const followsPath = paths && (e.type === 'touchmove' || e.type === 'touchend' || e.type === 'pointerup');
+      const near = (x: number, y: number) => followsPath ? paths.some((path) => nearPath(x, y, path))
+        : points.some((p) => Math.abs(x - p.x) <= 2 && Math.abs(y - p.y) <= 2);
+      if (e instanceof TouchEvent && !Array.from(e.changedTouches).every((t) => near(t.clientX, t.clientY))) return false;
+      if ('clientX' in e && !near((e as MouseEvent).clientX, (e as MouseEvent).clientY)) return false;
+    }
+    return true;
+  }
+
   function permitted(e: Event): boolean {
     if (!permit || Date.now() > permit.until) return false;
     if (permit.loose?.includes(e.type)) return true;
@@ -78,15 +91,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       const source = (e as MouseEvent & { sourceCapabilities?: { firesTouchEvents: boolean } }).sourceCapabilities;
       if (!source?.firesTouchEvents) return false;
     }
-    // Native drops still carry top-level coordinates. Every ordinary permit uses local points.
-    const { points, path } = permit;
-    if (points && (isTop || e.type !== 'drop')) {
-      const followsPath = path && (e.type === 'touchmove' || e.type === 'touchend' || e.type === 'pointerup');
-      const near = (x: number, y: number) => followsPath ? nearPath(x, y, path)
-        : points.some((p) => Math.abs(x - p.x) <= 2 && Math.abs(y - p.y) <= 2);
-      if (e instanceof TouchEvent && !Array.from(e.changedTouches).every((t) => near(t.clientX, t.clientY))) return false;
-      if ('clientX' in e && !near((e as MouseEvent).clientX, (e as MouseEvent).clientY)) return false;
-    }
+    if (!matchesPoint(e, permit)) return false;
     if (permit.key !== undefined && e instanceof KeyboardEvent && e.key !== permit.key && e.key.toLowerCase() !== permit.key.toLowerCase()) return false;
     if (e.type === 'drop') {
       // Native drag events reach the page even while Chrome ignores input: a drop passes
@@ -102,12 +107,15 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     return true;
   }
 
+  const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
+
   function onInput(e: Event) {
-    if (!alive || !state?.shield || !e.isTrusted) return;
+    if (!alive || !e.isTrusted) return;
     if (host && e.composedPath().includes(host)) return; // the dock stays usable
     // Only the top document has a hit-test blocker to lower. A native drop can reach a
     // frame created mid-burst and has its own one-use permit.
-    if ((!isTop || pass || e.type === 'drop') && permitted(e)) return;
+    const abortedClick = permit?.cleanup && Date.now() <= permit.until && ACTIVATION.includes(e.type) && matchesPoint(e, permit);
+    if (!abortedClick && (!state?.shield || ((!isTop || pass || e.type === 'drop') && permitted(e)))) return;
     e.preventDefault();
     e.stopImmediatePropagation();
   }
@@ -720,12 +728,23 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     const wasShield = !!state?.shield;
     state = next;
     syncFrameSuppression();
-    if (!next.shield) {
-      pass = false;
-      permit = null;
-    }
+    if (!next.shield) pass = false;
+    if (next.control !== 'AGENT_CONTROL' && !permit?.cleanup) permit = null;
     if (next.shield && !wasShield && isTop) raise();
     render();
+  }
+
+  function ackAfterPaint(sendResponse: (response: string) => void, timeout: number): true {
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        sendResponse('ack');
+      }
+    };
+    requestAnimationFrame(() => requestAnimationFrame(finish));
+    setTimeout(finish, timeout);
+    return true;
   }
 
   chrome.runtime.onMessage.addListener((msg: OverlayMessage, sender, sendResponse) => {
@@ -743,25 +762,16 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         // Chrome routes input to out-of-process iframes by the hit-test data of the last
         // painted frame, so until a frame without the blocker is painted, agent clicks into a
         // cross-site iframe still land on the blocker. Wait for that frame when there are frames.
-        if (pass && host && (msg.paint || document.querySelector('iframe'))) {
-          let done = false;
-          const finish = () => {
-            if (!done) {
-              done = true;
-              sendResponse('ack');
-            }
-          };
-          requestAnimationFrame(() => requestAnimationFrame(finish));
-          setTimeout(finish, 50);
-          return true;
-        }
+        if (pass && host && (msg.paint || document.querySelector('iframe'))) return ackAfterPaint(sendResponse, 50);
         sendResponse('ack');
         return false;
+      case 'overtake:paint':
+        return ackAfterPaint(sendResponse, 50);
       case 'overtake:mouse-capture':
         sendResponse(mouseCaptured);
         return false;
       case 'overtake:route-input': {
-        if (msg.until <= Date.now() || (isTop && !pass)) {
+        if (msg.until <= Date.now() || (isTop && !pass && !msg.permit.cleanup)) {
           sendResponse('unavailable');
           return false;
         }
@@ -770,7 +780,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         const viewport = msg.root ? window.visualViewport : null;
         const offset = ({ x, y }: { x: number; y: number }) => ({ x: x + viewport!.offsetLeft, y: y + viewport!.offsetTop });
         const location = viewport && 'points' in msg.location
-          ? { points: msg.location.points.map(offset), path: msg.location.path?.map(offset) }
+          ? { points: msg.location.points.map(offset), paths: msg.location.paths?.map((path) => path.map(offset)) }
           : msg.location;
         const child = childAt(location, msg.captured);
         if (child) {
@@ -793,18 +803,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           return false;
         }
         // Let the compositor produce a frame without the overlay before capture.
-        {
-          let done = false;
-          const finish = () => {
-            if (!done) {
-              done = true;
-              sendResponse('ack');
-            }
-          };
-          requestAnimationFrame(() => requestAnimationFrame(finish));
-          setTimeout(finish, 80);
-        }
-        return true;
+        return ackAfterPaint(sendResponse, 80);
       case 'overtake:cursor':
         moveCursor(msg.x, msg.y, msg.kind, msg.label);
         return false;

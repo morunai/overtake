@@ -502,36 +502,54 @@ test('pause queues agent commands until resume; stop cancels and releases', asyn
   assert.equal(claimed.control, 'AGENT_CONTROL');
 });
 
-test('pausing after a mouse press releases it without activating the clicked button', async () => {
+test('pause and takeover release an interrupted mouse press without activating the button', async () => {
   const { targetInfos } = await h.browser.send('Target.getTargets');
   const worker = targetInfos.find((t: { url: string; type: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
   assert.ok(worker);
   const { sessionId: sw } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
-  const before = await count();
-  await h.eval(sw, `(() => {
-    const send = chrome.debugger.sendCommand;
-    globalThis.pauseTest = { restore: () => { chrome.debugger.sendCommand = send; } };
-    chrome.debugger.sendCommand = async (...args) => {
-      const result = await send.apply(chrome.debugger, args);
-      if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed') {
-        await new Promise(resolve => { pauseTest.resume = resolve; });
-      }
-      return result;
-    };
-  })()`);
-  const click = A.call('browser_click', { tabId: space.tabId, target: '#btn' });
-  void click.catch(() => {});
   try {
-    for (let i = 0; i < 100 && !await h.eval(sw, '!!pauseTest.resume'); i++) await sleep(10);
-    assert.ok(await h.eval(sw, '!!pauseTest.resume'), 'the agent delivered the press');
-    assert.equal((await h.humanAction(ext, 'pause', space.spaceId)).ok, true);
-    await h.eval(sw, 'pauseTest.restore(); pauseTest.resume()');
-    await assert.rejects(click, (e: Error) => code(e) === 'USER_IN_CONTROL');
-    assert.equal(await count(), before, 'cleanup did not turn a press into a click');
+    for (const action of ['pause', 'takeover']) {
+      const before = await count();
+      await h.eval(human, `window.abortEventsController?.abort();
+        window.abortEventsController = new AbortController();
+        window.abortPointerEvents = [];
+        for (const type of ['pointerdown', 'pointerup', 'click']) {
+          document.querySelector('#btn').addEventListener(type, e => abortPointerEvents.push(e.type), { signal: abortEventsController.signal });
+        }`);
+
+      await h.eval(sw, `(() => {
+        const send = chrome.debugger.sendCommand;
+        globalThis.pauseTest = { restore: () => { chrome.debugger.sendCommand = send; } };
+        chrome.debugger.sendCommand = async (...args) => {
+          const result = await send.apply(chrome.debugger, args);
+          if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed') {
+            await new Promise(resolve => { pauseTest.resume = resolve; });
+          }
+          return result;
+        };
+      })()`);
+      const click = A.call('browser_click', { tabId: space.tabId, target: '#btn' });
+      void click.catch(() => {});
+      try {
+        for (let i = 0; i < 100 && !await h.eval(sw, '!!pauseTest.resume'); i++) await sleep(10);
+        assert.ok(await h.eval(sw, '!!pauseTest.resume'), 'the agent delivered the press');
+        assert.equal((await h.humanAction(ext, action, space.spaceId)).ok, true);
+        if (action === 'takeover') {
+          for (let i = 0; i < 100 && /\bon\b/.test(await h.overlayClasses(human, 'wrap')); i++) await sleep(10);
+          assert.doesNotMatch(await h.overlayClasses(human, 'wrap'), /\bon\b/);
+        }
+        await h.eval(sw, 'pauseTest.restore(); pauseTest.resume()');
+        await assert.rejects(click, (e: Error) => code(e) === 'USER_IN_CONTROL');
+        assert.equal(await count(), before, 'cleanup did not turn a press into a click');
+        assert.deepEqual(await h.eval(human, 'abortPointerEvents'), ['pointerdown', 'pointerup']);
+      } finally {
+        await h.eval(sw, 'pauseTest.restore(); pauseTest.resume?.(); delete globalThis.pauseTest');
+        await click.catch(() => {});
+        await h.humanAction(ext, action === 'takeover' ? 'giveback' : 'resume', space.spaceId);
+      }
+    }
   } finally {
-    await h.eval(sw, 'pauseTest.restore(); pauseTest.resume?.(); delete globalThis.pauseTest');
-    await click.catch(() => {});
-    await h.humanAction(ext, 'resume', space.spaceId);
+    await h.eval(human, 'abortEventsController.abort()');
     await h.browser.send('Target.detachFromTarget', { sessionId: sw });
   }
 });
