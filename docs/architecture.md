@@ -235,8 +235,10 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   the existing dead-runtime heartbeat also fails open. CDP attaches lazily after authorized
   reclaim and the engine builds fresh domain state, refs and child sessions.
 * Browser connection loss stops active recordings, finalizing already captured frames to the
-  existing owner-only recording directory when the MCP process survives. It freezes reports
-  for export and drops engine refs, captured browser state and interception rules. The panel's
+  existing owner-only recording directory when the MCP process survives. It also cancels
+  recording starts still awaiting setup, even if the owner reconnects and reclaims before
+  that setup returns. Starting a recording again requires a new request. Reports freeze for
+  export, and engine refs, captured browser state and interception rules are dropped. The panel's
   transient report/recording data is not recovered. Existing exported files and recordings
   remain under their normal retention policy. If the MCP process also exits, unfinished
   in-memory reports are lost; no report or recording is automatically resumed.
