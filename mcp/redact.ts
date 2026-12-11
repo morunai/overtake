@@ -67,20 +67,50 @@ export function redactHeaders(headers: unknown): unknown {
   return out;
 }
 
-/** Masks sensitive query parameter values; leaves the rest of the URL intact. */
-export function redactUrl(url: string): string {
-  const q = url.indexOf('?');
-  if (q < 0) return url;
-  const hash = url.indexOf('#', q);
-  const query = url.slice(q + 1, hash < 0 ? undefined : hash);
-  const masked = query.split('&').map((pair) => {
-    const i = pair.indexOf('=');
-    if (i < 0) return pair;
-    let name = pair.slice(0, i);
-    try { name = decodeURIComponent(name); } catch { /* keep raw */ }
-    return isSensitiveName(name) ? `${pair.slice(0, i)}=${encodeURIComponent(mask(pair.slice(i + 1)))}` : pair;
+/**
+ * Masks the values of sensitive names in "a=1&b=2" parameter text. A pair may start with a route
+ * ("/callback?token=x", in a hash-routed fragment): the name is what follows the last "?". A value
+ * may itself carry a query ("next=/cart?token=x"): its parameters are masked the same way.
+ */
+function redactParams(params: string): string {
+  const decode = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
+  // Iterative on purpose: the text is page-controlled ("x=?x=?..." must not exhaust the stack).
+  return params.split('&').map((pair) => {
+    let out = '';
+    let c = 0;
+    for (;;) {
+      const eq = pair.indexOf('=', c);
+      if (eq < 0) return out + pair.slice(c);
+      const raw = pair.slice(c, eq);
+      // "?" may join a hash route to the name ("/callback?token") or be part of a query name
+      // ("access_token?x"). Each part is decoded on its own; parts with "/" are routes.
+      if (raw.split('?').some((part) => !part.includes('/') && isSensitiveName(decode(part)))) {
+        return `${out}${raw}=${encodeURIComponent(mask(pair.slice(eq + 1)))}`;
+      }
+      const q = pair.indexOf('?', eq + 1);
+      if (q < 0) return out + pair.slice(c);
+      out += pair.slice(c, q + 1);
+      c = q + 1;
+    }
   }).join('&');
-  return url.slice(0, q + 1) + masked + (hash < 0 ? '' : url.slice(hash));
+}
+
+/**
+ * Masks sensitive parameters in a URL fragment (without the leading "#"). OAuth implicit flows put
+ * tokens there ("access_token=...&state=..."), and hash-routed apps put a query after the route
+ * ("/callback?token=..."). A plain anchor ("section-2") is left alone.
+ */
+export function redactFragment(fragment: string): string {
+  return fragment.includes('=') ? redactParams(fragment) : fragment;
+}
+
+/** Masks sensitive query and fragment parameter values; leaves the rest of the URL intact. */
+export function redactUrl(url: string): string {
+  const hash = url.indexOf('#');
+  const head = hash < 0 ? url : url.slice(0, hash);
+  const q = head.indexOf('?');
+  const base = q < 0 ? head : head.slice(0, q + 1) + redactParams(head.slice(q + 1));
+  return hash < 0 ? base : `${base}#${redactFragment(url.slice(hash + 1))}`;
 }
 
 function redactJsonValue(v: unknown, depth = 0): unknown {
@@ -179,6 +209,10 @@ function redactBase64Body(b: string): string {
   return out === text ? b : b64encode(out ?? '');
 }
 
+/** Other CDP fields that hold a URL (navigation history, frames, scripts). Only values that start
+ *  with a scheme are treated as URLs, since redactCdp also walks page data returned by value. */
+const CDP_URL_KEYS = new Set(['userTypedURL', 'unreachableUrl', 'baseURL', 'referrer', 'sourceURL', 'sourceMapURL', 'openerUrl']);
+
 export function redactCdp(v: unknown, depth = 0): unknown {
   if (depth > 25 || v === null || typeof v !== 'object') return v;
   if (Array.isArray(v)) return v.map((x) => redactCdp(x, depth + 1));
@@ -191,6 +225,10 @@ export function redactCdp(v: unknown, depth = 0): unknown {
       out[k] = typeof x === 'string' ? redactHeadersText(x) : x;
     } else if ((k === 'url' || k === 'documentURL' || k === 'redirectURL') && typeof x === 'string') {
       out[k] = redactUrl(x);
+    } else if (CDP_URL_KEYS.has(k) && typeof x === 'string' && /^[a-z][a-z\d+.-]*:/i.test(x)) {
+      out[k] = redactUrl(x);
+    } else if (k === 'urlFragment' && typeof x === 'string') {
+      out[k] = x.startsWith('#') ? `#${redactFragment(x.slice(1))}` : redactFragment(x);
     } else if (k === 'postData' && typeof x === 'string') {
       out[k] = redactBody(x);
     } else if (k === 'postDataEntries' && Array.isArray(x)) {
