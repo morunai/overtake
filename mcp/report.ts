@@ -417,7 +417,7 @@ export class Reports {
             step.endedAt = Date.now();
             const entries = this.#lastEntries.get(tabId) ?? [];
             this.#collect(r, step, entries);
-            for (const q of step.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || q.method !== 'GET').slice(0, MAX_DETAILS_PER_STEP)) {
+            for (const q of step.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || (q.method !== 'GET' && q.method !== 'HEAD')).slice(0, MAX_DETAILS_PER_STEP)) {
               const raw = entries.find((x) => x.requestId === q.requestId);
               if (raw && !r.details.has(q.requestId)) this.#saveDetail(r, q, redactNetworkEntry({ ...raw }));
             }
@@ -439,7 +439,7 @@ export class Reports {
         if (r && s && (!s.endedAt || (s.actions.at(-1)?.endedAt ?? 0) > s.endedAt)) {
           s.endedAt = Date.now();
           this.#collect(r, s, this.#lastEntries.get(e.tabId) ?? []);
-          for (const q of s.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || q.method !== 'GET').slice(0, MAX_DETAILS_PER_STEP)) {
+          for (const q of s.requests.filter((q) => q.failed || (q.status ?? 0) >= 400 || (q.method !== 'GET' && q.method !== 'HEAD')).slice(0, MAX_DETAILS_PER_STEP)) {
             const raw = this.#lastEntries.get(e.tabId)?.find((x) => x.requestId === q.requestId);
             if (raw && !r.details.has(q.requestId)) this.#saveDetail(r, q, redactNetworkEntry({ ...raw }));
           }

@@ -8,7 +8,8 @@ export interface SpaceV {
   error: string | null; tabs: SpaceTabV[]; createdAt: number; activityAt?: number;
 }
 export interface AgentV { agentKey: string; name: string; connected: boolean }
-export interface Snapshot { spaces: SpaceV[]; agents: AgentV[]; brokerConnected: boolean; strictInputGate: boolean | null }
+export interface SavedV { spaceId: number; name: string; tabCount: number; savedAt: number }
+export interface Snapshot { spaces: SpaceV[]; agents: AgentV[]; saved?: SavedV[]; brokerConnected: boolean; strictInputGate: boolean | null }
 
 export async function human(action: string, spaceId?: number, extra: Record<string, unknown> = {}) {
   const r = await chrome.runtime.sendMessage({ type: 'overtake:human', action, spaceId, extra });

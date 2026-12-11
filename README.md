@@ -59,7 +59,7 @@ remote debugging port.
 - **Your real browser.** Agents work inside your own Chrome profile, so sites you are signed in
   to just work. An optional isolated profile is available when you want a clean identity.
 - **Spaces.** One window per task, with an overview page of live previews for every Space.
-  Windows, tab URLs, names and tab provenance survive Chrome and service-worker restarts.
+  Tab URLs, names and tab provenance survive Chrome and service-worker restarts.
 - **Explicit control.** Take over, pause, resume, stop and give back from a dock on the page,
   the toolbar icon or a hotkey. Human input is blocked while the agent drives, and agent
   commands are refused while you drive.
@@ -401,12 +401,21 @@ used. Human actions are simulated as trusted mouse and keyboard events.
 - Spaces restore released under human control. The original MCP server process can explicitly
   reclaim an eligible Space when it reconnects; a new process, even with the same agent name,
   needs a human assignment in the overview. A prior takeover, pause or stop also needs human
-  assignment. Recordings stop and reports stop collecting when the browser connection is lost.
-- Across Chrome restarts, Spaces reopen their URLs in new dedicated windows. Chrome's own
-  "Continue where you left off" may also reopen the old windows; those copies remain ordinary
-  human tabs. Overtake never matches a user's tabs by URL or reuses ids from a previous run.
-  Page history, form contents and inline `data:`/`blob:` pages are not restored. URLs are kept
-  locally in extension storage and may contain sensitive query strings.
+  assignment.
+- A service worker restart or an extension reload also hands every Space back to you: the agent
+  gets `NOT_OWNER` and must call `space_claim` again. Reports and recordings in progress end
+  whenever the browser connection is lost, including on a service worker restart.
+- After Chrome restarts, nothing reopens by itself. A Space comes back in a new window when its
+  original MCP server process reconnects, or when you click **Restore** under Saved Spaces in
+  the overview; **Forget** drops it. Saved Spaces are kept for 7 days. Chrome's own "Continue
+  where you left off" may reopen the old windows as ordinary tabs of yours. Overtake never
+  matches your tabs by URL or reuses ids from a previous run; after an extension reload while
+  Chrome keeps running, it adopts a Space window only when the same window still holds the
+  same tabs and pages.
+- Only `http(s)` pages are restored; other pages, page history, form contents and inline
+  `data:`/`blob:` pages come back as blank tabs. Saved URLs stay in extension storage on this
+  machine, with token, password and key parameters in the query and fragment masked, so a page
+  that needs them in its URL opens without them.
 - Certificate errors cannot be bypassed from an extension. On an untrusted certificate (such as a
   local dev server) the agent gets `CERT_ERROR` and hands off; click **Advanced**, then **Proceed**
   once and Chrome remembers it for that site until it restarts. A trusted local certificate

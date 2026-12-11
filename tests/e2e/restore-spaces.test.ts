@@ -14,16 +14,17 @@ before(async () => { await h.start(); A = await h.agent('restart-owner'); });
 after(() => h.stop());
 
 async function eventually<T>(fn: () => Promise<T>, accept: (v: T) => boolean): Promise<T> {
+  let last: unknown;
   for (let i = 0; i < 150; i++) {
-    try { const value = await fn(); if (accept(value)) return value; } catch { /* Chrome/broker is still starting */ }
+    try { const value = await fn(); last = value; if (accept(value)) return value; } catch (e) { last = e; /* Chrome/broker is still starting */ }
     await sleep(100);
   }
-  throw new Error('recovery did not finish');
+  throw new Error(`recovery did not finish; last: ${String(JSON.stringify(last) ?? last).slice(0, 600)}`);
 }
 
 async function ui() { return h.eval(ext, `chrome.runtime.sendMessage({ type: 'overtake:ui:get' })`); }
 
-test('Chrome quit restores metadata released, with private original-session reclaim and protected human tabs', async () => {
+test('after a Chrome quit, Spaces wait until their original session or the human reopens them, released and with protected human tabs', async () => {
   const s = await A.call('spaces_create', { name: 'Before rename', url: `${SITE}/?restore=agent` });
   const takeover = await A.call('spaces_create', { name: 'Human takeover', url: `${SITE}/?restore=takeover` });
   const paused = await A.call('spaces_create', { name: 'Human pause', url: `${SITE}/?restore=pause` });
@@ -56,8 +57,21 @@ test('Chrome quit restores metadata released, with private original-session recl
   await assert.rejects(A.call('browser_report', { action: 'step', tabId: s.tabId, step: 'Must not continue' }), /TAB_CLOSED/);
   await h.launchChrome();
   B = await h.agent('restart-owner'); // same display name is not the same session
-  const list = await eventually(() => B.call('spaces_list'), (r) => r.spaces?.length === 3);
+  // Nothing opens on launch by itself, and a new session does not reopen anything.
+  assert.deepEqual((await eventually(() => B.call('spaces_list'), (r) => Array.isArray(r.spaces))).spaces, []);
   ext = await h.extensionPage('overview.html');
+  assert.equal((await ui()).saved.length, 3);
+  // The original session reconnecting reopens its own Space before its first answer; the
+  // ones the human took over or paused wait in the overview.
+  const reopened = await A.call('spaces_list');
+  assert.deepEqual(reopened.spaces.map((x: any) => x.spaceId), [s.spaceId]);
+  const saved = (await ui()).saved;
+  assert.deepEqual(saved.map((x: any) => x.spaceId).sort(), [takeover.spaceId, paused.spaceId].sort());
+  assert.doesNotMatch(JSON.stringify(saved), /https?:|proof|reclaim/);
+  assert.equal((await h.humanAction(ext, 'restore', takeover.spaceId)).ok, true);
+  assert.equal((await h.humanAction(ext, 'restore', paused.spaceId)).ok, true);
+  assert.deepEqual((await ui()).saved, []);
+  const list = await eventually(() => B.call('spaces_list'), (r) => r.spaces?.length === 3);
   for (const space of list.spaces) {
     assert.equal(space.control, 'USER_CONTROL');
     assert.equal(space.userReason, 'released');
@@ -78,10 +92,12 @@ test('Chrome quit restores metadata released, with private original-session recl
   await sleep(400);
   assert.doesNotMatch(await h.overlayClasses(human, 'blocker'), /\bon\b/);
   // A client copying the old public key still cannot reclaim. Its private secret differs.
+  // (The original session is connected again here, so the copy is also refused as a
+  // duplicate; the next test covers a copy made after the original disconnected.)
   const spoof = new BrokerClient({ socketPath: join(h.home, 'run', 'broker.sock'), token: readFileSync(join(h.home, 'token'), 'utf8').trim(), agentKey: originalKey });
   try {
-    await assert.rejects(spoof.request('space.claim', { spaceId: s.spaceId }), /original session|human/);
-    await assert.rejects(spoof.request('cdp', { tabId: recovered.tabs[1].tabId, method: 'Runtime.evaluate', params: { expression: '1' } }), /not owned/);
+    await assert.rejects(spoof.request('space.claim', { spaceId: s.spaceId }), /original session|human|already connected/);
+    await assert.rejects(spoof.request('cdp', { tabId: recovered.tabs[1].tabId, method: 'Runtime.evaluate', params: { expression: '1' } }), /not owned|already connected/);
   } finally { spoof.close(); await sleep(150); }
 
   await A.call('space_claim', { spaceId: s.spaceId });
@@ -195,4 +211,51 @@ test('human assignment preserves proof protection, and a human may explicitly au
     const allowed: any = await copy.request('cdp', { tabId, method: 'Runtime.evaluate', params: { expression: '3+3', returnByValue: true } });
     assert.equal(allowed.result.value, 6);
   } finally { copy.close(); }
+});
+
+test('a checkpoint with a page Chrome refuses and malformed entries still connects the bridge', async () => {
+  ext = await h.extensionPage('overview.html');
+  const cp = await h.eval<any>(ext, `chrome.storage.local.get('spaceCheckpoint').then(v => v.spaceCheckpoint)`);
+  const before = cp.spaces.length;
+  cp.spaces.push(
+    { id: 900, name: 'Refused page', windowId: 1, createdBy: 'user', createdAt: 1, reclaim: { agentKey: null, proof: null },
+      tabs: [{ tabId: 1, openedBy: 'user', managed: false, url: 'chrome://kill/', active: true }, { tabId: 2, openedBy: 'user', managed: false, url: `${SITE}/?restore=kept`, active: false }] },
+    'junk', { id: 'bad' }, null,
+  );
+  await h.eval(ext, `chrome.storage.local.set({ spaceCheckpoint: ${JSON.stringify(cp)} })`);
+  await h.quitChrome();
+  await h.launchChrome();
+  const C = await h.agent('after-bad-checkpoint');
+  try {
+    await eventually(() => C.call('spaces_list'), (r) => Array.isArray(r.spaces));
+    ext = await h.extensionPage('overview.html');
+    const state = await eventually(ui, (v) => v.brokerConnected && v.saved?.some((x: any) => x.spaceId === 900));
+    assert.ok(state.saved.length >= Math.min(before, 1) + 1, 'the other saved Spaces are kept');
+    assert.equal((await h.humanAction(ext, 'restore', 900)).ok, true);
+    const list = await eventually(() => C.call('spaces_list'), (r) => r.spaces?.some((x: any) => x.spaceId === 900));
+    const restored = list.spaces.find((x: any) => x.spaceId === 900);
+    assert.deepEqual(restored.tabs.map((t: any) => t.url), ['about:blank', `${SITE}/?restore=kept`]);
+    assert.equal((await h.humanAction(ext, 'close', 900)).ok, true);
+  } finally { await C.close(); }
+});
+
+test('an extension reload while Chrome runs keeps Space windows instead of opening copies', async () => {
+  const D = await h.agent('reload-owner');
+  try {
+    const s = await D.call('spaces_create', { name: 'Survives reload', url: `${SITE}/?restore=reload` });
+    ext = await h.extensionPage('overview.html');
+    await eventually(() => h.eval<any>(ext, `chrome.storage.local.get('spaceCheckpoint').then(v => v.spaceCheckpoint)`), (c) => c.spaces.some((x: any) => x.id === s.spaceId && x.tabs[0]?.url.includes('restore=reload')));
+    const windowsBefore = await h.eval<number>(ext, `chrome.windows.getAll().then(w => w.length)`);
+    // Loading the unpacked extension again reloads it in place, as an update would.
+    await h.browser.send('Extensions.loadUnpacked', { path: join(process.cwd(), 'dist', 'extension') });
+    await sleep(2500);
+    ext = await eventually(() => h.extensionPage('overview.html'), Boolean);
+    const state = await eventually(ui, (v) => v.spaces?.some((x: any) => x.spaceId === s.spaceId));
+    const kept = state.spaces.find((x: any) => x.spaceId === s.spaceId);
+    assert.equal(kept.windowId, s.windowId, 'the live window is adopted');
+    assert.equal(kept.tabs[0].tabId, s.tabId);
+    assert.equal(kept.owner, null, 'a reload hands the Space back to the human');
+    assert.ok(!state.saved.some((x: any) => x.spaceId === s.spaceId), 'not left waiting as a saved Space');
+    assert.equal(await h.eval<number>(ext, `chrome.windows.getAll().then(w => w.length)`), windowsBefore, 'no copy was opened');
+  } finally { await D.close(); }
 });
