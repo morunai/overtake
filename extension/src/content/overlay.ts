@@ -339,7 +339,6 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   // The position is kept in extension storage (pages cannot read it) so it survives navigation.
 
   const DOCK_MARGIN = 8;
-  const DOCK_KEY = 'overtake.dockPos';
   let dockPos: { x: number; y: number } | null = null;
   let stashSide: 'left' | 'right' | null = null;
   let peekTimer: ReturnType<typeof setTimeout> | null = null;
@@ -347,7 +346,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   function saveDock() {
     try {
-      if (dockPos) void chrome.storage.local.set({ [DOCK_KEY]: { ...dockPos, stash: stashSide } }).catch(() => {});
+      if (dockPos) void chrome.runtime.sendMessage({ type: 'overtake:dock', action: 'set', position: { ...dockPos, stash: stashSide } }).catch(() => {});
     } catch {
       /* extension context gone */
     }
@@ -390,8 +389,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   function bindDrag(grip: HTMLElement) {
     try {
-      chrome.storage.local.get(DOCK_KEY).then((r) => {
-        const p = r?.[DOCK_KEY] as { x?: unknown; y?: unknown; stash?: unknown } | undefined;
+      chrome.runtime.sendMessage({ type: 'overtake:dock', action: 'get' }).then((value) => {
+        const p = value as { x?: unknown; y?: unknown; stash?: unknown } | null;
         if (p && typeof p.x === 'number' && typeof p.y === 'number') placeDock(p.x, p.y);
         if (p && (p.stash === 'left' || p.stash === 'right')) stash(p.stash);
       }).catch(() => {});

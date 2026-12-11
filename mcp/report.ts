@@ -392,6 +392,7 @@ const trunc = (s: string | undefined, n: number) => (s && s.length > n ? `${s.sl
 
 export class Reports {
   #byTab = new Map<number, Report>();
+  #disconnectGeneration = 0;
   readonly #engine: Engine;
   readonly #agent: () => string;
 
@@ -408,6 +409,7 @@ export class Reports {
     });
     engine.subscribe((e) => {
       if (e.type === 'extension' && !e.connected) {
+        this.#disconnectGeneration++;
         for (const [tabId, r] of this.#byTab) {
           this.#gone.set(tabId, 'The browser connection was lost.');
           const step = r.steps.at(-1);
@@ -485,7 +487,9 @@ export class Reports {
   async start(tabId: number, o: Partial<Pick<Report, 'title' | 'bugId' | 'environment' | 'preconditions' | 'expected' | 'actual' | 'attempts' | 'hypothesis'>>) {
     if (!o.title) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'start needs a title.');
     const gone = this.#gone.get(tabId);
+    const generation = this.#disconnectGeneration;
     const env = await this.#engine.evaluate(tabId, '({ ua: navigator.userAgent, w: innerWidth, h: innerHeight, url: location.href })').catch(() => null);
+    if (generation !== this.#disconnectGeneration) throw new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'The browser disconnected while the report was starting.');
     if (gone && !env?.ok) throw new OvertakeError(ErrorCode.TAB_CLOSED, gone);
     this.#gone.delete(tabId);
     this.#lastEntries.delete(tabId);

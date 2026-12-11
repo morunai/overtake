@@ -200,6 +200,8 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   captures, reports or recording frames. `data:`, `blob:` and executable URLs become
   `about:blank`. URLs themselves may contain sensitive parameters. Storage is restricted to
   trusted extension contexts; verifiers never enter summaries, UI messages or logs.
+  Content scripts read and save only validated dock preferences through a dedicated background
+  message handler, without direct access to checkpoint storage.
 * A random epoch in `chrome.storage.session` binds saved Chrome ids to one browser run.
   On a worker restart, existing Space windows are reconciled by their live ids. Missing tabs
   are removed and unknown tabs are human-owned and unmanaged. Lifecycle events arriving

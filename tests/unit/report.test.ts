@@ -213,3 +213,25 @@ test('an in-flight report step cannot overwrite frozen evidence or append after 
   assert.equal(report.steps[0].requests[0].requestId, 'saved');
   assert.equal(screenshots, 0);
 });
+
+test('a pending report start cannot replace frozen evidence or enable steps after disconnect', async () => {
+  const { Reports } = await import('../../mcp/report.ts');
+  let listener: (e: any) => void = () => {};
+  let finishEvaluate!: (value: any) => void;
+  const env = { ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: 'https://shop.test/' } };
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => env, requestEntries: () => [], panelData: async () => {},
+  };
+  const reports = new Reports(engine as any, () => 'test');
+  await reports.start(1, { title: 'Preserved report' });
+  await reports.step(1, { title: 'Preserved step' });
+  engine.evaluate = () => new Promise(resolve => { finishEvaluate = resolve; });
+  const pending = reports.start(1, { title: 'Must not replace' });
+  listener({ type: 'extension', connected: false });
+  finishEvaluate(env);
+  await assert.rejects(pending, /browser disconnected while the report was starting/);
+  assert.equal(reports.get(1).title, 'Preserved report');
+  assert.equal(reports.get(1).steps.length, 1);
+  await assert.rejects(reports.step(1, { title: 'Must not append' }), /browser connection was lost/);
+});

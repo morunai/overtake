@@ -18,6 +18,7 @@ test('tab movement and creation during recovery cannot leave agent access outsid
     reclaim: { agentKey: 'original-owner', proof: 'private-proof' },
     tabs: [{ tabId: id * 11, openedBy: 'agent', managed: true, url: `https://${id}.test/`, active: true }],
   }));
+  let dock: any;
   let checkpoint: any = { version: 1, epoch: 'same-run', nextSpaceId: 3, spaces: saved };
   let atFinalAwait!: () => void, finishRecovery!: () => void, booted!: () => void;
   const reached = new Promise<void>(resolve => { atFinalAwait = resolve; });
@@ -28,7 +29,7 @@ test('tab movement and creation during recovery cannot leave agent access outsid
   const port = { onMessage: event(), onDisconnect: event(), postMessage: (msg: any) => { replies.push(msg); if (msg.t === 'ready') booted(); } };
   const fake = {
     storage: {
-      local: { setAccessLevel: async () => {}, get: async (key: string) => key === 'spaceCheckpoint' ? { spaceCheckpoint: checkpoint } : {}, set: async (v: any) => { checkpoint = v.spaceCheckpoint; } },
+      local: { setAccessLevel: async () => {}, get: async (key: string) => key === 'spaceCheckpoint' ? { spaceCheckpoint: checkpoint } : { 'overtake.dockPos': dock }, set: async (v: any) => { if ('spaceCheckpoint' in v) checkpoint = v.spaceCheckpoint; if ('overtake.dockPos' in v) dock = v['overtake.dockPos']; } },
       session: { get: async () => ({ spaceEpoch: 'same-run' }), set: async () => {}, remove: async () => { atFinalAwait(); await held; } },
     },
     tabs: {
@@ -82,6 +83,13 @@ test('tab movement and creation during recovery cannot leave agent access outsid
     assert.equal(refused.error.code, 'UNAUTHORIZED');
     assert.equal(snapshot().spaces[0].owner, 'original-owner');
     assert.equal(snapshot().spaces[0].tabs[0].managed, false);
+    const preference = (msg: any) => new Promise<any>(resolve => fake.runtime.onMessage.fire(
+      { type: 'overtake:dock', ...msg }, { id: 'unit-extension', tab: { id: 33 }, frameId: 0 }, resolve,
+    ));
+    assert.equal((await preference({ action: 'set', position: { x: NaN, y: 10 } })).ok, false);
+    assert.equal((await preference({ action: 'set', position: { x: 120, y: 80, stash: 'left', spaceCheckpoint: 'cannot overwrite' } })).ok, true);
+    assert.deepEqual(await preference({ action: 'get', key: 'spaceCheckpoint' }), { x: 120, y: 80, stash: 'left' });
+    assert.ok(checkpoint.spaces, 'dock writes cannot replace the checkpoint');
   } finally {
     finishRecovery();
     await new Promise(resolve => setTimeout(resolve, 450));

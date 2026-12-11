@@ -1378,6 +1378,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // content scripts report the web page's URL and never our origin.
   const fromExtensionPage = sender.id === chrome.runtime.id && typeof sender.url === 'string' && sender.url.startsWith(EXTENSION_ORIGIN);
   const tabId = sender.tab?.id;
+  if (msg.type === 'overtake:dock') {
+    // Content scripts cannot read trusted storage. Relay this one preference only;
+    // no caller-supplied storage key or object is ever forwarded to storage.
+    if (sender.id !== chrome.runtime.id || !fromExtensionPage && (tabId === undefined || sender.frameId !== 0)) return false;
+    const key = 'overtake.dockPos';
+    const position = (value: unknown) => {
+      const p = value as { x?: unknown; y?: unknown; stash?: unknown } | null;
+      if (!p || typeof p.x !== 'number' || !Number.isFinite(p.x) || typeof p.y !== 'number' || !Number.isFinite(p.y)) return null;
+      const stash = p.stash ?? null;
+      if (stash !== null && stash !== 'left' && stash !== 'right') return null;
+      return { x: Math.round(Math.max(0, Math.min(100_000, p.x))), y: Math.round(Math.max(0, Math.min(100_000, p.y))), stash };
+    };
+    if (msg.action === 'get') {
+      void chrome.storage.local.get(key).then(v => sendResponse(position(v[key]))).catch(() => sendResponse(null));
+      return true;
+    }
+    if (msg.action === 'set') {
+      const p = position(msg.position);
+      if (!p) { sendResponse({ ok: false }); return false; }
+      void chrome.storage.local.set({ [key]: p }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    return false;
+  }
   if (msg.type === 'overtake:hello') {
     sendResponse(overlayStateFor(tabId !== undefined && !fromExtensionPage ? spaceOfTab(tabId) : undefined));
     return false;
