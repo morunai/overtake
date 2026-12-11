@@ -1,0 +1,64 @@
+// Raw CDP methods that name a site act on that site's data across the whole profile.
+// An agent may only aim them at the site of the tab it owns (evaluation report A-1).
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { Harness, SITE, type Agent } from './harness.ts';
+
+const h = new Harness();
+const OTHER = 'http://localhost:8765';
+const code = (e: unknown) => (e as { code?: string }).code;
+let A: Agent;
+let V: Agent;
+
+before(async () => {
+  await h.start();
+  A = await h.agent('scope-agent');
+  V = await h.agent('other-site-owner');
+});
+after(() => h.stop());
+
+test('raw CDP cannot clear, write, delete or read another origin\'s storage and cookies', async () => {
+  // Another site, open in a tab this agent does not own.
+  const other = await V.call('spaces_create', { name: 'other site', url: `${OTHER}/` });
+  await V.call('browser_wait', { tabId: other.tabId, load: true });
+  await V.call('browser_evaluate', { tabId: other.tabId, expression: `localStorage.setItem('outside', 'kept'); true` });
+  await V.call('browser_cdp', { tabId: other.tabId, method: 'Network.setCookie', params: { name: 'victim', value: 'v1', url: `${OTHER}/`, httpOnly: true } });
+
+  const own = await A.call('spaces_create', { name: 'scope', url: `${SITE}/` });
+  await A.call('browser_wait', { tabId: own.tabId, load: true });
+  const denied = async (method: string, params: Record<string, unknown>) => {
+    await assert.rejects(A.call('browser_cdp', { tabId: own.tabId, method, params }), (e) => code(e) === 'CDP_METHOD_DENIED', method);
+  };
+  await denied('Storage.clearDataForOrigin', { origin: OTHER, storageTypes: 'local_storage' });
+  await denied('Storage.clearDataForOrigin', { origin: OTHER, storageTypes: 'all' });
+  await denied('Storage.clearDataForStorageKey', { storageKey: `${OTHER}/`, storageTypes: 'all' });
+  await denied('Network.setCookie', { name: 'planted', value: 'x', url: `${OTHER}/` });
+  await denied('Network.setCookie', { name: 'planted', value: 'x', domain: 'localhost' });
+  await denied('Network.deleteCookies', { name: 'victim', url: `${OTHER}/` });
+  await denied('Network.deleteCookies', { name: 'victim', domain: 'localhost' });
+  await denied('Network.getCookies', { urls: [`${OTHER}/`] });
+  await denied('Storage.clearCookies', {});
+
+  // The other site's data is untouched.
+  const ls = await V.call('browser_evaluate', { tabId: other.tabId, expression: `localStorage.getItem('outside')` });
+  assert.equal(ls.value, 'kept');
+  const jar = await V.call('browser_cdp', { tabId: other.tabId, method: 'Network.getCookies', params: {} });
+  const names = jar.cookies.map((c: { name: string }) => c.name);
+  assert.ok(names.includes('victim'), 'the HttpOnly cookie survives');
+  assert.ok(!names.includes('planted'), 'no cookie was planted');
+});
+
+test('raw CDP still works on the tab\'s own origin', async () => {
+  const own = await A.call('spaces_create', { name: 'own site', url: `${SITE}/` });
+  await A.call('browser_wait', { tabId: own.tabId, load: true });
+  await A.call('browser_evaluate', { tabId: own.tabId, expression: `localStorage.setItem('mine', '1'); true` });
+  await A.call('browser_cdp', { tabId: own.tabId, method: 'Network.setCookie', params: { name: 'mine', value: 'm1', url: `${SITE}/` } });
+  let jar = await A.call('browser_cdp', { tabId: own.tabId, method: 'Network.getCookies', params: { urls: [`${SITE}/`] } });
+  assert.ok(jar.cookies.some((c: { name: string }) => c.name === 'mine'));
+  await A.call('browser_cdp', { tabId: own.tabId, method: 'Network.deleteCookies', params: { name: 'mine', url: `${SITE}/` } });
+  jar = await A.call('browser_cdp', { tabId: own.tabId, method: 'Network.getCookies', params: {} });
+  assert.ok(!jar.cookies.some((c: { name: string }) => c.name === 'mine'));
+  await A.call('browser_cdp', { tabId: own.tabId, method: 'Storage.clearDataForOrigin', params: { origin: SITE, storageTypes: 'local_storage' } });
+  const ls = await A.call('browser_evaluate', { tabId: own.tabId, expression: `localStorage.getItem('mine')` });
+  assert.equal(ls.value, null);
+});

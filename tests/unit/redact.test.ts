@@ -38,6 +38,62 @@ test('redact: sensitive query parameters only', () => {
   assert.equal(redactUrl('https://a.test/plain'), 'https://a.test/plain');
 });
 
+test('redact: sensitive fragment parameters (OAuth implicit flow, hash routes)', () => {
+  const R = (n: number) => encodeURIComponent(`[redacted ${n} chars]`);
+  // Fragment with a token and no query.
+  assert.equal(
+    redactUrl(`https://a.test/checkout#access_token=${SECRET}&token_type=bearer&state=xyz`),
+    `https://a.test/checkout#access_token=${R(SECRET.length)}&token_type=bearer&state=xyz`,
+  );
+  // Hash-routed app: a query after the route inside the fragment.
+  assert.equal(
+    redactUrl(`https://a.test/#/callback?id_token=${SECRET}&page=2`),
+    `https://a.test/#/callback?id_token=${R(SECRET.length)}&page=2`,
+  );
+  // No fragment, no sensitive params; plain anchors and routes stay as they are.
+  assert.equal(redactUrl('https://a.test/list?page=2&sort=asc'), 'https://a.test/list?page=2&sort=asc');
+  assert.equal(redactUrl('https://a.test/docs#section-2'), 'https://a.test/docs#section-2');
+  assert.equal(redactUrl('https://a.test/#/orders/12'), 'https://a.test/#/orders/12');
+  // Query and fragment both carry secrets: both are masked, the rest is kept.
+  const both = redactUrl(`https://a.test/cb?code=1&api_key=k123&page=2#access_token=${SECRET}&state=s`);
+  assert.equal(both, `https://a.test/cb?code=1&api_key=${R(4)}&page=2#access_token=${R(SECRET.length)}&state=s`);
+  assert.ok(!both.includes(SECRET) && !both.includes('k123'));
+  // A "?" inside a fragment value is not a route: the token before it is still masked.
+  assert.equal(
+    redactUrl(`https://a.test/cb#access_token=${SECRET}&state=/next?tab=1`),
+    `https://a.test/cb#access_token=${R(SECRET.length)}&state=/next?tab=1`,
+  );
+  // A value that carries its own query has its parameters masked too.
+  assert.equal(
+    redactUrl(`https://a.test/cb#state=/next?token=${SECRET}&page=2`),
+    `https://a.test/cb#state=/next?token=${R(SECRET.length)}&page=2`,
+  );
+  assert.equal(
+    redactUrl(`https://a.test/login?next=/cart?session=${SECRET}`),
+    `https://a.test/login?next=/cart?session=${R(SECRET.length)}`,
+  );
+  // "?" is legal inside a query name: a sensitive name stays sensitive.
+  const named = redactUrl(`https://a.test/?access_token?ignored=${SECRET}`);
+  assert.ok(!named.includes(SECRET), named);
+  assert.ok(!JSON.stringify(redactCdp({ url: `https://a.test/?access_token?ignored=${SECRET}` })).includes(SECRET));
+  // A page-controlled chain of nested queries is handled without exhausting the stack.
+  const deep = `https://a.test/#${'x=?'.repeat(20000)}token=${SECRET}`;
+  const out = redactUrl(deep);
+  assert.ok(!out.includes(SECRET));
+  assert.ok(out.endsWith(`token=${R(SECRET.length)}`));
+  // The route is not part of the name: an undecodable route does not hide an encoded name,
+  // and safe names after a route stay readable.
+  assert.ok(!redactUrl(`https://a.test/#/bad%FF?%74oken?x=${SECRET}`).includes(SECRET));
+  assert.equal(redactUrl('https://a.test/#/callback?author=Alice'), 'https://a.test/#/callback?author=Alice');
+  assert.equal(redactUrl('https://a.test/#/callback?token_type=bearer'), 'https://a.test/#/callback?token_type=bearer');
+  assert.equal(redactUrl('https://a.test/#/auth/callback?code=1&page=2'), 'https://a.test/#/auth/callback?code=1&page=2');
+});
+
+test('redactCdp: page data with URL-like key names is left alone', () => {
+  const r = { result: { type: 'object', value: { curl: 'curl -H "#token=example" https://a.test/', referrer: 'not a url #token=x', title: 'x' } } };
+  assert.deepEqual(redactCdp(r), r);
+});
+
 test('redact: JSON bodies, nested and in arrays', () => {
   const out = JSON.parse(redactBody(JSON.stringify({ user: 'moru', password: 'hunter2', nested: { refresh_token: 'r', items: [{ apiKey: 'k', id: 1 }] }, max_tokens: 1024 }))!);
   assert.equal(out.user, 'moru');
@@ -143,4 +199,24 @@ test('redactCdp: Fetch header entries, cookies list, plain and base64 bodies', (
 test('redactCdp: unrelated results pass through unchanged', () => {
   const r = { result: { type: 'number', value: 42 }, frameTree: { frame: { id: 'f', url: 'https://a.test/page?x=1' } } };
   assert.deepEqual(redactCdp(r), r);
+});
+
+test('redactCdp: navigation history, frames and targets mask fragment tokens', () => {
+  const url = `https://a.test/checkout#access_token=${SECRET}`;
+  const r = redactCdp({
+    currentIndex: 1,
+    entries: [
+      { id: 1, url: 'https://a.test/', userTypedURL: 'https://a.test/', title: 'Home', transitionType: 'typed' },
+      { id: 2, url, userTypedURL: url, title: 'Checkout', transitionType: 'link' },
+    ],
+    frameTree: { frame: { id: 'f', url: 'https://a.test/checkout', urlFragment: `#access_token=${SECRET}`, unreachableUrl: url } },
+    targetInfos: [{ targetId: 't', type: 'page', url, title: 'Checkout' }],
+    request: { url: 'https://a.test/api', urlFragment: `#token=${SECRET}`, referrer: url },
+  }) as { entries: Array<{ url: string; userTypedURL: string; title: string }>; frameTree: { frame: { urlFragment: string } } };
+  const s = JSON.stringify(r);
+  assert.ok(!s.includes(SECRET), s);
+  assert.equal(r.entries[0].url, 'https://a.test/');
+  assert.equal(r.entries[1].title, 'Checkout');
+  assert.ok(r.entries[1].url.startsWith('https://a.test/checkout#access_token='));
+  assert.ok(r.frameTree.frame.urlFragment.startsWith('#access_token='));
 });

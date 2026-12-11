@@ -1,0 +1,151 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { checkCdpMethod, checkCdpScope } from '../../extension/src/background/cdp-policy.ts';
+
+const TAB = 'http://localhost:8790/checkout?x=1';
+const OTHER = 'http://127.0.0.1:8790';
+const denied = (e: Error & { code: string }) => e.code === 'CDP_METHOD_DENIED';
+
+/** Runs both checks the extension runs, the second against the tab's URL. */
+function run(method: string, params: Record<string, unknown>, tabUrl = TAB) {
+  const p = checkCdpMethod(method, params);
+  if (p.scoped) checkCdpScope(method, params, tabUrl);
+  return p;
+}
+
+test('cdp scope: storage calls must name the tab\'s own origin (report A-1)', () => {
+  assert.throws(() => run('Storage.clearDataForOrigin', { origin: OTHER, storageTypes: 'local_storage' }), denied);
+  assert.throws(() => run('Storage.clearDataForOrigin', { origin: 'http://localhost:8791', storageTypes: 'all' }), denied, 'another port is another origin');
+  assert.throws(() => run('Storage.clearDataForOrigin', { storageTypes: 'all' }), denied, 'a missing origin fails closed');
+  assert.throws(() => run('Storage.clearDataForOrigin', { origin: 'not a url', storageTypes: 'all' }), denied);
+  assert.doesNotThrow(() => run('Storage.clearDataForOrigin', { origin: 'http://localhost:8790', storageTypes: 'local_storage' }));
+  assert.doesNotThrow(() => run('Storage.clearDataForOrigin', { origin: 'http://localhost:8790/', storageTypes: 'all' }));
+  assert.throws(() => run('Storage.clearDataForStorageKey', { storageKey: `${OTHER}/`, storageTypes: 'all' }), denied);
+  assert.doesNotThrow(() => run('Storage.clearDataForStorageKey', { storageKey: 'http://localhost:8790/', storageTypes: 'all' }));
+  assert.doesNotThrow(() => run('Storage.clearDataForStorageKey', { storageKey: 'http://localhost:8790/^0https://top.example', storageTypes: 'all' }));
+  assert.throws(() => run('Storage.deleteStorageBucket', { bucket: { storageKey: `${OTHER}/`, name: 'b' } }), denied);
+  assert.throws(() => run('Storage.setSharedStorageEntry', { ownerOrigin: OTHER, key: 'k', value: 'v' }), denied);
+  assert.throws(() => run('Storage.getUsageAndQuota', { origin: OTHER }), denied);
+});
+
+test('cdp scope: cookie writes, deletes and reads stay on the tab\'s host (report A-1)', () => {
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', url: `${OTHER}/` }), denied);
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: '127.0.0.1' }), denied);
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1' }), denied, 'neither url nor domain fails closed');
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', url: 'http://localhost:8790/', domain: 'example.com' }), denied, 'both are checked');
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', url: 'http://localhost:9999/' }), 'cookies ignore the port');
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'localhost' }));
+  assert.throws(() => run('Network.deleteCookies', { name: 'sid', url: 'http://localhost:8790/' }, `${OTHER}/`), denied, 'the report\'s cross-host delete');
+  assert.throws(() => run('Network.deleteCookies', { name: 'sid' }), denied);
+  assert.doesNotThrow(() => run('Network.deleteCookies', { name: 'sid', url: `${OTHER}/` }, `${OTHER}/`));
+  assert.throws(() => run('Network.setCookies', { cookies: [{ name: 'a', value: '1', url: 'http://localhost/' }, { name: 'b', value: '2', url: `${OTHER}/` }] }), denied, 'every cookie is checked');
+  assert.throws(() => run('Network.setCookies', { cookies: [] }), denied);
+  assert.throws(() => run('Network.getCookies', { urls: ['http://localhost:8790/', 'https://bank.example/'] }), denied);
+  assert.throws(() => run('Network.getCookies', { urls: 'http://localhost:8790/' }), denied);
+  assert.doesNotThrow(() => run('Network.getCookies', {}), 'the page\'s own cookies');
+  assert.doesNotThrow(() => run('Network.getCookies', { urls: ['http://localhost:8790/a', 'https://localhost/'] }));
+});
+
+test('cdp scope: cookie domains must be the tab\'s exact host, never a parent or public suffix', () => {
+  const tab = 'https://shop.example.com/cart';
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'shop.example.com' }, tab));
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.shop.example.com' }, tab));
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.example.com' }, tab), denied, 'parent');
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'github.io' }, 'https://someone.github.io/'), denied, 'public suffix');
+  assert.throws(() => run('Network.deleteCookies', { name: 'a', domain: 'github.io' }, 'https://someone.github.io/'), denied, 'public suffix');
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.com' }, tab), denied);
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'ample.com' }, tab), denied, 'label boundary');
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'other.example.com' }, tab), denied, 'sibling');
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', url: 'https://example.com/' }, tab), denied, 'a url names one host');
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: '0.1' }, 'http://127.0.0.1/'), denied, 'IP hosts have no parent');
+});
+
+test('cdp scope: IndexedDB, CacheStorage and DOMStorage ids must be the tab\'s origin', () => {
+  assert.throws(() => run('IndexedDB.deleteDatabase', { securityOrigin: OTHER, databaseName: 'db' }), denied);
+  assert.throws(() => run('IndexedDB.deleteDatabase', { databaseName: 'db' }), denied);
+  assert.throws(() => run('IndexedDB.deleteDatabase', { securityOrigin: 'http://localhost:8790', storageKey: `${OTHER}/`, databaseName: 'db' }), denied);
+  assert.throws(() => run('IndexedDB.clearObjectStore', { storageBucket: { storageKey: `${OTHER}/` }, databaseName: 'db', objectStoreName: 's' }), denied);
+  assert.doesNotThrow(() => run('IndexedDB.requestDatabaseNames', { storageKey: 'http://localhost:8790/' }));
+  assert.throws(() => run('CacheStorage.deleteCache', { cacheId: `${OTHER}/|v1` }), denied);
+  assert.throws(() => run('CacheStorage.deleteCache', { cacheId: 'v1' }), denied, 'an unparsable id fails closed');
+  assert.doesNotThrow(() => run('CacheStorage.deleteCache', { cacheId: 'http://localhost:8790/|v1' }));
+  assert.throws(() => run('CacheStorage.requestCacheNames', { securityOrigin: OTHER }), denied);
+  assert.throws(() => run('DOMStorage.clear', { storageId: { securityOrigin: OTHER, isLocalStorage: true } }), denied);
+  assert.throws(() => run('DOMStorage.setDOMStorageItem', { key: 'k', value: 'v' }), denied);
+  // Chrome treats an empty securityOrigin or storageKey as omitted.
+  assert.doesNotThrow(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: 'http://localhost:8790', storageKey: '', isLocalStorage: true } }));
+  assert.doesNotThrow(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: '', storageKey: 'http://localhost:8790/', isLocalStorage: true } }));
+  assert.throws(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: '', storageKey: '', isLocalStorage: true } }), denied);
+  assert.throws(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: OTHER, storageKey: '', isLocalStorage: true } }), denied);
+  assert.doesNotThrow(() => run('DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: 'http://localhost:8790', isLocalStorage: true } }));
+});
+
+test('cdp scope: service workers and permissions are scoped; profile-wide calls are denied', () => {
+  assert.throws(() => run('ServiceWorker.unregister', { scopeURL: `${OTHER}/` }), denied);
+  assert.doesNotThrow(() => run('ServiceWorker.unregister', { scopeURL: 'http://localhost:8790/app/' }));
+  assert.throws(() => run('Browser.grantPermissions', { permissions: ['geolocation'] }), denied, 'no origin means every origin');
+  assert.throws(() => run('Browser.setPermission', { permission: { name: 'camera' }, setting: 'granted', origin: OTHER }), denied);
+  for (const m of ['Network.setCookieControls', 'Storage.clearTrustTokens', 'Storage.runBounceTrackingMitigations', 'Browser.resetPermissions', 'ServiceWorker.stopAllWorkers']) {
+    assert.throws(() => checkCdpMethod(m, {}), denied, m);
+  }
+});
+
+test('cdp scope: unknown methods in storage domains fail closed; unscoped ones pass', () => {
+  for (const m of ['Storage.someFutureClear', 'IndexedDB.futureWipe', 'CacheStorage.futureWipe', 'ServiceWorker.stopWorker', 'ServiceWorker.inspectWorker']) {
+    assert.throws(() => checkCdpMethod(m, {}), denied, m);
+  }
+  for (const m of ['Storage.getStorageKeyForFrame', 'IndexedDB.enable', 'DOMStorage.enable', 'ServiceWorker.enable']) {
+    assert.deepEqual(checkCdpMethod(m, {}), { input: false, scoped: false }, m);
+  }
+  assert.deepEqual(checkCdpMethod('Network.setCookie', {}), { input: false, scoped: true });
+});
+
+test('cdp scope: getCookies without urls reads only the tab\'s URL, not its subframes\' sites', () => {
+  const sent = checkCdpScope('Network.getCookies', {}, 'http://localhost:8790/checkout?x=1#frag');
+  assert.deepEqual(sent, { urls: ['http://localhost:8790/checkout?x=1'] });
+  assert.throws(() => checkCdpScope('Network.getCookies', { urls: [] }, TAB), denied, 'an empty list is not the tab\'s default');
+  const same = { urls: ['http://localhost:8790/'] };
+  assert.equal(checkCdpScope('Network.getCookies', same, TAB), same, 'explicit own urls are sent as given');
+  const other = { expression: '1' };
+  assert.equal(checkCdpScope('Runtime.evaluate', other, undefined), other);
+});
+
+test('cdp scope: setPermission checks embeddedOrigin too', () => {
+  const p = { permission: { name: 'camera' }, setting: 'granted', origin: 'http://localhost:8790' };
+  assert.doesNotThrow(() => run('Browser.setPermission', p));
+  assert.doesNotThrow(() => run('Browser.setPermission', { ...p, embeddedOrigin: 'http://localhost:8790' }));
+  assert.throws(() => run('Browser.setPermission', { ...p, embeddedOrigin: OTHER }), denied);
+  assert.throws(() => run('Browser.setPermission', { ...p, embeddedOrigin: 'not a url' }), denied);
+});
+
+test('cdp scope: cookie domains are canonicalized like Chrome (IDN, case)', () => {
+  const tab = 'https://bücher.example/';
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'bücher.example' }, tab));
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', domain: '.XN--BCHER-KVA.example' }, tab));
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', url: 'https://BÜCHER.example/x' }, tab));
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'bucher.example' }, tab), denied);
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', domain: 'a b' }, tab), denied, 'not a host');
+});
+
+test('cdp scope: FileSystem.getDirectory names the tab\'s own storage key', () => {
+  const loc = (storageKey: unknown) => ({ bucketFileSystemLocator: { storageKey, pathComponents: [] } });
+  assert.throws(() => run('FileSystem.getDirectory', loc(`${OTHER}/`)), denied);
+  assert.throws(() => run('FileSystem.getDirectory', {}), denied);
+  assert.doesNotThrow(() => run('FileSystem.getDirectory', loc('http://localhost:8790/')));
+  assert.throws(() => checkCdpMethod('FileSystem.futureWipe', {}), denied, 'the domain fails closed');
+});
+
+test('cdp scope: an empty cookie url or domain counts as omitted, as in Chrome', () => {
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', url: TAB, domain: '' }));
+  assert.doesNotThrow(() => run('Network.setCookie', { name: 'a', value: '1', url: '', domain: 'localhost' }));
+  assert.doesNotThrow(() => run('Network.deleteCookies', { name: 'a', url: TAB, domain: '' }));
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', url: '', domain: '' }), denied);
+  assert.throws(() => run('Network.setCookie', { name: 'a', value: '1', url: `${OTHER}/`, domain: '' }), denied);
+});
+
+test('cdp scope: a tab without an http(s) page has no site to act on', () => {
+  for (const url of [undefined, '', 'about:blank', 'chrome://newtab/', 'file:///tmp/a.html', 'data:text/html,x']) {
+    assert.throws(() => checkCdpScope('Network.setCookie', { name: 'a', value: '1', url: 'http://localhost/' }, url), denied, String(url));
+  }
+  assert.doesNotThrow(() => checkCdpScope('Runtime.evaluate', { expression: '1' }, undefined), 'unscoped methods need no URL');
+});
