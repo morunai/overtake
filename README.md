@@ -390,6 +390,9 @@ used. Human actions are simulated as trusted mouse and keyboard events.
   drags there work.
 - A cross-site iframe inside another cross-site iframe is not searched by selectors or followed
   by snapshots.
+- Input permits are scoped to the destination document, including for cross-origin frames. If
+  Chrome cannot identify or reach the document in time, the input step fails. Pointer input
+  through iframes with 3D or perspective transforms is unsupported.
 - While a Space window is covered and Chrome is not painting it, a frame nested inside a
   cross-site frame may have no size yet, so its elements count as hidden until the window paints
   (a screenshot makes it paint).
@@ -409,7 +412,6 @@ used. Human actions are simulated as trusted mouse and keyboard events.
 ## Roadmap
 
 - Restore Spaces across Chrome restarts.
-- Per-frame input permits for cross-origin iframes.
 
 ## Contributing
 

@@ -3,6 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { BrokerClient } from '../../mcp/broker-client.ts';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createServer as createHttpsServer } from 'node:https';
@@ -500,6 +501,118 @@ test('pause queues agent commands until resume; stop cancels and releases', asyn
   assert.doesNotMatch(await h.overlayClasses(human, 'wrap'), /\bon\b/, 'stop never leaves the page locked');
   const claimed = await A.call('space_claim', { spaceId: space.spaceId });
   assert.equal(claimed.control, 'AGENT_CONTROL');
+});
+
+test('pause and takeover release an interrupted mouse press without activating the button', async () => {
+  const { targetInfos } = await h.browser.send('Target.getTargets');
+  const worker = targetInfos.find((t: { url: string; type: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
+  assert.ok(worker);
+  const { sessionId: sw } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+  try {
+    for (const action of ['pause', 'takeover']) {
+      const before = await count();
+      await h.eval(human, `window.abortEventsController?.abort();
+        window.abortEventsController = new AbortController();
+        window.abortPointerEvents = [];
+        for (const type of ['pointerdown', 'pointerup', 'click']) {
+          document.querySelector('#btn').addEventListener(type, e => abortPointerEvents.push(e.type), { signal: abortEventsController.signal });
+        }`);
+
+      await h.eval(sw, `(() => {
+        const send = chrome.debugger.sendCommand;
+        globalThis.pauseTest = { restore: () => { chrome.debugger.sendCommand = send; } };
+        chrome.debugger.sendCommand = async (...args) => {
+          const result = await send.apply(chrome.debugger, args);
+          if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed') {
+            await new Promise(resolve => { pauseTest.resume = resolve; });
+          }
+          return result;
+        };
+      })()`);
+      const click = A.call('browser_click', { tabId: space.tabId, target: '#btn' });
+      void click.catch(() => {});
+      try {
+        for (let i = 0; i < 100 && !await h.eval(sw, '!!pauseTest.resume'); i++) await sleep(10);
+        assert.ok(await h.eval(sw, '!!pauseTest.resume'), 'the agent delivered the press');
+        assert.equal((await h.humanAction(ext, action, space.spaceId)).ok, true);
+        if (action === 'takeover') {
+          for (let i = 0; i < 100 && /\bon\b/.test(await h.overlayClasses(human, 'wrap')); i++) await sleep(10);
+          assert.doesNotMatch(await h.overlayClasses(human, 'wrap'), /\bon\b/);
+        }
+        if (action === 'takeover') {
+          // The background may fail to revoke the cleanup permit: it must still not eat the
+          // human's next click at that spot.
+          await h.eval(sw, `(() => {
+            const sendMessage = chrome.tabs.sendMessage;
+            pauseTest.restoreMessages = () => { chrome.tabs.sendMessage = sendMessage; };
+            chrome.tabs.sendMessage = (...args) => args[1]?.type === 'overtake:permit' && args[1].permit === null
+              ? Promise.resolve('ack') : sendMessage.apply(chrome.tabs, args);
+          })()`);
+        }
+        await h.eval(sw, 'pauseTest.restore(); pauseTest.resume()');
+        await assert.rejects(click, (e: Error) => code(e) === 'USER_IN_CONTROL');
+        assert.equal(await count(), before, 'cleanup did not turn a press into a click');
+        assert.deepEqual(await h.eval(human, 'abortPointerEvents'), ['pointerdown', 'pointerup']);
+        if (action === 'takeover') {
+          const at = await h.eval(human, `(() => { const r = document.querySelector('#btn').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+          await h.humanClick(human, at.x, at.y);
+          for (let i = 0; i < 30 && await count() === before; i++) await sleep(10);
+          assert.equal(await count(), before + 1, 'the human click right after a takeover is not eaten');
+        }
+      } finally {
+        await h.eval(sw, 'pauseTest.restoreMessages?.(); pauseTest.restore(); pauseTest.resume?.(); delete globalThis.pauseTest');
+        await click.catch(() => {});
+        await h.humanAction(ext, action === 'takeover' ? 'giveback' : 'resume', space.spaceId);
+      }
+    }
+  } finally {
+    await h.eval(human, 'abortEventsController.abort()');
+    await h.browser.send('Target.detachFromTarget', { sessionId: sw });
+  }
+});
+
+test('a timed-out input does not dispatch when its native gate later responds', async () => {
+  const client = new BrokerClient({
+    agentName: 'input deadline',
+    socketPath: join(h.home, 'run', 'broker.sock'),
+    token: readFileSync(join(h.home, 'token'), 'utf8').trim(),
+  });
+  const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
+    'spaces.create', { name: 'input deadline', url: `${SITE}/?input-deadline=1` },
+  );
+  const { targetInfos } = await h.browser.send('Target.getTargets');
+  const worker = targetInfos.find((t: { url: string; type: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
+  assert.ok(worker);
+  const { sessionId: sw } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+  try {
+    await h.eval(sw, `(() => {
+      const send = chrome.debugger.sendCommand;
+      globalThis.expiredInput = { presses: 0, restore: () => { chrome.debugger.sendCommand = send; } };
+      chrome.debugger.sendCommand = async (...args) => {
+        if (args[0].tabId === ${tabId} && args[1] === 'Input.setIgnoreInputEvents' && !args[2].ignore && !expiredInput.release) {
+          await new Promise(resolve => { expiredInput.release = resolve; });
+        }
+        if (args[0].tabId === ${tabId} && args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed') expiredInput.presses++;
+        return send.apply(chrome.debugger, args);
+      };
+    })()`);
+    const pending = client.request('cdp', {
+      tabId, method: 'Input.dispatchMouseEvent',
+      params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
+    });
+    void pending.catch(() => {});
+    for (let i = 0; i < 100 && !await h.eval(sw, '!!expiredInput.release'); i++) await sleep(10);
+    assert.ok(await h.eval(sw, '!!expiredInput.release'), 'the native gate command was waiting');
+    await assert.rejects(pending, (error: Error) => code(error) === 'TIMEOUT');
+    await h.eval(sw, 'expiredInput.release()');
+    await sleep(150);
+    assert.equal(await h.eval(sw, 'expiredInput.presses'), 0);
+  } finally {
+    await h.eval(sw, 'expiredInput.restore(); expiredInput.release?.(); delete globalThis.expiredInput');
+    await client.request('spaces.close', { spaceId }).catch(() => {});
+    client.close();
+    await h.browser.send('Target.detachFromTarget', { sessionId: sw });
+  }
 });
 
 test('agent hand-off shows "Need your action" and the owner can resume', async () => {

@@ -202,16 +202,16 @@ export type ExtensionToBroker =
   | { t: 'pong'; n: number }
   | { t: 'ready'; extensionVersion: string; protocol: number };
 
+const inputMethods = [
+  'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText', 'Input.dispatchDragEvent',
+  'Input.dispatchTouchEvent', 'Input.synthesizeScrollGesture', 'Input.imeSetComposition', 'Input.emulateTouchFromMouseEvent',
+  'Input.synthesizePinchGesture', 'Input.synthesizeTapGesture',
+] as const;
+export const INPUT_METHODS: ReadonlySet<string> = new Set(inputMethods);
+
 /** One step of an agent input burst executed atomically behind the input gate. */
 export interface InputStep {
-  method:
-    | 'Input.dispatchMouseEvent'
-    | 'Input.dispatchKeyEvent'
-    | 'Input.insertText'
-    | 'Input.dispatchDragEvent'
-    | 'Input.dispatchTouchEvent'
-    | 'Input.synthesizeScrollGesture'
-    | 'Input.imeSetComposition';
+  method: (typeof inputMethods)[number];
   params: Record<string, unknown>;
   sessionId?: string;
   /** Delay before this step, ms (used for natural cursor motion). */
@@ -221,9 +221,3 @@ export interface InputStep {
    *  data) run with the intercepted drag data. Without a native drag, 'native' steps are skipped. */
   drag?: 'pointer' | 'native';
 }
-
-export const INPUT_METHODS = new Set<string>([
-  'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText', 'Input.dispatchDragEvent',
-  'Input.dispatchTouchEvent', 'Input.synthesizeScrollGesture', 'Input.imeSetComposition', 'Input.emulateTouchFromMouseEvent',
-  'Input.synthesizePinchGesture', 'Input.synthesizeTapGesture',
-]);

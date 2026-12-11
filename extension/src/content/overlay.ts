@@ -8,7 +8,7 @@
 // Every frame: capture-phase listeners that cancel trusted human input while the
 // shield is up. During an agent burst the service worker sets `pass`, the host
 // becomes `inert` (excluded from hit-testing) so CDP clicks reach the page; Chrome
-// itself drops human input during that window (Input.setIgnoreInputEvents).
+// covers the gaps between steps with Input.setIgnoreInputEvents.
 //
 // Fail-open: if the extension disappears or stops answering, the shield removes itself.
 
@@ -28,6 +28,8 @@ interface OverlayState {
   recording?: 'live' | 'clean' | null;
 }
 
+import { childAt, installFrameOwnerLookup, nearPath } from './frame-input.ts';
+import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
@@ -35,10 +37,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   const w = window as unknown as { __overtakeOverlay?: boolean };
   if (w.__overtakeOverlay) return;
   w.__overtakeOverlay = true;
+  installFrameOwnerLookup();
 
   const isTop = window === window.top;
   let state: OverlayState | null = null;
   let pass = false;
+  let passBurst: string | undefined;
   let hidden = false;
   let busy = false;
   let alive = true;
@@ -52,11 +56,30 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   ];
   let host: HTMLElement | null = null;
 
-  // During an agent burst the top frame keeps filtering: only trusted events that
-  // match the permit for the step being dispatched (type + coordinates or key)
-  // pass. Subframes cannot see the top frame's permit and pass during bursts;
-  // Chrome's own input gate covers them outside the per-step dispatch window.
-  let permit: { types: string[]; x?: number; y?: number; key?: string; loose?: string[]; drop?: { mimeType: string; data?: string }[]; until: number } | null = null;
+  // Every document filters trusted input against its own current step.
+  let permit: (Permit & { until: number; burstId: string }) | null = null;
+  const capturedPointers = new Set<PointerKind>();
+
+  const onMouseCapture = (event: PointerEvent) => {
+    if (!event.isTrusted || (event.pointerType !== 'mouse' && event.pointerType !== 'pen')) return;
+    if (event.type === 'gotpointercapture') capturedPointers.add(event.pointerType);
+    else capturedPointers.delete(event.pointerType);
+  };
+  window.addEventListener('gotpointercapture', onMouseCapture, true);
+  window.addEventListener('lostpointercapture', onMouseCapture, true);
+
+  function matchesPoint(e: Event, scope: Permit): boolean {
+    // Native drops still carry top-level coordinates. Every ordinary permit uses local points.
+    const { points, paths } = scope;
+    if (points && (isTop || e.type !== 'drop')) {
+      const followsPath = paths && (e.type === 'touchmove' || e.type === 'touchend' || e.type === 'pointerup');
+      const near = (x: number, y: number) => followsPath ? paths.some((path) => nearPath(x, y, path))
+        : points.some((p) => Math.abs(x - p.x) <= 2 && Math.abs(y - p.y) <= 2);
+      if (e instanceof TouchEvent && !Array.from(e.changedTouches).every((t) => near(t.clientX, t.clientY))) return false;
+      if ('clientX' in e && !near((e as MouseEvent).clientX, (e as MouseEvent).clientY)) return false;
+    }
+    return true;
+  }
 
   function permitted(e: Event): boolean {
     if (!permit || Date.now() > permit.until) return false;
@@ -65,12 +88,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     // submission), make Chrome fire a click of its own: trusted, with no pointer (detail 0).
     // Blocking it would leave a key that the page saw but that did nothing.
     if (e.type === 'click' && (permit.key === 'Enter' || permit.key === ' ') && (e as MouseEvent).detail === 0) return true;
-    if (!permit.types.includes('*') && !permit.types.includes(e.type)) return false;
-    // Subframes have their own coordinates; only drop permits reach them.
-    if (isTop && permit.x !== undefined && 'clientX' in e) {
-      const me = e as MouseEvent;
-      if (Math.abs(me.clientX - permit.x) > 2 || Math.abs(me.clientY - permit.y!) > 2) return false;
+    if (!permit.types.includes(e.type)) return false;
+    if (permit.touch && e instanceof PointerEvent && e.pointerType !== 'touch') return false;
+    if (permit.touch && e instanceof MouseEvent && !(e instanceof PointerEvent)) {
+      const source = (e as MouseEvent & { sourceCapabilities?: { firesTouchEvents: boolean } }).sourceCapabilities;
+      if (!source?.firesTouchEvents) return false;
     }
+    if (!matchesPoint(e, permit)) return false;
     if (permit.key !== undefined && e instanceof KeyboardEvent && e.key !== permit.key && e.key.toLowerCase() !== permit.key.toLowerCase()) return false;
     if (e.type === 'drop') {
       // Native drag events reach the page even while Chrome ignores input: a drop passes
@@ -86,14 +110,22 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     return true;
   }
 
+  const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
+
   function onInput(e: Event) {
-    if (!alive || !state?.shield || !e.isTrusted) return;
+    if (!alive || !e.isTrusted) return;
     if (host && e.composedPath().includes(host)) return; // the dock stays usable
-    // Native drag events bypass Chrome's input gate, so a drop passes only with a permit, in
-    // every frame, and independently of pass: a frame created mid-burst missed the pass
-    // message but still gets the drop permit. Other events: subframes rely on Chrome's gate
-    // during a burst.
-    if (e.type === 'drop' ? permitted(e) : pass && (!isTop || permitted(e))) return;
+    // Only the top document has a hit-test blocker to lower. A native drop can reach a
+    // frame created mid-burst and has its own one-use permit.
+    const cleanup = permit?.cleanup && Date.now() <= permit.until ? permit : null;
+    const abortedClick = !!cleanup && ACTIVATION.includes(e.type) && matchesPoint(e, cleanup);
+    if (cleanup && (abortedClick || (e.type === 'mouseup' && matchesPoint(e, cleanup)))) {
+      // A cleanup permit releases one interrupted press. Once its release went through (and the
+      // click it would cause is aborted), it ends, so a human click at that spot is never eaten,
+      // even when the background could not revoke it.
+      setTimeout(() => { if (permit === cleanup) permit = null; }, abortedClick ? 0 : 100);
+    }
+    if (!abortedClick && (!state?.shield || ((!isTop || pass || e.type === 'drop') && permitted(e)))) return;
     e.preventDefault();
     e.stopImmediatePropagation();
   }
@@ -706,12 +738,30 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     const wasShield = !!state?.shield;
     state = next;
     syncFrameSuppression();
-    if (!next.shield) pass = false;
+    if (!next.shield) {
+      pass = false;
+      passBurst = undefined;
+    }
+    if (next.control !== 'AGENT_CONTROL' && !permit?.cleanup) permit = null;
     if (next.shield && !wasShield && isTop) raise();
     render();
   }
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  function ackAfterPaint(sendResponse: (response: string) => void, timeout: number): true {
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        sendResponse('ack');
+      }
+    };
+    requestAnimationFrame(() => requestAnimationFrame(finish));
+    setTimeout(finish, timeout);
+    return true;
+  }
+
+  chrome.runtime.onMessage.addListener((msg: OverlayMessage, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id || sender.tab) return false;
     if (!msg || typeof msg.type !== 'string') return false;
     switch (msg.type) {
       case 'overtake:state':
@@ -719,28 +769,57 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       case 'overtake:pass':
+        if (!msg.pass && passBurst !== msg.burstId) {
+          sendResponse('ack');
+          return false;
+        }
         pass = !!msg.pass;
-        if (!pass) permit = null;
+        passBurst = pass ? msg.burstId : undefined;
+        if (!pass && permit?.burstId === msg.burstId) permit = null;
         if (host) host.inert = pass;
         // Chrome routes input to out-of-process iframes by the hit-test data of the last
         // painted frame, so until a frame without the blocker is painted, agent clicks into a
         // cross-site iframe still land on the blocker. Wait for that frame when there are frames.
-        if (pass && host && document.querySelector('iframe')) {
-          let done = false;
-          const finish = () => {
-            if (!done) {
-              done = true;
-              sendResponse('ack');
-            }
-          };
-          requestAnimationFrame(() => requestAnimationFrame(finish));
-          setTimeout(finish, 50);
-          return true;
-        }
+        if (pass && host && (msg.paint || document.querySelector('iframe'))) return ackAfterPaint(sendResponse, 50);
         sendResponse('ack');
         return false;
+      case 'overtake:paint':
+        return ackAfterPaint(sendResponse, 50);
+      case 'overtake:mouse-capture':
+        sendResponse(capturedPointers.has(msg.pointerType));
+        return false;
+      case 'overtake:renew-permit':
+        if (state?.control === 'AGENT_CONTROL' && permit?.burstId === msg.burstId && Date.now() <= permit.until) {
+          permit.until = Math.max(permit.until, msg.until);
+          sendResponse('ack');
+        }
+        return false;
+      case 'overtake:route-input': {
+        if (msg.until <= Date.now() || (isTop && passBurst !== msg.burstId && !msg.permit.cleanup)) {
+          sendResponse('unavailable');
+          return false;
+        }
+        // CDP root coordinates start at the visual viewport; DOM client coordinates start
+        // at the layout viewport. Child-frame points already use the layout viewport.
+        const viewport = msg.root ? window.visualViewport : null;
+        const offset = ({ x, y }: { x: number; y: number }) => ({ x: x + viewport!.offsetLeft, y: y + viewport!.offsetTop });
+        const location = viewport && 'points' in msg.location
+          ? { points: msg.location.points.map(offset), paths: msg.location.paths?.map((path) => path.map(offset)) }
+          : msg.location;
+        const child = childAt(location, msg.captured);
+        if (child) {
+          sendResponse(child);
+          return false;
+        }
+        // A cleanup release is dispatched right after it is armed: keep its window short.
+        const until = msg.permit.cleanup ? Math.min(msg.until, Date.now() + 500) : msg.until;
+        permit = { ...msg.permit, ...('points' in location ? location : {}), until, burstId: msg.burstId };
+        sendResponse('ack');
+        return false;
+      }
       case 'overtake:permit':
-        permit = msg.permit ? { ...msg.permit, until: Date.now() + 1500 } : null;
+        if (msg.permit) permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
+        else if (permit?.burstId === msg.burstId) permit = null;
         sendResponse('ack');
         return false;
       case 'overtake:hidden':
@@ -751,18 +830,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           return false;
         }
         // Let the compositor produce a frame without the overlay before capture.
-        {
-          let done = false;
-          const finish = () => {
-            if (!done) {
-              done = true;
-              sendResponse('ack');
-            }
-          };
-          requestAnimationFrame(() => requestAnimationFrame(finish));
-          setTimeout(finish, 80);
-        }
-        return true;
+        return ackAfterPaint(sendResponse, 80);
       case 'overtake:cursor':
         moveCursor(msg.x, msg.y, msg.kind, msg.label);
         return false;
@@ -786,6 +854,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     frameObserver = null;
     if (sweepTimer) clearInterval(sweepTimer);
     for (const t of BLOCKED) window.removeEventListener(t, onInput, { capture: true });
+    window.removeEventListener('gotpointercapture', onMouseCapture, true);
+    window.removeEventListener('lostpointercapture', onMouseCapture, true);
     try {
       host?.remove();
     } catch {

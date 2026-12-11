@@ -1,0 +1,175 @@
+import { locationFor, permitFor } from '../../extension/src/background/input-permit.ts';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { framePoint, nearPath } from '../../extension/src/content/frame-input.ts';
+
+test('frame points use content coordinates through nested scales, borders and padding', () => {
+  const identity = { a: 1, b: 0, c: 0, d: 1 };
+  const outer = framePoint({ x: 153, y: 110 }, { left: 100, top: 20, width: 212, height: 180 },
+    424, 120, identity, { x: 4, y: 8 });
+  assert.deepEqual(outer, { x: 102, y: 52 });
+  const inner = framePoint(outer, { left: 40, top: 32, width: 200, height: 50 },
+    100, 100, identity, { x: 3, y: 4 });
+  assert.deepEqual(inner, { x: 28, y: 36 });
+});
+
+test('frame point translation preserves axes under rotation, reflection and skew', () => {
+  assert.deepEqual(framePoint({ x: 130, y: 212 }, { left: 100, top: 200, width: 50, height: 80 },
+    80, 50, { a: 0, b: 1, c: -1, d: 0 }, { x: 2, y: 3 }), { x: 10, y: 17 });
+  assert.deepEqual(framePoint({ x: 156, y: 219 }, { left: 100, top: 200, width: 110, height: 50 },
+    100, 50, { a: -1, b: 0, c: .2, d: 1 }, { x: 2, y: 3 }), { x: 45.8, y: 16 });
+  assert.equal(framePoint({ x: 0, y: 0 }, { left: 0, top: 0, width: 0, height: 100 },
+    100, 100, { a: 0, b: 0, c: 0, d: 1 }, { x: 0, y: 0 }), null);
+});
+
+test('a nested frame acknowledges and clears its own permit with document addressing', async (t) => {
+  const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
+  const { mock } = t;
+  const messages = mock.fn(async (_tabId: number, message: { type: string }, target: { frameId?: number; documentId?: string }) => {
+    if (message.type === 'overtake:permit' || target.documentId === 'leaf-document') return 'ack';
+    const root = target.frameId === 0;
+    return { ownerKey: root ? 'outer-owner' : 'inner-owner', location: { points: [{ x: root ? 54 : 22, y: root ? 46 : 19 }] } };
+  });
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: messages } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'chrome', previous);
+    else Reflect.deleteProperty(globalThis, 'chrome');
+  });
+  const contexts = [
+    { id: 1, frameId: 'top', uniqueId: 'top-context' },
+    { id: 2, frameId: 'outer', uniqueId: 'outer-context' },
+    { id: 1, frameId: 'leaf', uniqueId: 'leaf-context', sessionId: 'remote-session' },
+  ];
+  const send = mock.fn(async (_tabId: number, method: string, params = {}) => {
+    const { expression, uniqueContextId, objectId } = params as Record<string, string>;
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top' } } };
+    if (method === 'DOM.describeNode') return { node: { frameId: objectId === 'outer-owner' ? 'outer' : 'leaf' } };
+    if (method === 'Runtime.evaluate') {
+      if (expression.includes('document-id')) return { result: { value: uniqueContextId.replace('context', 'document') } };
+      return { result: { objectId: expression.includes('outer-owner') ? 'outer-owner' : 'inner-owner' } };
+    }
+    assert.equal(method, 'Runtime.releaseObject');
+  });
+  const routing = new FrameInput(87, {
+    overlayContexts: () => contexts,
+    childSessions: () => [{ targetId: 'leaf', type: 'iframe', sessionId: 'remote-session', url: '' }],
+    send: <T>(tabId: number, method: string, params?: Record<string, unknown>) => send(tabId, method, params) as Promise<T>,
+  }, 'unit-burst');
+  let original: Awaited<ReturnType<typeof routing.arm>> | undefined;
+  for (let i = 0; i < 2; i++) {
+    original = await routing.arm({ points: [{ x: 101, y: 92 }] }, { types: ['mousedown'] });
+    await routing.clear();
+  }
+  const targets = [{ frameId: 0 }, { documentId: 'outer-document' }, { documentId: 'leaf-document' }, { documentId: 'leaf-document' }];
+  assert.deepEqual(messages.mock.calls.map((c) => c.arguments[2]), [...targets, ...targets]);
+  assert.deepEqual(messages.mock.calls[2].arguments[1], {
+    type: 'overtake:route-input', location: { points: [{ x: 22, y: 19 }] },
+    root: false, permit: { types: ['mousedown'] }, burstId: 'unit-burst',
+    until: (messages.mock.calls[2].arguments[1] as { until?: number }).until,
+  });
+  assert.equal(send.mock.calls.filter((c) => c.arguments[1] === 'DOM.describeNode').length, 2);
+
+  assert.ok(original);
+  const captured = await routing.arm({ points: [{ x: 101, y: 92 }] }, { types: ['pointerup'] }, { captured: original });
+  assert.deepEqual(captured.dispatch, { sessionId: 'remote-session', point: { x: 22, y: 19 } });
+  await routing.clear();
+
+  contexts[2] = { ...contexts[2], uniqueId: 'replacement-context' };
+  await assert.rejects(routing.arm({ points: [{ x: 101, y: 92 }] }, { types: ['pointerup'] }, { captured: original }), /could not acknowledge/i);
+  assert.ok(!messages.mock.calls.some((c) => c.arguments[2].documentId === 'replacement-document'));
+
+
+  messages.mock.mockImplementationOnce(async () => undefined as never);
+  await assert.rejects(routing.arm({ focus: true }, { types: ['keydown'], key: 'A' }), /could not acknowledge/i);
+  await routing.clear();
+  assert.deepEqual(messages.mock.calls.slice(-2).map((c) => [c.arguments[1].type, c.arguments[2]]), [
+    ['overtake:route-input', { frameId: 0 }],
+    ['overtake:permit', { frameId: 0 }],
+  ]);
+});
+
+test('malformed raw pointer and touch enums cannot install inherited permit values', () => {
+  for (const method of ['Input.dispatchMouseEvent', 'Input.dispatchTouchEvent'] as const) {
+    for (const type of ['constructor', '__proto__', 'toString', 'unknown', { toString: 'invalid' }]) {
+      assert.deepEqual(permitFor({ method, params: { type, x: 3, y: 4 } }, false).types, []);
+    }
+  }
+});
+
+test('touch-scroll permits follow movement and overscroll with the browser slop', () => {
+  const location = locationFor({ method: 'Input.synthesizeScrollGesture', params: {
+    gestureSourceType: 'touch', x: 25, y: 50, yDistance: -30, xOverscroll: -15,
+  } }, undefined, 1.5);
+  assert.ok('points' in location && location.paths);
+  const [path] = location.paths;
+  assert.deepEqual(path, [{ x: 25, y: 50 }, { x: 25, y: 10 }, { x: 40, y: 10 }]);
+  assert.equal(nearPath(25, 26, path), true);
+  assert.equal(nearPath(37, 11, path), true);
+  assert.equal(nearPath(40, 40, path), false);
+});
+
+test('a renewed gesture still clears within the short lease if its renderer cannot acknowledge revocation', async (t) => {
+  const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const sends = t.mock.fn(async (_tabId: number, message: { type: string; until?: number }) =>
+    message.type === 'overtake:permit' ? undefined : 'ack',
+  );
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: sends } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'chrome', previous);
+    else Reflect.deleteProperty(globalThis, 'chrome');
+  });
+  const routing = new FrameInput(87, {
+    childSessions: () => [],
+    overlayContexts: () => [],
+    send: async () => { assert.fail('top-only routing requires no CDP frame lookups'); },
+  }, 'gesture');
+  const deadline = Date.now() + 60_000;
+  await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['wheel'] }, { deadline });
+  const stop = routing.renewUntil(deadline, () => true);
+  t.mock.timers.tick(500);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  stop();
+  const renewal = sends.mock.calls.at(-1)?.arguments[1];
+  assert.equal(renewal?.type, 'overtake:renew-permit');
+  assert.equal(renewal?.until, Date.now() + 1500);
+
+  let cleared = false;
+  const clear = routing.clear().then(() => { cleared = true; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(cleared, false);
+  t.mock.timers.tick(1500);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(cleared, true);
+  await clear;
+});
+
+test('a cross-document drag arms only dragstart in the press document and clears both permits', async (t) => {
+  const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
+  const sends = t.mock.fn(async () => 'ack');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: sends } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'chrome', previous);
+    else Reflect.deleteProperty(globalThis, 'chrome');
+  });
+  const routing = new FrameInput(87, {
+    childSessions: () => [], overlayContexts: () => [], send: async () => { assert.fail('no frame discovery required'); },
+  }, 'drag');
+  const deadline = Date.now() + 1000;
+  const destination = await routing.arm({ points: [{ x: 600, y: 150 }] }, { types: ['mousemove'], loose: ['dragstart'] }, { deadline });
+  const source = { target: { documentId: 'source-document' }, owners: ['owner'] };
+  await routing.armDragStart(source, destination, deadline);
+  const [, message, target] = sends.mock.calls.at(-1)!.arguments as any[];
+  assert.deepEqual(target, source.target);
+  assert.deepEqual(message.permit, { types: ['dragstart'] });
+  assert.equal(message.captured, true, 'do not follow focus into another document');
+  assert.ok(message.until <= deadline);
+  await routing.clear();
+  assert.deepEqual(sends.mock.calls.slice(-2).map(c => (c.arguments as any[])[2]), [destination.target, source.target]);
+  const before = sends.mock.callCount();
+  await routing.armDragStart(source, source, deadline);
+  assert.equal(sends.mock.callCount(), before, 'do not overwrite a move permit in the same document');
+});
