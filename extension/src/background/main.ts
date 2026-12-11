@@ -485,7 +485,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     checkControl();
     if (shield) {
       routing = new FrameInput(tabId, dbg, burstId);
-      await sendTopAcked(tabId, { type: 'overtake:pass', pass: true, burstId, paint: dbg.childSessions(tabId).some((c) => c.type === 'iframe') });
+      await routing.begin(dbg.childSessions(tabId).some((c) => c.type === 'iframe'));
     }
     for (let step of steps) {
       if (step.drag === 'pointer' && dragData) continue; // the page took it as a native drag

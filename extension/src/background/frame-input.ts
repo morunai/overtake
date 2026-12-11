@@ -1,6 +1,6 @@
 import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
 import type { DebuggerManager, OverlayContext } from './debugger.ts';
-import { askFrame, withFrameTimeout, type InputLocation, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
+import { askFrame, sendTopAcked, withFrameTimeout, type InputLocation, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
 export interface FrameRoute {
@@ -26,11 +26,38 @@ export class FrameInput {
   #documents = new Map<string, string>();
   #pending: { target: Target; until: number } | undefined;
   #dragStartPending: { target: Target; until: number } | undefined;
+  /** The top document that holds this burst's pass. */
+  #topDocument: string | undefined;
 
   constructor(tabId: number, dbg: FrameDebugger, burstId: string) {
     this.#tabId = tabId;
     this.#burstId = burstId;
     this.#debugger = dbg;
+  }
+
+  async #currentTop(): Promise<string | undefined> {
+    const frame = await chrome.webNavigation.getFrame({ tabId: this.#tabId, frameId: 0 }).catch(() => null);
+    return frame?.documentId;
+  }
+
+  /** Lowers the top document's blocker for this burst and remembers which document that was. */
+  async begin(paint: boolean): Promise<void> {
+    await sendTopAcked(this.#tabId, { type: 'overtake:pass', pass: true, burstId: this.#burstId, paint });
+    this.#topDocument = await this.#currentTop();
+  }
+
+  /**
+   * The page's own handler may replace the top document mid-burst (Enter that submits, a
+   * mousedown that navigates). The new document has not seen this burst's pass, so it refuses
+   * permits. Pass it once and say so; the caller retries. Its blocker keeps human input out:
+   * the pass only lets the document consult the permits this burst installs.
+   */
+  async #rearmTop(): Promise<boolean> {
+    if (!this.#topDocument) return false;
+    const current = await this.#currentTop();
+    if (!current || current === this.#topDocument) return false;
+    this.#topDocument = current;
+    return await sendTopAcked(this.#tabId, { type: 'overtake:pass', pass: true, burstId: this.#burstId });
   }
 
   async #send<T = unknown>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
@@ -130,6 +157,7 @@ export class FrameInput {
       if (!child) throw unavailable();
       context = await this.#context(child.targetId, sessionId);
     }
+    let rearmed = false;
     for (let depth = 0; depth < 32; depth++) {
       const target = context ? await this.#target(context) : TOP;
       // CDP hit-tests target widgets before Blink applies pointer capture. A release
@@ -147,9 +175,17 @@ export class FrameInput {
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
       });
       if (reply === 'ack') return { target, owners, dispatch };
-      if (!reply) throw unavailable();
+      if (!reply || reply === 'unavailable') {
+        // No answer may still mean a permit was installed: keep it pending, so clear() revokes it.
+        if (reply === 'unavailable') this.#pending = undefined;
+        if (depth === 0 && !context && !rearmed && await this.#rearmTop()) {
+          rearmed = true;
+          depth--;
+          continue;
+        }
+        throw unavailable();
+      }
       this.#pending = undefined;
-      if (reply === 'unavailable') throw unavailable();
       owners.push(reply.ownerKey);
       context = await this.#child(reply.ownerKey, context);
       location = reply.location;

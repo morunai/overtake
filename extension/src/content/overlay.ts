@@ -117,7 +117,14 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (host && e.composedPath().includes(host)) return; // the dock stays usable
     // Only the top document has a hit-test blocker to lower. A native drop can reach a
     // frame created mid-burst and has its own one-use permit.
-    const abortedClick = permit?.cleanup && Date.now() <= permit.until && ACTIVATION.includes(e.type) && matchesPoint(e, permit);
+    const cleanup = permit?.cleanup && Date.now() <= permit.until ? permit : null;
+    const abortedClick = !!cleanup && ACTIVATION.includes(e.type) && matchesPoint(e, cleanup);
+    if (cleanup && (abortedClick || (e.type === 'mouseup' && matchesPoint(e, cleanup)))) {
+      // A cleanup permit releases one interrupted press. Once its release went through (and the
+      // click it would cause is aborted), it ends, so a human click at that spot is never eaten,
+      // even when the background could not revoke it.
+      setTimeout(() => { if (permit === cleanup) permit = null; }, abortedClick ? 0 : 100);
+    }
     if (!abortedClick && (!state?.shield || ((!isTop || pass || e.type === 'drop') && permitted(e)))) return;
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -804,7 +811,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           sendResponse(child);
           return false;
         }
-        permit = { ...msg.permit, ...('points' in location ? location : {}), until: msg.until, burstId: msg.burstId };
+        // A cleanup release is dispatched right after it is armed: keep its window short.
+        const until = msg.permit.cleanup ? Math.min(msg.until, Date.now() + 500) : msg.until;
+        permit = { ...msg.permit, ...('points' in location ? location : {}), until, burstId: msg.burstId };
         sendResponse('ack');
         return false;
       }

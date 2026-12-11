@@ -539,12 +539,28 @@ test('pause and takeover release an interrupted mouse press without activating t
           for (let i = 0; i < 100 && /\bon\b/.test(await h.overlayClasses(human, 'wrap')); i++) await sleep(10);
           assert.doesNotMatch(await h.overlayClasses(human, 'wrap'), /\bon\b/);
         }
+        if (action === 'takeover') {
+          // The background may fail to revoke the cleanup permit: it must still not eat the
+          // human's next click at that spot.
+          await h.eval(sw, `(() => {
+            const sendMessage = chrome.tabs.sendMessage;
+            pauseTest.restoreMessages = () => { chrome.tabs.sendMessage = sendMessage; };
+            chrome.tabs.sendMessage = (...args) => args[1]?.type === 'overtake:permit' && args[1].permit === null
+              ? Promise.resolve('ack') : sendMessage.apply(chrome.tabs, args);
+          })()`);
+        }
         await h.eval(sw, 'pauseTest.restore(); pauseTest.resume()');
         await assert.rejects(click, (e: Error) => code(e) === 'USER_IN_CONTROL');
         assert.equal(await count(), before, 'cleanup did not turn a press into a click');
         assert.deepEqual(await h.eval(human, 'abortPointerEvents'), ['pointerdown', 'pointerup']);
+        if (action === 'takeover') {
+          const at = await h.eval(human, `(() => { const r = document.querySelector('#btn').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+          await h.humanClick(human, at.x, at.y);
+          for (let i = 0; i < 30 && await count() === before; i++) await sleep(10);
+          assert.equal(await count(), before + 1, 'the human click right after a takeover is not eaten');
+        }
       } finally {
-        await h.eval(sw, 'pauseTest.restore(); pauseTest.resume?.(); delete globalThis.pauseTest');
+        await h.eval(sw, 'pauseTest.restoreMessages?.(); pauseTest.restore(); pauseTest.resume?.(); delete globalThis.pauseTest');
         await click.catch(() => {});
         await h.humanAction(ext, action === 'takeover' ? 'giveback' : 'resume', space.spaceId);
       }
