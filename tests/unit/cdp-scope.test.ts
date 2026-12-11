@@ -149,3 +149,26 @@ test('cdp scope: a tab without an http(s) page has no site to act on', () => {
   }
   assert.doesNotThrow(() => checkCdpScope('Runtime.evaluate', { expression: '1' }, undefined), 'unscoped methods need no URL');
 });
+
+test('cdp scope: profile-wide background services, web apps and extensions are denied as whole domains', () => {
+  for (const m of [
+    'BackgroundService.clearEvents', 'BackgroundService.setRecording', 'BackgroundService.startObserving',
+    'BackgroundService.stopObserving', 'BackgroundService.futureMethod',
+    'PWA.uninstall', 'PWA.install', 'PWA.launch', 'PWA.getOsAppState',
+    'Extensions.clearStorageItems', 'Extensions.getStorageItems', 'Extensions.uninstall',
+    'Tethering.bind', 'Browser.cancelDownload',
+  ]) {
+    assert.throws(() => checkCdpMethod(m, { service: 'pushMessaging' }), denied, m);
+  }
+});
+
+test('cdp scope: Network.loadNetworkResource may only load the tab\'s own origin', () => {
+  assert.deepEqual(checkCdpMethod('Network.loadNetworkResource', {}), { input: false, scoped: true });
+  const opts = { disableCache: false, includeCredentials: true };
+  for (const url of [`${OTHER}/api/me`, 'http://localhost:8791/', 'https://localhost:8790/', 'file:///etc/passwd', 'data:text/plain,x', '', undefined, 42]) {
+    assert.throws(() => run('Network.loadNetworkResource', { url, options: opts }), denied, String(url));
+  }
+  assert.throws(() => checkCdpScope('Network.loadNetworkResource', { url: 'http://localhost:8790/a', options: opts }, 'chrome://newtab/'), denied, 'a non-web tab has no site');
+  assert.doesNotThrow(() => run('Network.loadNetworkResource', { url: 'http://localhost:8790/app.js.map', options: opts }));
+  assert.doesNotThrow(() => run('Network.loadNetworkResource', { frameId: 'F', url: 'http://localhost:8790/?q=1#h', options: opts }));
+});
