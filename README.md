@@ -182,7 +182,7 @@ after an action repeats the URL and title only when they changed.
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
 A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
 and a click on a disabled control returns `disabled: true`, since the page most likely ignored it.
-In a repro report, identical requests in one step (a page polling for news) show as one row with
+In a repro report, identical reads (GET or HEAD) in one step, such as a page polling for news, show as one row with
 a count.
 
 To check that an action worked, the input tools take `waitForText` (for example `"Saved"`): it

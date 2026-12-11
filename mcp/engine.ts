@@ -2074,7 +2074,9 @@ export class Engine {
         let e = this.nodeType === 1 ? this : this.parentElement;
         if (!e) return null;
         const lab = e.closest('label');
-        if (lab && lab.control) e = lab.control;
+        // A link or button inside a label acts on its own: it does not activate the label's control.
+        const own = e.closest('a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]');
+        if (lab && lab.control && !(own && own !== lab.control && lab.contains(own))) e = lab.control;
         e = e.closest('button, input, select, textarea, option, optgroup, fieldset, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]') || e;
         if (e.matches(':disabled')) return 'disabled attribute';
         if (e.closest('[aria-disabled=true]')) return 'aria-disabled';

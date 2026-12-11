@@ -217,14 +217,15 @@ function cell(s: string): string {
   return s.replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ');
 }
 
-/** A step's requests with repeats folded: rows with the same method, URL and outcome (status,
- *  failure, redirect target and cache use; a page polling for news, for one) show once, at the
- *  first, with how many there were. Rows a note refers to always show on their own. */
+/** A step's requests with repeats folded: reads (GET or HEAD) with the same URL and outcome
+ *  (status, failure, redirect target and cache use; a page polling for news, for one) show once,
+ *  at the first, with how many there were. Writes keep their own rows, since each may carry a
+ *  different payload, and so do rows a note refers to. */
 export function foldRepeats<T extends { method: string; url: string; status?: number; failed?: string | boolean; redirectedTo?: string; fromCache?: boolean; requestId: string }>(rows: T[], keep: (q: T) => boolean = () => false): { row: T; repeats: number }[] {
   const out: { row: T; repeats: number }[] = [];
   const at = new Map<string, number>();
   for (const q of rows) {
-    if (keep(q)) {
+    if (keep(q) || (q.method !== 'GET' && q.method !== 'HEAD')) {
       out.push({ row: q, repeats: 1 });
       continue;
     }

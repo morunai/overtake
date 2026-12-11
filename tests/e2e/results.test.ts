@@ -156,6 +156,18 @@ test('a click on a disabled control says so; a bad selector lists the syntaxes',
   await A.call('browser_evaluate', { tabId, expression: `document.getElementById('offA').disabled = false` });
   r = await A.call('browser_click', { tabId, target: '#offA' });
   assert.equal(r.disabled, undefined, 'enabled again: no flag');
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    document.getElementById('offL')?.remove();
+    const l = document.createElement('label');
+    l.id = 'offL';
+    l.innerHTML = '<input type="checkbox" disabled> <span id="offT">I agree to the</span> <a id="offLink" href="#terms">terms</a>';
+    document.body.prepend(l);
+    return 1;
+  })()` });
+  r = await A.call('browser_click', { tabId, target: '#offT' });
+  assert.equal(r.disabled, true, 'label text activates the disabled checkbox');
+  r = await A.call('browser_click', { tabId, target: '#offLink' });
+  assert.equal(r.disabled, undefined, 'a link inside the label acts on its own');
   await assert.rejects(A.call('browser_click', { tabId, target: '#offA, #offB >> nth=1' }), (e: Error) => code(e) === 'BAD_REQUEST' && /Playwright syntax/.test(e.message) && /"text=Sign in"/.test(e.message));
 });
 

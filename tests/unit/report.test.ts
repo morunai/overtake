@@ -107,6 +107,8 @@ test('a reload reads as one, and repeated polls fold into one row', () => {
   const hop = (id: string, to: string, fromCache = false) => ({ requestId: id, method: 'GET', url: 'https://shop.test/login', status: 302, redirectedTo: to, fromCache, startedAt: 0 });
   assert.deepEqual(foldRepeats([hop('a', '/account'), hop('b', '/login?error=1'), hop('c', '/account'), hop('d', '/account', true)]).map((f) => [f.row.requestId, f.repeats]),
     [['a', 2], ['b', 1], ['d', 1]], 'another redirect target or a cached answer stays apart');
+  const save = (id: string) => ({ requestId: id, method: 'POST', url: 'https://shop.test/api/cart/update', status: 200, startedAt: 0 });
+  assert.deepEqual(foldRepeats([save('p1'), save('p2')]).map((f) => [f.row.requestId, f.repeats]), [['p1', 1], ['p2', 1]], 'writes keep their own rows');
   const r: Report = {
     tabId: 1, title: 'Logs', auto: { url: 'https://shop.test/admin/logs', date: '2026-12-06', agent: 'Claude Code' }, preconditions: [], startedAt: 0,
     notes: new Map(), rows: new Map(), details: new Map(),
