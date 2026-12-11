@@ -1,4 +1,4 @@
-// Product pictures as inline SVG: flat, soft-shaded objects on a tinted backdrop. No image files,
+// Product pictures as inline SVG: shaded objects on a bright pastel backdrop with a little grain. No image files,
 // no third-party assets.
 
 const COLOR = {
@@ -6,7 +6,6 @@ const COLOR = {
   Clear: '#cfe3e6', Smoke: '#8d989b', 'Natural oak': '#c89f6d', Black: '#2a2928', Sage: '#9fb39a', Terracotta: '#c26a4a', Ink: '#2f3b52',
   Walnut: '#6b4a35', Beech: '#d9b98c', Bamboo: '#d6b77e', Oat: '#e3d7c1', Rust: '#a85838', Slate: '#5f6b73', Brass: '#c9a34e', White: '#f4f1ea', Natural: '#e5d3ad',
 };
-const BACK = ['#efe9e1', '#e7ece6', '#ece6ea', '#e6eaee', '#f0eadf'];
 
 const shade = (hex, f) => {
   const n = parseInt(hex.slice(1), 16);
@@ -47,12 +46,28 @@ const SHAPES = {
     <rect x="186" y="104" width="28" height="12" rx="4" fill="#3b3a38"/><circle cx="200" cy="200" r="100" fill="#fff3cf" opacity=".25"/><ellipse cx="200" cy="330" rx="80" ry="10" fill="#000" opacity=".05"/>`,
 };
 
-/** An SVG picture of a product in one of its colors. */
+// Backdrops: saturated pastels, one per variant, top to bottom.
+const BACKDROPS = [['#ffe1cf', '#ffbf9e'], ['#fff0bf', '#ffd977'], ['#d9f0df', '#a8dbb9'], ['#dde7ff', '#b3c8ff'], ['#ece2ff', '#cdb9ff'], ['#ffdde4', '#ffb3c4']];
+const slug = (t) => String(t).toLowerCase().replace(/[^a-z0-9]+/g, '-');
+
+/** An SVG picture of a product in one of its colors. Ids are derived from what is drawn, so a copy of
+ *  the same picture elsewhere on the page (the gallery copies thumbnails) resolves to identical paint. */
 export function art(kind, color, i = 0) {
   const c = COLOR[color] ?? '#b9a88f';
-  const back = BACK[i % BACK.length];
-  return `<svg viewBox="0 0 400 360" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><rect width="400" height="360" fill="${back}"/>
-    <circle cx="320" cy="70" r="120" fill="#fff" opacity=".35"/>${(SHAPES[kind] ?? SHAPES.mug)(c)}</svg>`;
+  const [top, bottom] = BACKDROPS[i % BACKDROPS.length];
+  const id = `fw-${kind}-${slug(color)}-${i % BACKDROPS.length}`;
+  const body = (SHAPES[kind] ?? SHAPES.mug)(c)
+    .replaceAll(`fill="${c}"`, `fill="url(#${id}-o)"`)
+    .replaceAll(`stroke="${c}"`, `stroke="url(#${id}-o)"`)
+    .replace(/<ellipse([^>]*?)fill="#000" opacity="[.\d]+"\/>/g, `<ellipse$1fill="#3a1f0f" opacity=".28" filter="url(#${id}-b)"/>`);
+  return `<svg viewBox="0 0 400 360" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><defs>
+    <linearGradient id="${id}-g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${top}"/><stop offset="1" stop-color="${bottom}"/></linearGradient>
+    <radialGradient id="${id}-l" cx=".7" cy=".18" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".75"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="${id}-o" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${shade(c, 1.22)}"/><stop offset=".55" stop-color="${c}"/><stop offset="1" stop-color="${shade(c, .72)}"/></linearGradient>
+    <filter id="${id}-b" x="-20%" y="-100%" width="140%" height="300%"><feGaussianBlur stdDeviation="7"/></filter>
+    <filter id="${id}-n"><feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="2" stitchTiles="stitch"/><feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 .07 0"/></filter>
+  </defs><rect width="400" height="360" fill="url(#${id}-g)"/><rect width="400" height="360" fill="url(#${id}-l)"/>
+    <ellipse cx="200" cy="318" rx="170" ry="34" fill="#fff" opacity=".22"/>${body}<rect width="400" height="360" filter="url(#${id}-n)" opacity=".9"/></svg>`;
 }
 
 export const swatch = (color) => COLOR[color] ?? '#b9a88f';

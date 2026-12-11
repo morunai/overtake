@@ -116,7 +116,7 @@ function cartJson(s) {
 // HTML
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const LOGO = `<svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="15" fill="#2f5d50"/><path d="M16 25c0-8 2-13 8-16-7 0-11 4-12 9-1-3-3-5-6-6 2 4 4 8 4 13z" fill="#f3eee5"/></svg>`;
+const LOGO = `<svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="15" fill="#0f4a37"/><path d="M16 25c0-8 2-13 8-16-7 0-11 4-12 9-1-3-3-5-6-6 2 4 4 8 4 13z" fill="#f3eee5"/></svg>`;
 const ICON = {
   search: '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="6" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m14 14 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
   bag: '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 7h12l-1 10H5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M7 7V6a3 3 0 0 1 6 0v1" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
@@ -130,7 +130,7 @@ function layout(s, { title, body, active = '' }) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow"><title>${esc(title)} · Fernway</title><link rel="stylesheet" href="/static/style.css"><link rel="icon" href="data:image/svg+xml,${encodeURIComponent(LOGO.replace('class="mark" ', 'xmlns="http://www.w3.org/2000/svg" '))}"></head>
 <body data-bugs="${esc(Object.entries(s.bugs).filter(([, v]) => v).map(([k]) => k).join(' '))}">
-<div class="promo">Free shipping on orders over $75 · New customers: <b>WELCOME10</b> for 10% off</div>
+<div class="promo"><div class="promo-track"><span>Free shipping on orders over $75 · New customers: <b>WELCOME10</b> for 10% off</span><span>60-day returns, no questions asked</span><span>The Copper Gooseneck Kettle is back in stock</span><span>Made to last, from makers we know</span><span aria-hidden="true">Free shipping on orders over $75 · New customers: <b>WELCOME10</b> for 10% off</span><span aria-hidden="true">60-day returns, no questions asked</span><span aria-hidden="true">The Copper Gooseneck Kettle is back in stock</span><span aria-hidden="true">Made to last, from makers we know</span></div></div>
 <header class="site"><div class="wrap head">
   <a class="brand" href="/">${LOGO}<span>Fernway</span></a>
   <nav class="cats">${CATEGORIES.map((k) => `<a href="/c/${k.slug}"${active === k.slug ? ' aria-current="page"' : ''}>${esc(k.name)}</a>`).join('')}</nav>
@@ -159,10 +159,11 @@ function home(s) {
   const featured = ['pour-over-set', 'dutch-oven', 'ceramic-mugs', 'cast-iron-skillet', 'brass-lamp', 'oak-board', 'copper-kettle', 'linen-runner'].map(product);
   return layout(s, { title: 'Home and kitchen goods', body: `
   <section class="hero"><div class="wrap hero-in">
-    <div class="copy"><p class="kicker">The slow morning collection</p><h1>Good things for the kitchen and the table.</h1>
-      <p>Stoneware, cast iron and oak, chosen to be used every day and to last for years.</p>
+    <div class="copy"><p class="kicker">The slow morning collection</p><h1>Good things for <em>slow</em> mornings.</h1>
+      <p>Stoneware, cast iron and oak for the kitchen and the table, chosen to be used every day and to last for years.</p>
       <div class="cta"><a class="btn primary" href="/c/coffee">Shop coffee &amp; tea</a><a class="btn ghost" href="/c/kitchen">Explore the kitchen</a></div></div>
-    <div class="hero-art">${art('pourover', 'Sand', 4)}</div>
+    <div class="hero-art"><a class="pic p1" href="/p/pour-over-set">${art('pourover', 'Sand', 0)}</a><a class="pic p2" href="/p/ceramic-mugs">${art('mug', 'Moss', 2)}</a><a class="pic p3" href="/p/copper-kettle">${art('kettle', 'Copper', 1)}</a>
+      <a class="sticker" href="/p/copper-kettle"><span><b>Back</b>in stock</span></a></div>
   </div></section>
   <section class="wrap"><div class="tiles">${CATEGORIES.map((k, i) => `<a class="tile" href="/c/${k.slug}"><div class="pic">${art(PRODUCTS.find((p) => p.category === k.slug).art, PRODUCTS.find((p) => p.category === k.slug).colors[0], i + 1)}</div><div><h3>${esc(k.name)}</h3><p>${esc(k.blurb)}</p></div></a>`).join('')}</div></section>
   <section class="wrap"><div class="section-head"><h2>Customer favourites</h2><a href="/c/kitchen">View all</a></div><div class="grid">${featured.map(card).join('')}</div></section>
@@ -254,12 +255,15 @@ function checkoutPage(s) {
 }
 
 function loginPage(s, error = '') {
-  return layout(s, { title: 'Sign in', body: `<section class="wrap narrow"><h1>Sign in</h1>
+  return layout(s, { title: 'Sign in', body: `<section class="wrap auth"><div class="auth-card">
+    <div class="auth-form"><p class="kicker">Members get early access</p><h1>Welcome back.</h1><p class="muted">Sign in to see your orders and member prices.</p>
     <form method="post" action="/account/login" class="stack">${error ? `<p class="form-error">${esc(error)}</p>` : ''}
       <label>Email<input name="email" type="email" required autocomplete="username"></label>
       <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
       <button class="btn primary wide">Sign in</button>
-      <p class="muted small">Demo account: <code>${TEST_USER.email}</code> / <code>${TEST_USER.password}</code></p></form></section>` });
+      <p class="muted small">Demo account: <code>${TEST_USER.email}</code> / <code>${TEST_USER.password}</code></p></form></div>
+    <div class="auth-art">${art('pot', 'Terracotta', 1)}<div class="auth-quote"><p>"The Dutch oven I will hand down to my kids."</p><cite>Maya, member since 2021</cite></div></div>
+  </div></section>` });
 }
 
 function accountPage(s) {
@@ -307,7 +311,12 @@ export function logRow(e) {
 }
 
 function helpPage(s) {
-  return layout(s, { title: 'Shipping & returns', body: `<section class="wrap narrow"><h1>Shipping &amp; returns</h1>
+  return layout(s, { title: 'Shipping & returns', body: `<section class="wrap narrow help"><p class="kicker">Help</p><h1>Shipping &amp; returns</h1>
+    <div class="help-cards">
+      <div><h4>Standard</h4><b>$6.95</b><p>3 to 5 business days. Free on orders over $75.</p></div>
+      <div><h4>Express</h4><b>$14.95</b><p>1 to 2 business days, chosen at checkout.</p></div>
+      <div><h4>Returns</h4><b>60 days</b><p>Not happy? Send it back for a full refund.</p></div>
+    </div>
     <p>Standard shipping is $6.95, free on orders over $75. Express (1 to 2 business days) is available at checkout.</p>
     <p>Not happy? Return anything within 60 days for a full refund.</p><p class="muted">Fernway is a demo store: nothing ships.</p></section>` });
 }
