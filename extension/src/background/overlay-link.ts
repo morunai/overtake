@@ -20,12 +20,14 @@ export interface OverlayState {
 }
 
 export interface Point { x: number; y: number }
-export type InputLocation = { points: Point[] } | { focus: true };
+export type InputLocation = { points: Point[]; path?: Point[] } | { focus: true };
 
 /** Trusted events the destination document should admit for the current agent step. */
 export interface Permit {
   types: string[]; // DOM event types
   points?: Point[]; // viewport coordinates in the recipient document
+  path?: Point[]; // synthetic touch-scroll trajectory in the recipient document
+  touch?: boolean; // pointer events must come from the touch device
   key?: string; // keyboard: KeyboardEvent.key
   /** Types admitted without the coordinate check: dragstart, which Chrome fires at the press
    *  origin when a held-button move starts a native drag. */
@@ -38,7 +40,8 @@ export type OverlayMessage =
   | { type: 'overtake:state'; state: OverlayState }
   | { type: 'overtake:pass'; pass: boolean; paint?: boolean } // agent burst in progress
   | { type: 'overtake:permit'; permit: Permit | null } // native drop or revocation
-  | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; permit: Permit; until: number }
+  | { type: 'overtake:mouse-capture' }
+  | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; captured?: string | true; permit: Permit; until: number }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }
   | { type: 'overtake:busy'; busy: boolean; label?: string }

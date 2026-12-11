@@ -1,13 +1,14 @@
 import type { InputLocation, Point } from '../background/overlay-link.ts';
 
 const ownerKeys = new WeakMap<Element, string>();
-let lastOwner: { key: string; element: WeakRef<Element> } | undefined;
+const owners = new Map<string, WeakRef<Element>>();
+const collectOwner = new FinalizationRegistry<string>((key) => owners.delete(key));
 
 // Read by CDP in this document's extension world so it can identify the iframe owner
 // without sharing identifiers or mutating elements in the page's world.
 export function installFrameOwnerLookup(): void {
   Object.defineProperty(globalThis, '__overtakeInputFrameOwner', {
-    value: (key: string) => lastOwner?.key === key ? lastOwner.element.deref() : undefined,
+    value: (key: string) => owners.get(key)?.deref(),
   });
 }
 
@@ -16,8 +17,9 @@ function ownerKey(element: Element): string {
   if (!key) {
     key = crypto.randomUUID();
     ownerKeys.set(element, key);
+    owners.set(key, new WeakRef(element));
+    collectOwner.register(element, key);
   }
-  lastOwner = { key, element: new WeakRef(element) };
   return key;
 }
 
@@ -91,15 +93,19 @@ function frameTransform(el: HTMLElement): DOMMatrixReadOnly | null {
   return matrix;
 }
 
-export function childAt(location: InputLocation): { ownerKey: string; location: InputLocation } | 'unavailable' | null {
-  const el = targetAt('points' in location ? location.points[0] : undefined);
-  const isFrame = (node: Element | null) => node instanceof HTMLIFrameElement || node instanceof HTMLFrameElement;
-  if ('points' in location && location.points.slice(1).some((point) => {
+export function childAt(location: InputLocation, captured?: string | true): { ownerKey: string; location: InputLocation } | 'unavailable' | null {
+  if (captured === true) return null; // Chrome will deliver the release in this document.
+  const el = captured
+    ? owners.get(captured)?.deref()
+    : targetAt('points' in location ? location.points[0] : undefined);
+  if (captured && !el?.isConnected) return 'unavailable';
+  const isFrame = (node: Element | null | undefined) => node instanceof HTMLIFrameElement || node instanceof HTMLFrameElement;
+  if (!captured && 'points' in location && location.points.slice(1).some((point) => {
     const other = targetAt(point);
     return other !== el && (isFrame(other) || isFrame(el));
   })) return 'unavailable';
   if (!(el instanceof HTMLIFrameElement || el instanceof HTMLFrameElement)) return null;
-  if (!el.contentWindow) return null;
+  if (!el.contentWindow) return captured ? 'unavailable' : null;
   if ('focus' in location) return { ownerKey: ownerKey(el), location };
 
   const matrix = frameTransform(el);
@@ -107,15 +113,32 @@ export function childAt(location: InputLocation): { ownerKey: string; location: 
   const rect = el.getBoundingClientRect();
   const css = getComputedStyle(el);
   const inset = { x: parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft), y: parseFloat(css.borderTopWidth) + parseFloat(css.paddingTop) };
+  const translate = (point: Point) => framePoint(point, rect, el.offsetWidth, el.offsetHeight, matrix, inset);
   const points: Point[] = [];
   for (const point of location.points) {
-    const local = framePoint(point, rect, el.offsetWidth, el.offsetHeight, matrix, inset);
+    const local = translate(point);
     if (!local) return 'unavailable';
-    // Borders and padding hit the owner in the parent document. Touch contacts must all
-    // take the same route.
-    if (local.x < 0 || local.y < 0 || local.x >= el.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight) ||
-        local.y >= el.clientHeight - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom)) return points.length || location.points.length > 1 ? 'unavailable' : null;
+    // A captured pointer can leave the frame's content box. Otherwise borders and padding
+    // hit the owner in the parent document, and touch contacts must all take the same route.
+    const outside = local.x < 0 || local.y < 0
+      || local.x >= el.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight)
+      || local.y >= el.clientHeight - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom);
+    if (!captured && outside) return location.points.length > 1 ? 'unavailable' : null;
     points.push(local);
   }
-  return { ownerKey: ownerKey(el), location: { points } };
+  const path = location.path?.map(translate);
+  if (path?.some((point) => point === null)) return 'unavailable';
+  return { ownerKey: ownerKey(el), location: { points, path: path?.filter((point) => point !== null) } };
+}
+
+/** Distance to a swept scroll segment, including the rounded ends. */
+export function nearPath(x: number, y: number, path: Point[]): boolean {
+  return path.some((from, index) => {
+    const to = path[index + 1] ?? from;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const lengthSquared = dx * dx + dy * dy;
+    const progress = lengthSquared ? Math.max(0, Math.min(1, ((x - from.x) * dx + (y - from.y) * dy) / lengthSquared)) : 0;
+    return Math.hypot(x - from.x - progress * dx, y - from.y - progress * dy) <= 2;
+  });
 }

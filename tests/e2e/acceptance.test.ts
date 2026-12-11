@@ -502,6 +502,40 @@ test('pause queues agent commands until resume; stop cancels and releases', asyn
   assert.equal(claimed.control, 'AGENT_CONTROL');
 });
 
+test('pausing after a mouse press releases it without activating the clicked button', async () => {
+  const { targetInfos } = await h.browser.send('Target.getTargets');
+  const worker = targetInfos.find((t: { url: string; type: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
+  assert.ok(worker);
+  const { sessionId: sw } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+  const before = await count();
+  await h.eval(sw, `(() => {
+    const send = chrome.debugger.sendCommand;
+    globalThis.pauseTest = { restore: () => { chrome.debugger.sendCommand = send; } };
+    chrome.debugger.sendCommand = async (...args) => {
+      const result = await send.apply(chrome.debugger, args);
+      if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed') {
+        await new Promise(resolve => { pauseTest.resume = resolve; });
+      }
+      return result;
+    };
+  })()`);
+  const click = A.call('browser_click', { tabId: space.tabId, target: '#btn' });
+  void click.catch(() => {});
+  try {
+    for (let i = 0; i < 100 && !await h.eval(sw, '!!pauseTest.resume'); i++) await sleep(10);
+    assert.ok(await h.eval(sw, '!!pauseTest.resume'), 'the agent delivered the press');
+    assert.equal((await h.humanAction(ext, 'pause', space.spaceId)).ok, true);
+    await h.eval(sw, 'pauseTest.restore(); pauseTest.resume()');
+    await assert.rejects(click, (e: Error) => code(e) === 'USER_IN_CONTROL');
+    assert.equal(await count(), before, 'cleanup did not turn a press into a click');
+  } finally {
+    await h.eval(sw, 'pauseTest.restore(); pauseTest.resume?.(); delete globalThis.pauseTest');
+    await click.catch(() => {});
+    await h.humanAction(ext, 'resume', space.spaceId);
+    await h.browser.send('Target.detachFromTarget', { sessionId: sw });
+  }
+});
+
 test('agent hand-off shows "Need your action" and the owner can resume', async () => {
   const r = await A.call('space_handoff', { spaceId: space.spaceId, reason: 'Please sign in to continue' });
   assert.equal(r.userReason, 'handoff');

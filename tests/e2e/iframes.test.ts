@@ -510,3 +510,58 @@ test('a nested frame alone admits the trusted input at its translated point', as
     await h.browser.send('Target.detachFromTarget', { sessionId: sw });
   }
 });
+
+test('captured pointer drag releases in the cross-site frame after leaving its bounds', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?capture=1` });
+  await A.call('browser_wait', { tabId, selector: 'text=Run remote query' });
+  await A.call('browser_evaluate', { tabId, expression: `
+    document.getElementById('feature').remove();
+    document.getElementById('remote').style.cssText = 'position:fixed;left:180px;top:90px;width:350px;height:260px;border:0';
+  ` });
+  await inRemote(`document.body.innerHTML = '<div style="position:fixed;left:10px;top:10px;width:240px;height:200px;background:green">drag</div>';
+    window.captureLog = [];
+    window.addEventListener('pointerdown', e => e.target.setPointerCapture(e.pointerId));
+    window.addEventListener('pointerup', e => captureLog.push([e.clientX, e.clientY]));`);
+  const result = await A.call('browser_drag', { tabId, from: '250,150', to: '60,210' });
+  assert.equal(result.kind, 'pointer');
+  assert.deepEqual(await inRemote('captureLog'), [[-120, 120]]);
+
+  // Raw press and release may come through separate input bursts.
+  const raw = (params: Record<string, unknown>) => A.call('browser_cdp', { tabId, method: 'Input.dispatchMouseEvent', params });
+  await raw({ type: 'mousePressed', x: 250, y: 150, button: 'left', buttons: 1, clickCount: 1 });
+  await raw({ type: 'mouseMoved', x: 240, y: 155, button: 'left', buttons: 1 });
+  await raw({ type: 'mouseMoved', x: 60, y: 210, button: 'left', buttons: 1 });
+  await raw({ type: 'mouseReleased', x: 60, y: 210, button: 'left', clickCount: 1 });
+  assert.deepEqual(await inRemote('captureLog'), [[-120, 120], [-120, 120]]);
+});
+
+test('raw touch sequences and synthesized touch scroll stay in the initial cross-origin frame', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?alt=${ALT_PORT}&only=alt&touch=1` });
+  await A.call('browser_wait', { tabId, selector: 'text=Run alt query' });
+  await A.call('browser_evaluate', { tabId, expression: `
+    document.getElementById('alt').style.cssText = 'position:fixed;left:60px;top:120px;width:300px;height:260px;border:0';
+  ` });
+  const f = (await A.call('browser_frames', { tabId })).frames.find((frame: { name?: string }) => frame.name === 'alt');
+  assert.ok(f);
+  const inAlt = async (expression: string) => (await A.call('browser_evaluate', { tabId, frameId: f.frameId, expression })).value;
+  await inAlt(`document.documentElement.style.touchAction = 'none';
+    document.body.innerHTML = '<div style="position:fixed;inset:0;">touch</div>';
+    window.touchLog = [];
+    for (const type of ['touchstart', 'touchmove', 'touchend']) {
+      window.addEventListener(type, e => touchLog.push([e.type, e.changedTouches[0].clientX, e.changedTouches[0].clientY]));
+    }`);
+  const raw = (method: string, params: Record<string, unknown>) => A.call('browser_cdp', { tabId, method, params });
+  await raw('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 100, y: 160 }] });
+  await raw('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 430, y: 160 }] });
+  await raw('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  assert.deepEqual(await inAlt('touchLog'), [['touchstart', 40, 40], ['touchmove', 370, 40], ['touchend', 370, 40]]);
+
+  await inAlt('touchLog.length = 0');
+  await raw('Input.synthesizeScrollGesture', {
+    gestureSourceType: 'touch', x: 150, y: 270, yDistance: -100, speed: 300,
+  });
+  const scroll = await inAlt('touchLog') as [string, number, number][];
+  assert.deepEqual(scroll[0], ['touchstart', 90, 150]);
+  assert.ok(scroll.some(([type, x, y]) => type === 'touchmove' && x === 90 && y < 140), JSON.stringify(scroll));
+  assert.equal(scroll.at(-1)?.[0], 'touchend', JSON.stringify(scroll));
+});

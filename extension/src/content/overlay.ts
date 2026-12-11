@@ -28,7 +28,7 @@ interface OverlayState {
   recording?: 'live' | 'clean' | null;
 }
 
-import { childAt, installFrameOwnerLookup } from './frame-input.ts';
+import { childAt, installFrameOwnerLookup, nearPath } from './frame-input.ts';
 import type { OverlayMessage, Permit } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
@@ -57,6 +57,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   // Every document filters trusted input against its own current step.
   let permit: (Permit & { until: number }) | null = null;
+  let mouseCaptured = false;
+
+  const onMouseCapture = (event: PointerEvent) => {
+    if (event.isTrusted && event.pointerType === 'mouse') mouseCaptured = event.type === 'gotpointercapture';
+  };
+  window.addEventListener('gotpointercapture', onMouseCapture, true);
+  window.addEventListener('lostpointercapture', onMouseCapture, true);
 
   function permitted(e: Event): boolean {
     if (!permit || Date.now() > permit.until) return false;
@@ -66,10 +73,17 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     // Blocking it would leave a key that the page saw but that did nothing.
     if (e.type === 'click' && (permit.key === 'Enter' || permit.key === ' ') && (e as MouseEvent).detail === 0) return true;
     if (!permit.types.includes(e.type)) return false;
+    if (permit.touch && e instanceof PointerEvent && e.pointerType !== 'touch') return false;
+    if (permit.touch && e instanceof MouseEvent && !(e instanceof PointerEvent)) {
+      const source = (e as MouseEvent & { sourceCapabilities?: { firesTouchEvents: boolean } }).sourceCapabilities;
+      if (!source?.firesTouchEvents) return false;
+    }
     // Native drops still carry top-level coordinates. Every ordinary permit uses local points.
-    const points = permit.points;
+    const { points, path } = permit;
     if (points && (isTop || e.type !== 'drop')) {
-      const near = (x: number, y: number) => points.some((p) => Math.abs(x - p.x) <= 2 && Math.abs(y - p.y) <= 2);
+      const followsPath = path && (e.type === 'touchmove' || e.type === 'touchend' || e.type === 'pointerup');
+      const near = (x: number, y: number) => followsPath ? nearPath(x, y, path)
+        : points.some((p) => Math.abs(x - p.x) <= 2 && Math.abs(y - p.y) <= 2);
       if (e instanceof TouchEvent && !Array.from(e.changedTouches).every((t) => near(t.clientX, t.clientY))) return false;
       if ('clientX' in e && !near((e as MouseEvent).clientX, (e as MouseEvent).clientY)) return false;
     }
@@ -743,6 +757,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         }
         sendResponse('ack');
         return false;
+      case 'overtake:mouse-capture':
+        sendResponse(mouseCaptured);
+        return false;
       case 'overtake:route-input': {
         if (msg.until <= Date.now() || (isTop && !pass)) {
           sendResponse('unavailable');
@@ -750,15 +767,17 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         }
         // CDP root coordinates start at the visual viewport; DOM client coordinates start
         // at the layout viewport. Child-frame points already use the layout viewport.
-        const location = msg.root && 'points' in msg.location && window.visualViewport
-          ? { points: msg.location.points.map(({ x, y }) => ({ x: x + visualViewport!.offsetLeft, y: y + visualViewport!.offsetTop })) }
+        const viewport = msg.root ? window.visualViewport : null;
+        const offset = ({ x, y }: { x: number; y: number }) => ({ x: x + viewport!.offsetLeft, y: y + viewport!.offsetTop });
+        const location = viewport && 'points' in msg.location
+          ? { points: msg.location.points.map(offset), path: msg.location.path?.map(offset) }
           : msg.location;
-        const child = childAt(location);
+        const child = childAt(location, msg.captured);
         if (child) {
           sendResponse(child);
           return false;
         }
-        permit = { ...msg.permit, ...('points' in location ? { points: location.points } : {}), until: msg.until };
+        permit = { ...msg.permit, ...('points' in location ? location : {}), until: msg.until };
         sendResponse('ack');
         return false;
       }
@@ -809,6 +828,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     frameObserver = null;
     if (sweepTimer) clearInterval(sweepTimer);
     for (const t of BLOCKED) window.removeEventListener(t, onInput, { capture: true });
+    window.removeEventListener('gotpointercapture', onMouseCapture, true);
+    window.removeEventListener('lostpointercapture', onMouseCapture, true);
     try {
       host?.remove();
     } catch {

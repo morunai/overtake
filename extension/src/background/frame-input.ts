@@ -1,8 +1,14 @@
 import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
 import type { DebuggerManager, OverlayContext } from './debugger.ts';
-import { askFrame, withFrameTimeout, type InputLocation, type Permit, type RouteReply } from './overlay-link.ts';
+import { askFrame, withFrameTimeout, type InputLocation, type Permit, type Point, type RouteReply } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
+export interface FrameRoute {
+  target: Target;
+  owners: string[];
+  /** Coordinates at the root of the captured renderer's input session. */
+  dispatch?: { sessionId: string; point: Point };
+}
 type FrameDebugger = Pick<DebuggerManager, 'send' | 'childSessions' | 'overlayContexts'>;
 const TOP = { frameId: 0 };
 const CLEAR = { type: 'overtake:permit', permit: null } as const;
@@ -38,7 +44,7 @@ export class FrameInput {
     };
     const known = find();
     if (known) return known;
-    await this.#send('Runtime.enable', {}, session());
+    await withFrameTimeout(this.#debugger.send(this.#tabId, 'Runtime.enable', {}, session()));
     const discovered = find();
     if (!discovered) throw unavailable();
     return discovered;
@@ -86,8 +92,14 @@ export class FrameInput {
     return { documentId };
   }
 
+  async mouseCapture(route: FrameRoute): Promise<FrameRoute | undefined> {
+    return await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:mouse-capture' }) === true ? route : undefined;
+  }
+
   /** Each ancestor only hit-tests. The final document installs and acknowledges the permit. */
-  async arm(location: InputLocation, permit: Permit, sessionId?: string): Promise<void> {
+  async arm(location: InputLocation, permit: Permit, sessionId?: string, captured?: FrameRoute): Promise<FrameRoute> {
+    const owners: string[] = [];
+    let dispatch: FrameRoute['dispatch'];
     let context: OverlayContext | undefined;
     if (sessionId) {
       const child = this.#debugger.childSessions(this.#tabId).find((c) => c.sessionId === sessionId && c.type === 'iframe');
@@ -96,15 +108,25 @@ export class FrameInput {
     }
     for (let depth = 0; depth < 32; depth++) {
       const target = context ? await this.#target(context) : TOP;
+      // CDP hit-tests target widgets before Blink applies pointer capture. A release
+      // outside an OOPIF needs its own session to reach the captured document.
+      if (captured && context?.sessionId && context.sessionId !== sessionId &&
+          context.sessionId !== dispatch?.sessionId && 'points' in location) {
+        dispatch = { sessionId: context.sessionId, point: location.points[0] };
+      }
+      if (captured && depth === captured.owners.length && 'documentId' in captured.target &&
+          (!('documentId' in target) || target.documentId !== captured.target.documentId)) throw unavailable();
       const until = Date.now() + 1500;
       this.#pending = { target, until };
       const reply = await askFrame<RouteReply>(this.#tabId, target, {
         type: 'overtake:route-input', location, root: depth === 0, permit, until,
+        ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
       });
-      if (reply === 'ack') return;
+      if (reply === 'ack') return { target, owners, dispatch };
       if (!reply) throw unavailable();
       this.#pending = undefined;
       if (reply === 'unavailable') throw unavailable();
+      owners.push(reply.ownerKey);
       context = await this.#child(reply.ownerKey, context);
       location = reply.location;
     }

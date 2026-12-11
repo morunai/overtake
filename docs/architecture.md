@@ -104,7 +104,9 @@ Two layers follow from that:
 
   1. For pointer input, the content script hit-tests the current document, including shadow
      roots, and translates viewport coordinates through each iframe's content box. Keyboard and
-     text input follow focus through the same frame hierarchy.
+     text input follow focus through the same frame hierarchy. Captured pointer releases and
+     ongoing touches follow their original document even if their coordinates leave it.
+     Synthesized touch scrolls admit touch events along the translated gesture path.
   2. CDP identifies the iframe by its owner element in the extension's isolated world. The
      destination content script supplies Chrome's document ID through extension messaging. The
      worker uses that ID for routing and caches the mapping for the current burst and execution
@@ -113,7 +115,8 @@ Two layers follow from that:
      event types and local coordinates or key. The other documents keep filtering trusted input.
   4. The worker rechecks Space control, opens the native gate for the dispatch, closes it and
      revokes the permit. At the end of the burst, the worker restores the top hit-test blocker
-     and reopens native input.
+     and reopens native input. When an interrupted burst must release a pressed button,
+     its cleanup permit allows the release events while leaving click activation shielded.
 
 Top-document steps use the same acknowledgement path without CDP frame lookups. A destination that
 cannot acknowledge the permit within the message timeout leaves the step undispatched.
