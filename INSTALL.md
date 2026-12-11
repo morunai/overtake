@@ -65,7 +65,9 @@ npm run install:host
   Overtake extension start the broker:
   - macOS: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`
   - Linux: `~/.config/google-chrome/NativeMessagingHosts/` (under `$CHROME_CONFIG_HOME` or
-    `$XDG_CONFIG_HOME` instead of `~/.config` when those are set)
+    `$XDG_CONFIG_HOME` instead of `~/.config` when those are set). Chrome must see the same
+    values: if your terminal sets them but your desktop session does not, Chrome looks in
+    `~/.config` and cannot start the broker.
 - `.mcp.json` in the Overtake folder.
 
 ## 4. Register the MCP server with your agent

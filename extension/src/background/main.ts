@@ -581,14 +581,23 @@ async function setNativeIgnore(tabId: number, ignore: boolean) {
 // let that report arrive (and be dropped) before the press. macOS does not activate windows
 // for these presses and is left alone.
 let linuxDesktop: Promise<boolean> | null = null;
+// The window Chrome last reported focused, so a press in the active window costs nothing.
+let focusedWindowId: number | null = null;
+chrome.windows.onFocusChanged.addListener((windowId) => { focusedWindowId = windowId; });
 async function activateBeforePress(tabId: number) {
   linuxDesktop ??= chrome.runtime.getPlatformInfo().then((p) => p.os === 'linux', () => false);
   if (!(await linuxDesktop)) return;
+  const windowId = spaceOfTab(tabId)?.windowId;
+  if (windowId == null || windowId === focusedWindowId) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab?.active) return;
-  const win = await chrome.windows.get(tab.windowId).catch(() => null);
-  if (!win || win.focused) return;
-  await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  if (!tab?.active || tab.windowId !== windowId) return;
+  const win = await chrome.windows.get(windowId).catch(() => null);
+  if (!win) return;
+  if (win.focused) {
+    focusedWindowId = windowId;
+    return;
+  }
+  await chrome.windows.update(windowId, { focused: true }).catch(() => {});
   await new Promise((r) => setTimeout(r, 120));
 }
 
@@ -781,7 +790,13 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           mouseDispatch?.sessionId ?? step.sessionId);
         // The legacy CDP method returns before its compositor callback forwards the event, and
         // Chrome drops it if native input is ignored again by then: wait until it arrived.
-        if (step.method === 'Input.emulateTouchFromMouseEvent' && route) await routing?.afterPaint(route, sentAt);
+        if (step.method === 'Input.emulateTouchFromMouseEvent' && route) {
+          // Only a press, a release or a move with a button held becomes touch input.
+          const p = step.params as { type?: string; button?: string; buttons?: number };
+          const touches = p.type === 'mousePressed' || p.type === 'mouseReleased' ||
+            (p.type === 'mouseMoved' && ((p.buttons ?? 0) > 0 || (p.button !== undefined && p.button !== 'none')));
+          await routing?.afterPaint(route, touches ? sentAt : undefined);
+        }
         if (step.method === 'Input.dispatchMouseEvent') {
           if (step.params.type === 'mousePressed') {
             pressed = step;
