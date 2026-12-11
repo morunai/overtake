@@ -321,9 +321,10 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   It is compared in constant time and redacted from logs.
 - **Origin restriction.** Chrome starts the broker only for the extension's fixed origin.
 - **Per-session authorization.** Each agent can act only in the Spaces it owns.
-- **CDP policy.** Profile-wide cookie access, cache clearing and browser shutdown are denied.
-  Raw commands that name a site (cookies, storage, IndexedDB, Cache Storage, service workers,
-  permissions) may only name the site of the tab the agent controls.
+- **CDP policy.** Profile-wide cookie access, cache clearing, background service data, web app
+  and extension management, and browser shutdown are denied. Raw commands that name a site
+  (cookies, storage, IndexedDB, Cache Storage, service workers, permissions, credentialed
+  resource loads) may only name the site of the tab the agent controls.
 - **Secrets masked in network results.** `browser_network`, `browser_events` and raw
   `browser_cdp` results mask auth headers, cookie values, and token, password and API-key
   fields in URLs and bodies before they reach the agent.

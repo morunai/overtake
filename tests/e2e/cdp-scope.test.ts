@@ -62,3 +62,21 @@ test('raw CDP still works on the tab\'s own origin', async () => {
   const ls = await A.call('browser_evaluate', { tabId: own.tabId, expression: `localStorage.getItem('mine')` });
   assert.equal(ls.value, null);
 });
+
+test('raw CDP cannot load another site with its credentials or clear profile-wide background data', async () => {
+  const own = await A.call('spaces_create', { name: 'loads', url: `${SITE}/` });
+  await A.call('browser_wait', { tabId: own.tabId, load: true });
+  const tree = await A.call('browser_cdp', { tabId: own.tabId, method: 'Page.getFrameTree', params: {} });
+  const frameId = tree.frameTree.frame.id;
+  const options = { disableCache: true, includeCredentials: true };
+  const denied = async (method: string, params: Record<string, unknown>) => {
+    await assert.rejects(A.call('browser_cdp', { tabId: own.tabId, method, params }), (e) => code(e) === 'CDP_METHOD_DENIED', method);
+  };
+  await denied('Network.loadNetworkResource', { frameId, url: `${OTHER}/`, options });
+  await denied('BackgroundService.clearEvents', { service: 'pushMessaging' });
+  await denied('BackgroundService.setRecording', { shouldRecord: true, service: 'pushMessaging' });
+  await denied('PWA.uninstall', { manifestId: `${OTHER}/manifest.json` });
+
+  const r = await A.call('browser_cdp', { tabId: own.tabId, method: 'Network.loadNetworkResource', params: { frameId, url: `${SITE}/`, options } });
+  assert.equal(r.resource.success, true, 'the tab\'s own origin still loads');
+});

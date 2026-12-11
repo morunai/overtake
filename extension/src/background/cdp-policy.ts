@@ -31,6 +31,18 @@ const DENY: Record<string, string> = {
   'Storage.runBounceTrackingMitigations': 'deletes state for many sites in the user profile',
   'Browser.resetPermissions': 'resets site permissions for the whole user profile',
   'ServiceWorker.stopAllWorkers': 'stops service workers of every site in the user profile',
+  'Browser.cancelDownload': 'cancels downloads anywhere in the user profile, including the user\'s own',
+};
+
+/**
+ * Domains denied as a whole, including methods Chrome adds later: everything in them acts on
+ * the whole user profile or the browser, not on the carrier tab.
+ */
+const DENY_DOMAINS: Record<string, string> = {
+  BackgroundService: 'it records, reads and clears background service events (push, sync, notifications, payments) for every site in the user profile',
+  PWA: 'it installs, uninstalls and launches web apps across the user profile',
+  Extensions: 'it reads and changes other extensions and their storage',
+  Tethering: 'it opens browser-wide port bindings',
 };
 
 // Raw CDP runs on the carrier tab, but some methods take an origin, storage key or
@@ -194,6 +206,8 @@ const SCOPED: Record<string, ScopeCheck> = {
     const loc = p.bucketFileSystemLocator;
     return sameOrigin('bucketFileSystemLocator.storageKey', loc && typeof loc === 'object' ? storageKeyOrigin((loc as Params).storageKey) : null, tab);
   },
+  // Fetches with the cookies of whatever url it names, and is not subject to CORS.
+  'Network.loadNetworkResource': byOrigin('url'),
   'Browser.grantPermissions': byOrigin('origin'),
   // embeddedOrigin is the permission's own origin when the page is embedded under origin.
   'Browser.setPermission': (p, tab) => sameOrigin('origin', originOf(p.origin), tab)
@@ -239,11 +253,16 @@ export function checkCdpMethod(method: unknown, params: unknown): PolicyResult {
   }
   const reason = DENY[method];
   if (reason) throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed: ${reason}.`);
-  const scoped = method in SCOPED;
-  if (!scoped && !UNSCOPED.has(method) && SCOPED_DOMAINS.has(method.split('.')[0])) {
+  const domain = method.split('.')[0];
+  if (Object.hasOwn(DENY_DOMAINS, domain)) {
+    throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed: ${DENY_DOMAINS[domain]}.`);
+  }
+  const scoped = Object.hasOwn(SCOPED, method);
+  if (!scoped && !UNSCOPED.has(method) && SCOPED_DOMAINS.has(domain)) {
     throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed: it is not known to stay within the tab's own site.`);
   }
   return { input: INPUT_METHODS.has(method), scoped };
 }
 
 export const DENIED_METHODS = Object.keys(DENY);
+export const DENIED_DOMAINS = Object.keys(DENY_DOMAINS);
