@@ -72,3 +72,17 @@ test('an overview tab inside a Space window does not keep its agent from closing
   await sleep(300);
   assert.equal(await h.eval(ext, `chrome.tabs.get(${extra}).then(() => 'open', () => 'gone')`), 'gone');
 });
+
+test('a user tab navigating away from the overview is kept when its agent closes the Space', async () => {
+  const { spaceId: sid, tabId } = await A.call('spaces_create', { name: 'Leaving', url: `${SITE}/` });
+  const extra: number = await h.eval(ext, `chrome.tabs.get(${tabId}).then((t) => chrome.tabs.create({ windowId: t.windowId, url: chrome.runtime.getURL('overview.html'), active: false })).then((t) => t.id)`);
+  await sleep(500);
+  // The destination answers late, so the tab still shows the overview with the site pending.
+  await h.eval(ext, `chrome.tabs.update(${extra}, { url: '${SITE}/api/data?delay=3000' }).then(() => true)`);
+  await sleep(300);
+  const r = await A.call('spaces_close', { spaceId: sid });
+  assert.equal(r.closed, false, JSON.stringify(r));
+  assert.deepEqual(r.keptUserTabs, [extra]);
+  assert.equal(await h.eval(ext, `chrome.tabs.get(${extra}).then(() => 'open', () => 'gone')`), 'open');
+  await h.eval(ext, `chrome.tabs.remove(${extra}).then(() => true)`);
+});

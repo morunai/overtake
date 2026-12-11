@@ -917,8 +917,16 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
       // Overtake's own pages (the overview, for one) hold nothing of the user's: they do not
-      // keep a Space from closing.
-      const ownPage = (id: number) => (tabInfo.get(id)?.url ?? '').startsWith(chrome.runtime.getURL(''));
+      // keep a Space from closing. Read the tab live: one navigating away still reports the
+      // extension URL until the navigation commits, with its destination in pendingUrl.
+      const own = chrome.runtime.getURL('');
+      const ownTabs = new Set<number>();
+      for (const t of s.tabs.values()) {
+        if (t.openedBy !== 'user') continue;
+        const live = await chrome.tabs.get(t.tabId).catch(() => null);
+        if (live && (live.url ?? '').startsWith(own) && (!live.pendingUrl || live.pendingUrl.startsWith(own))) ownTabs.add(t.tabId);
+      }
+      const ownPage = (id: number) => ownTabs.has(id);
       const userTabs = [...s.tabs.values()].filter((t) => t.openedBy === 'user' && !ownPage(t.tabId));
       if (userTabs.length && s.windowId !== null) {
         // Human tabs are protected: close only the agent's tabs (and Overtake pages) and release the space.
