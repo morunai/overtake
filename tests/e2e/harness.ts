@@ -14,9 +14,10 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startTestServer } from '../../test-site/server.mjs';
+import { chromePath } from '../../scripts/platform.mjs';
 
 const ROOT = join(import.meta.dirname, '..', '..');
-const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME = chromePath() ?? '';
 export const SITE = 'http://127.0.0.1:8765';
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

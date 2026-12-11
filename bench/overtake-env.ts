@@ -14,9 +14,10 @@ import { performance } from 'node:perf_hooks';
 import { build } from 'esbuild';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { chromePath } from '../scripts/platform.mjs';
 
 export const SNAP = process.env.RR_SNAPSHOT || join(tmpdir(), 'overtake-bench-snapshot');
-const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME = chromePath() ?? '';
 const SCRATCH = join(SNAP, '..');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

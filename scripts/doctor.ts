@@ -9,12 +9,12 @@
 // It reads no browser data: the only request it sends is a hello to the extension.
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { homedir, platform } from 'node:os';
+import { platform } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths } from '../bridge/paths.ts';
 import { BrokerClient } from '../mcp/broker-client.ts';
+import { chromePath, chromeVersion as readChromeVersion, nativeHostsDir, stableNodePath } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -27,25 +27,31 @@ let failed = false;
 function ok(label: string, detail = '') {
   console.log(`ok    ${label}${detail ? `: ${detail}` : ''}`);
 }
+function note(label: string, detail: string) {
+  console.log(`note  ${label}: ${detail}`);
+}
 function fail(label: string, next: string) {
   failed = true;
   console.log(`FAIL  ${label}\n      next: ${next}`);
 }
 
 // 1. Platform, Node and Chrome.
-if (platform() === 'darwin') ok('macOS');
-else fail('macOS', 'Overtake supports macOS only for now.');
+const os = platform();
+if (os === 'darwin') ok('macOS');
+else if (os === 'linux') {
+  ok('Linux');
+  // Chrome needs a display. Only X11 (a desktop session or Xvfb) is tested; Wayland is not.
+  if (process.env.DISPLAY) ok('display', `X11 ${process.env.DISPLAY}`);
+  else if (process.env.WAYLAND_DISPLAY) note('display', 'Wayland session: Overtake is tested on X11 only (a desktop session or Xvfb).');
+  else note('display', 'no DISPLAY in this shell. Chrome must run in an X11 session or under Xvfb (for example `xvfb-run -a`).');
+} else fail(os, 'Overtake supports macOS and Linux (X11 session or Xvfb).');
 
 const nodeMajor = Number(process.versions.node.split('.')[0]);
 if (nodeMajor >= 24) ok('Node.js', process.versions.node);
 else fail(`Node.js ${process.versions.node}`, 'Overtake needs Node.js 24 or later. Ask the user before installing or upgrading it.');
 
-const chromeApp = '/Applications/Google Chrome.app';
-let chromeVersion = '';
-try {
-  chromeVersion = execFileSync('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', join(chromeApp, 'Contents', 'Info.plist')], { encoding: 'utf8' }).trim();
-} catch {}
-if (!chromeVersion) fail('Google Chrome', `Google Chrome was not found in ${chromeApp}. Ask the user to install it.`);
+const chromeVersion = readChromeVersion();
+if (!chromeVersion) fail('Google Chrome', `Google Chrome was not found at ${chromePath() ?? 'its standard location'} (CHROME_PATH overrides it). Ask the user to install Google Chrome stable.`);
 else if (Number(chromeVersion.split('.')[0]) < 125) fail(`Google Chrome ${chromeVersion}`, 'Overtake needs Chrome 125 or later. Ask the user to update Chrome.');
 else ok('Google Chrome', chromeVersion);
 
@@ -58,7 +64,10 @@ if (!existsSync(p.token)) fail('access token', needInstall);
 else if (statSync(p.token).mode & 0o077) fail('access token', `${p.token} is readable by other users. Run \`npm run install:host\` again.`);
 else ok('access token', `${p.token} (owner only)`);
 
-const manifestPath = join(homedir(), 'Library', 'Application Support', 'Google', 'Chrome', 'NativeMessagingHosts', `${HOST}.json`);
+let manifestPath = '';
+try {
+  manifestPath = join(nativeHostsDir(), `${HOST}.json`);
+} catch {}
 let launcher = '';
 try {
   launcher = JSON.parse(readFileSync(manifestPath, 'utf8')).path;
@@ -109,7 +118,7 @@ else fail(`extension: ${result.reason}`, loadExtension);
 
 if (failed) process.exit(1);
 // The same stable node path the installer pins (Homebrew's Cellar path changes on upgrade).
-const node = ['/opt/homebrew/bin/node', '/usr/local/bin/node'].find((n) => process.execPath.includes('/Cellar/') && existsSync(n)) || process.execPath;
+const node = stableNodePath();
 console.log(`
 All set. Register the MCP server with your agent if you have not yet:
   claude mcp add --scope user overtake -- '${node}' '${join(root, 'mcp', 'server.ts')}'
