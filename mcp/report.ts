@@ -217,10 +217,10 @@ function cell(s: string): string {
   return s.replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ');
 }
 
-/** A step's requests with repeats folded: rows with the same method, URL and status (a page
- *  polling for news, for one) show once, at the first, with how many there were. Rows a note
- *  refers to always show on their own. */
-export function foldRepeats<T extends { method: string; url: string; status?: number; failed?: string | boolean; requestId: string }>(rows: T[], keep: (q: T) => boolean = () => false): { row: T; repeats: number }[] {
+/** A step's requests with repeats folded: rows with the same method, URL and outcome (status,
+ *  failure, redirect target and cache use; a page polling for news, for one) show once, at the
+ *  first, with how many there were. Rows a note refers to always show on their own. */
+export function foldRepeats<T extends { method: string; url: string; status?: number; failed?: string | boolean; redirectedTo?: string; fromCache?: boolean; requestId: string }>(rows: T[], keep: (q: T) => boolean = () => false): { row: T; repeats: number }[] {
   const out: { row: T; repeats: number }[] = [];
   const at = new Map<string, number>();
   for (const q of rows) {
@@ -228,7 +228,7 @@ export function foldRepeats<T extends { method: string; url: string; status?: nu
       out.push({ row: q, repeats: 1 });
       continue;
     }
-    const k = `${q.method} ${q.url} ${q.status ?? ''} ${q.failed ?? ''}`;
+    const k = JSON.stringify([q.method, q.url, q.status ?? null, q.failed ?? null, q.redirectedTo ?? null, !!q.fromCache]);
     const i = at.get(k);
     if (i !== undefined) out[i].repeats++;
     else {

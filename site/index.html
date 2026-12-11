@@ -1159,7 +1159,7 @@ Read INSTALL.md in that repo and follow it step by step.</pre>
         if (!el) continue;
         await moveTo(el, s.label);
         if (token !== run) return;
-        if (s.click) { await press(); s.click(el); }
+        if (s.click) { await press(); if (token !== run) return; s.click(el); }
         await sleep(s.wait);
         if (token !== run) return;
       }
