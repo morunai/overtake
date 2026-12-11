@@ -37,7 +37,7 @@ test('tab movement and creation during recovery cannot leave agent access outsid
       query: async ({ windowId }: any) => [...tabs.values()].filter(t => t.windowId === windowId),
       sendMessage: async () => 'ack',
     },
-    windows: { getAll: async () => [{ id: 1 }, { id: 2 }], onRemoved: event() },
+    windows: { getAll: async () => [{ id: 1 }, { id: 2 }], onRemoved: event(), onFocusChanged: event() },
     debugger: { onEvent: event(), onDetach: event(), getTargets: async () => [], attach: async () => { debuggerAttachments++; } },
     runtime: { id: 'unit-extension', onMessage: event(), onConnect: event(), connectNative: () => port, getManifest: () => ({ version: 'test' }) },
     action: { onClicked: event(), setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
