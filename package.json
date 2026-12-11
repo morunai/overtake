@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:site": "node scripts/build-site.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test tests/unit/*.test.ts",
     "test:e2e": "node --test --test-concurrency=1 tests/e2e/*.test.ts",
