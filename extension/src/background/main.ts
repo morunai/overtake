@@ -558,6 +558,12 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           route = await routing.arm(locationFor(step, activeTouch?.points, scale), permit, {
             sessionId: step.sessionId, captured, deadline,
           });
+          if (permit.loose?.includes('dragstart')) {
+            const press = activeMousePresses.get(tabId);
+            if (press && press.step.sessionId === step.sessionId) {
+              await routing.armDragStart(press.route, route, deadline);
+            }
+          }
         }
         if (isDrop && step.drag === 'native') {
           // Checked right before dispatch: an iframe may have moved under the point meanwhile.

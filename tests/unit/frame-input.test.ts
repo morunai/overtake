@@ -145,3 +145,31 @@ test('a renewed gesture still clears within the short lease if its renderer cann
   assert.equal(cleared, true);
   await clear;
 });
+
+test('a cross-document drag arms only dragstart in the press document and clears both permits', async (t) => {
+  const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
+  const sends = t.mock.fn(async () => 'ack');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: sends } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'chrome', previous);
+    else Reflect.deleteProperty(globalThis, 'chrome');
+  });
+  const routing = new FrameInput(87, {
+    childSessions: () => [], overlayContexts: () => [], send: async () => { assert.fail('no frame discovery required'); },
+  }, 'drag');
+  const deadline = Date.now() + 1000;
+  const destination = await routing.arm({ points: [{ x: 600, y: 150 }] }, { types: ['mousemove'], loose: ['dragstart'] }, { deadline });
+  const source = { target: { documentId: 'source-document' }, owners: ['owner'] };
+  await routing.armDragStart(source, destination, deadline);
+  const [, message, target] = sends.mock.calls.at(-1)!.arguments as any[];
+  assert.deepEqual(target, source.target);
+  assert.deepEqual(message.permit, { types: ['dragstart'] });
+  assert.equal(message.captured, true, 'do not follow focus into another document');
+  assert.ok(message.until <= deadline);
+  await routing.clear();
+  assert.deepEqual(sends.mock.calls.slice(-2).map(c => (c.arguments as any[])[2]), [destination.target, source.target]);
+  const before = sends.mock.callCount();
+  await routing.armDragStart(source, source, deadline);
+  assert.equal(sends.mock.callCount(), before, 'do not overwrite a move permit in the same document');
+});

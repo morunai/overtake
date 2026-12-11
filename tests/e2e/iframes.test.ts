@@ -539,6 +539,37 @@ test('captured pointer drag releases in the cross-site frame after leaving its b
   assert.deepEqual(await inRemote('captureLog'), [[-120, 120], [-120, 120], [-120, 120]]);
 });
 
+test('HTML5 dragstart stays in its press document when the first move crosses an iframe edge', async () => {
+  const origin = SITE;
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?drag-edge=1` });
+  await A.call('browser_evaluate', { tabId, expression: `
+    document.body.innerHTML = '<iframe id="dragFrame" src="${origin}/frame.html?drag-source=1" style="position:fixed;left:180px;top:90px;width:200px;height:200px;border:0"></iframe><div id="topSource" draggable="true" style="position:fixed;left:380px;top:90px;width:170px;height:200px;background:green">Source</div><div id="topDrop" style="position:fixed;left:550px;top:90px;width:200px;height:200px;background:orange">Drop</div>';
+    window.dragDrops = [];
+    topSource.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'from-top'));
+    topDrop.addEventListener('dragover', e => e.preventDefault());
+    topDrop.addEventListener('drop', e => { e.preventDefault(); dragDrops.push(e.dataTransfer.getData('text/plain')); });
+  ` });
+  await A.call('browser_wait', { tabId, selector: '#inner' });
+  const frame = (await A.call('browser_frames', { tabId })).frames.find((f: { url: string }) => f.url === `${origin}/frame.html?drag-source=1`);
+  assert.ok(frame);
+  assert.equal(frame.outOfProcess, false);
+  const inSource = async (expression: string) => (await A.call('browser_evaluate', { tabId, frameId: frame.frameId, expression })).value;
+  await inSource(`
+    document.body.innerHTML = '<div id="sourceBox" draggable="true" style="position:fixed;inset:0;background:green">Source and drop</div>';
+    window.dragStarts = 0; window.dragDrops = [];
+    sourceBox.addEventListener('dragstart', e => { dragStarts++; e.dataTransfer.setData('text/plain', 'from-frame'); });
+    sourceBox.addEventListener('dragover', e => e.preventDefault());
+    sourceBox.addEventListener('drop', e => { e.preventDefault(); dragDrops.push(e.dataTransfer.getData('text/plain')); });
+  `);
+  const outward = await A.call('browser_drag', { tabId, from: '379,150', to: '600,150' });
+  assert.equal(outward.kind, 'html5', origin);
+  assert.equal(await inSource('dragStarts'), 1);
+  assert.deepEqual((await A.call('browser_evaluate', { tabId, expression: 'dragDrops' })).value, ['from-frame'], origin);
+  const inward = await A.call('browser_drag', { tabId, from: '381,250', to: '250,250' });
+  assert.equal(inward.kind, 'html5', origin);
+  assert.deepEqual(await inSource('dragDrops'), ['from-top']);
+});
+
 test('raw touch sequences and synthesized gestures stay in the initial cross-origin frame', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?alt=${ALT_PORT}&only=alt&touch=1` });
   await A.call('browser_wait', { tabId, selector: 'text=Run alt query' });

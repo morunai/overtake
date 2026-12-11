@@ -130,6 +130,9 @@ swallow the human's drags). If the page starts a native drag during the pointer 
 reports `Input.dragIntercepted` with the page's drag data; the burst skips its remaining
 pointer steps and runs `Input.dispatchDragEvent` steps (enter, over, drop) with that data
 instead. The permit admits `dragstart` at the press origin rather than the move's point.
+If a held-button move crosses into another document, the press document acknowledges a
+separate `dragstart`-only permit. The worker revokes both after dispatch before restoring
+ordinary native input; unrelated input in the source document stays shielded.
 Native drag events reach the page even while Chrome ignores input, so the agent's drag events
 carry an extra `application/x-overtake-drag` item with a fresh secret per burst, and the
 shield admits a `drop`, in any frame, only while the agent's drop is dispatched, once, and

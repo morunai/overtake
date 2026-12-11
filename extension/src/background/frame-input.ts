@@ -25,6 +25,7 @@ export class FrameInput {
   #owners = new Map<string, string>();
   #documents = new Map<string, string>();
   #pending: { target: Target; until: number } | undefined;
+  #dragStartPending: { target: Target; until: number } | undefined;
 
   constructor(tabId: number, dbg: FrameDebugger, burstId: string) {
     this.#tabId = tabId;
@@ -103,6 +104,21 @@ export class FrameInput {
     await askFrame(this.#tabId, route.target, { type: 'overtake:paint' });
   }
 
+  /** Dragstart fires in the press document, even when the triggering move leaves it. */
+  async armDragStart(source: FrameRoute, destination: FrameRoute, deadline: number): Promise<void> {
+    const sameDocument = 'documentId' in source.target
+      ? 'documentId' in destination.target && source.target.documentId === destination.target.documentId
+      : 'frameId' in destination.target && source.target.frameId === destination.target.frameId;
+    if (sameDocument) return; // The move permit already admits dragstart here.
+    const until = Math.min(deadline, Date.now() + PERMIT_MS);
+    this.#dragStartPending = { target: source.target, until };
+    const reply = await askFrame(this.#tabId, source.target, {
+      type: 'overtake:route-input', location: { focus: true }, captured: true,
+      permit: { types: ['dragstart'] }, burstId: this.#burstId, until,
+    });
+    if (reply !== 'ack') throw unavailable();
+  }
+
   /** Each ancestor only hit-tests. The final document installs and acknowledges the permit. */
   async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; deadline?: number } = {}): Promise<FrameRoute> {
     const { sessionId, captured, deadline } = options;
@@ -159,8 +175,13 @@ export class FrameInput {
   }
 
   async clear(): Promise<void> {
-    const pending = this.#pending;
+    const pending = [this.#pending, this.#dragStartPending];
     this.#pending = undefined;
+    this.#dragStartPending = undefined;
+    await Promise.all(pending.map((p) => this.#clear(p)));
+  }
+
+  async #clear(pending: { target: Target; until: number } | undefined): Promise<void> {
     if (!pending || await askFrame(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId }) === 'ack') return;
     const doc = 'documentId' in pending.target
       ? await chrome.webNavigation.getFrame({ tabId: this.#tabId, documentId: pending.target.documentId }).catch(() => undefined) : undefined;
