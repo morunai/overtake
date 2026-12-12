@@ -57,6 +57,7 @@ export class FocusGuard {
   #saved: Mode | null = null; // the user's value while a lease holds 'strict'
   #until = 0;
   #timer: ReturnType<typeof setTimeout> | null = null;
+  #restoreTries = 0;
   #queue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: { stateFile: string; gsettings?: GSettings; log?: (...a: unknown[]) => void }) {
@@ -83,9 +84,8 @@ export class FocusGuard {
     const lease = Math.max(0, Math.min(MAX_LEASE_MS, Math.round(ms) || 0));
     return this.#serial(async () => {
       if (!this.#available) return false;
-      const until = Date.now() + lease;
       if (this.#saved) {
-        this.#extend(until);
+        this.#extend(Date.now() + lease);
         return true;
       }
       const current = await this.#read();
@@ -97,7 +97,8 @@ export class FocusGuard {
         return false;
       }
       this.#saved = current;
-      this.#extend(until);
+      // The lease runs from the switch, so a slow gsettings does not shorten it.
+      this.#extend(Date.now() + lease);
       return true;
     });
   }
@@ -118,10 +119,18 @@ export class FocusGuard {
     this.#timer = null;
     this.#until = 0;
     const saved = this.#saved;
-    this.#saved = null;
     if (!saved) return;
     // Put the value back only if it is still ours: a change the user made meanwhile stays.
-    if ((await this.#read()) === 'strict') await this.#write(saved);
+    const current = await this.#read();
+    const done = current === 'strict' ? await this.#write(saved) : current !== null;
+    if (!done) {
+      // Keep the record: try again shortly, and a later broker start repairs it if this one
+      // stops first.
+      if (++this.#restoreTries <= 5) this.#timer = setTimeout(() => void this.release(), 2000);
+      return;
+    }
+    this.#saved = null;
+    this.#restoreTries = 0;
     this.#forget();
   }
 
@@ -133,9 +142,13 @@ export class FocusGuard {
     } catch {
       /* unreadable: just drop it */
     }
-    if (restore && restore !== 'strict' && (await this.#read()) === 'strict') {
-      await this.#write(restore);
-      this.#log('GNOME focus guard: restored focus-new-windows', restore, 'after an interrupted lease');
+    if (restore && restore !== 'strict') {
+      const current = await this.#read();
+      if (current === null) return; // keep the record for a later start
+      if (current === 'strict') {
+        if (!(await this.#write(restore))) return;
+        this.#log('GNOME focus guard: restored focus-new-windows', restore, 'after an interrupted lease');
+      }
     }
     this.#forget();
   }

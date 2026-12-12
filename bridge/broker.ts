@@ -53,7 +53,8 @@ const pending = new Map<number, { client: Client; id: number }>();
 let nextId = 1;
 let extensionReady = false;
 const focusGuard = new FocusGuard({ stateFile: join(p.run, 'focus-guard.json'), log });
-const focusGuardReady = focusGuard.init(gnomeWayland() && guardEnabledInSettings(p.home)).catch(() => false);
+// Set once this broker owns the socket: a second broker must not touch another's lease.
+let focusGuardReady: Promise<boolean> = Promise.resolve(false);
 
 function sendToExtension(msg: BrokerToExtension) {
   writeNative(process.stdout, msg);
@@ -106,7 +107,8 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
     c.reconnectProof = createHash('sha256').update(secret).digest('hex');
     byAgent.set(c.agentKey, c);
     log('agent connected', c.agentName, c.agentKey.slice(0, 6));
-    sendToExtension({ t: 'agent', agentKey: c.agentKey, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
+    // Before 'ready' the extension learns about agents from the announcement that follows it.
+    if (extensionReady) sendToExtension({ t: 'agent', agentKey: c.agentKey, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
     sendToClient(c, { t: 'welcome', agentKey: c.agentKey, extensionReady });
     return;
   }
@@ -138,12 +140,16 @@ function dropClient(c: Client) {
 function onExtensionMessage(msg: ExtensionToBroker) {
   switch (msg.t) {
     case 'ready':
-      extensionReady = true;
-      log('extension ready', msg.extensionVersion);
-      // Re-announce agents that connected before the extension finished starting.
-      for (const c of byAgent.values()) sendToExtension({ t: 'agent', agentKey: c.agentKey!, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
-      for (const c of byAgent.values()) sendToClient(c, { t: 'evt', event: { type: 'extension', connected: true } });
-      void focusGuardReady.then((on) => sendToExtension({ t: 'features', focusGuard: on }));
+      // Features first: an agent announcement can reopen Spaces, and their windows need to
+      // know about the focus guard.
+      void focusGuardReady.then((on) => {
+        sendToExtension({ t: 'features', focusGuard: on });
+        extensionReady = true;
+        log('extension ready', msg.extensionVersion);
+        // Announce agents that connected before the extension finished starting.
+        for (const c of byAgent.values()) sendToExtension({ t: 'agent', agentKey: c.agentKey!, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
+        for (const c of byAgent.values()) sendToClient(c, { t: 'evt', event: { type: 'extension', connected: true } });
+      });
       return;
     case 'res': {
       const entry = pending.get(msg.id);
@@ -244,6 +250,7 @@ async function listen() {
 }
 
 const server = await listen();
+if (server) focusGuardReady = focusGuard.init(gnomeWayland() && guardEnabledInSettings(p.home)).catch(() => false);
 
 const reader = new NativeReader((msg) => onExtensionMessage(msg as ExtensionToBroker));
 process.stdin.on('data', (chunk: Buffer) => reader.push(chunk));

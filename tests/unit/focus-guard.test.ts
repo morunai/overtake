@@ -141,6 +141,48 @@ test('a failed switch leaves no file and reports no lease', async () => {
   assert.equal(existsSync(stateFile), false);
 });
 
+test('a restore that fails keeps the record and tries again', async () => {
+  const { guard, state, stateFile } = setup('smart');
+  await guard.init(true);
+  await guard.hold(20);
+  state.fail = true; // gsettings stops answering when the lease ends
+  await sleep(60);
+  assert.equal(state.value, 'strict');
+  assert.ok(existsSync(stateFile), 'the value to restore is still on disk');
+  state.fail = false;
+  await guard.release(); // the retry, or broker shutdown
+  assert.equal(state.value, 'smart');
+  assert.equal(existsSync(stateFile), false);
+});
+
+test('recovery that cannot read or write the setting keeps the record for a later start', async () => {
+  const { guard, state, stateFile } = setup('strict');
+  writeFileSync(stateFile, JSON.stringify({ restore: 'smart' }));
+  state.fail = true;
+  await guard.init(true);
+  assert.ok(existsSync(stateFile));
+  state.fail = false;
+  const next = new FocusGuard({ stateFile, gsettings: fakeGSettings('strict').gs });
+  await next.init(true);
+  assert.equal(existsSync(stateFile), false);
+});
+
+test('a lease is measured from the switch, not from the request', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'overtake-guard-'));
+  const fake = fakeGSettings('smart');
+  const slow: GSettings = async (args) => {
+    if (args[0] === 'set' && args[3] === 'strict') await sleep(80);
+    return fake.gs(args);
+  };
+  const guard = new FocusGuard({ stateFile: join(dir, 'focus-guard.json'), gsettings: slow });
+  await guard.init(true);
+  assert.equal(await guard.hold(60), true);
+  await sleep(30);
+  assert.equal(fake.state.value, 'strict', 'still held right after the slow switch');
+  await sleep(80);
+  assert.equal(fake.state.value, 'smart');
+});
+
 test('applies on GNOME Wayland only', () => {
   assert.equal(gnomeWayland({ XDG_SESSION_TYPE: 'wayland', XDG_CURRENT_DESKTOP: 'ubuntu:GNOME' }, 'linux'), true);
   assert.equal(gnomeWayland({ WAYLAND_DISPLAY: 'wayland-0', XDG_CURRENT_DESKTOP: 'GNOME' }, 'linux'), true);
