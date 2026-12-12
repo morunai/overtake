@@ -170,7 +170,7 @@ function onExtensionMessage(msg: ExtensionToBroker) {
       const id = msg.id;
       if (typeof id !== 'number') return;
       void focusGuardReady
-        .then(() => focusGuard.hold(Number(msg.ms)))
+        .then(() => focusGuard.hold(Number(msg.ms), typeof msg.expires === 'number' ? msg.expires : undefined))
         .catch(() => false)
         .then((ok) => sendToExtension({ t: 'quietDone', id, ok }));
       return;

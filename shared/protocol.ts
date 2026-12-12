@@ -207,7 +207,8 @@ export type ExtensionToBroker =
   | { t: 'pong'; n: number }
   | { t: 'ready'; extensionVersion: string; protocol: number }
   // Keep new windows from taking the focus for `ms` (GNOME focus guard), before opening a Space.
-  | { t: 'quiet'; id: number; ms: number };
+  // `expires` (epoch ms): the extension stops waiting then, so a later start changes nothing.
+  | { t: 'quiet'; id: number; ms: number; expires?: number };
 
 const inputMethods = [
   'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText', 'Input.dispatchDragEvent',

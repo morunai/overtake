@@ -79,12 +79,16 @@ export class FocusGuard {
     return this.#available;
   }
 
-  /** Holds 'strict' for at least `ms` from now. Resolves true when new windows open without the focus. */
-  hold(ms: number): Promise<boolean> {
+  /** Holds 'strict' for at least `ms` from now. Resolves true when new windows open without the
+   *  focus. A request still queued at `expires` (the asker stopped waiting) changes nothing. */
+  hold(ms: number, expires?: number): Promise<boolean> {
     const lease = Math.max(0, Math.min(MAX_LEASE_MS, Math.round(ms) || 0));
     return this.#serial(async () => {
       if (!this.#available) return false;
+      if (typeof expires === 'number' && Date.now() > expires) return false;
       if (this.#saved) {
+        // A lease, or a restore still pending: report it only if 'strict' really holds.
+        if ((await this.#read()) !== 'strict') return false;
         this.#extend(Date.now() + lease);
         return true;
       }
@@ -129,7 +133,7 @@ export class FocusGuard {
     if (!saved) return;
     // Put the value back only if it is still ours: a change the user made meanwhile stays.
     const current = await this.#read();
-    const done = current === 'strict' ? await this.#write(saved) : current !== null;
+    const done = current === 'strict' ? await this.#putBack(saved) : current !== null;
     if (!done) {
       // Keep the record: try again shortly, and a later broker start repairs it if this one
       // stops first.
@@ -153,7 +157,7 @@ export class FocusGuard {
       const current = await this.#read();
       if (current === null) return; // keep the record for a later start
       if (current === 'strict') {
-        if (!(await this.#write(restore))) return;
+        if (!(await this.#putBack(restore))) return;
         this.#log('GNOME focus guard: restored focus-new-windows', restore, 'after an interrupted lease');
       }
     }
@@ -174,6 +178,18 @@ export class FocusGuard {
     } catch {
       return null;
     }
+  }
+
+  /** Puts the user's value back. A reset first, so a value the user never set stays unset
+   *  (and follows the desktop default); a set only if the default differs from it. */
+  async #putBack(mode: Mode): Promise<boolean> {
+    try {
+      await this.#gs(['reset', SCHEMA, KEY]);
+      if ((await this.#read()) === mode) return true;
+    } catch {
+      /* fall back to a set */
+    }
+    return this.#write(mode);
   }
 
   /** Sets the value and reads it back: gsettings can exit 0 when dconf did not take it. */

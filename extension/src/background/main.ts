@@ -1787,14 +1787,15 @@ async function quietNewWindow() {
   if (!focusGuard || !brokerPort) return;
   const id = nextQuietId++;
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(done, 1500);
+    const wait = 1500;
+    const timer = setTimeout(done, wait);
     function done() {
       clearTimeout(timer);
       quietWaiters.delete(id);
       resolve();
     }
     quietWaiters.set(id, done);
-    brokerSend({ t: 'quiet', id, ms: 1000 });
+    brokerSend({ t: 'quiet', id, ms: 1000, expires: Date.now() + wait - 100 });
   });
 }
 

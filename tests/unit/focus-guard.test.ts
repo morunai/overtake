@@ -10,7 +10,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** An in-memory gsettings for focus-new-windows that records every set. */
 function fakeGSettings(initial = 'smart') {
-  const state = { value: initial, sets: [] as string[], fail: false };
+  const state = { value: initial, defaultValue: 'smart', sets: [] as string[], fail: false };
   const gs: GSettings = async (args) => {
     if (state.fail) throw new Error('gsettings failed');
     assert.deepEqual(args.slice(0, 3), [args[0], 'org.gnome.desktop.wm.preferences', 'focus-new-windows']);
@@ -18,6 +18,11 @@ function fakeGSettings(initial = 'smart') {
     if (args[0] === 'set') {
       state.value = args[3];
       state.sets.push(args[3]);
+      return '';
+    }
+    if (args[0] === 'reset') {
+      state.value = state.defaultValue;
+      state.sets.push('reset');
       return '';
     }
     throw new Error(`unexpected ${args[0]}`);
@@ -43,7 +48,7 @@ test('a lease holds strict, then puts the user value back and removes its file',
   assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')), { restore: 'smart' });
   await sleep(150);
   assert.equal(state.value, 'smart');
-  assert.deepEqual(state.sets, ['strict', 'smart']);
+  assert.deepEqual(state.sets, ['strict', 'reset']);
   assert.equal(existsSync(stateFile), false);
 });
 
@@ -57,7 +62,7 @@ test('overlapping leases extend one hold: one switch, one restore', async () => 
   assert.equal(state.value, 'strict', 'the second lease keeps it past the first one');
   await sleep(80);
   assert.equal(state.value, 'smart');
-  assert.deepEqual(state.sets, ['strict', 'smart']);
+  assert.deepEqual(state.sets, ['strict', 'reset']);
 });
 
 test('concurrent leases switch once', async () => {
@@ -65,7 +70,7 @@ test('concurrent leases switch once', async () => {
   await guard.init(true);
   assert.deepEqual(await Promise.all([guard.hold(60), guard.hold(60), guard.hold(60)]), [true, true, true]);
   await sleep(120);
-  assert.deepEqual(state.sets, ['strict', 'smart']);
+  assert.deepEqual(state.sets, ['strict', 'reset']);
 });
 
 test('a user who chose strict is left alone', async () => {
@@ -209,6 +214,38 @@ test('a set that exits 0 without taking effect is a failure', async () => {
   await guard.init(true);
   assert.equal(await guard.hold(50), false);
   assert.equal(existsSync(stateFile), false, 'the value never changed, so there is nothing to restore');
+});
+
+test('a request the asker stopped waiting for changes nothing', async () => {
+  const { guard, state } = setup('smart');
+  await guard.init(true);
+  assert.equal(await guard.hold(1000, Date.now() - 1), false);
+  assert.deepEqual(state.sets, []);
+  assert.equal(await guard.hold(30, Date.now() + 1000), true);
+});
+
+test('the restore resets an unset value, and sets it only when the default differs', async () => {
+  const a = setup('smart');
+  await a.guard.init(true);
+  await a.guard.hold(20);
+  await sleep(50);
+  assert.deepEqual(a.state.sets, ['strict', 'reset'], 'reset keeps a value the user never set unset');
+  const b = setup('smart');
+  b.state.defaultValue = 'strict'; // an administrator default the user overrode with 'smart'
+  await b.guard.init(true);
+  await b.guard.hold(20);
+  await sleep(50);
+  assert.equal(b.state.value, 'smart');
+  assert.deepEqual(b.state.sets, ['strict', 'reset', 'smart']);
+});
+
+test('while a restore is pending or the user changed the value, a lease is not reported', async () => {
+  const { guard, state } = setup('smart');
+  await guard.init(true);
+  await guard.hold(1000);
+  state.value = 'smart'; // the user switched it back during the lease
+  assert.equal(await guard.hold(1000), false);
+  await guard.release();
 });
 
 test('applies on GNOME Wayland only', () => {
