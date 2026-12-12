@@ -22,7 +22,7 @@
 </div>
 <div class="card"><div id="log"></div></div>
 <div class="card"><iframe id="frame" src="frame.html" title="child frame"></iframe>
-  <iframe id="xframe" src="http://localhost:8765/frame.html" title="cross-site frame"></iframe></div>
+  <iframe id="xframe" src="http://localhost:__SITE_PORT__/frame.html" title="cross-site frame"></iframe></div>
 <div class="tall"><div id="bottom">Bottom of page</div></div>
 <script>
  const log=(m)=>{const l=document.getElementById('log');l.textContent+=m+'\n'};

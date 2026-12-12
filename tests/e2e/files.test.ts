@@ -5,12 +5,11 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
-import { Harness, type Agent } from './harness.ts';
-import { startTestServer } from '../../test-site/server.mjs';
+import { Harness, envPort, startSite, type Agent } from './harness.ts';
 
-// Own server on its own port: the shared one on 8765 may be an older process reused by
-// another run, and this test needs the current routes (/download).
-const PORT = 8766;
+// Own server on its own port (E2E_FILES_PORT): the shared one may be an older process reused
+// by another run, and this test needs the current routes (/download).
+const PORT = envPort('E2E_FILES_PORT', 8766);
 const SITE = `http://127.0.0.1:${PORT}`;
 let server: Server;
 
@@ -21,7 +20,7 @@ let tabId: number;
 let dir: string;
 
 before(async () => {
-  server = (await startTestServer(PORT)) as Server;
+  server = await startSite(PORT, 'E2E_FILES_PORT');
   await h.start();
   dir = join(h.home, 'files');
   mkdirSync(join(dir, 'dl'), { recursive: true });

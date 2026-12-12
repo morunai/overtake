@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Harness, SITE, type Agent } from './harness.ts';
+import { Harness, SITE, reEscape, type Agent } from './harness.ts';
 
 const h = new Harness();
 let A: Agent;
@@ -63,7 +63,7 @@ test('a report groups requests by step, keeps the redirect hop and exports Markd
   assert.match(md, /\| form_key \| k3y4…89 \(cookie\) \| same \|/);
   assert.match(md, /Request body:\n\n```\nform_key=\w+&product=42&qty=1\n```/);
   assert.match(md, /Response: 302 Found · Location: \/shop/);
-  assert.match(md, /curl -X POST 'http:\/\/127\.0\.0\.1:8765\/shop\/cart\/add'[\s\S]*-H 'Cookie: <your session cookies>'[\s\S]*--data-raw 'form_key=/);
+  assert.match(md, new RegExp(`curl -X POST '${reEscape(SITE)}/shop/cart/add'[\\s\\S]*-H 'Cookie: <your session cookies>'[\\s\\S]*--data-raw 'form_key=`));
   assert.match(md, /written by Claude Code/);
 });
 

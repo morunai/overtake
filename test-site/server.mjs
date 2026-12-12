@@ -5,7 +5,12 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
-const port = Number(process.env.PORT || 8765);
+// `npm run test-site` listens on E2E_SITE_PORT (the port the e2e tests look for), else PORT.
+const port = Number(process.env.E2E_SITE_PORT || process.env.PORT || 8765);
+// Pages embed cross-site frames as http://localhost:__SITE_PORT__/...: the same server under
+// another host name, so another site to the browser. The placeholder is replaced when a page
+// is served, so the frames follow the port the main test site runs on.
+const SITE_PORT_PLACEHOLDER = /__SITE_PORT__/g;
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json' };
 
 // A tiny shop for the repro report test: the product page puts the session's form key in its
@@ -37,7 +42,12 @@ async function shop(req, res, url) {
 <script>fetch('/api/cart').then((r) => r.json()).then((j) => { document.getElementById('count').textContent = j.count; });</script></body></html>`);
 }
 
-export function startTestServer(p = port) {
+/**
+ * Start the test site on 127.0.0.1:p. sitePort is the port of the main test site, which the
+ * pages' cross-site frames point at; it defaults to p. Copies on other ports (a second origin
+ * for iframe tests) pass the main site's port.
+ */
+export function startTestServer(p = port, { sitePort = p } = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/api/data') {
@@ -70,8 +80,10 @@ export function startTestServer(p = port) {
     }
     const rel = normalize(url.pathname === '/' ? '/index.html' : url.pathname).replace(/^(\.\.[/\\])+/, '');
     try {
-      const body = await readFile(join(root, rel));
-      res.writeHead(200, { 'content-type': types[extname(rel)] || 'application/octet-stream' });
+      const ext = extname(rel);
+      let body = await readFile(join(root, rel));
+      if (ext === '.html') body = Buffer.from(body.toString('utf8').replace(SITE_PORT_PLACEHOLDER, String(sitePort)));
+      res.writeHead(200, { 'content-type': types[ext] || 'application/octet-stream' });
       res.end(body);
     } catch {
       res.writeHead(404); res.end('not found');

@@ -3,8 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
-import { Harness, SITE, pngSize, sleep, type Agent } from './harness.ts';
-import { startTestServer } from '../../test-site/server.mjs';
+import { Harness, REMOTE_SITE, SITE, envPort, pngSize, reEscape, sleep, startSite, type Agent } from './harness.ts';
 
 const h = new Harness();
 let A: Agent;
@@ -16,15 +15,15 @@ const remoteFrame = async () => (await A.call('browser_frames', { tabId })).fram
 const inRemote = async (expr: string) => (await A.call('browser_evaluate', { tabId, frameId: (await remoteFrame()).frameId, expression: expr })).value;
 
 // A second origin on the same site (127.0.0.1, another port): its frames share the page's
-// process, but the page's script cannot reach into them.
-const ALT_PORT = 8767;
-const ALT2_PORT = 8768;
+// process, but the page's script cannot reach into them. E2E_ALT_PORT and E2E_ALT2_PORT move them.
+const ALT_PORT = envPort('E2E_ALT_PORT', 8767);
+const ALT2_PORT = envPort('E2E_ALT2_PORT', 8768);
 let alt: Server;
 let alt2: Server;
 
 before(async () => {
-  alt = (await startTestServer(ALT_PORT)) as Server;
-  alt2 = (await startTestServer(ALT2_PORT)) as Server;
+  alt = await startSite(ALT_PORT, 'E2E_ALT_PORT');
+  alt2 = await startSite(ALT2_PORT, 'E2E_ALT2_PORT');
   await h.start();
   A = await h.agent('iframes');
   ({ tabId } = await A.call('spaces_create', { name: 'iframes' }));
@@ -57,7 +56,7 @@ test('actions resolve selectors in iframes: the top document first, then same-or
   await A.call('browser_click', { tabId, target: 'text=Top button' });
   // Cross-site iframe: clicked at the right place, and the result says where it matched.
   const x = await A.call('browser_click', { tabId, target: 'text=Run remote query' });
-  assert.match(x.clicked, /in cross-site iframe http:\/\/localhost:8765\/iframe-app-inner\.html\?remote=…/);
+  assert.match(x.clicked, new RegExp(`in cross-site iframe ${reEscape(REMOTE_SITE)}/iframe-app-inner\\.html\\?remote=…`));
   assert.equal(await inRemote('runs'), 1);
   // Several matches across frames are ambiguous, as in one document.
   await assert.rejects(A.call('browser_click', { tabId, target: 'td' }), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS');
@@ -140,7 +139,7 @@ test('action results repeat the url only when it changed, and cut long ones', as
   assert.equal(r.title, undefined);
   await A.call('browser_evaluate', { tabId, expression: `history.pushState({}, '', '?q=' + 'y'.repeat(600))` });
   r = await A.call('browser_click', { tabId, target: '#top' });
-  assert.match(r.url, /^http:\/\/127\.0\.0\.1:8765\/iframe-app\.html\?q=y+…\(\+\d+ chars\)$/);
+  assert.match(r.url, new RegExp(`^${reEscape(SITE)}/iframe-app\\.html\\?q=y+…\\(\\+\\d+ chars\\)$`));
   assert.ok(r.url.length < 330);
   assert.equal(r.title, 'Iframe App');
   r = await A.call('browser_press', { tabId, keys: 'Shift' });

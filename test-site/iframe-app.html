@@ -14,7 +14,7 @@
 <div id="banner">We use cookies to run this console. Services: compute, storage, databases, networking, analytics, machine learning, security, monitoring, logging, billing.</div>
 <button id="top">Top button</button>
 <iframe id="feature" title="Feature frame" src="/iframe-app-inner.html"></iframe>
-<iframe id="remote" title="Remote frame" src="http://localhost:8765/iframe-app-inner.html?remote=1"></iframe>
+<iframe id="remote" title="Remote frame" src="http://localhost:__SITE_PORT__/iframe-app-inner.html?remote=1"></iframe>
 <script>
   // ?alt=PORT: a frame of the same site on another port (another origin, same process), which
   // the page's own script cannot reach. ?scaled=1: the cross-site frame drawn at half size.
@@ -75,7 +75,7 @@
     const host = document.createElement('div');
     host.id = 'host';
     const f = document.createElement('iframe');
-    f.src = 'http://localhost:8765/iframe-app-inner.html?remote=1&shadowq=1';
+    f.src = 'http://localhost:__SITE_PORT__/iframe-app-inner.html?remote=1&shadowq=1';
     f.style.cssText = 'width:520px;height:300px;border:0';
     host.attachShadow({ mode: 'open' }).append(f);
     document.body.prepend(host);

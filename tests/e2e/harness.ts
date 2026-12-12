@@ -9,6 +9,7 @@
 
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -18,7 +19,53 @@ import { chromePath } from '../../scripts/platform.mjs';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const CHROME = chromePath() ?? '';
-export const SITE = 'http://127.0.0.1:8765';
+
+/**
+ * A TCP port from the environment, or the default. The e2e ports can be moved so that two copies
+ * of the suite, or a developer's own server, do not clash:
+ *   E2E_SITE_PORT  (8765) the test site on 127.0.0.1; its cross-site frames use localhost on it
+ *   E2E_FILES_PORT (8766) files.test.ts's own copy of the test site
+ *   E2E_ALT_PORT   (8767) iframes.test.ts's second origin on 127.0.0.1
+ *   E2E_ALT2_PORT  (8768) iframes.test.ts's third origin on 127.0.0.1
+ */
+export function envPort(name: string, fallback: number): number {
+  return envInt(name, fallback, 1, 65535);
+}
+
+/** A whole number from the environment, or the default; anything else out of [min, max] fails. */
+export function envInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${name}=${raw} is not a whole number from ${min} to ${max}`);
+  return n;
+}
+
+export const SITE_PORT = envPort('E2E_SITE_PORT', 8765);
+export const SITE = `http://127.0.0.1:${SITE_PORT}`;
+/** The test site under another host name: another site to the browser, same server. */
+export const REMOTE_SITE = `http://localhost:${SITE_PORT}`;
+/** A string as a literal inside a RegExp, for assertions on URLs that hold the configured port. */
+export const reEscape = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+
+/**
+ * Start a copy of the test site. Its pages point their cross-site frames at the main site
+ * (localhost on SITE_PORT) whatever port this copy listens on. A port that is taken fails with
+ * a message that names it and the variable that moves it.
+ */
+export async function startSite(port: number, envName: string): Promise<Server> {
+  try {
+    return (await startTestServer(port, { sitePort: SITE_PORT })) as Server;
+  } catch (e) {
+    // Something holds the port but does not answer as the test site, e.g. a developer's own
+    // server, or a VM or container port forward that outlived its server (Lima forwards guest
+    // ports to the host's 127.0.0.1).
+    if ((e as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+      throw new Error(`port ${port} is taken by a process that is not the test site; free it or set ${envName} to a free port, and rerun (lsof -nP -iTCP:${port})`);
+    }
+    throw e;
+  }
+}
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -39,12 +86,18 @@ export class Cdp {
       } else for (const l of this.listeners) l(m);
     };
   }
-  static async connect(url: string) {
+  static async connect(url: string, timeoutMs = 10_000) {
     const ws = new WebSocket(url);
-    await new Promise((r, j) => {
-      ws.onopen = r;
-      ws.onerror = j;
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no answer from ${url} within ${timeoutMs} ms`)), timeoutMs);
+        ws.onopen = () => { clearTimeout(timer); resolve(); };
+        ws.onerror = () => { clearTimeout(timer); reject(new Error(`could not connect to ${url}`)); };
+      });
+    } catch (e) {
+      ws.close();
+      throw e;
+    }
     return new Cdp(ws);
   }
   send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
@@ -84,14 +137,16 @@ export class Harness {
   }
 
   async start({ headful = process.env.E2E_HEADFUL === '1' } = {}) {
-    // Reuse a test site that is already running (e.g. `npm run test-site`).
+    // Reuse a test site that is already running (e.g. `npm run test-site`), if it serves these
+    // pages with their cross-site frames on this port (an older copy leaves the placeholder).
     const running = await fetch(`${SITE}/api/data`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok, () => false);
-    this.server = running ? { close: () => {} } : ((await startTestServer(8765).catch((e: NodeJS.ErrnoException) => {
-      // Something holds the port but does not answer as the test site, e.g. a VM or container port
-      // forward that outlived its server (Lima forwards guest ports to the host's 127.0.0.1).
-      if (e.code === 'EADDRINUSE') throw new Error(`port 8765 is taken by a process that is not the test site; free it and rerun (lsof -nP -iTCP:8765)`);
-      throw e;
-    })) as unknown as { close: () => void });
+    if (running) {
+      const page = await fetch(`${SITE}/index.html`, { signal: AbortSignal.timeout(3000) }).then((r) => r.text(), () => '');
+      if (!page.includes(`${REMOTE_SITE}/`)) {
+        throw new Error(`the test site already running on port ${SITE_PORT} is an older copy or uses another port for its cross-site frames; stop it and rerun (lsof -nP -iTCP:${SITE_PORT})`);
+      }
+    }
+    this.server = running ? { close: () => {} } : await startSite(SITE_PORT, 'E2E_SITE_PORT');
     this.profile = mkdtempSync(join(tmpdir(), 'overtake-chrome-'));
     this.home = mkdtempSync(join(tmpdir(), 'overtake-home-'));
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--user-data-dir', this.profile, '--home', this.home], { stdio: 'pipe' });
@@ -116,16 +171,26 @@ export class Harness {
     if (this.softwareWebGL && process.platform === 'linux') args.push('--enable-unsafe-swiftshader');
     // Extra flags for this throwaway Chrome, e.g. E2E_CHROME_FLAGS=--ozone-platform=wayland.
     args.push(...(process.env.E2E_CHROME_FLAGS ?? '').split(/\s+/).filter(Boolean));
-    this.chrome = spawn(CHROME, args, { stdio: 'ignore' });
-    for (let i = 0; i < 100 && !existsSync(portFile); i++) await sleep(100);
-    const [port, path] = readFileSync(portFile, 'utf8').trim().split('\n');
-    this.browser = await Cdp.connect(`ws://127.0.0.1:${port}${path}`);
-    const { targetInfos } = await this.browser.send('Target.getTargets');
-    const blank = targetInfos.find((t: any) => t.type === 'page' && t.url === 'about:blank');
-    this.homeWindowId = blank ? (await this.browser.send<{ windowId: number }>('Browser.getWindowForTarget', { targetId: blank.targetId })).windowId : null;
-    if (!targetInfos.some((t: any) => t.url === `chrome-extension://${this.extensionId}/background.js`)) {
-      const r = await this.browser.send<{ id: string }>('Extensions.loadUnpacked', { path: join(ROOT, 'dist', 'extension') });
-      if (r.id !== this.extensionId) throw new Error(`unexpected extension id ${r.id}`);
+    if (!CHROME) throw new Error('Google Chrome was not found (see chromePath in scripts/platform.mjs)');
+    const chrome = spawn(CHROME, args, { stdio: 'ignore' });
+    this.chrome = chrome;
+    // Without a listener, a failed spawn (e.g. ENOENT) would crash the test process.
+    chrome.on('error', () => {});
+    try {
+      this.browser = await connectDevTools(chrome, portFile);
+      const { targetInfos } = await this.browser.send('Target.getTargets');
+      const blank = targetInfos.find((t: any) => t.type === 'page' && t.url === 'about:blank');
+      this.homeWindowId = blank ? (await this.browser.send<{ windowId: number }>('Browser.getWindowForTarget', { targetId: blank.targetId })).windowId : null;
+      if (!targetInfos.some((t: any) => t.url === `chrome-extension://${this.extensionId}/background.js`)) {
+        const r = await this.browser.send<{ id: string }>('Extensions.loadUnpacked', { path: join(ROOT, 'dist', 'extension') });
+        if (r.id !== this.extensionId) throw new Error(`unexpected extension id ${r.id}`);
+      }
+    } catch (e) {
+      // Leave no Chrome behind: the caller may never reach stop(), and a live profile keeps
+      // its folder from being removed.
+      this.browser?.close();
+      await stopProcess(chrome);
+      throw e;
     }
   }
 
@@ -291,14 +356,73 @@ export class Harness {
   async stop() {
     for (const a of this.agents) await a.close().catch(() => {});
     this.browser?.close();
-    this.chrome?.kill();
+    // Wait for Chrome to exit: a profile still in use can gain files while it is being removed.
+    if (this.chrome) await stopProcess(this.chrome);
     this.server?.close();
     await sleep(500);
     // A start that failed early has no profile or home yet. Throwing here would skip the rest
     // of a test's after hook (its own servers), and the open handles keep the file running.
-    if (this.profile) rmSync(this.profile, { recursive: true, force: true });
-    if (this.home) rmSync(this.home, { recursive: true, force: true });
+    // Retries cover helper processes that write into the profile a moment after Chrome exits.
+    if (this.profile) rmSync(this.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    if (this.home) rmSync(this.home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
+}
+
+/**
+ * Connect to the browser endpoint of a Chrome started with --remote-debugging-port=0. Chrome
+ * names the port it picked in DevToolsActivePort ("<port>\n/devtools/browser/<id>"), but the
+ * file can exist before both lines are written, so read it until it is complete and the
+ * socket answers. Fails early when Chrome exits, and at the deadline says what was missing.
+ */
+export async function connectDevTools(chrome: ChildProcess, portFile: string, timeoutMs = envInt('E2E_CHROME_START_MS', 30_000, 1000, 600_000)): Promise<Cdp> {
+  let spawnError: Error | null = null;
+  const onError = (e: Error) => { spawnError = e; };
+  chrome.on('error', onError);
+  const deadline = Date.now() + timeoutMs;
+  let missing = `${portFile} was not written`;
+  try {
+    for (;;) {
+      if (spawnError) throw new Error(`Chrome did not start (${chrome.spawnfile}): ${(spawnError as Error).message}`);
+      if (chrome.exitCode !== null || chrome.signalCode !== null) {
+        throw new Error(`Chrome exited (${chrome.signalCode ?? `code ${chrome.exitCode}`}) before its DevTools endpoint was ready; last state: ${missing}`);
+      }
+      let text: string | null = null;
+      try {
+        text = readFileSync(portFile, 'utf8');
+      } catch {
+        // Not written yet.
+      }
+      if (text !== null) {
+        const m = /^(\d+)\r?\n(\/devtools\/browser\/[\w-]+)\s*$/.exec(text);
+        const port = m ? Number(m[1]) : 0;
+        if (!m || port < 1 || port > 65535) {
+          missing = `${portFile} is incomplete: ${JSON.stringify(text)} (want "<port>\\n/devtools/browser/<id>")`;
+        } else {
+          try {
+            return await Cdp.connect(`ws://127.0.0.1:${port}${m[2]}`, Math.max(1000, Math.min(5000, deadline - Date.now())));
+          } catch (e) {
+            missing = (e as Error).message;
+          }
+        }
+      }
+      if (Date.now() >= deadline) throw new Error(`Chrome's DevTools endpoint was not ready within ${timeoutMs} ms: ${missing} (set E2E_CHROME_START_MS to wait longer)`);
+      await sleep(100);
+    }
+  } finally {
+    chrome.off('error', onError);
+  }
+}
+
+/** Stop a child process and wait for it to exit: SIGTERM, then SIGKILL after a grace period. */
+export async function stopProcess(child: ChildProcess, graceMs = 5000): Promise<void> {
+  const gone = () => child.exitCode !== null || child.signalCode !== null || child.pid === undefined;
+  if (gone()) return;
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  const within = (ms: number) => Promise.race([exited.then(() => true), sleep(ms).then(() => false)]);
+  child.kill('SIGTERM');
+  if (await within(graceMs)) return;
+  child.kill('SIGKILL');
+  await within(2000);
 }
 
 export function pngSize(b64: string): { width: number; height: number } {
