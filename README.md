@@ -505,8 +505,9 @@ sign-ins; and Overtake supports Google Chrome only.
 
 ## Contributing
 
-Issues and pull requests are welcome. Please run `npm run typecheck`, `npm test` and
-`npm run test:e2e` before opening a pull request, and describe how you verified the change.
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says which tests to run
+for a change (typecheck, unit tests, and the end-to-end files for the area you changed; CI runs
+the full suite), the rules a change must keep, and how to write commits and pull requests.
 
 ## License
 
