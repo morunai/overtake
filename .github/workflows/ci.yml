@@ -1,5 +1,12 @@
 name: CI
 
+# Two tiers. An ordinary pull request runs the jobs `checks` and `e2e`: typecheck and unit
+# tests on Linux x86_64 and macOS, and the e2e passes most likely to catch a regression (Linux
+# headless, Linux with a window manager, GNOME on Wayland, macOS headful). The full matrix adds
+# `checks-extra` and `e2e-extra`: Linux arm64 and the passes that mostly repeat the others (bare
+# Xvfb, macOS headless). The `plan` job decides: the full matrix runs on pushes to main, the
+# nightly schedule and manual runs, and on a pull request that touches platform-sensitive files
+# or carries the label `full-ci` (read when the pull request is opened, reopened or pushed to).
 # Changes that only touch docs or the landing page do not run CI.
 on:
   push:
@@ -13,6 +20,8 @@ on:
       - '**/*.md'
       - 'docs/**'
       - 'site/**'
+  schedule:
+    - cron: '0 2 * * *'
   workflow_dispatch:
 
 permissions:
@@ -23,6 +32,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Plan (pull request tier or full matrix)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          # Files whose behaviour differs by platform: the installer, Chrome and host paths, the
+          # native host, the wire protocol, the e2e harness, CI itself and the dependencies.
+          sensitive='^(scripts/install\.mjs|scripts/platform\.mjs|scripts/doctor\.ts|bridge/.*|shared/protocol\.ts|tests/e2e/harness\.ts|\.github/workflows/.*|package\.json|package-lock\.json)$'
+          if [ "$EVENT" != pull_request ]; then
+            full=true; reason="event $EVENT"
+          elif [ "$LABELED" = true ]; then
+            full=true; reason="label full-ci"
+          elif ! changed="$(git diff --name-only "$BASE...$HEAD")"; then
+            full=true; reason="could not list the changed files"
+          elif hits="$(printf '%s\n' "$changed" | grep -E "$sensitive")"; then
+            full=true; reason="platform-sensitive files changed: $(echo $hits)"
+          else
+            full=false; reason="no platform-sensitive files changed"
+          fi
+          echo "full=$full ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+
   checks:
     name: Typecheck + unit (${{ matrix.label }})
     runs-on: ${{ matrix.runner }}
@@ -31,13 +77,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Linux x86_64
-            runner: ubuntu-latest
-          - label: Linux arm64
-            runner: ubuntu-24.04-arm
-          - label: macOS arm64
-            runner: macos-latest
-    steps:
+          - { label: Linux x86_64, runner: ubuntu-latest }
+          - { label: macOS arm64, runner: macos-latest }
+    steps: &check-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -48,6 +90,19 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+  checks-extra:
+    name: Typecheck + unit (${{ matrix.label }})
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Linux arm64, runner: ubuntu-24.04-arm }
+    steps: *check-steps
 
   # One job per e2e pass, all in parallel. `npm run test:e2e` builds dist/extension itself
   # (the harness runs scripts/install.mjs, which builds before installing the native host).
@@ -60,16 +115,10 @@ jobs:
       matrix:
         include:
           - { label: 'Linux x86_64: headless', runner: ubuntu-latest, pass: headless }
-          - { label: 'Linux x86_64: headful on Xvfb', runner: ubuntu-latest, pass: xvfb }
           - { label: 'Linux x86_64: headful on Xvfb + openbox', runner: ubuntu-latest, pass: openbox }
           - { label: 'Linux x86_64: headful on Wayland (GNOME mutter)', runner: ubuntu-latest, pass: wayland }
-          - { label: 'Linux arm64: headless', runner: ubuntu-24.04-arm, pass: headless }
-          - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb }
-          - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox }
-          - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland }
-          - { label: 'macOS arm64: headless', runner: macos-latest, pass: headless }
           - { label: 'macOS arm64: headful', runner: macos-latest, pass: headful }
-    steps:
+    steps: &e2e-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -183,6 +232,7 @@ jobs:
             npm run test:e2e'
 
       # Runs as a GNOME session: the broker's GNOME focus guard is on (tests/e2e/focus-guard.test.ts).
+      # Mutter can take over 10 seconds to open its socket on an arm64 runner; wait up to 30.
       - name: E2E (headful Chrome on Wayland, GNOME's mutter headless)
         if: matrix.pass == 'wayland'
         env:
@@ -197,7 +247,7 @@ jobs:
           dbus-run-session -- sh -c '
             mutter --headless --wayland --no-x11 --virtual-monitor 1920x1080 --wayland-display wayland-ci &
             m=$!
-            for i in $(seq 1 100); do [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] && break; sleep 0.1; done
+            for i in $(seq 1 300); do [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] && break; sleep 0.1; done
             [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] || { echo "mutter did not start"; exit 1; }
             WAYLAND_DISPLAY=wayland-ci npm run test:e2e
             s=$?
@@ -213,3 +263,21 @@ jobs:
         env:
           E2E_HEADFUL: '1'
         run: npm run test:e2e
+
+  e2e-extra:
+    name: E2E ${{ matrix.label }}
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: 'Linux x86_64: headful on Xvfb', runner: ubuntu-latest, pass: xvfb }
+          - { label: 'Linux arm64: headless', runner: ubuntu-24.04-arm, pass: headless }
+          - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb }
+          - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox }
+          - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland }
+          - { label: 'macOS arm64: headless', runner: macos-latest, pass: headless }
+    steps: *e2e-steps
