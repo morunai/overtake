@@ -1,9 +1,18 @@
 name: CI
 
+# Changes that only touch docs or the landing page do not run CI.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'site/**'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'site/**'
   workflow_dispatch:
 
 permissions:
@@ -14,23 +23,68 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux:
-    name: Linux x86_64 (unit + e2e)
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
+  checks:
+    name: Typecheck + unit (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            runner: ubuntu-latest
+          - label: Linux arm64
+            runner: ubuntu-24.04-arm
+          - label: macOS arm64
+            runner: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  # One job per e2e pass, all in parallel. `npm run test:e2e` builds dist/extension itself
+  # (the harness runs scripts/install.mjs, which builds before installing the native host).
+  e2e:
+    name: E2E ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: 'Linux x86_64: headless', runner: ubuntu-latest, pass: headless }
+          - { label: 'Linux x86_64: headful on Xvfb', runner: ubuntu-latest, pass: xvfb }
+          - { label: 'Linux x86_64: headful on Xvfb + openbox', runner: ubuntu-latest, pass: openbox }
+          - { label: 'Linux x86_64: headful on Wayland (GNOME mutter)', runner: ubuntu-latest, pass: wayland }
+          - { label: 'Linux arm64: headless', runner: ubuntu-24.04-arm, pass: headless }
+          - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb }
+          - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox }
+          - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland }
+          - { label: 'macOS arm64: headless', runner: macos-latest, pass: headless }
+          - { label: 'macOS arm64: headful', runner: macos-latest, pass: headful }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
 
       - name: Install current Google Chrome stable and prepare Xvfb
+        if: runner.os == 'Linux'
         run: |
           # The runner image can lag the stable release used on the Debian VM.
-          test "$(dpkg --print-architecture)" = amd64
-          curl --fail --location --silent --show-error --retry 3 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o "$RUNNER_TEMP/chrome.deb"
+          # Google publishes a .deb for amd64 and arm64.
+          arch="$(dpkg --print-architecture)"
+          case "$arch" in amd64|arm64) ;; *) echo "no Google Chrome .deb for $arch"; exit 1 ;; esac
+          curl --fail --location --silent --show-error --retry 3 "https://dl.google.com/linux/direct/google-chrome-stable_current_${arch}.deb" -o "$RUNNER_TEMP/chrome.deb"
           sudo apt-get update
           sudo apt-get install -y "$RUNNER_TEMP/chrome.deb" xvfb xauth openbox x11-utils ffmpeg mutter dbus-daemon dconf-service libglib2.0-bin gsettings-desktop-schemas
           google-chrome-stable --version
@@ -39,14 +93,38 @@ jobs:
           df -h /dev/shm
           uptime
 
+      - name: Install current Google Chrome stable and ffmpeg
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          # The image ships Google Chrome, but it can lag the stable release. Replace it with
+          # the current universal build at the path scripts/platform.mjs expects.
+          app="/Applications/Google Chrome.app"
+          if [ -d "$app" ]; then echo "Preinstalled: $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"; fi
+          curl --fail --location --silent --show-error --retry 3 https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg -o "$RUNNER_TEMP/chrome.dmg"
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$RUNNER_TEMP/chrome.dmg"
+          sudo rm -rf "$app"
+          sudo ditto "$mnt/Google Chrome.app" "$app"
+          hdiutil detach "$mnt"
+          echo "Installed: $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+          # Optional: record.test.ts exports an MP4 only when ffmpeg is installed.
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -version | head -1
+          sw_vers
+          printf 'Available CPUs: '; sysctl -n hw.ncpu
+          uptime
+
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
 
       - name: E2E (headless Chrome)
+        if: runner.os == 'Linux' && matrix.pass == 'headless'
         run: xvfb-run -a npm run test:e2e
 
       - name: E2E (headful Chrome on Xvfb)
+        if: matrix.pass == 'xvfb'
         env:
           E2E_HEADFUL: '1'
         run: xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
@@ -54,6 +132,7 @@ jobs:
       # A desktop session has a window manager: windows get activated, and the X pointer
       # rests over them. Openbox is a small one that behaves that way.
       - name: E2E (headful Chrome on Xvfb with a window manager)
+        if: matrix.pass == 'openbox'
         env:
           E2E_HEADFUL: '1'
         run: |
@@ -65,6 +144,7 @@ jobs:
 
       # Runs as a GNOME session: the broker's GNOME focus guard is on (tests/e2e/focus-guard.test.ts).
       - name: E2E (headful Chrome on Wayland, GNOME's mutter headless)
+        if: matrix.pass == 'wayland'
         env:
           E2E_HEADFUL: '1'
           E2E_CHROME_FLAGS: --ozone-platform=wayland
@@ -83,3 +163,13 @@ jobs:
             s=$?
             kill $m
             exit $s'
+
+      - name: E2E (headless Chrome)
+        if: runner.os == 'macOS' && matrix.pass == 'headless'
+        run: npm run test:e2e
+
+      - name: E2E (headful Chrome)
+        if: runner.os == 'macOS' && matrix.pass == 'headful'
+        env:
+          E2E_HEADFUL: '1'
+        run: npm run test:e2e
