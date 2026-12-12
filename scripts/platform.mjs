@@ -30,7 +30,7 @@ export const BROWSERS = {
     displayName: 'Brave',
     paths: {
       darwin: ['/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'],
-      linux: ['/usr/bin/brave-browser', '/usr/bin/brave-browser-stable'],
+      linux: ['/usr/bin/brave-browser', '/usr/bin/brave-browser-stable', '/opt/brave.com/brave/brave'],
     },
     // Standard Brave user-data locations with the Chromium NativeMessagingHosts suffix.
     // Unverified here with a live browser; full CI exercises macOS and Linux.
@@ -43,7 +43,7 @@ export const BROWSERS = {
     displayName: 'Microsoft Edge',
     paths: {
       darwin: ['/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'],
-      linux: ['/usr/bin/microsoft-edge-stable', '/usr/bin/microsoft-edge'],
+      linux: ['/usr/bin/microsoft-edge-stable', '/usr/bin/microsoft-edge', '/opt/microsoft/msedge/msedge'],
     },
     nativeHosts: {
       darwin: 'Library/Application Support/Microsoft Edge/NativeMessagingHosts',
@@ -55,7 +55,7 @@ export const BROWSERS = {
     paths: {
       darwin: ['/Applications/Chromium.app/Contents/MacOS/Chromium'],
       // Common distro package locations. Snap installs usually block native messaging.
-      linux: ['/usr/bin/chromium', '/usr/bin/chromium-browser'],
+      linux: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/lib/chromium/chromium', '/usr/lib/chromium-browser/chromium-browser'],
     },
     nativeHosts: {
       darwin: 'Library/Application Support/Chromium/NativeMessagingHosts',
@@ -103,6 +103,40 @@ export function chromeVersion(os = platform()) {
   } catch {
     return '';
   }
+}
+
+/** Version with Chromium's major component, including Brave's four-part build version. */
+export function browserVersion(browser = 'chrome', os = platform()) {
+  if (browser === 'chrome') return chromeVersion(os);
+  try {
+    const exe = browserPath(browser, os);
+    if (!exe || !existsSync(exe)) return '';
+    // Read app metadata on macOS, as for Chrome, without starting the browser.
+    const bundle = os === 'darwin' && exe.match(/^(.*\.app)\/Contents\/MacOS\/[^/]+$/)?.[1];
+    if (bundle) {
+      const version = execFileSync('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', join(bundle, 'Contents', 'Info.plist')], { encoding: 'utf8' }).trim();
+      return /^\d+\.\d+\.\d+\.\d+$/.test(version) ? version : '';
+    }
+    const out = execFileSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+    return out.match(/(\d+\.\d+\.\d+\.\d+)/)?.[1] ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** Existing per-user registrations, including ones whose launchers need repair. */
+export function browserRegistrations(os = platform(), home = homedir(), env = process.env, exists = existsSync) {
+  if (!SUPPORTED_PLATFORMS.includes(os)) return [];
+  return Object.entries(BROWSERS).flatMap(([key, info]) => {
+    const manifestPath = join(nativeHostsDir(os, home, env, key), 'dev.overtake.broker.json');
+    return exists(manifestPath) ? [{ key, name: info.displayName, manifestPath }] : [];
+  });
+}
+
+export function registrationWarning(registrations) {
+  if (registrations.length < 2) return '';
+  return `warn  Overtake is registered with ${registrations.map((r) => r.name).join(', ')}. Only the first browser started serves agents. Unregister the others with:\n` +
+    registrations.map((r) => `      ${r.uninstall || `node scripts/install.mjs --uninstall --browser ${r.key}`}`).join('\n');
 }
 
 /** Per-user NativeMessagingHosts for the selected browser's default user-data dir.

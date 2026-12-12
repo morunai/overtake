@@ -104,9 +104,17 @@ mode and **Load unpacked** steps. Keep Brave running while doctor waits for the 
 Use `npm run install:host -- --browser brave` for updates, and
 `node scripts/install.mjs --browser brave --uninstall` to remove the Brave registration.
 
+One browser serves agents at a time. The first registered browser started owns the shared
+broker. `spaces_list` and doctor show which browser serves agents. If more than one browser
+has the host registered, install and doctor warn you to unregister the others with
+`node scripts/install.mjs --uninstall --browser <name>`. Doctor checks versions for registered
+browsers and the browser serving agents. An installed but unregistered browser is informational.
+
 Edge and Chromium should work with `--browser edge` and `--browser chromium`. For another Chromium
 browser, use `--host-dir "/path/to/NativeMessagingHosts"`. This is the host directory itself,
-not a profile directory. `--host-dir` overrides `--browser`; it cannot be combined with
+not a profile directory. Validate that registration with
+`npm run doctor -- --host-dir "/path/to/NativeMessagingHosts"`; doctor does not require a known
+browser executable in this mode. `--host-dir` overrides `--browser`; it cannot be combined with
 `--user-data-dir`. `--home` still selects Overtake's state directory. See
 [Other Chromium browsers](README.md#other-chromium-browsers) for CI coverage and limitations.
 

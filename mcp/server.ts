@@ -185,8 +185,11 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
 // ---------------------------------------------------------------------------
 // Spaces and control
 
-server.registerTool('spaces_list', { description: 'List Spaces with owner, control state (AGENT_CONTROL, AGENT_PAUSED, USER_CONTROL, STOPPED), status and tabs. `you` is your agent key.', inputSchema: {} },
-  wrap(async () => ({ you: client.agentKey, name: client.agentName, spaces: await engine.listSpaces() })));
+server.registerTool('spaces_list', { description: 'List the browser serving agents and Spaces with owner, control state (AGENT_CONTROL, AGENT_PAUSED, USER_CONTROL, STOPPED), status and tabs. `you` is your agent key.', inputSchema: {} },
+  wrap(async () => {
+    const spaces = await engine.listSpaces();
+    return { you: client.agentKey, name: client.agentName, browser: client.browser, spaces };
+  }));
 
 server.registerTool('spaces_create', {
   description: 'Create an agent Space: a dedicated Chrome window (opened without stealing focus) owned by you, with one tab. Returns spaceId and tabId. Note: Spaces share the Chrome profile (cookies/logins).',

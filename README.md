@@ -167,12 +167,18 @@ Load `dist/extension` in `brave://extensions` with Developer mode and **Load unp
 **Edge and Chromium should work**, but are not tested in CI: use `--browser edge` or
 `--browser chromium` with the same install command, then load the extension in that browser.
 Chrome remains the default (`--browser chrome`). Each registration uses the same fixed extension id
-and local broker. `npm run doctor` reports executables and host registrations for all four browsers.
+and local broker. One browser serves agents at a time: the first registered browser started owns
+the broker. `spaces_list` and doctor show which browser serves agents. If several browsers have
+the host registered, install and doctor warn you to unregister the others with
+`node scripts/install.mjs --uninstall --browser <name>`.
+`npm run doctor` checks the versions of registered browsers and the browser serving agents;
+an installed but unregistered browser is informational.
 
 For another Chromium browser, pass its per-user native messaging directory directly:
 
 ```bash
 npm run install:host -- --host-dir "/path/to/NativeMessagingHosts"
+npm run doctor -- --host-dir "/path/to/NativeMessagingHosts"
 ```
 
 Use the same `--browser` or `--host-dir` option with `node scripts/install.mjs --uninstall`

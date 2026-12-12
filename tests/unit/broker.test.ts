@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import net from 'node:net';
 import { NativeReader, encodeNative } from '../../bridge/native-io.ts';
 import { BrokerClient } from '../../mcp/broker-client.ts';
+import { identifyBrowser } from '../../bridge/browser.ts';
 
 const home = mkdtempSync(join(tmpdir(), 'overtake-broker-'));
 const TOKEN = 'a'.repeat(64);
@@ -89,6 +90,7 @@ test('a raw socket that never authenticates cannot send requests', async () => {
 test('requests are stamped with the connection agentKey and responses routed back', async () => {
   const c = new BrokerClient({ socketPath: sock, token: TOKEN, agentKey: 'agentone_1', agentName: 'one' });
   await c.connect();
+  assert.deepEqual(c.browser, await identifyBrowser(process.platform, process.pid));
   const hello = await nextMsg((m) => m.t === 'agent' && m.agentKey === 'agentone_1');
   assert.equal(hello.connected, true);
   const p = c.request('spaces.list', { agentKey: 'spoofed_999' });
@@ -144,6 +146,7 @@ test('reconnect proof is derived from a private secret and never sent to other c
   await new Promise((r) => raw.on('connect', r));
   raw.write(JSON.stringify({ t: 'hello', protocol: 1, token: TOKEN, agentKey: 'proofagent_1', agentName: 'proof', reconnectSecret: secret, reconnectProof: 'forged' }) + '\n');
   const welcome = await new Promise<string>((r) => raw.once('data', (d) => r(String(d))));
+  assert.deepEqual(JSON.parse(welcome.trim()).browser, await identifyBrowser(process.platform, process.pid));
   const announced = await nextMsg((m) => m.t === 'agent' && m.agentKey === 'proofagent_1' && m.connected === true);
   assert.equal(announced.reconnectProof, createHash('sha256').update(secret).digest('hex'));
   assert.doesNotMatch(JSON.stringify(announced) + welcome, new RegExp(secret));

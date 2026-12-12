@@ -96,6 +96,24 @@ test('installer accepts an exact host directory and uses it for uninstall', () =
   assert.equal(existsSync(manifest), false);
 });
 
+test('installer warns when another browser is registered, keeps both, and stops warning after uninstall', () => {
+  const { userHome, run } = installFixture();
+  const chrome = run();
+  assert.equal(chrome.status, 0, chrome.stderr);
+  assert.doesNotMatch(chrome.stdout, /warn  Overtake/);
+  const brave = run('--browser', 'brave');
+  assert.equal(brave.status, 0, brave.stderr);
+  assert.match(brave.stdout, /warn  Overtake is registered with Google Chrome, Brave\. Only the first browser started serves agents/);
+  for (const browser of ['chrome', 'brave']) {
+    assert.match(brave.stdout, new RegExp(`node scripts/install.mjs --uninstall --browser ${browser}`));
+    assert.ok(existsSync(join(nativeHostsDir(platform(), userHome, {}, browser), 'dev.overtake.broker.json')));
+  }
+  assert.equal(run('--uninstall').status, 0);
+  const again = run('--browser', 'brave');
+  assert.equal(again.status, 0, again.stderr);
+  assert.doesNotMatch(again.stdout, /warn  Overtake/);
+});
+
 test('installer keeps user-data-dir and home independent of browser selection', () => {
   const { fixture, state, run } = installFixture();
   const profile = join(fixture, 'profile');

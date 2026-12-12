@@ -1,10 +1,12 @@
-// Doctor only reads these fixtures. A missing access token stops it before socket probing.
+// Run doctor against isolated registrations and a miniature checkout. Probe injection
+// exercises the complete success path without opening a socket or launching a browser.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { nativeHostsDir } from '../../scripts/platform.mjs';
 
 const root = join(import.meta.dirname, '..', '..');
@@ -13,6 +15,12 @@ after(() => rmSync(base, { recursive: true, force: true }));
 
 function fixture() {
   const home = mkdtempSync(join(base, 'home-'));
+  const checkout = join(home, 'checkout');
+  mkdirSync(join(checkout, 'scripts'), { recursive: true });
+  for (const file of ['doctor.ts', 'platform.mjs', 'shell-quote.mjs']) copyFileSync(join(root, 'scripts', file), join(checkout, 'scripts', file));
+  for (const dir of ['bridge', 'mcp', 'node_modules']) symlinkSync(join(root, dir), join(checkout, dir), 'dir');
+  mkdirSync(join(checkout, 'dist', 'extension'), { recursive: true });
+  writeFileSync(join(checkout, 'dist', 'extension', 'manifest.json'), '{}');
   const executable = join(home, 'browser');
   writeFileSync(executable, '#!/bin/sh\nprintf "Google Chrome 125.0.0.0\\n"\n');
   chmodSync(executable, 0o700);
@@ -26,13 +34,28 @@ function fixture() {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'dev.overtake.broker.json'), content);
   };
+  const doctor = join(checkout, 'scripts', 'doctor.ts');
   const run = () => {
-    const result = spawnSync(process.execPath, [join(root, 'scripts', 'doctor.ts')], { env, encoding: 'utf8', timeout: 15_000 });
+    const result = spawnSync(process.execPath, [doctor], { env, encoding: 'utf8', timeout: 15_000 });
     assert.equal(result.status, 1, `${result.stderr}\n${result.error ?? ''}`);
     assert.match(result.stdout, /FAIL  access token/);
     return result.stdout;
   };
-  return { executable, env, register, run };
+  const ready = () => {
+    mkdirSync(env.OVERTAKE_HOME, { recursive: true });
+    writeFileSync(join(env.OVERTAKE_HOME, 'token'), 'a'.repeat(64), { mode: 0o600 });
+  };
+  const probe = (browser = { key: 'brave', name: 'Brave' }, args: string[] = [], connected = true) => {
+    const code = `import { runDoctor } from ${JSON.stringify(pathToFileURL(doctor).href)};
+      process.exitCode = await runDoctor({ args: ${JSON.stringify(args)}, probe: async () => {
+        console.log('probe called');
+        return ${connected ? "{ ok: true, version: 'test'," : "{ ok: false, reason: 'Extension not ready',"} browser: ${JSON.stringify(browser)} };
+      } });`;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env, encoding: 'utf8', timeout: 15_000 });
+    assert.equal(result.error, undefined, result.stderr);
+    return result;
+  };
+  return { home, executable, env, register, run, ready, probe, doctor };
 }
 
 test('doctor reports missing executable and registration for each browser', () => {
@@ -85,4 +108,110 @@ test('doctor still rejects malformed manifests, missing launchers and old Chrome
   assert.match(output, /FAIL  broker registered with Brave\n.*registered broker .*missing/);
   assert.match(output, /FAIL  broker registered with Microsoft Edge/);
   assert.match(output, /install:host -- --browser brave/);
+});
+
+test('doctor probes Brave when an installed but unregistered Chrome is old or unreadable', () => {
+  const { home, executable, env, register, ready, probe } = fixture();
+  ready();
+  env.BRAVE_PATH = executable;
+  env.CHROME_PATH = join(home, 'old-chrome');
+  register('brave');
+  for (const output of ['Google Chrome 124.0.0.0', 'unreadable']) {
+    writeFileSync(env.CHROME_PATH, `#!/bin/sh\nprintf '${output}\\n'\n`, { mode: 0o700 });
+    const result = probe();
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /note  Google Chrome: (124\.0\.0\.0|version unreadable); not registered/);
+    assert.match(result.stdout, /probe called/);
+    assert.match(result.stdout, /ok    served by: Brave \(brave\)/);
+    assert.doesNotMatch(result.stdout, /FAIL/);
+  }
+});
+
+test('doctor validates a browser reported by the broker even when it is not registered', () => {
+  const { home, executable, env, register, ready, probe } = fixture();
+  ready();
+  env.BRAVE_PATH = executable;
+  env.CHROME_PATH = join(home, 'old-chrome');
+  writeFileSync(env.CHROME_PATH, '#!/bin/sh\nprintf "Google Chrome 124.0.0.0\\n"\n', { mode: 0o700 });
+  register('brave');
+  const result = probe({ key: 'chrome', name: 'Google Chrome' });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /ok    served by: Google Chrome \(chrome\)/);
+  assert.match(result.stdout, /FAIL  Google Chrome 124\.0\.0\.0/);
+});
+
+test('doctor identifies the broker even when the extension is not ready', () => {
+  const { executable, env, register, ready, probe } = fixture();
+  ready();
+  env.BRAVE_PATH = executable;
+  register('brave');
+  const result = probe({ key: 'brave', name: 'Brave' }, [], false);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /FAIL  extension: Extension not ready/);
+  assert.match(result.stdout, /ok    served by: Brave \(brave\)/);
+});
+
+test('doctor succeeds for Chrome alone with the existing labels and the served by line', () => {
+  const { executable, env, register, ready, probe } = fixture();
+  ready();
+  env.CHROME_PATH = executable;
+  register('chrome');
+  const result = probe({ key: 'chrome', name: 'Google Chrome' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(result.stdout.includes(`ok    Google Chrome: 125.0.0.0 (CHROME_PATH: ${executable})`));
+  assert.match(result.stdout, /ok    broker registered with Chrome\nnote  broker registered with Brave: not installed/);
+  assert.match(result.stdout, /ok    extension connected: version test\nok    served by: Google Chrome \(chrome\)/);
+  assert.match(result.stdout, /\nAll set\. Register the MCP server/);
+  assert.doesNotMatch(result.stdout, /FAIL|warn  Overtake|note  Google Chrome:/);
+});
+
+test('doctor warns about multiple registrations and validates every registered browser', () => {
+  const { executable, env, register, ready, probe } = fixture();
+  ready();
+  env.CHROME_PATH = env.BRAVE_PATH = executable;
+  register('chrome');
+  register('brave');
+  const result = probe();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /warn  Overtake is registered with Google Chrome, Brave\. Only the first browser started serves agents/);
+  assert.match(result.stdout, /node scripts\/install.mjs --uninstall --browser chrome/);
+  assert.match(result.stdout, /node scripts\/install.mjs --uninstall --browser brave/);
+  writeFileSync(executable, '#!/bin/sh\nprintf "124.0.0.0\\n"\n');
+  const old = probe();
+  assert.equal(old.status, 1, old.stdout + old.stderr);
+  assert.match(old.stdout, /FAIL  Brave 124\.0\.0\.0/);
+});
+
+test('doctor host-dir accepts a custom manifest without any known browser executable', () => {
+  const { home, executable, ready, probe } = fixture();
+  ready();
+  const hosts = join(home, "custom browser's hosts");
+  mkdirSync(hosts);
+  const manifest = join(hosts, 'dev.overtake.broker.json');
+  writeFileSync(manifest, JSON.stringify({ path: executable }));
+  const result = probe({ key: 'unknown', name: 'custom-browser' }, ['--host-dir', hosts]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /ok    broker registered with custom host directory/);
+  assert.match(result.stdout, /ok    served by: custom-browser \(unknown\)/);
+  assert.doesNotMatch(result.stdout, /FAIL/);
+  for (const content of ['{bad json', JSON.stringify({ path: join(home, 'missing-launcher') })]) {
+    writeFileSync(manifest, content);
+    const bad = probe({ key: 'unknown', name: 'custom-browser' }, ['--host-dir', hosts]);
+    assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+    assert.match(bad.stdout, /FAIL  broker registered with custom host directory/);
+    assert.match(bad.stdout, /install:host -- --host-dir/);
+  }
+  rmSync(manifest);
+  const missing = probe({ key: 'unknown', name: 'custom-browser' }, ['--host-dir', hosts]);
+  assert.equal(missing.status, 1, missing.stdout + missing.stderr);
+  assert.match(missing.stdout, /FAIL  broker registered in custom host directory/);
+});
+
+test('doctor rejects host-dir without a value', () => {
+  const { doctor, env } = fixture();
+  for (const args of [['--host-dir'], ['--host-dir', '--wait', '1']]) {
+    const result = spawnSync(process.execPath, [doctor, ...args], { env, encoding: 'utf8', timeout: 15_000 });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--host-dir requires a value/);
+  }
 });

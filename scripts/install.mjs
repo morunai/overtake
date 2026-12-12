@@ -12,13 +12,13 @@
 
 import { mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { shellQuote } from './shell-quote.mjs';
-import { browserInfo, nativeHostsDir, stableNodePath } from './platform.mjs';
+import { browserInfo, browserRegistrations, registrationWarning, nativeHostsDir, stableNodePath } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -80,6 +80,17 @@ for (const d of hostDirs) {
   mkdirSync(d, { recursive: true });
   writeFileSync(join(d, `${HOST}.json`), JSON.stringify(manifest, null, 2) + '\n');
 }
+
+const registrations = browserRegistrations();
+for (const d of hostDirs) {
+  const manifestPath = join(d, `${HOST}.json`);
+  if (!registrations.some((r) => resolve(r.manifestPath) === resolve(manifestPath))) {
+    registrations.push({ key: browser, name: hostDir ? 'custom host directory' : browserInfo(browser).displayName, manifestPath,
+      uninstall: `node scripts/install.mjs --uninstall ${hostDir ? '--host-dir ' + shellQuote(hostDir) : '--user-data-dir ' + shellQuote(userDataDir)}` });
+  }
+}
+const warning = registrationWarning(registrations);
+if (warning) console.log(warning);
 
 // 4. Build the extension. Tests skip this: Chrome may be running the unpacked
 //    build from this checkout, and a rebuild would swap it underneath.

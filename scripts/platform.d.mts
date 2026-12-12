@@ -11,5 +11,9 @@ export declare function browserInfo(browser?: string): BrowserInfo;
 export declare function browserPath(browser?: string, os?: string, env?: Record<string, string | undefined>, exists?: (path: string) => boolean): string | null;
 export declare function chromePath(os?: string): string | null;
 export declare function chromeVersion(os?: string): string;
+export declare function browserVersion(browser?: string, os?: string): string;
+export interface BrowserRegistration { key: string; name: string; manifestPath: string; uninstall?: string }
+export declare function browserRegistrations(os?: string, home?: string, env?: Record<string, string | undefined>, exists?: (path: string) => boolean): BrowserRegistration[];
+export declare function registrationWarning(registrations: BrowserRegistration[]): string;
 export declare function nativeHostsDir(os?: string, home?: string, env?: Record<string, string | undefined>, browser?: string): string;
 export declare function stableNodePath(execPath?: string, real?: (path: string) => string): string;
