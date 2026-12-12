@@ -1,0 +1,132 @@
+name: Debug keystrokes
+on:
+  push:
+    branches: ['debug/**']
+permissions:
+  contents: read
+jobs:
+  repro:
+    name: Repro ${{ matrix.pass }} ${{ matrix.shard }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      REPRO_MS: '1200000'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-latest, pass: headful, shard: 1 }
+          - { runner: macos-latest, pass: headful, shard: 2 }
+          - { runner: ubuntu-latest, pass: openbox, shard: 1 }
+          - { runner: ubuntu-latest, pass: openbox, shard: 2 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install current Google Chrome stable and prepare Xvfb
+        if: runner.os == 'Linux'
+        run: |
+          # The runner image can lag the stable release used on the Debian VM.
+          # Google publishes a .deb for amd64 and arm64.
+          arch="$(dpkg --print-architecture)"
+          case "$arch" in amd64|arm64) ;; *) echo "no Google Chrome .deb for $arch"; exit 1 ;; esac
+          curl --fail --location --silent --show-error --retry 3 "https://dl.google.com/linux/direct/google-chrome-stable_current_${arch}.deb" -o "$RUNNER_TEMP/chrome.deb"
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/chrome.deb" xvfb xauth openbox x11-utils ffmpeg mutter dbus-daemon dconf-service libglib2.0-bin gsettings-desktop-schemas
+          google-chrome-stable --version
+          printf 'Available CPUs: '; nproc
+          free -h
+          df -h /dev/shm
+          uptime
+
+      - name: Install current Google Chrome stable and ffmpeg
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          # A fresh runner indexes its disks for Spotlight for minutes after boot and keeps all
+          # CPUs busy; the e2e tests time input in milliseconds. Indexing is of no use here.
+          sudo mdutil -a -i off
+          # The image ships Google Chrome, but it can lag the stable release. Replace it with
+          # the current universal build at the path scripts/platform.mjs expects.
+          app="/Applications/Google Chrome.app"
+          if [ -d "$app" ]; then echo "Preinstalled: $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"; fi
+          curl --fail --location --silent --show-error --retry 3 https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg -o "$RUNNER_TEMP/chrome.dmg"
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$RUNNER_TEMP/chrome.dmg"
+          sudo rm -rf "$app"
+          sudo ditto "$mnt/Google Chrome.app" "$app"
+          hdiutil detach "$mnt"
+          echo "Installed: $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+          # Optional: record.test.ts exports an MP4 only when ffmpeg is installed.
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -version | head -1
+          sw_vers
+          printf 'Available CPUs: '; sysctl -n hw.ncpu
+          uptime
+          top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
+
+      # The tests open a 1280x860 window; a smaller screen shrinks it and the test pages wrap
+      # and scroll. Switch the main display to the smallest mode of at least 1920x1080.
+      - name: Use a 1920x1080 display
+        if: runner.os == 'macOS' && matrix.pass == 'headful'
+        run: |
+          cat > "$RUNNER_TEMP/display.swift" <<'EOF'
+          import CoreGraphics
+          let d = CGMainDisplayID()
+          print("Display before: \(CGDisplayPixelsWide(d))x\(CGDisplayPixelsHigh(d))")
+          let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+          let modes = (CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode]) ?? []
+          print("Modes: " + modes.map { "\($0.width)x\($0.height)" }.joined(separator: " "))
+          if let m = modes.filter({ $0.width >= 1920 && $0.height >= 1080 }).min(by: { $0.width * $0.height < $1.width * $1.height }) {
+            var cfg: CGDisplayConfigRef?
+            CGBeginDisplayConfiguration(&cfg)
+            CGConfigureDisplayWithDisplayMode(cfg, d, m, nil)
+            print("Configure: \(CGCompleteDisplayConfiguration(cfg, .forSession).rawValue)")
+          }
+          print("Display after: \(CGDisplayPixelsWide(d))x\(CGDisplayPixelsHigh(d))")
+          EOF
+          swift "$RUNNER_TEMP/display.swift"
+
+      - run: npm ci
+
+      # Start the tests once the boot-time work is done: the 1-minute load average below the
+      # CPU count, or after 3 minutes at most.
+      - name: Wait for the runner to settle
+        if: runner.os == 'macOS'
+        run: |
+          n="$(sysctl -n hw.ncpu)"
+          for i in $(seq 1 36); do
+            l="$(sysctl -n vm.loadavg | awk '{print $2}')"
+            echo "load $l on $n CPUs"
+            awk -v l="$l" -v n="$n" 'BEGIN { exit !(l < n) }' && break
+            sleep 5
+          done
+          top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
+
+      # A desktop session has a window manager: windows get activated, and the X pointer
+      # rests over them. Openbox is a small one that behaves that way.
+      - name: E2E (headful Chrome on Xvfb with a window manager)
+        if: matrix.pass == 'openbox'
+        env:
+          E2E_HEADFUL: '1'
+        run: |
+          xvfb-run -a -s "-screen 0 1920x1080x24" sh -c '
+            openbox &
+            for i in $(seq 1 50); do xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id" && break; sleep 0.1; done
+            xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" || { echo "openbox did not start"; exit 1; }
+            npm run build && node --test tests/e2e/zz-ci-repro.test.ts'
+
+      # Runs as a GNOME session: the broker's GNOME focus guard is on (tests/e2e/focus-guard.test.ts).
+      # Mutter can take over 10 seconds to open its socket on an arm64 runner; wait up to 30.
+      - name: E2E (headful Chrome)
+        if: runner.os == 'macOS' && matrix.pass == 'headful'
+        env:
+          E2E_HEADFUL: '1'
+        run: npm run build && node --test tests/e2e/zz-ci-repro.test.ts
+
