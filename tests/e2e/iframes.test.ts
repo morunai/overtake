@@ -329,10 +329,20 @@ test('every frame level is checked, scaled frames map per axis, and top-page mat
   await A.call('browser_wait', { tabId, selector: '#run' });
   await A.call('browser_click', { tabId, target: 'text=Run query' });
   assert.equal(await inFeature('runs'), 1);
-  // Many matches inside a frame do not slow down a match in the top document.
-  await A.call('browser_evaluate', { tabId, expression: `(() => { const d = document.getElementById('feature').contentDocument; for (let i = 0; i < 3000; i++) { const b = d.createElement('button'); b.textContent = 'Top button'; d.body.append(b); } return 1; })()` });
-  const r = await A.call('browser_click', { tabId, target: 'text=Top button' });
-  assert.ok(r.timingMs.resolve < 150, JSON.stringify(r.timingMs));
+  // Many matches inside a frame do not slow down a match in the top document: a match there
+  // ends the search before any frame is scanned. Counted, not timed, so a slow machine does not
+  // fail it: the text search reads a document's elements with querySelectorAll('body *').
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    const d = document.getElementById('feature').contentDocument;
+    for (let i = 0; i < 3000; i++) { const b = d.createElement('button'); b.textContent = 'Top button'; d.body.append(b); }
+    window.__frameScans = 0;
+    const all = d.querySelectorAll.bind(d);
+    d.querySelectorAll = (sel) => { if (sel === 'body *') window.__frameScans++; return all(sel); };
+    return 1;
+  })()` });
+  await A.call('browser_click', { tabId, target: 'text=Top button' });
+  const scans = await A.call('browser_evaluate', { tabId, expression: 'window.__frameScans' });
+  assert.equal(scans.value, 0, 'the frame with 3000 matches was not searched');
 });
 
 test('rotated frames are not clicked unchecked; hidden copies do not get in the way', async () => {
