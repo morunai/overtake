@@ -118,9 +118,14 @@ async function loaded(tabId: number, part: string) {
   assert.fail(`the tab did not load ${part}`);
 }
 
-async function waitFor(expression: string, what: string) {
-  for (let i = 0; i < 200; i++) {
+/** Wait until the hook reached its point. CI runners can take seconds for a whole action; if
+ *  the action ends first, fail with what it answered instead of a bare timeout. */
+async function waitFor(expression: string, what: string, action: Promise<unknown>) {
+  let ended: string | undefined;
+  action.then((v) => { ended = `it answered ${JSON.stringify(v)}`; }, (e: Error) => { ended = `it failed: ${code(e)}: ${e.message}`; });
+  for (const until = Date.now() + 10_000; Date.now() < until;) {
     if (await h.eval(sw, expression)) return;
+    if (ended) assert.fail(`the action ended before ${what}: ${ended}`);
     await sleep(10);
   }
   assert.fail(`timed out waiting for ${what}`);
@@ -147,7 +152,7 @@ test('a press whose reply comes after the deadline is reported as dispatched, no
       params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
     });
     void pending.catch(() => {});
-    await waitFor('!!hooked.done', 'the press to be sent');
+    await waitFor('!!hooked.done', 'the press to be sent', pending);
     const human = await h.humanSession('late-reply=1');
     assert.equal(await h.eval(human, 'window.downs'), 1, 'the press reached the page');
     await assert.rejects(pending, (e: Error) => {
@@ -179,7 +184,7 @@ test('a timed-out input sends nothing, even when the worker clock lags the timer
       params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
     });
     void pending.catch(() => {});
-    await waitFor('!!hooked.done', 'the gate command to be held');
+    await waitFor('!!hooked.done', 'the gate command to be held', pending);
     await assert.rejects(pending, (e: Error) => code(e) === 'TIMEOUT');
     // The timer can fire while Date.now() is still short of the deadline (it may run a
     // millisecond early, and the wall clock can be set back). Make that lag certain.
@@ -212,7 +217,7 @@ test('a click whose release ends the debugger session reports the click, not "ex
       return result;`);
     const clicked = A.call('browser_click', { tabId, target: '#btn' });
     void clicked.catch(() => {});
-    await waitFor('!!hooked.done', 'the release to be sent');
+    await waitFor('!!hooked.done', 'the release to be sent', clicked);
     assert.equal(await h.eval(human, `document.getElementById('count').dataset.count`), '1', 'the click reached the page');
     await h.eval(sw, 'hooked.done()');
     const outcome = await clicked.then(() => null, (e: Error) => e);
@@ -245,7 +250,7 @@ test('input that completed is not reported as interrupted when only restoring th
       params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
     });
     void pending.catch(() => {});
-    await waitFor('!!hooked.done', 'cleanup to be held');
+    await waitFor('!!hooked.done', 'cleanup to be held', pending);
     const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
     assert.ok(!('error' in outcome), `the press completed, but the agent was told: ${'error' in outcome ? `${code(outcome.error)}: ${outcome.error.message}` : ''}`);
     assert.deepEqual(outcome.value, {}, 'the same answer as an input call that finishes');
@@ -288,7 +293,7 @@ test('a pointer drag whose release ends the debugger session reports the drag, n
       return result;`);
     const dragged = A.call('browser_drag', { tabId, from: '#from', to: '#to' });
     void dragged.catch(() => {});
-    await waitFor('!!hooked.done', 'the release to be sent');
+    await waitFor('!!hooked.done', 'the release to be sent', dragged);
     assert.deepEqual(await h.eval(human, 'window.drag'), { down: 1, up: 1 }, 'the drag reached the page');
     await h.eval(sw, 'hooked.done()');
     const outcome = await dragged.then(() => null, (e: Error) => e);
@@ -324,7 +329,7 @@ test('a refused step never counts as completed input, even when cleanup runs ove
       params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
     });
     void pending.catch(() => {});
-    await waitFor('!!hooked.done', 'cleanup after the refusal to be held');
+    await waitFor('!!hooked.done', 'cleanup after the refusal to be held', pending);
     const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
     assert.ok('error' in outcome, `a refused press was reported as done: ${JSON.stringify('value' in outcome ? outcome.value : null)}`);
     assert.equal(code(outcome.error), 'TIMEOUT', `${code(outcome.error)}: ${outcome.error.message}`);
@@ -350,7 +355,7 @@ test('a drag is not reported as done while it still waits for a late native drag
     await hookTimers();
     const pending = client.request('input.batch', { tabId, steps: dragSteps({ x: 80, y: 340 }, { x: 440, y: 340 }) });
     void pending.catch(() => {});
-    await waitFor('!!hooked.waitHeld', 'the wait for a native drag');
+    await waitFor('!!hooked.waitHeld', 'the wait for a native drag', pending);
     await h.eval(sw, 'hooked.fire()');
     const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
     assert.ok('error' in outcome, `the drag was reported as done before its path was settled: ${JSON.stringify('value' in outcome ? outcome.value : null)}`);
@@ -387,7 +392,7 @@ test('a native drag cancel is not counted until Chrome has it', async () => {
     await h.eval(sw, 'hooked.fakeFrame = true');
     const pending = client.request('input.batch', { tabId, steps: dragSteps({ x: 80, y: 340 }, { x: 440, y: 340 }) });
     void pending.catch(() => {});
-    await waitFor('!!hooked.go', 'the gate to open for the cancel');
+    await waitFor('!!hooked.go', 'the gate to open for the cancel', pending);
     await h.eval(sw, 'hooked.fire()');
     const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
     assert.ok('error' in outcome, `the drag was reported as cancelled before the cancel was sent: ${JSON.stringify('value' in outcome ? outcome.value : null)}`);
