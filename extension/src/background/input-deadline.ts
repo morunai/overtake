@@ -55,6 +55,60 @@ export class CommandDeadline {
  *    interception event can arrive just after the pointer release). */
 export interface DragPath { native: boolean; cancelled: boolean; deciding?: boolean }
 
+/** Which tail a drag burst takes, decided once. A native drag the page starts before the
+ *  decision switches the burst to the native tail. The decision is made when the short wait for
+ *  a late interception ends, or as soon as the burst's debugger session ended, since no
+ *  interception can arrive from it any more. An interception after that does not change the
+ *  path or the result: it is kept as `late`, only to be cancelled. */
+export class DragDecision {
+  readonly #alive: () => boolean;
+  #data: unknown = null;
+  #late: unknown = null;
+  #settled = false;
+  #cancelled = false;
+
+  /** `alive`: whether the burst still owns its debugger session. */
+  constructor(alive: () => boolean) {
+    this.#alive = alive;
+  }
+
+  #decided(): boolean {
+    if (!this.#settled && !this.#data && !this.#alive()) this.#settled = true;
+    return this.#settled;
+  }
+
+  /** Chrome intercepted a native drag the page started. */
+  intercepted(data: unknown) {
+    if (this.#data) return;
+    if (this.#decided()) this.#late ??= data;
+    else this.#data = data;
+  }
+
+  /** The wait for a late native drag is over: the path no longer changes. */
+  settle() {
+    this.#settled = true;
+  }
+
+  /** The dragCancel that ends an uncompletable native drag was dispatched and confirmed. */
+  cancelConfirmed() {
+    this.#cancelled = true;
+  }
+
+  /** The native drag the burst drives, if the page started one in time. */
+  get data(): unknown {
+    return this.#data;
+  }
+
+  /** A native drag intercepted after the decision: never driven, only cancelled. */
+  get late(): unknown {
+    return this.#late;
+  }
+
+  path(): DragPath {
+    return { native: !!this.#data, cancelled: this.#cancelled, deciding: !this.#data && !this.#decided() };
+  }
+}
+
 /** Whether a step runs on the burst's current path. A drag carries two mutually exclusive
  *  tails: pointer steps (moves and the release) unless the page started a native drag, and
  *  native drag events only if it did and the drag was not cancelled. */

@@ -38,22 +38,48 @@ after(async () => {
 async function hookCommands(tabId: number, hook: string) {
   await h.eval(sw, `(() => {
     const send = chrome.debugger.sendCommand;
-    globalThis.hooked = { restore: () => { chrome.debugger.sendCommand = send; }, sent: [] };
+    globalThis.hooked = { restore: () => { chrome.debugger.sendCommand = send; }, sent: [], commands: [] };
     chrome.debugger.sendCommand = async (...args) => {
       if (args[0].tabId !== ${tabId}) return send.apply(chrome.debugger, args);
       if (args[1].startsWith('Input.dispatch')) hooked.sent.push(args[2].type);
+      hooked.commands.push(args[1] === 'Input.setInterceptDrags' ? args[1] + ':' + args[2].enabled : args[1]);
       return (async (args, send) => { ${hook} })(args, (...a) => send.apply(chrome.debugger, a));
     };
   })()`);
 }
 
-async function unhook() {
-  await h.eval(sw, `(() => {
-    if (globalThis.realSetTimeout) { globalThis.setTimeout = realSetTimeout; delete globalThis.realSetTimeout; }
-    if (!globalThis.hooked) return;
-    hooked.restore(); hooked.done?.(); hooked.resumeWait?.(); hooked.go?.();
-    delete globalThis.hooked; Date.now = globalThis.realNow ?? Date.now;
+interface Teardown { resumed?: boolean; ended?: boolean; sent?: string[] }
+
+/** Undo the hooks. Held work is let go first, while the timers and the command log still work:
+ *  a held native-drag wait is resumed and its burst given time to end (it turns interception
+ *  off last). Errors are returned by the worker and thrown here, since a failed evaluation
+ *  would otherwise go unseen. Safe to call twice. */
+async function unhook(): Promise<Teardown> {
+  const r = await h.eval<Teardown & { error?: string }>(sw, `(async () => {
+    try {
+      const out = {};
+      if (globalThis.hooked) {
+        hooked.done?.(); hooked.go?.();
+        if (hooked.resumeWait && !hooked.resumed) {
+          hooked.resumeWait();
+          out.resumed = true;
+          const ended = () => hooked.commands.includes('Input.setInterceptDrags:false');
+          for (let i = 0; i < 100 && !ended(); i++) await new Promise((r) => hooked.realSetTimeout(r, 20));
+          out.ended = ended();
+        }
+        out.sent = hooked.sent;
+        hooked.restoreTimers?.();
+        hooked.restore();
+        delete globalThis.hooked;
+      }
+      if (globalThis.realNow) { Date.now = realNow; delete globalThis.realNow; }
+      return out;
+    } catch (e) {
+      return { error: String(e && e.stack || e) };
+    }
   })()`);
+  if (r?.error) throw new Error(`hook teardown failed: ${r.error}`);
+  return r ?? {};
 }
 
 /** Take control of the worker's timers once hookCommands ran: the 45 s timer of the next gated
@@ -62,17 +88,19 @@ async function unhook() {
  *  drag) is held until hooked.resumeWait(). */
 async function hookTimers() {
   await h.eval(sw, `(() => {
-    globalThis.realSetTimeout = setTimeout;
+    const real = setTimeout;
+    hooked.realSetTimeout = (fn, ms) => real(fn, ms); // setTimeout must not be called as a method
+    hooked.restoreTimers = () => { globalThis.setTimeout = real; };
     hooked.timers = [];
     hooked.fire = () => hooked.timers.at(-1)();
     globalThis.setTimeout = (fn, ms, ...rest) => {
       if (ms === 45000) hooked.timers.push(fn);
       if (ms === 15 && hooked.holdWait && !hooked.waitHeld) {
         hooked.waitHeld = true;
-        hooked.resumeWait = () => realSetTimeout(fn, 0);
+        hooked.resumeWait = () => { hooked.resumed = true; real(fn, 0); };
         return 0;
       }
-      return realSetTimeout(fn, ms, ...rest);
+      return real(fn, ms, ...rest);
     };
   })()`);
 }
@@ -360,9 +388,11 @@ test('a drag is not reported as done while it still waits for a late native drag
     const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
     assert.ok('error' in outcome, `the drag was reported as done before its path was settled: ${JSON.stringify('value' in outcome ? outcome.value : null)}`);
     assert.equal(code(outcome.error), 'INPUT_INTERRUPTED', outcome.error.message);
-    await h.eval(sw, 'hooked.resumeWait()');
-    await sleep(200);
-    assert.equal(await h.eval(sw, 'hooked.sent.at(-1)'), 'mouseReleased', 'nothing after the timer answered');
+    // Teardown lets the held wait go: the burst ends, and sends no input after the answer.
+    const teardown = await unhook();
+    assert.equal(teardown.resumed, true, 'teardown resumed the held wait');
+    assert.equal(teardown.ended, true, 'the burst ran to its end');
+    assert.equal(teardown.sent?.at(-1), 'mouseReleased', 'nothing after the timer answered');
   } finally {
     await unhook();
     await client.request('spaces.close', { spaceId }).catch(() => {});
@@ -398,6 +428,40 @@ test('a native drag cancel is not counted until Chrome has it', async () => {
     assert.ok('error' in outcome, `the drag was reported as cancelled before the cancel was sent: ${JSON.stringify('value' in outcome ? outcome.value : null)}`);
     assert.equal(code(outcome.error), 'INPUT_INTERRUPTED', outcome.error.message);
     assert.ok(!(await h.eval<string[]>(sw, 'hooked.sent')).includes('dragCancel'), 'the cancel had not been sent');
+  } finally {
+    await unhook();
+    await client.request('spaces.close', { spaceId }).catch(() => {});
+  }
+});
+
+test('a pointer drag whose session ends during the wait for a native drag is reported as done', async () => {
+  const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
+    'spaces.create', { name: 'detached wait', url: `${SITE}/?detached-wait=1` },
+  );
+  try {
+    await loaded(tabId, 'detached-wait=1');
+    await boxes(tabId, false);
+    await hookCommands(tabId, `
+      const result = await send(...args);
+      if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mouseReleased') hooked.holdWait = true;
+      return result;`);
+    await hookTimers();
+    const pending = client.request('input.batch', { tabId, steps: dragSteps({ x: 80, y: 340 }, { x: 440, y: 340 }) });
+    void pending.catch(() => {});
+    // Chrome confirmed the release; while the burst waits for a late native drag, Chrome drops
+    // its debugger session, and then the command's timer fires.
+    await waitFor('!!hooked.waitHeld', 'the wait for a native drag', pending);
+    await h.eval(sw, `new Promise((resolve) => {
+      chrome.debugger.onDetach.addListener(function seen(source) {
+        if (source.tabId === ${tabId}) { chrome.debugger.onDetach.removeListener(seen); resolve(true); }
+      });
+      chrome.tabs.update(${tabId}, { url: 'chrome://version/' });
+    })`);
+    await h.eval(sw, 'hooked.fire()');
+    const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
+    assert.ok(!('error' in outcome), `the pointer drag completed, but the agent was told: ${'error' in outcome ? `${code(outcome.error)}: ${outcome.error.message}` : ''}`);
+    assert.deepEqual(outcome.value, { dispatched: 9, nativeDrag: false });
+    assert.equal((await unhook()).resumed, true, 'teardown resumed the held wait');
   } finally {
     await unhook();
     await client.request('spaces.close', { spaceId }).catch(() => {});

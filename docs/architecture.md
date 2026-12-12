@@ -93,7 +93,9 @@ are counted on the path a drag takes: its pointer moves and release, or the nati
 when the page started an HTML5 drag, never both. The input is complete only when every step on
 that path went out, Chrome confirmed it, and none was refused or failed. A drag's path is
 settled only after the short wait for a late native drag, or once its debugger session ended,
-and a cancelled native drag counts as ended only once Chrome confirmed the cancel. Once the
+and is then frozen: a native drag intercepted later changes neither the path nor the result,
+and is cancelled before the shield returns. A cancelled native drag counts as ended only once
+Chrome confirmed the cancel. Once the
 input is complete, a passed deadline or an ended session no longer fails it, and if the timer
 fires while only the gate is being restored, it answers with the input's result. Otherwise the
 timer answers `TIMEOUT` when nothing was sent and `INPUT_INTERRUPTED` when something was.

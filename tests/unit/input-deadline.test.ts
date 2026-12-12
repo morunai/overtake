@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CommandDeadline, InputLedger, onPath, type DragPath } from '../../extension/src/background/input-deadline.ts';
+import { CommandDeadline, DragDecision, InputLedger, onPath, type DragPath } from '../../extension/src/background/input-deadline.ts';
 import { ErrorCode, OvertakeError, type InputStep } from '../../shared/protocol.ts';
 
 const fallback = () => new OvertakeError(ErrorCode.TIMEOUT, 'did not finish');
@@ -181,4 +181,44 @@ test('other errors keep their code and gain the dispatched count once input went
   const plain = ledger.explain(new Error('boom')) as OvertakeError;
   assert.equal(plain.code, ErrorCode.INTERNAL);
   assert.match(plain.message, /^boom 2 of 3/);
+});
+
+test('a native drag intercepted before the decision switches the drag to its native tail', () => {
+  const decision = new DragDecision(() => true);
+  assert.deepEqual(decision.path(), { native: false, cancelled: false, deciding: true });
+  decision.intercepted('data');
+  decision.intercepted('second');
+  assert.equal(decision.data, 'data');
+  assert.equal(decision.late, null);
+  assert.deepEqual(decision.path(), { native: true, cancelled: false, deciding: false });
+  decision.cancelConfirmed();
+  assert.equal(decision.path().cancelled, true);
+});
+
+test('after the wait the drag path is frozen: a late interception is only kept to be cancelled', () => {
+  const decision = new DragDecision(() => true);
+  decision.settle();
+  decision.intercepted('late');
+  assert.equal(decision.data, null, 'the result does not turn into a native drag');
+  assert.equal(decision.late, 'late');
+  assert.deepEqual(decision.path(), { native: false, cancelled: false, deciding: false });
+  // So a completed pointer drag stays complete.
+  const ledger = new InputLedger(drag(), () => decision.path());
+  run(ledger, 0, 1, 2, 3, 4);
+  assert.equal(ledger.complete(), true);
+});
+
+test('a drag whose debugger session ended is decided at once, without waiting', () => {
+  let alive = true;
+  const decision = new DragDecision(() => alive);
+  const ledger = new InputLedger(drag(), () => decision.path());
+  run(ledger, 0, 1, 2, 3, 4);
+  assert.equal(ledger.complete(), false, 'still waiting for a late native drag');
+  alive = false; // the release reset the session
+  assert.equal(decision.path().deciding, false);
+  assert.equal(ledger.complete(), true);
+  alive = true; // another burst's session must not reopen the decision
+  decision.intercepted('late');
+  assert.equal(decision.data, null);
+  assert.equal(ledger.complete(), true);
 });
