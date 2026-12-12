@@ -3,8 +3,9 @@ name: CI
 # Two tiers. An ordinary pull request runs the jobs `checks` and `e2e`: typecheck and unit
 # tests on Linux x86_64 and macOS, and the e2e passes most likely to catch a regression (Linux
 # headless, Linux with a window manager, GNOME on Wayland, macOS headful). The full matrix adds
-# `checks-extra` and `e2e-extra`: Linux arm64 and the passes that mostly repeat the others (bare
-# Xvfb, macOS headless). The `plan` job decides: the full matrix runs on pushes to main, the
+# `checks-extra` and `e2e-extra`: Linux arm64 and the bare Xvfb pass, which mostly repeats the
+# others. macOS runs headful only: Overtake drives the user's own headful Chrome, and Linux
+# covers headless Chrome. The `plan` job decides: the full matrix runs on pushes to main, the
 # nightly schedule and manual runs, and on a pull request that touches platform-sensitive files
 # or carries the label `full-ci` (read when the pull request is opened, reopened or pushed to).
 # Changes that only touch docs or the landing page do not run CI.
@@ -28,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -254,10 +255,6 @@ jobs:
             kill $m
             exit $s'
 
-      - name: E2E (headless Chrome)
-        if: runner.os == 'macOS' && matrix.pass == 'headless'
-        run: npm run test:e2e
-
       - name: E2E (headful Chrome)
         if: runner.os == 'macOS' && matrix.pass == 'headful'
         env:
@@ -279,5 +276,4 @@ jobs:
           - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb }
           - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox }
           - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland }
-          - { label: 'macOS arm64: headless', runner: macos-latest, pass: headless }
     steps: *e2e-steps
