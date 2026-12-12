@@ -99,6 +99,9 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
+          # A fresh runner indexes its disks for Spotlight for minutes after boot and keeps all
+          # CPUs busy; the e2e tests time input in milliseconds. Indexing is of no use here.
+          sudo mdutil -a -i off
           # The image ships Google Chrome, but it can lag the stable release. Replace it with
           # the current universal build at the path scripts/platform.mjs expects.
           app="/Applications/Google Chrome.app"
@@ -116,7 +119,7 @@ jobs:
           sw_vers
           printf 'Available CPUs: '; sysctl -n hw.ncpu
           uptime
-          top -l 1 -o cpu -n 12 -stats pid,command,cpu | tail -13
+          top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
 
       # The tests open a 1280x860 window; a smaller screen shrinks it and the test pages wrap
       # and scroll. Switch the main display to the smallest mode of at least 1920x1080.
@@ -141,6 +144,20 @@ jobs:
           swift "$RUNNER_TEMP/display.swift"
 
       - run: npm ci
+
+      # Start the tests once the boot-time work is done: the 1-minute load average below the
+      # CPU count, or after 3 minutes at most.
+      - name: Wait for the runner to settle
+        if: runner.os == 'macOS'
+        run: |
+          n="$(sysctl -n hw.ncpu)"
+          for i in $(seq 1 36); do
+            l="$(sysctl -n vm.loadavg | awk '{print $2}')"
+            echo "load $l on $n CPUs"
+            awk -v l="$l" -v n="$n" 'BEGIN { exit !(l < n) }' && break
+            sleep 5
+          done
+          top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
 
       - name: E2E (headless Chrome)
         if: runner.os == 'Linux' && matrix.pass == 'headless'
