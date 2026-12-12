@@ -110,6 +110,7 @@ interface TabState {
   loadWaiters: Set<() => void>;
   lastNavAt: number;
   navRequestedAt: number; // main-frame renderer-initiated navigation requested (link, form, location=)
+  loadStoppedAt: number; // main frame stopped loading (also ends a same-document navigation, which never commits)
   lastLoadAt: number; // main-frame load event
   downloadAt: number; // a navigation turned into a download
   mainFrameId: string | null;
@@ -496,7 +497,7 @@ export class Engine {
     if (!t) {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
-        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, lastLoadAt: 0, downloadAt: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
+        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, loadStoppedAt: 0, lastLoadAt: 0, downloadAt: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
       };
       this.#tabs.set(tabId, t);
     }
@@ -840,6 +841,10 @@ export class Engine {
         // Some renderer navigations start loading before the request event reaches us.
         // Only a subsequent main-frame commit is reported as a navigation.
         if (!sessionId && p.frameId === t.mainFrameId) t.navRequestedAt = Date.now();
+        break;
+      case 'Page.frameStoppedLoading':
+        // A hash link or history.pushState also starts and stops loading, with no commit.
+        if (!sessionId && p.frameId === t.mainFrameId) t.loadStoppedAt = Date.now();
         break;
       case 'Page.frameRequestedNavigation':
         // Sent while the click is being dispatched, before the input reply arrives,
@@ -2003,6 +2008,7 @@ export class Engine {
             if (r?.result.value === 'complete' && t.lastNavAt > navBefore) break;
           }
         } else if (now > commitBy) break; // requested but never committed (cancelled, or very slow)
+        else if (t.loadStoppedAt > navBefore && t.loadStoppedAt >= t.navRequestedAt) break; // stopped without a commit (same-document)
         await sleep(10);
       }
     }

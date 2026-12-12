@@ -1040,6 +1040,28 @@ test('click receipts: navigation is detected from events, humanlike clicks still
   await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/` });
 });
 
+test('click receipts: a hash link or history.pushState does not wait for a commit that never comes', async () => {
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/` });
+  await A.call('browser_evaluate', {
+    tabId: space.tabId,
+    expression: `(() => {
+      const a = Object.assign(document.createElement('a'), { id: 'hashlink', href: '#section', textContent: 'hash link' });
+      const b = Object.assign(document.createElement('button'), { id: 'pushbtn', textContent: 'push route' });
+      b.onclick = () => history.pushState({}, '', '/?route=2');
+      document.body.prepend(a, b);
+    })()`,
+  });
+  // Chrome starts and stops loading for these with no commit; waiting for one costs 3 s.
+  for (const target of ['#hashlink', '#pushbtn']) {
+    const t0 = Date.now();
+    const r = await A.call('browser_click', { tabId: space.tabId, target });
+    assert.equal(r.navigated, false, `${target} is not a document navigation`);
+    assert.ok(Date.now() - t0 < 2500, `${target} click returned in ${Date.now() - t0} ms`);
+  }
+  assert.match((await A.call('browser_evaluate', { tabId: space.tabId, expression: 'location.href' })).value, /\/\?route=2$/);
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/` });
+});
+
 test('an untrusted certificate fails with CERT_ERROR and hand-off guidance, and the tab stays usable', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'overtake-tls-'));
   try {
