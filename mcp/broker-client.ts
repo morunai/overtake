@@ -131,7 +131,8 @@ export class BrokerClient extends EventEmitter {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
-        reject(new OvertakeError(ErrorCode.TIMEOUT, `${op} timed out after ${t} ms.`));
+        // No reply says nothing about what the extension did: mark it, so callers can tell.
+        reject(new OvertakeError(ErrorCode.TIMEOUT, `${op} timed out after ${t} ms.`, { noReply: true }));
       }, t);
       this.#pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       sock.write(JSON.stringify({ t: 'req', id, op, args }) + '\n');

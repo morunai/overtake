@@ -30,6 +30,8 @@ export const ErrorCode = {
   CDP_METHOD_DENIED: 'CDP_METHOD_DENIED',
   UNSUPPORTED: 'UNSUPPORTED',
   TIMEOUT: 'TIMEOUT',
+  /** Input ended early after some of it reached the page; data.dispatched says how much. */
+  INPUT_INTERRUPTED: 'INPUT_INTERRUPTED',
   ELEMENT_NOT_FOUND: 'ELEMENT_NOT_FOUND',
   ELEMENT_AMBIGUOUS: 'ELEMENT_AMBIGUOUS',
   ELEMENT_NOT_ACTIONABLE: 'ELEMENT_NOT_ACTIONABLE',
