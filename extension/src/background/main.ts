@@ -8,7 +8,7 @@ import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
 import { FrameInput, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
-import { CommandDeadline, InputLedger } from './input-deadline.ts';
+import { CommandDeadline, DragDecision, InputLedger } from './input-deadline.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
@@ -527,10 +527,15 @@ function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt:
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
-          new Promise<never>((_, reject) => {
+          new Promise<T>((resolve, reject) => {
             // Expire first: the command must not start anything after this answer. Its own
-            // clock check can lag this timer by a millisecond.
-            timer = setTimeout(() => reject(deadline.expire(new OvertakeError(ErrorCode.TIMEOUT, `${label} did not finish within ${ms} ms; the Space's queue was released.`))), ms);
+            // clock check can lag this timer by a millisecond. Work whose effect was complete
+            // when only its cleanup ran over answers with its result.
+            timer = setTimeout(() => {
+              const answer = deadline.expire(new OvertakeError(ErrorCode.TIMEOUT, `${label} did not finish within ${ms} ms; the Space's queue was released.`));
+              if ('error' in answer) reject(answer.error);
+              else resolve(answer.value as T);
+            }, ms);
           }),
           fn(deadline.at, deadline),
         ]);
@@ -674,22 +679,33 @@ async function overRemoteFrame(tabId: number, x: number, y: number): Promise<boo
 const dragWatch = new Map<number, (data: unknown) => void>();
 
 async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: CommandDeadline, label?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean }> {
-  const ledger = new InputLedger(steps.length);
-  if (deadline.passed()) throw ledger.cutOff('deadline');
-  // If the command's timer answers first, its answer counts what already went to Chrome.
-  deadline.onExpire(() => (ledger.sent ? ledger.cutOff('deadline', deadline.ms) : undefined));
+  if (deadline.passed()) throw new InputLedger(steps).cutOff('deadline');
   const burstId = crypto.randomUUID();
   activeInputBursts.set(tabId, burstId);
   inputBurstsStarted++;
   // A drag burst intercepts native HTML5 drags only for its own duration: left on, the
   // interception would swallow the human's drags in this tab.
   const dragBurst = steps.some((st) => st.drag);
-  let dragData: unknown = null;
   let dropped = false;
   let crossFrame = false;
   let sourceChecked = false;
   let nativeWaited = false;
   let last = { x: 0, y: 0 };
+  // Pointer tail or native tail, decided once: by the end of the wait for a late native drag,
+  // or when this burst's debugger session ends.
+  const drag = new DragDecision(() => activeInputBursts.get(tabId) === burstId);
+  // Counted on the path the drag takes: pointer steps, or the native drag events instead.
+  const ledger = new InputLedger(steps, () => drag.path());
+  const result = () => {
+    const dispatched = ledger.sent;
+    return dragBurst ? { dispatched, nativeDrag: !!drag.data, ...(crossFrame ? { crossFrame } : {}) } : { dispatched };
+  };
+  // If the command's timer answers first, its answer says what went to Chrome. Once every step
+  // was dispatched and confirmed, only restoring the gate is left: that is the action's result.
+  deadline.onExpire(() => {
+    if (ledger.complete()) return { value: result() };
+    return ledger.sent ? { error: ledger.cutOff('deadline', deadline.ms) } : undefined;
+  });
   if (label) {
     s.statusText = label;
     s.activityAt = Date.now();
@@ -702,19 +718,21 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   let pressRoute: FrameRoute | undefined;
   const stillManaged = () => spaceOfTab(tabId) === s && s.tabs.get(tabId)?.managed;
   const ownsGate = () => stillManaged() && activeInputBursts.get(tabId) === burstId;
-  // Before each step, and after it. After the last step no more input follows, so time running
-  // out or a reset debugger session no longer matter: every step went to the page.
-  const checkControl = (afterLast = false) => {
+  // Before every step in full. Between steps (`between`), once every step on the drag's path went
+  // out and was confirmed, time running out or a reset debugger session no longer matter: no
+  // more input follows. A step that does follow is checked in full before it is sent.
+  const checkControl = (between = false) => {
     if (!stillManaged()) throw new OvertakeError(ErrorCode.TAB_CLOSED, 'The tab left the Space during input.');
-    if (!afterLast && deadline.passed()) throw ledger.cutOff('deadline', deadline.ms);
-    if (!afterLast && activeInputBursts.get(tabId) !== burstId) throw ledger.cutOff('session');
+    const settled = between && ledger.complete();
+    if (!settled && deadline.passed()) throw ledger.cutOff('deadline', deadline.ms);
+    if (!settled && activeInputBursts.get(tabId) !== burstId) throw ledger.cutOff('session');
     const decision = gate(s.ctl, agentKey);
     if (!decision.run) {
       throw new OvertakeError(decision.wait ? ErrorCode.USER_IN_CONTROL : decision.code,
         decision.wait ? 'The human paused the agent mid-action.' : decision.message);
     }
   };
-  const watcher = (data: unknown) => (dragData ??= data);
+  const watcher = (data: unknown) => drag.intercepted(data);
   const secret = crypto.randomUUID();
   try {
     // Set up inside the try, so the finally always undoes what was done.
@@ -739,20 +757,21 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     }
     for (let index = 0; index < steps.length; index++) {
       let step = steps[index];
-      if (step.drag === 'pointer' && dragData) continue; // the page took it as a native drag
+      if (step.drag === 'pointer' && drag.data) continue; // the page took it as a native drag
       if (step.drag === 'native') {
         // The drag may start on the last move: give Chrome's event a moment to arrive, once,
         // still answering to the human meanwhile.
         if (!nativeWaited) {
           nativeWaited = true;
-          for (let i = 0; i < 10 && !dragData; i++) {
-            checkControl();
+          for (let i = 0; i < 10 && !drag.data; i++) {
+            checkControl(true);
             await new Promise((r) => setTimeout(r, 15));
           }
+          drag.settle();
         }
-        if (!dragData) continue;
+        if (!drag.data) continue;
         if (crossFrame) continue; // already cancelled
-        step = { ...step, params: { ...step.params, data: dragData } };
+        step = { ...step, params: { ...step.params, data: drag.data } };
         // A drag started inside a cross-site iframe cannot be completed from the top page.
         if (!sourceChecked) {
           sourceChecked = true;
@@ -765,12 +784,13 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       }
       if (step.method === 'Input.dispatchDragEvent') step = { ...step, params: markDrag(step.params, secret) };
       if (step.delayMs) await new Promise((r) => setTimeout(r, Math.min(step.delayMs!, 2000)));
-      if (step.drag === 'pointer' && dragData) continue; // intercepted during the delay
+      if (step.drag === 'pointer' && drag.data) continue; // intercepted during the delay
       checkControl();
       if (step.method === 'Input.dispatchMouseEvent') {
         const p = step.params as { type: string; x: number; y: number };
         if (typeof p.x === 'number' && typeof p.y === 'number' && !step.sessionId) {
           sendTop(tabId, { type: 'overtake:cursor', x: p.x, y: p.y, kind: p.type, label });
+          last = { x: p.x, y: p.y };
         }
       }
       if (step.method === 'Input.dispatchDragEvent') {
@@ -833,13 +853,13 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         const sentAt = Date.now();
         // Counted from the moment Chrome has the command (nothing awaits since the check above):
         // an answer given before its reply must still say this input may have reached the page.
-        ledger.sent++;
+        ledger.sending(index);
         try {
           await dbg.send(tabId, step.method, mouseDispatch ? { ...step.params, ...mouseDispatch.point } : step.params,
             mouseDispatch?.sessionId ?? step.sessionId);
         } catch (e) {
           // Chrome refused the command itself, so it dispatched nothing.
-          if (e instanceof OvertakeError && e.code === ErrorCode.CDP_ERROR) ledger.sent--;
+          if (e instanceof OvertakeError && e.code === ErrorCode.CDP_ERROR) ledger.refused();
           throw e;
         }
         // The legacy CDP method returns before its compositor callback forwards the event, and
@@ -851,6 +871,9 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             (p.type === 'mouseMoved' && ((p.buttons ?? 0) > 0 || (p.button !== undefined && p.button !== 'none')));
           await routing?.afterPaint(route, touches ? sentAt : undefined);
         }
+        // Chrome confirmed the step (for the legacy touch method: the event arrived).
+        ledger.confirm();
+        if (step.method === 'Input.dispatchDragEvent' && step.params.type === 'dragCancel') drag.cancelConfirmed();
         if (step.method === 'Input.dispatchMouseEvent') {
           if (step.params.type === 'mousePressed') {
             pressed = step;
@@ -874,15 +897,17 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         if (ownsGate() && shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null, burstId }).catch(() => 0);
       }
       if (isDrop) dropped = true;
-      checkControl(index === steps.length - 1);
+      checkControl(true);
     }
   } catch (e) {
+    // A failed burst never counts as complete, even if the timer fires during the cleanup below.
+    ledger.fail();
     // Worded now: what went to the page before this failure, not the cleanup below.
     const reported = ledger.explain(e, deadline.ms);
     // Never leave a native drag or a held button in the page after an aborted burst.
-    if (dragData && !dropped && ownsGate()) {
+    if (drag.data && !dropped && ownsGate()) {
       await setNativeIgnore(tabId, false).catch(() => {});
-      await dbg.send(tabId, 'Input.dispatchDragEvent', { type: 'dragCancel', x: pressed?.params.x ?? last.x, y: pressed?.params.y ?? last.y, data: dragData }).catch(() => {});
+      await dbg.send(tabId, 'Input.dispatchDragEvent', { type: 'dragCancel', x: pressed?.params.x ?? last.x, y: pressed?.params.y ?? last.y, data: drag.data }).catch(() => {});
     }
     if (pressed && ownsGate()) {
       const release: InputStep = { ...pressed, params: { ...pressed.params, type: 'mouseReleased', buttons: 0 } };
@@ -903,16 +928,23 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     }
     throw reported;
   } finally {
+    // Stop intercepting first. Chrome delivers an interception ahead of this reply, so a native
+    // drag the page started after the burst decided on its path is known here, and is ended
+    // rather than left held in the page. The gate closes again before the shield returns.
+    if (ownsGate() && dragBurst) await dbg.send(tabId, 'Input.setInterceptDrags', { enabled: false }).catch(() => {});
+    if (drag.late && ownsGate()) {
+      await setNativeIgnore(tabId, false).catch(() => {});
+      await dbg.send(tabId, 'Input.dispatchDragEvent', { type: 'dragCancel', x: last.x, y: last.y, data: drag.late }).catch(() => {});
+      if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
+    }
     if (ownsGate() && shield) await sendTopAcked(tabId, { type: 'overtake:pass', pass: false, burstId });
     if (ownsGate()) await setNativeIgnore(tabId, false).catch(() => {});
-    if (ownsGate() && dragBurst) await dbg.send(tabId, 'Input.setInterceptDrags', { enabled: false }).catch(() => {});
     if (activeInputBursts.get(tabId) === burstId) {
       if (dragWatch.get(tabId) === watcher) dragWatch.delete(tabId);
       activeInputBursts.delete(tabId);
     }
   }
-  const dispatched = ledger.sent;
-  return dragBurst ? { dispatched, nativeDrag: !!dragData, ...(crossFrame ? { crossFrame } : {}) } : { dispatched };
+  return result();
 }
 
 // ---------------------------------------------------------------------------
@@ -1482,6 +1514,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         // Checked against the tab's URL at send time, after any queued navigation ran.
         const sent = policy.scoped ? checkCdpScope(method, params, (await chrome.tabs.get(tabId)).url) : params;
         if (policy.input) {
+          deadline.shapeValue(() => ({}));
           await runInputBurst(space, agentKey, tabId, [{ method: method as InputStep['method'], params, sessionId }], deadline);
           return {};
         }

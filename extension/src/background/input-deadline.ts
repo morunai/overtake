@@ -2,7 +2,11 @@
 // page may have reacted, so the answer must say so: an agent told TIMEOUT retries, and a
 // retried click is a second click. TIMEOUT therefore means nothing was dispatched.
 
-import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
+import { OvertakeError, ErrorCode, type InputStep } from '../../../shared/protocol.ts';
+
+/** What the timer answers instead of its plain TIMEOUT: an error, or the finished result of
+ *  work whose effect was complete and whose cleanup ran over. */
+export type ExpiryAnswer = { error: OvertakeError } | { value: unknown };
 
 /** One gated command's deadline, shared by the timer that answers the agent and the work it
  *  runs. The timer marks it expired before it answers, so work that checks `passed()` starts
@@ -11,7 +15,8 @@ export class CommandDeadline {
   readonly at: number;
   readonly ms: number;
   #expired = false;
-  #describe?: () => OvertakeError | undefined;
+  #describe?: () => ExpiryAnswer | undefined;
+  #shape?: (value: unknown) => unknown;
 
   constructor(ms: number, now = Date.now()) {
     this.ms = ms;
@@ -24,32 +29,160 @@ export class CommandDeadline {
   }
 
   /** Work that may already have done something it cannot take back says what to report. */
-  onExpire(describe: () => OvertakeError | undefined) {
+  onExpire(describe: () => ExpiryAnswer | undefined) {
     this.#describe = describe;
   }
 
-  /** The timer ends the command: from here on `passed()` holds. Returns the answer. */
-  expire(fallback: OvertakeError): OvertakeError {
-    this.#expired = true;
-    return this.#describe?.() ?? fallback;
+  /** The command returns something else than the work it wraps: shape a finished result alike. */
+  shapeValue(shape: (value: unknown) => unknown) {
+    this.#shape = shape;
   }
+
+  /** The timer ends the command: from here on `passed()` holds. Returns the answer. */
+  expire(fallback: OvertakeError): ExpiryAnswer {
+    this.#expired = true;
+    const answer = this.#describe?.();
+    if (!answer) return { error: fallback };
+    return 'value' in answer && this.#shape ? { value: this.#shape(answer.value) } : answer;
+  }
+}
+
+/** The path a drag burst takes.
+ *  - native: the page took the pointer drag over as a native HTML5 drag.
+ *  - cancelled: that drag cannot be completed from the top page, and the dragCancel that ends
+ *    it was dispatched and confirmed. Until then the cancel is a step still to run.
+ *  - deciding: the burst still waits to learn whether the page starts a native drag (Chrome's
+ *    interception event can arrive just after the pointer release). */
+export interface DragPath { native: boolean; cancelled: boolean; deciding?: boolean }
+
+/** Which tail a drag burst takes, decided once. A native drag the page starts before the
+ *  decision switches the burst to the native tail. The decision is made when the short wait for
+ *  a late interception ends, or as soon as the burst's debugger session ended, since no
+ *  interception can arrive from it any more. An interception after that does not change the
+ *  path or the result: it is kept as `late`, only to be cancelled. */
+export class DragDecision {
+  readonly #alive: () => boolean;
+  #data: unknown = null;
+  #late: unknown = null;
+  #settled = false;
+  #cancelled = false;
+
+  /** `alive`: whether the burst still owns its debugger session. */
+  constructor(alive: () => boolean) {
+    this.#alive = alive;
+  }
+
+  #decided(): boolean {
+    if (!this.#settled && !this.#data && !this.#alive()) this.#settled = true;
+    return this.#settled;
+  }
+
+  /** Chrome intercepted a native drag the page started. */
+  intercepted(data: unknown) {
+    if (this.#data) return;
+    if (this.#decided()) this.#late ??= data;
+    else this.#data = data;
+  }
+
+  /** The wait for a late native drag is over: the path no longer changes. */
+  settle() {
+    this.#settled = true;
+  }
+
+  /** The dragCancel that ends an uncompletable native drag was dispatched and confirmed. */
+  cancelConfirmed() {
+    this.#cancelled = true;
+  }
+
+  /** The native drag the burst drives, if the page started one in time. */
+  get data(): unknown {
+    return this.#data;
+  }
+
+  /** A native drag intercepted after the decision: never driven, only cancelled. */
+  get late(): unknown {
+    return this.#late;
+  }
+
+  path(): DragPath {
+    return { native: !!this.#data, cancelled: this.#cancelled, deciding: !this.#data && !this.#decided() };
+  }
+}
+
+/** Whether a step runs on the burst's current path. A drag carries two mutually exclusive
+ *  tails: pointer steps (moves and the release) unless the page started a native drag, and
+ *  native drag events only if it did and the drag was not cancelled. */
+export function onPath(step: InputStep, path: DragPath): boolean {
+  if (step.drag === 'pointer') return !path.native;
+  if (step.drag === 'native') return path.native && !path.cancelled;
+  return true;
 }
 
 /** Counts the steps of one burst that went to Chrome, and words errors after that. */
 export class InputLedger {
-  readonly total: number;
-  /** Steps handed to Chrome: dispatched, or in flight when the burst ended. */
+  readonly #steps: InputStep[];
+  readonly #path: () => DragPath;
+  /** Steps handed to Chrome: dispatched, or in flight. */
   sent = 0;
+  /** Steps Chrome confirmed. */
+  confirmed = 0;
+  /** Index of the first step not yet handed to Chrome; earlier ones that were not sent were
+   *  skipped off the path. */
+  #next = 0;
+  /** A step was refused or failed: the input as planned did not happen. */
+  #failed = false;
 
-  constructor(total: number) {
-    this.total = total;
+  constructor(steps: InputStep[], path: () => DragPath = () => ({ native: false, cancelled: false })) {
+    this.#steps = steps;
+    this.#path = path;
+  }
+
+  /** Steps on the current path: the ones sent, and the ones still to run. */
+  get total(): number {
+    const path = this.#path();
+    let left = 0;
+    for (let i = this.#next; i < this.#steps.length; i++) if (onPath(this.#steps[i], path)) left++;
+    return this.sent + left;
+  }
+
+  /** Step `index` goes to Chrome now. */
+  sending(index: number) {
+    this.sent++;
+    this.#next = index + 1;
+  }
+
+  /** Chrome refused the step's command, so it dispatched nothing, and the input is not whole. */
+  refused() {
+    this.sent--;
+    this.#failed = true;
+  }
+
+  /** The burst failed: whatever was sent, it cannot count as complete any more. */
+  fail() {
+    this.#failed = true;
+  }
+
+  /** Chrome confirmed the step. */
+  confirm() {
+    this.confirmed++;
+  }
+
+  /** Every step on the settled path went out and was confirmed, and none was refused or
+   *  failed: only cleanup is left. While the burst still decides between the pointer and the
+   *  native tail of a drag, a native step ahead keeps the input incomplete. */
+  complete(): boolean {
+    if (this.#failed || this.confirmed !== this.sent || this.total !== this.sent) return false;
+    if (!this.#path().deciding) return true;
+    for (let i = this.#next; i < this.#steps.length; i++) if (this.#steps[i].drag === 'native') return false;
+    return true;
   }
 
   #count(): string {
-    if (this.total === 1) return 'The input step had been dispatched';
-    return this.sent >= this.total
-      ? `All ${this.total} input steps had been dispatched`
-      : `${this.sent} of ${this.total} input steps had been dispatched`;
+    const total = this.total;
+    if (total === 1 && this.sent === 1) return 'The input step had been dispatched';
+    return this.sent >= total
+      ? `All ${total} input steps had been dispatched`
+      : `${this.sent} of ${total} input steps had been dispatched`;
   }
 
   /** The burst may not start another step: its time ran out, or the tab's debugger session
