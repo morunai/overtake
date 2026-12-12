@@ -10,15 +10,17 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     env:
-      REPRO_MS: '1200000'
+      HOOK: ${{ matrix.hook }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-latest, pass: headful, shard: 1 }
-          - { runner: macos-latest, pass: headful, shard: 2 }
-          - { runner: ubuntu-latest, pass: openbox, shard: 1 }
-          - { runner: ubuntu-latest, pass: openbox, shard: 2 }
+          - { runner: macos-latest, pass: headful, shard: 1, hook: '1' }
+          - { runner: macos-latest, pass: headful, shard: 2, hook: '0' }
+          - { runner: ubuntu-latest, pass: openbox, shard: 1, hook: '1' }
+          - { runner: ubuntu-latest, pass: openbox, shard: 2, hook: '0' }
+          - { runner: ubuntu-latest, pass: openbox, shard: 3, hook: '1' }
+          - { runner: ubuntu-latest, pass: openbox, shard: 4, hook: '0' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -120,7 +122,7 @@ jobs:
             openbox &
             for i in $(seq 1 50); do xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id" && break; sleep 0.1; done
             xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" || { echo "openbox did not start"; exit 1; }
-            npm run build && node --test tests/e2e/zz-ci-repro.test.ts'
+            npm run build && sh tests/e2e/zz-loop.sh'
 
       # Runs as a GNOME session: the broker's GNOME focus guard is on (tests/e2e/focus-guard.test.ts).
       # Mutter can take over 10 seconds to open its socket on an arm64 runner; wait up to 30.
@@ -128,5 +130,5 @@ jobs:
         if: runner.os == 'macOS' && matrix.pass == 'headful'
         env:
           E2E_HEADFUL: '1'
-        run: npm run build && node --test tests/e2e/zz-ci-repro.test.ts
+        run: npm run build && sh tests/e2e/zz-loop.sh
 
