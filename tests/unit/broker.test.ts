@@ -60,9 +60,15 @@ before(async () => {
   toBroker({ t: 'ready', extensionVersion: 'test', protocol: 1 });
 });
 
-after(() => {
+after(async () => {
+  // The broker writes to its home while it shuts down (log lines, the GNOME focus guard's
+  // release), so wait for it to exit before removing the directory.
+  const exited = broker.exitCode !== null || broker.signalCode !== null
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => broker.once('exit', () => resolve()));
   broker.kill();
-  rmSync(home, { recursive: true, force: true });
+  await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
+  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('socket and directories are owner-only', () => {
