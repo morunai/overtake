@@ -2,10 +2,10 @@
 // An agent may only aim them at the site of the tab it owns (evaluation report A-1).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { Harness, SITE, sleep, type Agent } from './harness.ts';
+import { Harness, REMOTE_SITE, SITE, sleep, type Agent } from './harness.ts';
 
 const h = new Harness();
-const OTHER = 'http://localhost:8765';
+const OTHER = REMOTE_SITE;
 const code = (e: unknown) => (e as { code?: string }).code;
 let A: Agent;
 let V: Agent;

@@ -38,7 +38,7 @@
     const f = document.createElement('iframe');
     f.id = 'nestedremote';
     f.title = 'Nested remote frame';
-    f.src = 'http://localhost:8765/iframe-app-inner.html?remote=1&deep=1';
+    f.src = 'http://localhost:__SITE_PORT__/iframe-app-inner.html?remote=1&deep=1';
     f.style.cssText = 'width:480px;height:200px;border:0';
     document.body.prepend(f);
   }

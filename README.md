@@ -378,6 +378,21 @@ The end-to-end suite launches your installed Chrome with a temporary profile, lo
 starts the real broker and drives it through the real MCP server. Your own profile is never
 used. Human actions are simulated as trusted mouse and keyboard events.
 
+The suite serves its test pages on local ports. If one is taken, for example by your own dev
+server, or you run two copies of the suite at once, move them with these variables:
+
+| Variable | Default | Used for |
+|---|---|---|
+| `E2E_SITE_PORT` | 8765 | The test site on 127.0.0.1 (also `npm run test-site`); its cross-site frames load from localhost on the same port |
+| `E2E_FILES_PORT` | 8766 | The test site copy that `tests/e2e/files.test.ts` starts for itself |
+| `E2E_ALT_PORT` | 8767 | A second origin on 127.0.0.1 for `tests/e2e/iframes.test.ts` |
+| `E2E_ALT2_PORT` | 8768 | A third origin on 127.0.0.1 for `tests/e2e/iframes.test.ts` |
+| `E2E_CHROME_START_MS` | 30000 | How long to wait for the test Chrome to open its DevTools endpoint |
+
+```sh
+E2E_ALT_PORT=8777 E2E_ALT2_PORT=8778 node --test tests/e2e/iframes.test.ts
+```
+
 ### Project layout
 
 | Path | Contents |
