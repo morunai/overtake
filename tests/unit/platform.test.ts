@@ -58,6 +58,11 @@ test('browser table covers stable Chrome, Brave, Edge and Chromium on macOS and 
   }
 });
 
+test('Brave on Linux starts from its binary, not the wrapper that keeps Brave as a child', () => {
+  assert.equal(browserPath('brave', 'linux', {}, () => true), '/opt/brave.com/brave/brave');
+  assert.equal(browserPath('brave', 'linux', {}, (p) => p.startsWith('/usr/bin/')), '/usr/bin/brave-browser');
+});
+
 test('browser executable overrides are independent and unknown names fail clearly', () => {
   const env = { CHROME_PATH: '/custom/chrome', BRAVE_PATH: '/custom/brave', EDGE_PATH: '/custom/edge', CHROMIUM_PATH: '/custom/chromium' };
   for (const name of Object.keys(BROWSERS)) {

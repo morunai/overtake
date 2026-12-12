@@ -30,7 +30,9 @@ export const BROWSERS = {
     displayName: 'Brave',
     paths: {
       darwin: ['/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'],
-      linux: ['/usr/bin/brave-browser', '/usr/bin/brave-browser-stable', '/opt/brave.com/brave/brave'],
+      // The binary first: the /usr/bin wrapper runs Brave as a child instead of exec'ing it, so
+      // a signal to the process we started would end the wrapper and leave Brave running.
+      linux: ['/opt/brave.com/brave/brave', '/usr/bin/brave-browser', '/usr/bin/brave-browser-stable'],
     },
     // Brave reads per-user native hosts from one fixed folder: brave-core overrides
     // DIR_USER_NATIVE_MESSAGING at startup (app/brave_main_delegate.cc, "the default Chrome
