@@ -579,14 +579,38 @@ async function setNativeIgnore(tabId: number, ignore: boolean) {
 // Chrome delivers that as a move in the middle of the agent's press: the click is lost. Chrome
 // activates the window on the press anyway, so do it first, while it ignores human input, and
 // let that report arrive (and be dropped) before the press. macOS does not activate windows
-// for these presses and is left alone.
+// for these presses and is left alone. A Wayland compositor such as GNOME's mutter refuses
+// activation requests from apps (the press then neither raises the window nor loses the
+// click), so after two refused requests in a row the request is no longer made: it would only
+// cost time and mark the window as needing attention on every press. With several agents at
+// work on X11, another agent's press can move the focus to its own Space while this request
+// waits. So a request does not count as refused when another tab's input ran meanwhile and a
+// Chrome window gained focus: a compositor that refuses moves no focus at all.
 let linuxDesktop: Promise<boolean> | null = null;
 // The window Chrome last reported focused, so a press in the active window costs nothing.
 let focusedWindowId: number | null = null;
-chrome.windows.onFocusChanged.addListener((windowId) => { focusedWindowId = windowId; });
+let refusedActivations = 0;
+// Times a Chrome window gained focus, and input bursts started, to tell overlapping work apart.
+let chromeFocusGains = 0;
+let inputBurstsStarted = 0;
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  focusedWindowId = windowId;
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) chromeFocusGains++;
+});
+
+/** Whether the window reports focus within `ms`. */
+async function windowFocusedWithin(windowId: number, ms: number): Promise<boolean> {
+  for (const end = Date.now() + ms; ;) {
+    const win = await chrome.windows.get(windowId).catch(() => null);
+    if (!win || win.focused) return !!win?.focused;
+    if (Date.now() >= end) return false;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
+
 async function activateBeforePress(tabId: number) {
   linuxDesktop ??= chrome.runtime.getPlatformInfo().then((p) => p.os === 'linux', () => false);
-  if (!(await linuxDesktop)) return;
+  if (!(await linuxDesktop) || refusedActivations >= 2) return;
   const windowId = spaceOfTab(tabId)?.windowId;
   if (windowId == null || windowId === focusedWindowId) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -597,8 +621,18 @@ async function activateBeforePress(tabId: number) {
     focusedWindowId = windowId;
     return;
   }
+  // This tab's own burst is in activeInputBursts too.
+  const othersBefore = activeInputBursts.size > 1;
+  const burstsBefore = inputBurstsStarted;
+  const gainsBefore = chromeFocusGains;
   await chrome.windows.update(windowId, { focused: true }).catch(() => {});
   await new Promise((r) => setTimeout(r, 120));
+  if (await windowFocusedWithin(windowId, 400)) {
+    refusedActivations = 0;
+    return;
+  }
+  const overlapped = othersBefore || activeInputBursts.size > 1 || inputBurstsStarted !== burstsBefore;
+  if (!overlapped || chromeFocusGains === gainsBefore) refusedActivations++;
 }
 
 // Touch stays in the document where the sequence started. Chrome sends its end and
@@ -639,6 +673,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   if (Date.now() >= deadline) throw new OvertakeError(ErrorCode.TIMEOUT, 'The input burst expired before dispatch.');
   const burstId = crypto.randomUUID();
   activeInputBursts.set(tabId, burstId);
+  inputBurstsStarted++;
   // A drag burst intercepts native HTML5 drags only for its own duration: left on, the
   // interception would swallow the human's drags in this tab.
   const dragBurst = steps.some((st) => st.drag);
@@ -1252,8 +1287,11 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'spaces.switch': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
-      if (s.windowId !== null) await chrome.windows.update(s.windowId, { focused: true });
-      return { switched: true };
+      if (s.windowId === null) return { switched: false };
+      await chrome.windows.update(s.windowId, { focused: true });
+      // A Wayland compositor may refuse focus requests that do not follow the person's own input.
+      if (await windowFocusedWithin(s.windowId, 500)) return { switched: true };
+      return { switched: false, note: 'The window manager kept another window in front (Wayland compositors refuse focus requests from apps). The Space is unchanged; ask the user to switch to it if they need to see it.' };
     }
 
     case 'spaces.rename': {

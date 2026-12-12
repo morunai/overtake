@@ -93,7 +93,7 @@ remote debugging port.
 
 ## Quick start
 
-Requirements: macOS, or Linux with an X11 session or Xvfb ([experimental](#linux-experimental)),
+Requirements: macOS, or Linux with an X11 or Wayland session or Xvfb ([experimental](#linux-experimental)),
 Google Chrome 125 or later (stable channel),
 Node.js 24 or later.
 
@@ -389,20 +389,38 @@ used. Human actions are simulated as trusted mouse and keyboard events.
 
 ## Linux (experimental)
 
-Overtake works on Linux, but there a Space cannot yet stay quietly beside your work. Every agent
-click or tap brings the Space window to the front and gives it keyboard focus, even when you are
-in another application, and restores the window if it was minimized. Typing, key presses, scrolling
-and mouse moves do not. For now, use Linux where nobody shares the screen with the agent (a
-separate machine, a VM, Xvfb), or expect the window to come forward while the agent clicks.
+Overtake works on Linux in an X11 session, under Xvfb, and in a Wayland session with GNOME's
+compositor (mutter). In none of them can a Space yet stay quietly beside your work, for different
+reasons:
 
-This comes from Chrome, not from Overtake. Since mid-2026, Chrome on Linux and ChromeOS activates
+- **X11:** every agent click or tap brings the Space window to the front and gives it keyboard
+  focus, even when you are in another application, and restores the window if it was minimized.
+  Typing, key presses, scrolling and mouse moves do not.
+- **Wayland (GNOME):** agent clicks do not bring the window forward, because the compositor refuses
+  activation requests from apps. In our tests with mutter, though, every new Space opened in front
+  and took focus, and Chrome cannot open it in the background there. `spaces_switch` can be
+  refused too; it then returns `switched: false`. Other Wayland compositors (KDE, wlroots based)
+  are untested.
+
+On GNOME, new windows can be kept in the background with
+`gsettings set org.gnome.desktop.wm.preferences focus-new-windows 'strict'` (the default is
+`'smart'`). With it, a new Space opens without taking focus, so on Wayland a Space stays beside
+your work. The setting applies to every application: windows that do not come from your own
+action, such as an app started from a terminal or a script, no longer take focus either. We
+tested it with headless mutter, not a full GNOME Shell desktop.
+
+For now, use Linux where nobody shares the screen with the agent (a separate machine, a VM, Xvfb),
+or expect the Space window to come forward.
+
+The X11 behaviour comes from Chrome, not from Overtake. Since mid-2026, Chrome on Linux and ChromeOS activates
 the window when a mouse press or touch reaches its page
 ([`ContentsWebView::DidGetUserInteraction`](https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/ui/views/frame/contents_web_view.cc),
 added by [a split view security fix](https://chromium.googlesource.com/chromium/src/+/ed05567436ea5cb1afaf32ee255fae6a58360709)).
 It does this for input sent through the DevTools protocol too, so Playwright and Puppeteer in
-headed mode are affected the same way. Chrome on macOS has no such code. Overtake activates the
-window just before each press: otherwise the window manager reports the real mouse pointer in the
-middle of the press and the click can be lost.
+headed mode are affected the same way. Chrome on macOS has no such code. On X11, Overtake
+activates the window just before each press: otherwise the window manager reports the real mouse
+pointer in the middle of the press and the click can be lost. On Wayland, Chrome makes the same
+request and mutter refuses it; after two refusals Overtake stops asking.
 
 We are reporting this to the Chromium project with a proposed fix. Chrome already exempts its own
 built-in agent from this activation, and it marks every event sent through DevTools with
@@ -470,11 +488,12 @@ sign-ins; and Overtake supports Google Chrome only.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
 - macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)
-  with Google Chrome stable on X11 or Xvfb. Untested there: Wayland sessions,
-  Chromium or other Chrome channels, the `*.manual.ts` scripts (some require macOS screen capture),
-  and real desktop sign-in flows (keyring prompts, password manager integration). Window manager
-  behaviour is tested with openbox only, not a full desktop such as GNOME or KDE. On Linux, an
-  agent click brings its Space window to the front; see [Linux (experimental)](#linux-experimental).
+  with Google Chrome stable on X11, Xvfb, or Wayland under GNOME's mutter. Untested there: other
+  Wayland compositors, Chromium or other Chrome channels, the `*.manual.ts` scripts (some require
+  macOS screen capture), and real desktop sign-in flows (keyring prompts, password manager
+  integration). Window behaviour is tested with openbox on X11 and headless mutter on Wayland, not
+  a full GNOME or KDE desktop. On Wayland, Space windows open where the compositor places them.
+  How Space windows take focus on Linux is described in [Linux (experimental)](#linux-experimental).
 
 ## Contributing
 

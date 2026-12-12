@@ -40,11 +40,15 @@ const os = platform();
 if (os === 'darwin') ok('macOS');
 else if (os === 'linux') {
   ok('Linux');
-  // Chrome needs a display. Only X11 (a desktop session or Xvfb) is tested; Wayland is not.
-  if (process.env.DISPLAY) ok('display', `X11 ${process.env.DISPLAY}`);
-  else if (process.env.WAYLAND_DISPLAY) note('display', 'Wayland session: Overtake is tested on X11 only (a desktop session or Xvfb).');
-  else note('display', 'no DISPLAY in this shell. Chrome must run in an X11 session or under Xvfb (for example `xvfb-run -a`).');
-} else fail(os, 'Overtake supports macOS and Linux (X11 session or Xvfb).');
+  // Chrome needs a display. In a Wayland session (XDG_SESSION_TYPE=wayland, or no X display at
+  // all) Chrome runs on Wayland even when Xwayland also provides DISPLAY; otherwise it uses X11.
+  // Tested: X11 (a desktop session or Xvfb) and GNOME's mutter on Wayland.
+  const { DISPLAY, WAYLAND_DISPLAY, XDG_SESSION_TYPE } = process.env;
+  if (WAYLAND_DISPLAY && (XDG_SESSION_TYPE === 'wayland' || !DISPLAY)) {
+    ok('display', `Wayland ${WAYLAND_DISPLAY}${DISPLAY ? ` (Xwayland ${DISPLAY} also available)` : ''}`);
+  } else if (DISPLAY) ok('display', `X11 ${DISPLAY}`);
+  else note('display', 'no display in this shell. Chrome must run in an X11 or Wayland session, or under Xvfb (for example `xvfb-run -a`).');
+} else fail(os, 'Overtake supports macOS and Linux (an X11 or Wayland session, or Xvfb).');
 
 const nodeMajor = Number(process.versions.node.split('.')[0]);
 if (nodeMajor >= 24) ok('Node.js', process.versions.node);

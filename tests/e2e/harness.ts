@@ -75,6 +75,8 @@ export class Harness {
   server!: { close: () => void };
   extensionId = readFileSync(join(ROOT, 'keys', 'extension-id.txt'), 'utf8').trim();
   agents: Agent[] = [];
+  /** The window Chrome opened at launch; helper pages open there (see extensionPage). */
+  homeWindowId: number | null = null;
   softwareWebGL: boolean;
 
   constructor({ softwareWebGL = false } = {}) {
@@ -112,11 +114,15 @@ export class Harness {
     // by itself. Tests that need WebGL allow the SwiftShader fallback in this throwaway browser.
     // Off by default: software WebGL for every Space's overlay would load the CPU.
     if (this.softwareWebGL && process.platform === 'linux') args.push('--enable-unsafe-swiftshader');
+    // Extra flags for this throwaway Chrome, e.g. E2E_CHROME_FLAGS=--ozone-platform=wayland.
+    args.push(...(process.env.E2E_CHROME_FLAGS ?? '').split(/\s+/).filter(Boolean));
     this.chrome = spawn(CHROME, args, { stdio: 'ignore' });
     for (let i = 0; i < 100 && !existsSync(portFile); i++) await sleep(100);
     const [port, path] = readFileSync(portFile, 'utf8').trim().split('\n');
     this.browser = await Cdp.connect(`ws://127.0.0.1:${port}${path}`);
     const { targetInfos } = await this.browser.send('Target.getTargets');
+    const blank = targetInfos.find((t: any) => t.type === 'page' && t.url === 'about:blank');
+    this.homeWindowId = blank ? (await this.browser.send<{ windowId: number }>('Browser.getWindowForTarget', { targetId: blank.targetId })).windowId : null;
     if (!targetInfos.some((t: any) => t.url === `chrome-extension://${this.extensionId}/background.js`)) {
       const r = await this.browser.send<{ id: string }>('Extensions.loadUnpacked', { path: join(ROOT, 'dist', 'extension') });
       if (r.id !== this.extensionId) throw new Error(`unexpected extension id ${r.id}`);
@@ -232,10 +238,43 @@ export class Harness {
    * pointer capture. Use it when a test only reads state through the page.
    */
   async extensionPage(path: string, { background = false } = {}): Promise<string> {
-    const { targetId } = await this.browser.send<{ targetId: string }>('Target.createTarget', { url: `chrome-extension://${this.extensionId}/${path}`, background });
+    const url = `chrome-extension://${this.extensionId}/${path}`;
+    const targetId = (await this.#openInHomeWindow(url, background))
+      ?? (await this.browser.send<{ targetId: string }>('Target.createTarget', { url, background })).targetId;
     const { sessionId } = await this.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
     await sleep(500);
     return sessionId;
+  }
+
+  /**
+   * Open a tab in the window Chrome started with, through the extension's service worker.
+   * Target.createTarget uses the last active window, and a compositor that focuses every new
+   * window (mutter on Wayland) makes that the newest Space, so the helper page would join it.
+   * Null when there is no such window or worker (the caller falls back to Target.createTarget).
+   */
+  async #openInHomeWindow(url: string, background: boolean): Promise<string | null> {
+    if (this.homeWindowId == null) return null;
+    type Info = { targetId: string; type: string; url: string };
+    const { targetInfos } = await this.browser.send<{ targetInfos: Info[] }>('Target.getTargets');
+    const worker = targetInfos.find((t) => t.type === 'service_worker' && t.url === `chrome-extension://${this.extensionId}/background.js`);
+    if (!worker) return null;
+    const before = new Set(targetInfos.map((t) => t.targetId));
+    const { sessionId } = await this.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+    let opened = false;
+    try {
+      opened = await this.eval<boolean>(sessionId,
+        `chrome.tabs.create({ windowId: ${this.homeWindowId}, url: ${JSON.stringify(url)}, active: ${!background} }).then(() => true, () => false)`);
+    } finally {
+      await this.browser.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    }
+    if (!opened) return null;
+    for (let i = 0; i < 100; i++) {
+      const { targetInfos: now } = await this.browser.send<{ targetInfos: Info[] }>('Target.getTargets');
+      const t = now.find((x) => x.type === 'page' && x.url === url && !before.has(x.targetId));
+      if (t) return t.targetId;
+      await sleep(50);
+    }
+    throw new Error(`the tab for ${url} did not appear`);
   }
 
   async humanAction(extSession: string, action: string, spaceId?: number, extra: Record<string, unknown> = {}) {
