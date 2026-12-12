@@ -13,6 +13,12 @@ const root = join(import.meta.dirname, '..', '..');
 const base = mkdtempSync(join(tmpdir(), 'overtake-doctor-'));
 after(() => rmSync(base, { recursive: true, force: true }));
 
+// Brave on macOS reads Google Chrome's folder, so tests that need two separate registrations
+// use Chromium there, and tests of a Brave registration without Chrome run on Linux only.
+const mac = platform() === 'darwin';
+const second = mac ? { key: 'chromium', name: 'Chromium' } : { key: 'brave', name: 'Brave' };
+const linuxOnly = { skip: mac && 'Brave registers in Google Chrome\'s folder on macOS' };
+
 function fixture() {
   const home = mkdtempSync(join(base, 'home-'));
   const checkout = join(home, 'checkout');
@@ -100,17 +106,17 @@ test('doctor still rejects malformed manifests, missing launchers and old Chrome
   writeFileSync(executable, '#!/bin/sh\nprintf "Google Chrome 124.0.0.0\\n"\n');
   env.CHROME_PATH = executable;
   register('chrome', '{bad json');
-  register('brave', JSON.stringify({ path: join(base, 'missing-launcher') }));
+  register(second.key, JSON.stringify({ path: join(base, 'missing-launcher') }));
   register('edge', JSON.stringify({ path: 42 }));
   const output = run();
   assert.match(output, /FAIL  Google Chrome 124\.0\.0\.0/);
   assert.match(output, /FAIL  broker registered with Chrome/);
-  assert.match(output, /FAIL  broker registered with Brave\n.*registered broker .*missing/);
+  assert.match(output, new RegExp(`FAIL  broker registered with ${second.name}\n.*registered broker .*missing`));
   assert.match(output, /FAIL  broker registered with Microsoft Edge/);
-  assert.match(output, /install:host -- --browser brave/);
+  assert.match(output, new RegExp(`install:host -- --browser ${second.key}`));
 });
 
-test('doctor probes Brave when an installed but unregistered Chrome is old or unreadable', () => {
+test('doctor probes Brave when an installed but unregistered Chrome is old or unreadable', linuxOnly, () => {
   const { home, executable, env, register, ready, probe } = fixture();
   ready();
   env.BRAVE_PATH = executable;
@@ -127,7 +133,7 @@ test('doctor probes Brave when an installed but unregistered Chrome is old or un
   }
 });
 
-test('doctor validates a browser reported by the broker even when it is not registered', () => {
+test('doctor validates a browser reported by the broker even when it is not registered', linuxOnly, () => {
   const { home, executable, env, register, ready, probe } = fixture();
   ready();
   env.BRAVE_PATH = executable;
@@ -168,18 +174,31 @@ test('doctor succeeds for Chrome alone with the existing labels and the served b
 test('doctor warns about multiple registrations and validates every registered browser', () => {
   const { executable, env, register, ready, probe } = fixture();
   ready();
-  env.CHROME_PATH = env.BRAVE_PATH = executable;
+  env.CHROME_PATH = executable;
+  if (mac) env.CHROMIUM_PATH = executable;
+  else env.BRAVE_PATH = executable;
   register('chrome');
+  register(second.key);
+  const result = probe(second);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, new RegExp(`warn  Overtake is registered with Google Chrome, ${second.name}\\. Only the first browser started serves agents`));
+  assert.match(result.stdout, /node scripts\/install.mjs --uninstall --browser chrome/);
+  assert.match(result.stdout, new RegExp(`node scripts/install.mjs --uninstall --browser ${second.key}`));
+  writeFileSync(executable, '#!/bin/sh\nprintf "124.0.0.0\\n"\n');
+  const old = probe(second);
+  assert.equal(old.status, 1, old.stdout + old.stderr);
+  assert.match(old.stdout, new RegExp(`FAIL  ${second.name} 124\\.0\\.0\\.0`));
+});
+
+test('doctor on macOS treats Chrome\'s folder as Brave\'s registration too, without a warning', { skip: !mac && 'macOS only' }, () => {
+  const { executable, env, register, ready, probe } = fixture();
+  ready();
+  env.CHROME_PATH = env.BRAVE_PATH = executable;
   register('brave');
   const result = probe();
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /warn  Overtake is registered with Google Chrome, Brave\. Only the first browser started serves agents/);
-  assert.match(result.stdout, /node scripts\/install.mjs --uninstall --browser chrome/);
-  assert.match(result.stdout, /node scripts\/install.mjs --uninstall --browser brave/);
-  writeFileSync(executable, '#!/bin/sh\nprintf "124.0.0.0\\n"\n');
-  const old = probe();
-  assert.equal(old.status, 1, old.stdout + old.stderr);
-  assert.match(old.stdout, /FAIL  Brave 124\.0\.0\.0/);
+  assert.match(result.stdout, /ok    broker registered with Chrome\nok    broker registered with Brave/);
+  assert.doesNotMatch(result.stdout, /warn  Overtake|FAIL/);
 });
 
 test('doctor host-dir accepts a custom manifest without any known browser executable', () => {

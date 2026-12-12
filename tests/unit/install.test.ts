@@ -10,7 +10,7 @@ import { platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error plain .mjs helper without type declarations
 import { shellQuote } from '../../scripts/shell-quote.mjs';
-import { nativeHostsDir } from '../../scripts/platform.mjs';
+import { nativeHostsDir, userDataDirLaunch } from '../../scripts/platform.mjs';
 
 const root = join(import.meta.dirname, '..', '..');
 const base = mkdtempSync(join(tmpdir(), "ot q's "));
@@ -101,27 +101,69 @@ test('installer warns when another browser is registered, keeps both, and stops 
   const chrome = run();
   assert.equal(chrome.status, 0, chrome.stderr);
   assert.doesNotMatch(chrome.stdout, /warn  Overtake/);
-  const brave = run('--browser', 'brave');
-  assert.equal(brave.status, 0, brave.stderr);
-  assert.match(brave.stdout, /warn  Overtake is registered with Google Chrome, Brave\. Only the first browser started serves agents/);
-  for (const browser of ['chrome', 'brave']) {
-    assert.match(brave.stdout, new RegExp(`node scripts/install.mjs --uninstall --browser ${browser}`));
+  // Edge has its own folder on both platforms (Brave shares Chrome's on macOS).
+  const edge = run('--browser', 'edge');
+  assert.equal(edge.status, 0, edge.stderr);
+  assert.match(edge.stdout, /warn  Overtake is registered with Google Chrome, Microsoft Edge\. Only the first browser started serves agents/);
+  for (const browser of ['chrome', 'edge']) {
+    assert.match(edge.stdout, new RegExp(`node scripts/install.mjs --uninstall --browser ${browser}`));
     assert.ok(existsSync(join(nativeHostsDir(platform(), userHome, {}, browser), 'dev.overtake.broker.json')));
   }
   assert.equal(run('--uninstall').status, 0);
-  const again = run('--browser', 'brave');
+  const again = run('--browser', 'edge');
   assert.equal(again.status, 0, again.stderr);
   assert.doesNotMatch(again.stdout, /warn  Overtake/);
 });
 
+test('installer registers Brave where Brave looks: its own folder on Linux, Chrome\'s on macOS', () => {
+  const { userHome, run } = installFixture();
+  const brave = run('--browser', 'brave');
+  assert.equal(brave.status, 0, brave.stderr);
+  const own = join(userHome, '.config', 'BraveSoftware', 'Brave-Browser', 'NativeMessagingHosts', 'dev.overtake.broker.json');
+  const chrome = join(nativeHostsDir(platform(), userHome, {}, 'chrome'), 'dev.overtake.broker.json');
+  if (platform() === 'darwin') {
+    assert.ok(existsSync(chrome));
+    assert.match(brave.stdout, /Brave and Google Chrome read the same folder here, so this registers all of them/);
+    // Registering Chrome as well writes the same manifest: nothing to warn about.
+    const both = run();
+    assert.equal(both.status, 0, both.stderr);
+    assert.doesNotMatch(both.stdout, /warn  Overtake/);
+    // Removing it for one browser removes it for the other, and the output says so.
+    const removed = run('--uninstall', '--browser', 'brave');
+    assert.equal(existsSync(chrome), false);
+    assert.match(removed.stdout, /Brave and Google Chrome read the same manifest here, so this unregistered all of them/);
+    assert.match(run('--uninstall').stdout, /Google Chrome and Brave read the same manifest here/);
+    assert.doesNotMatch(run('--uninstall', '--browser', 'edge').stdout, /same manifest/);
+  } else {
+    assert.ok(existsSync(own));
+    assert.equal(existsSync(chrome), false);
+    assert.doesNotMatch(brave.stdout, /read the same folder/);
+    run(); // Chrome's own registration stays when Brave's is removed.
+    const removed = run('--uninstall', '--browser', 'brave');
+    assert.equal(existsSync(own), false);
+    assert.ok(existsSync(chrome));
+    assert.doesNotMatch(removed.stdout, /same manifest/);
+  }
+});
+
 test('installer keeps user-data-dir and home independent of browser selection', () => {
   const { fixture, state, run } = installFixture();
-  const profile = join(fixture, 'profile');
+  const profile = join(fixture, "brave's profile");
   const result = run('--browser', 'brave', '--user-data-dir', profile);
   assert.equal(result.status, 0, result.stderr);
-  const manifest = JSON.parse(readFileSync(join(profile, 'NativeMessagingHosts', 'dev.overtake.broker.json'), 'utf8'));
+  // Brave ignores --user-data-dir for native hosts: the manifest goes where the launch
+  // environment from userDataDirLaunch makes it look, still inside the profile.
+  const launch = userDataDirLaunch('brave', profile);
+  assert.ok(launch.hostDir.startsWith(join(profile, 'NativeHostsHome')));
+  assert.equal(existsSync(join(profile, 'NativeMessagingHosts')), false);
+  const manifest = JSON.parse(readFileSync(join(launch.hostDir, 'dev.overtake.broker.json'), 'utf8'));
   assert.equal(manifest.path, join(state, 'bin', 'overtake-broker'));
+  const [name, value] = Object.entries(launch.env)[0];
+  assert.ok(result.stdout.includes(`  start with   : ${name}=${shellQuote(value)} <browser> --user-data-dir=${shellQuote(profile)}`), result.stdout);
   assert.equal(existsSync(join(fixture, '.mcp.json')), false);
+  const removed = run('--browser', 'brave', '--user-data-dir', profile, '--uninstall');
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.equal(existsSync(join(launch.hostDir, 'dev.overtake.broker.json')), false);
 });
 
 test('installer refuses invalid browser options before writing state', () => {

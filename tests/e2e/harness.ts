@@ -2,7 +2,9 @@
 //  * Launches E2E_BROWSER (default chrome) with a throwaway profile (the user's
 //    profile is never touched) and loads the unpacked extension via CDP
 //    Extensions.loadUnpacked (branded Chrome ignores --load-extension).
-//  * Installs the native host into that profile only; Chrome launches the real broker.
+//  * Installs the native host into that profile only; the browser launches the real broker.
+//    Brave ignores --user-data-dir for native hosts, so it gets a folder inside the profile
+//    and an environment that points it there (userDataDirLaunch in scripts/platform.mjs).
 //  * Agents connect through the real MCP server over stdio (what Claude Code does).
 //  * "Human" actions are trusted CDP mouse events from the harness's own
 //    connection: they behave like a person clicking the page or the dock.
@@ -15,7 +17,7 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startTestServer } from '../../test-site/server.mjs';
-import { browserInfo, browserPath } from '../../scripts/platform.mjs';
+import { browserInfo, browserPath, userDataDirLaunch } from '../../scripts/platform.mjs';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 export const E2E_BROWSER = process.env.E2E_BROWSER || 'chrome';
@@ -163,7 +165,9 @@ export class Harness {
     await this.launchChrome(headful);
     const sock = join(this.home, 'run', 'broker.sock');
     for (let i = 0; i < 100 && !existsSync(sock); i++) await sleep(100);
-    if (!existsSync(sock)) throw new Error('broker did not start (native messaging)');
+    if (!existsSync(sock)) {
+      throw new Error(`broker did not start (native messaging; the host for ${BROWSER.displayName} was registered in ${userDataDirLaunch(E2E_BROWSER, this.profile).hostDir})`);
+    }
   }
 
   /** Relaunch only the throwaway Chrome, keeping its profile and MCP processes. */
@@ -182,7 +186,11 @@ export class Harness {
     if (this.softwareWebGL && process.platform === 'linux') args.push('--enable-unsafe-swiftshader');
     // Extra flags for this throwaway Chrome, e.g. E2E_CHROME_FLAGS=--ozone-platform=wayland.
     args.push(...(process.env.E2E_CHROME_FLAGS ?? '').split(/\s+/).filter(Boolean));
-    const chrome = spawn(executable, args, { stdio: 'ignore' });
+    // Brave ignores --user-data-dir for native hosts: install.mjs put this profile's host where
+    // this environment makes Brave look. Chrome needs nothing extra.
+    const launch = userDataDirLaunch(E2E_BROWSER, this.profile);
+    args.push(...launch.args);
+    const chrome = spawn(executable, args, { stdio: 'ignore', env: { ...process.env, ...launch.env } });
     this.chrome = chrome;
     // Without a listener, a failed spawn (e.g. ENOENT) would crash the test process.
     chrome.on('error', () => {});

@@ -93,11 +93,20 @@ npm install
 npm run install:host -- --browser brave
 ```
 
-The state, broker, fixed extension id and `.mcp.json` stay the same. The native host manifest goes to:
+The state, broker, fixed extension id and `.mcp.json` stay the same. The native host manifest goes
+where Brave reads it:
 
-- macOS: `~/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts/`
+- macOS: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`. Brave's source sets
+  Google Chrome's folder on macOS, not its own, so this is the same file as the Chrome
+  registration: one install registers both browsers, and uninstalling for either removes both
+  (the installer says so).
 - Linux: `~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/` (under `$XDG_CONFIG_HOME`
   instead of `~/.config` when set; the browser must use the same value).
+
+Brave reads this per-user folder even when started with `--user-data-dir`. Isolated mode and the
+e2e tests therefore start Brave with that folder moved inside their profile (`XDG_CONFIG_HOME` on
+Linux, `CFFIXED_USER_HOME` and `--use-mock-keychain` on macOS); see `userDataDirLaunch` in
+`scripts/platform.mjs`. The macOS variant is checked only by the Brave macOS job in CI.
 
 In step 5, tell the person to open `brave://extensions` in Brave, then follow the same Developer
 mode and **Load unpacked** steps. Keep Brave running while doctor waits for the extension.

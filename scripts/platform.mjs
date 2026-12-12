@@ -4,7 +4,7 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir, platform } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 export const SUPPORTED_PLATFORMS = ['darwin', 'linux'];
 
@@ -32,12 +32,17 @@ export const BROWSERS = {
       darwin: ['/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'],
       linux: ['/usr/bin/brave-browser', '/usr/bin/brave-browser-stable', '/opt/brave.com/brave/brave'],
     },
-    // Standard Brave user-data locations with the Chromium NativeMessagingHosts suffix.
-    // Unverified here with a live browser; full CI exercises macOS and Linux.
+    // Brave reads per-user native hosts from one fixed folder: brave-core overrides
+    // DIR_USER_NATIVE_MESSAGING at startup (app/brave_main_delegate.cc, "the default Chrome
+    // locations"), so --user-data-dir does not move it. On Linux the folder is under Brave's
+    // default user-data dir and follows XDG_CONFIG_HOME (not CHROME_CONFIG_HOME). On macOS it
+    // is Google Chrome's folder, so one registration serves both browsers there
+    // (brave/brave-browser#5074, #5272).
     nativeHosts: {
-      darwin: 'Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts',
+      darwin: 'Library/Application Support/Google/Chrome/NativeMessagingHosts',
       linux: 'BraveSoftware/Brave-Browser/NativeMessagingHosts',
     },
+    ignoresUserDataDirHosts: true,
   },
   edge: {
     displayName: 'Microsoft Edge',
@@ -124,19 +129,38 @@ export function browserVersion(browser = 'chrome', os = platform()) {
   }
 }
 
-/** Existing per-user registrations, including ones whose launchers need repair. */
+/** Existing per-user registrations, including ones whose launchers need repair. One manifest
+ *  can serve several browsers (Brave reads Chrome's folder on macOS): it is then listed for
+ *  each of those browsers that is installed, or for the first one when none is. */
 export function browserRegistrations(os = platform(), home = homedir(), env = process.env, exists = existsSync) {
   if (!SUPPORTED_PLATFORMS.includes(os)) return [];
-  return Object.entries(BROWSERS).flatMap(([key, info]) => {
+  const all = Object.entries(BROWSERS).flatMap(([key, info]) => {
     const manifestPath = join(nativeHostsDir(os, home, env, key), 'dev.overtake.broker.json');
     return exists(manifestPath) ? [{ key, name: info.displayName, manifestPath }] : [];
   });
+  return all.filter((r) => {
+    const sharing = all.filter((o) => o.manifestPath === r.manifestPath);
+    if (sharing.length < 2) return true;
+    const installed = sharing.filter((o) => {
+      const exe = browserPath(o.key, os, env, exists);
+      return !!exe && exists(exe);
+    });
+    return installed.length ? installed.includes(r) : sharing[0] === r;
+  });
 }
 
+/** Warn when more than one manifest is registered. Browsers that read the same manifest
+ *  count once: removing it unregisters all of them. */
 export function registrationWarning(registrations) {
-  if (registrations.length < 2) return '';
-  return `warn  Overtake is registered with ${registrations.map((r) => r.name).join(', ')}. Only the first browser started serves agents. Unregister the others with:\n` +
-    registrations.map((r) => `      ${r.uninstall || `node scripts/install.mjs --uninstall --browser ${r.key}`}`).join('\n');
+  const groups = [];
+  for (const r of registrations) {
+    const group = groups.find((g) => resolve(g[0].manifestPath) === resolve(r.manifestPath));
+    if (group) group.push(r);
+    else groups.push([r]);
+  }
+  if (groups.length < 2) return '';
+  return `warn  Overtake is registered with ${groups.map((g) => g.map((r) => r.name).join(' and ')).join(', ')}. Only the first browser started serves agents. Unregister the others with:\n` +
+    groups.map(([r]) => `      ${r.uninstall || `node scripts/install.mjs --uninstall --browser ${r.key}`}`).join('\n');
 }
 
 /** Per-user NativeMessagingHosts for the selected browser's default user-data dir.
@@ -148,6 +172,30 @@ export function nativeHostsDir(os = platform(), home = homedir(), env = process.
     const config = (info.configHomeEnv && env[info.configHomeEnv]) || env.XDG_CONFIG_HOME || join(home, '.config');
     return join(config, info.nativeHosts.linux);
   }
+  throw new Error(`Overtake supports macOS and Linux; this is ${os}.`);
+}
+
+/** Names of the other browsers that read the same per-user host folder as this one, so one
+ *  manifest registers (and removing it unregisters) all of them. */
+export function sharesHostsWith(browser, os = platform(), home = homedir(), env = process.env) {
+  const dir = nativeHostsDir(os, home, env, browser);
+  return Object.entries(BROWSERS).filter(([key]) => key !== browser && nativeHostsDir(os, home, env, key) === dir).map(([, info]) => info.displayName);
+}
+
+/** How to start a browser with --user-data-dir=DIR so it finds a native host registered for
+ *  that launch only: the host directory to install into, plus environment and switches.
+ *  Chrome reads DIR/NativeMessagingHosts; Chromium and Edge are assumed to do the same. Brave
+ *  does not (see BROWSERS), so it is started with its per-user folder moved inside DIR:
+ *  XDG_CONFIG_HOME on Linux, and on macOS CFFIXED_USER_HOME, which overrides the home directory
+ *  Apple's frameworks report, with a mock keychain because that home has no login keychain.
+ *  Other per-user files (for example Downloads on macOS) move with it. The macOS variant has
+ *  not been tried by hand; the Brave macOS job in the full CI tier is its check. */
+export function userDataDirLaunch(browser, userDataDir, os = platform()) {
+  const info = browserInfo(browser);
+  if (!info.ignoresUserDataDirHosts) return { hostDir: join(userDataDir, 'NativeMessagingHosts'), env: {}, args: [] };
+  const home = join(userDataDir, 'NativeHostsHome');
+  if (os === 'linux') return { hostDir: nativeHostsDir(os, home, { XDG_CONFIG_HOME: home }, browser), env: { XDG_CONFIG_HOME: home }, args: [] };
+  if (os === 'darwin') return { hostDir: nativeHostsDir(os, home, {}, browser), env: { CFFIXED_USER_HOME: home }, args: ['--use-mock-keychain'] };
   throw new Error(`Overtake supports macOS and Linux; this is ${os}.`);
 }
 

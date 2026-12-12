@@ -164,6 +164,8 @@ npm run install:host -- --browser brave
 ```
 
 Load `dist/extension` in `brave://extensions` with Developer mode and **Load unpacked**.
+On macOS Brave reads native hosts from Google Chrome's folder, so the Brave and Chrome
+registrations there are one file; on Linux Brave has its own folder.
 **Edge and Chromium should work**, but are not tested in CI: use `--browser edge` or
 `--browser chromium` with the same install command, then load the extension in that browser.
 Chrome remains the default (`--browser chrome`). Each registration uses the same fixed extension id
@@ -198,6 +200,9 @@ node scripts/isolated-chrome.mjs research
 
 It prints the `claude mcp add` command for that instance.
 Pass `--browser brave`, `--browser edge` or `--browser chromium` to select another browser.
+Brave ignores `--user-data-dir` when it looks for native hosts, so the launcher starts it with its
+per-user folders moved inside the isolated profile. On macOS that moves the home folder Brave sees,
+so downloads may land there too.
 
 ## Tools
 

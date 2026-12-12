@@ -5,6 +5,8 @@ export interface BrowserInfo {
   paths: Record<string, string[]>;
   nativeHosts: { darwin: string; linux: string };
   configHomeEnv?: string;
+  /** Reads native hosts from a fixed per-user folder whatever --user-data-dir says. */
+  ignoresUserDataDirHosts?: boolean;
 }
 export declare const BROWSERS: Record<'chrome' | 'brave' | 'edge' | 'chromium', BrowserInfo>;
 export declare function browserInfo(browser?: string): BrowserInfo;
@@ -16,4 +18,7 @@ export interface BrowserRegistration { key: string; name: string; manifestPath: 
 export declare function browserRegistrations(os?: string, home?: string, env?: Record<string, string | undefined>, exists?: (path: string) => boolean): BrowserRegistration[];
 export declare function registrationWarning(registrations: BrowserRegistration[]): string;
 export declare function nativeHostsDir(os?: string, home?: string, env?: Record<string, string | undefined>, browser?: string): string;
+export declare function sharesHostsWith(browser: string, os?: string, home?: string, env?: Record<string, string | undefined>): string[];
+export interface UserDataDirLaunch { hostDir: string; env: Record<string, string>; args: string[] }
+export declare function userDataDirLaunch(browser: string, userDataDir: string, os?: string): UserDataDirLaunch;
 export declare function stableNodePath(execPath?: string, real?: (path: string) => string): string;

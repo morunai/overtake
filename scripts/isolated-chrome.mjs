@@ -18,7 +18,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { browserInfo, browserPath } from './platform.mjs';
+import { browserInfo, browserPath, userDataDirLaunch } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -49,7 +49,11 @@ const chromeArgs = [
   '--no-first-run', '--no-default-browser-check', '--disable-search-engine-choice-screen', url,
 ];
 if (headless) chromeArgs.unshift('--headless=new');
-const chrome = spawn(CHROME, chromeArgs, { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+// Brave ignores --user-data-dir for native hosts; start it so it reads this profile's host
+// (see userDataDirLaunch). Nothing changes for Chrome.
+const launch = userDataDirLaunch(browser, profile);
+chromeArgs.push(...launch.args);
+const chrome = spawn(CHROME, chromeArgs, { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env: { ...process.env, ...launch.env } });
 const toChrome = chrome.stdio[3];
 const fromChrome = chrome.stdio[4];
 

@@ -5,7 +5,7 @@
 //   node scripts/install.mjs                      # your Chrome (default profile dir, macOS or Linux)
 //   node scripts/install.mjs --browser brave      # chrome (default), brave, edge or chromium
 //   node scripts/install.mjs --host-dir DIR       # any Chromium NativeMessagingHosts dir
-//   node scripts/install.mjs --user-data-dir DIR  # a specific Chrome user-data dir (tests)
+//   node scripts/install.mjs --user-data-dir DIR  # a browser started with --user-data-dir=DIR (tests, isolated mode)
 //   node scripts/install.mjs --home DIR           # alternative OVERTAKE_HOME (tests)
 //   node scripts/install.mjs --skip-build         # leave dist/extension untouched (tests)
 //   node scripts/install.mjs --uninstall
@@ -18,7 +18,7 @@ import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { shellQuote } from './shell-quote.mjs';
-import { browserInfo, browserRegistrations, registrationWarning, nativeHostsDir, stableNodePath } from './platform.mjs';
+import { browserInfo, browserRegistrations, registrationWarning, nativeHostsDir, sharesHostsWith, stableNodePath, userDataDirLaunch } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -35,13 +35,17 @@ const browser = opt('--browser') || 'chrome';
 browserInfo(browser); // Reject typos before writing or removing anything.
 const hostDir = opt('--host-dir');
 if (hostDir && userDataDir) throw new Error('Use either --host-dir or --user-data-dir, not both.');
-const hostDirs = [hostDir || (userDataDir
-  ? join(userDataDir, 'NativeMessagingHosts')
-  : nativeHostsDir(undefined, undefined, undefined, browser))];
+// Brave ignores --user-data-dir for native hosts; userDataDirLaunch says where it looks
+// instead and how that browser must be started.
+const launch = userDataDir ? userDataDirLaunch(browser, userDataDir) : null;
+const hostDirs = [hostDir || launch?.hostDir || nativeHostsDir(undefined, undefined, undefined, browser)];
+// On macOS Brave reads Google Chrome's folder: one manifest serves both browsers.
+const sharedWith = hostDir || userDataDir ? [] : sharesHostsWith(browser);
 
 if (args.includes('--uninstall')) {
   for (const d of hostDirs) rmSync(join(d, `${HOST}.json`), { force: true });
   console.log('Removed native host manifest(s). ~/.overtake was left in place.');
+  if (sharedWith.length) console.log(`${browserInfo(browser).displayName} and ${sharedWith.join(', ')} read the same manifest here, so this unregistered all of them.`);
   process.exit(0);
 }
 
@@ -86,7 +90,7 @@ for (const d of hostDirs) {
   const manifestPath = join(d, `${HOST}.json`);
   if (!registrations.some((r) => resolve(r.manifestPath) === resolve(manifestPath))) {
     registrations.push({ key: browser, name: hostDir ? 'custom host directory' : browserInfo(browser).displayName, manifestPath,
-      uninstall: `node scripts/install.mjs --uninstall ${hostDir ? '--host-dir ' + shellQuote(hostDir) : '--user-data-dir ' + shellQuote(userDataDir)}` });
+      uninstall: `node scripts/install.mjs --uninstall ${hostDir ? '--host-dir ' + shellQuote(hostDir) : `${browser === 'chrome' ? '' : `--browser ${browser} `}--user-data-dir ${shellQuote(userDataDir)}`}` });
   }
 }
 const warning = registrationWarning(registrations);
@@ -105,11 +109,18 @@ if (!userDataDir) {
   writeFileSync(mcpPath, JSON.stringify(cfg, null, 2) + '\n');
 }
 
+const launchNote = launch && (Object.keys(launch.env).length || launch.args.length)
+  ? `\n  start with   : ${[...Object.entries(launch.env).map(([k, v]) => `${k}=${shellQuote(v)}`), '<browser>', `--user-data-dir=${shellQuote(userDataDir)}`, ...launch.args].join(' ')}` +
+    `\n                 (${browserInfo(browser).displayName} ignores --user-data-dir for native hosts)`
+  : '';
+const sharedNote = sharedWith.length && browser !== 'chrome'
+  ? `\n                 (${browserInfo(browser).displayName} and ${sharedWith.join(', ')} read the same folder here, so this registers all of them)`
+  : '';
 console.log(`
 Overtake installed.
   extension id : ${extId}
   extension dir: ${join(root, 'dist', 'extension')}
-  native host  : ${hostDirs.map((d) => join(d, HOST + '.json')).join(', ')}
+  native host  : ${hostDirs.map((d) => join(d, HOST + '.json')).join(', ')}${sharedNote}${launchNote}
   state dir    : ${home}
 
 Next:
