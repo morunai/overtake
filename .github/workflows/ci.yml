@@ -1,36 +1,140 @@
 name: CI
 
+# Two tiers. An ordinary pull request runs the jobs `checks` and `e2e`: typecheck and unit
+# tests on Linux x86_64 and macOS, and the e2e passes most likely to catch a regression (Linux
+# headless, Linux with a window manager, GNOME on Wayland, macOS headful). The full matrix adds
+# `checks-extra` and `e2e-extra`: Linux arm64 and the bare Xvfb pass, which mostly repeats the
+# others. macOS runs headful only: Overtake drives the user's own headful Chrome, and Linux
+# covers headless Chrome. The `plan` job decides: the full matrix runs on pushes to main, the
+# nightly schedule and manual runs, and on a pull request that touches platform-sensitive files
+# or carries the label `full-ci` (read when the pull request is opened, reopened or pushed to).
+# Changes that only touch docs or the landing page do not run CI.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'site/**'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'site/**'
+  schedule:
+    - cron: '0 2 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  linux:
-    name: Linux x86_64 (unit + e2e)
+  plan:
+    name: Plan (pull request tier or full matrix)
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          # Files whose behaviour differs by platform: the installer, Chrome and host paths, the
+          # native host, the wire protocol, the e2e harness, CI itself and the dependencies.
+          sensitive='^(scripts/install\.mjs|scripts/platform\.mjs|scripts/doctor\.ts|bridge/.*|shared/protocol\.ts|tests/e2e/harness\.ts|\.github/workflows/.*|package\.json|package-lock\.json)$'
+          if [ "$EVENT" != pull_request ]; then
+            full=true; reason="event $EVENT"
+          elif [ "$LABELED" = true ]; then
+            full=true; reason="label full-ci"
+          elif ! changed="$(git diff --name-only "$BASE...$HEAD")"; then
+            full=true; reason="could not list the changed files"
+          elif hits="$(printf '%s\n' "$changed" | grep -E "$sensitive")"; then
+            full=true; reason="platform-sensitive files changed: $(echo $hits)"
+          else
+            full=false; reason="no platform-sensitive files changed"
+          fi
+          echo "full=$full ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+
+  checks:
+    name: Typecheck + unit (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Linux x86_64, runner: ubuntu-latest }
+          - { label: macOS arm64, runner: macos-latest }
+    steps: &check-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  checks-extra:
+    name: Typecheck + unit (${{ matrix.label }})
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Linux arm64, runner: ubuntu-24.04-arm }
+    steps: *check-steps
+
+  # One job per e2e pass, all in parallel. `npm run test:e2e` builds dist/extension itself
+  # (the harness runs scripts/install.mjs, which builds before installing the native host).
+  e2e:
+    name: E2E ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: 'Linux x86_64: headless', runner: ubuntu-latest, pass: headless }
+          - { label: 'Linux x86_64: headful on Xvfb + openbox', runner: ubuntu-latest, pass: openbox }
+          - { label: 'Linux x86_64: headful on Wayland (GNOME mutter)', runner: ubuntu-latest, pass: wayland }
+          - { label: 'macOS arm64: headful', runner: macos-latest, pass: headful }
+    steps: &e2e-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
 
       - name: Install current Google Chrome stable and prepare Xvfb
+        if: runner.os == 'Linux'
         run: |
           # The runner image can lag the stable release used on the Debian VM.
-          test "$(dpkg --print-architecture)" = amd64
-          curl --fail --location --silent --show-error --retry 3 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o "$RUNNER_TEMP/chrome.deb"
+          # Google publishes a .deb for amd64 and arm64.
+          arch="$(dpkg --print-architecture)"
+          case "$arch" in amd64|arm64) ;; *) echo "no Google Chrome .deb for $arch"; exit 1 ;; esac
+          curl --fail --location --silent --show-error --retry 3 "https://dl.google.com/linux/direct/google-chrome-stable_current_${arch}.deb" -o "$RUNNER_TEMP/chrome.deb"
           sudo apt-get update
           sudo apt-get install -y "$RUNNER_TEMP/chrome.deb" xvfb xauth openbox x11-utils ffmpeg mutter dbus-daemon dconf-service libglib2.0-bin gsettings-desktop-schemas
           google-chrome-stable --version
@@ -39,14 +143,78 @@ jobs:
           df -h /dev/shm
           uptime
 
+      - name: Install current Google Chrome stable and ffmpeg
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          # A fresh runner indexes its disks for Spotlight for minutes after boot and keeps all
+          # CPUs busy; the e2e tests time input in milliseconds. Indexing is of no use here.
+          sudo mdutil -a -i off
+          # The image ships Google Chrome, but it can lag the stable release. Replace it with
+          # the current universal build at the path scripts/platform.mjs expects.
+          app="/Applications/Google Chrome.app"
+          if [ -d "$app" ]; then echo "Preinstalled: $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"; fi
+          curl --fail --location --silent --show-error --retry 3 https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg -o "$RUNNER_TEMP/chrome.dmg"
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$RUNNER_TEMP/chrome.dmg"
+          sudo rm -rf "$app"
+          sudo ditto "$mnt/Google Chrome.app" "$app"
+          hdiutil detach "$mnt"
+          echo "Installed: $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+          # Optional: record.test.ts exports an MP4 only when ffmpeg is installed.
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -version | head -1
+          sw_vers
+          printf 'Available CPUs: '; sysctl -n hw.ncpu
+          uptime
+          top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
+
+      # The tests open a 1280x860 window; a smaller screen shrinks it and the test pages wrap
+      # and scroll. Switch the main display to the smallest mode of at least 1920x1080.
+      - name: Use a 1920x1080 display
+        if: runner.os == 'macOS' && matrix.pass == 'headful'
+        run: |
+          cat > "$RUNNER_TEMP/display.swift" <<'EOF'
+          import CoreGraphics
+          let d = CGMainDisplayID()
+          print("Display before: \(CGDisplayPixelsWide(d))x\(CGDisplayPixelsHigh(d))")
+          let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+          let modes = (CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode]) ?? []
+          print("Modes: " + modes.map { "\($0.width)x\($0.height)" }.joined(separator: " "))
+          if let m = modes.filter({ $0.width >= 1920 && $0.height >= 1080 }).min(by: { $0.width * $0.height < $1.width * $1.height }) {
+            var cfg: CGDisplayConfigRef?
+            CGBeginDisplayConfiguration(&cfg)
+            CGConfigureDisplayWithDisplayMode(cfg, d, m, nil)
+            print("Configure: \(CGCompleteDisplayConfiguration(cfg, .forSession).rawValue)")
+          }
+          print("Display after: \(CGDisplayPixelsWide(d))x\(CGDisplayPixelsHigh(d))")
+          EOF
+          swift "$RUNNER_TEMP/display.swift"
+
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
+
+      # Start the tests once the boot-time work is done: the 1-minute load average below the
+      # CPU count, or after 3 minutes at most.
+      - name: Wait for the runner to settle
+        if: runner.os == 'macOS'
+        run: |
+          n="$(sysctl -n hw.ncpu)"
+          for i in $(seq 1 36); do
+            l="$(sysctl -n vm.loadavg | awk '{print $2}')"
+            echo "load $l on $n CPUs"
+            awk -v l="$l" -v n="$n" 'BEGIN { exit !(l < n) }' && break
+            sleep 5
+          done
+          top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
 
       - name: E2E (headless Chrome)
+        if: runner.os == 'Linux' && matrix.pass == 'headless'
         run: xvfb-run -a npm run test:e2e
 
       - name: E2E (headful Chrome on Xvfb)
+        if: matrix.pass == 'xvfb'
         env:
           E2E_HEADFUL: '1'
         run: xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
@@ -54,6 +222,7 @@ jobs:
       # A desktop session has a window manager: windows get activated, and the X pointer
       # rests over them. Openbox is a small one that behaves that way.
       - name: E2E (headful Chrome on Xvfb with a window manager)
+        if: matrix.pass == 'openbox'
         env:
           E2E_HEADFUL: '1'
         run: |
@@ -64,7 +233,9 @@ jobs:
             npm run test:e2e'
 
       # Runs as a GNOME session: the broker's GNOME focus guard is on (tests/e2e/focus-guard.test.ts).
+      # Mutter can take over 10 seconds to open its socket on an arm64 runner; wait up to 30.
       - name: E2E (headful Chrome on Wayland, GNOME's mutter headless)
+        if: matrix.pass == 'wayland'
         env:
           E2E_HEADFUL: '1'
           E2E_CHROME_FLAGS: --ozone-platform=wayland
@@ -77,9 +248,32 @@ jobs:
           dbus-run-session -- sh -c '
             mutter --headless --wayland --no-x11 --virtual-monitor 1920x1080 --wayland-display wayland-ci &
             m=$!
-            for i in $(seq 1 100); do [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] && break; sleep 0.1; done
+            for i in $(seq 1 300); do [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] && break; sleep 0.1; done
             [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] || { echo "mutter did not start"; exit 1; }
             WAYLAND_DISPLAY=wayland-ci npm run test:e2e
             s=$?
             kill $m
             exit $s'
+
+      - name: E2E (headful Chrome)
+        if: runner.os == 'macOS' && matrix.pass == 'headful'
+        env:
+          E2E_HEADFUL: '1'
+        run: npm run test:e2e
+
+  e2e-extra:
+    name: E2E ${{ matrix.label }}
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: 'Linux x86_64: headful on Xvfb', runner: ubuntu-latest, pass: xvfb }
+          - { label: 'Linux arm64: headless', runner: ubuntu-24.04-arm, pass: headless }
+          - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb }
+          - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox }
+          - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland }
+    steps: *e2e-steps
