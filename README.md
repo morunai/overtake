@@ -38,7 +38,7 @@ to do it yourself? See [Install by hand](#install-by-hand).
 </p>
 
 > [!NOTE]
-> **Early preview.** Overtake runs on macOS and, as an experiment, Linux, with Google Chrome only (see
+> **Early preview.** Overtake runs on macOS and, as an experiment, Linux, with Chrome and Brave (see
 > [Linux (experimental)](#linux-experimental)). Its tools and UI may still
 > change between versions. Bug reports and feedback are welcome in
 > [Issues](https://github.com/morunai/overtake/issues).
@@ -94,8 +94,10 @@ remote debugging port.
 ## Quick start
 
 Requirements: macOS, or Linux with an X11 or Wayland session or Xvfb ([experimental](#linux-experimental)),
-Google Chrome 125 or later (stable channel),
+Google Chrome 125 or later (stable channel), or current Brave stable,
 Node.js 24 or later.
+Other Chromium browsers need Chromium 125 or later and `chrome.debugger`; see
+[Other Chromium browsers](#other-chromium-browsers).
 
 ### Let your agent set it up
 
@@ -152,6 +154,41 @@ are in [docs/examples.md](docs/examples.md).
 Run `npm run doctor` at any time to check the install; every failed check says what to do next.
 Run `node scripts/install.mjs --uninstall` to remove the native host registration.
 
+### Other Chromium browsers
+
+CI covers **Chrome and Brave stable** on macOS and Linux. Brave runs headful on Linux x86_64
+with Xvfb and openbox and on macOS arm64 in the nightly/full CI tier. Install for Brave with:
+
+```bash
+npm run install:host -- --browser brave
+```
+
+Load `dist/extension` in `brave://extensions` with Developer mode and **Load unpacked**.
+On macOS Brave reads native hosts from Google Chrome's folder, so the Brave and Chrome
+registrations there are one file; on Linux Brave has its own folder.
+**Edge and Chromium should work**, but are not tested in CI: use `--browser edge` or
+`--browser chromium` with the same install command, then load the extension in that browser.
+Chrome remains the default (`--browser chrome`). Each registration uses the same fixed extension id
+and local broker. One browser serves agents at a time: the first registered browser started owns
+the broker. `spaces_list` and doctor show which browser serves agents. If several browsers have
+the host registered, install and doctor warn you to unregister the others with
+`node scripts/install.mjs --uninstall --browser <name>`.
+`npm run doctor` checks the versions of registered browsers and the browser serving agents;
+an installed but unregistered browser is informational.
+
+For another Chromium browser, pass its per-user native messaging directory directly:
+
+```bash
+npm run install:host -- --host-dir "/path/to/NativeMessagingHosts"
+npm run doctor -- --host-dir "/path/to/NativeMessagingHosts"
+```
+
+Use the same `--browser` or `--host-dir` option with `node scripts/install.mjs --uninstall`
+to remove that registration. `--host-dir` takes precedence over `--browser` and cannot be combined
+with `--user-data-dir`. The `--home` option still selects Overtake's state directory.
+Chromium installed as a Linux snap usually blocks native messaging; use a native package instead.
+Firefox and Safari cannot work because they lack `chrome.debugger`.
+
 ### Isolated profile (optional)
 
 Spaces share your Chrome profile. For separate cookies and logins, start a dedicated Chrome
@@ -162,6 +199,10 @@ node scripts/isolated-chrome.mjs research
 ```
 
 It prints the `claude mcp add` command for that instance.
+Pass `--browser brave`, `--browser edge` or `--browser chromium` to select another browser.
+Brave ignores `--user-data-dir` when it looks for native hosts, so the launcher starts it with its
+per-user folders moved inside the isolated profile. On macOS that moves the home folder Brave sees,
+so downloads may land there too.
 
 ## Tools
 
@@ -465,7 +506,7 @@ built-in agent from this activation, and it marks every event sent through DevTo
 A Chromium build with this change should avoid the problem, but we have not built or tested one,
 and we do not suggest it for daily use: a self-built browser does not update itself, so it must be
 rebuilt for every security release; it does not share your Google Chrome profile and its saved
-sign-ins; and Overtake supports Google Chrome only.
+sign-ins. Chrome and Brave stable are the browsers covered by CI.
 
 ## Limitations
 
@@ -511,8 +552,9 @@ sign-ins; and Overtake supports Google Chrome only.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
 - macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)
-  with Google Chrome stable on X11, Xvfb, or Wayland under GNOME's mutter. Untested there: other
-  Wayland compositors, Chromium or other Chrome channels, the `*.manual.ts` scripts (some require
+  with Google Chrome stable on X11, Xvfb, or Wayland under GNOME's mutter. Brave stable is covered
+  headful on Ubuntu x86_64 with Xvfb and openbox in full CI. Untested there: other Wayland
+  compositors, Edge, Chromium, non-stable browser channels, the `*.manual.ts` scripts (some require
   macOS screen capture), and real desktop sign-in flows (keyring prompts, password manager
   integration). Window behaviour is tested with openbox on X11 and headless mutter on Wayland, not
   a full GNOME or KDE desktop. On Wayland, Space windows open where the compositor places them.

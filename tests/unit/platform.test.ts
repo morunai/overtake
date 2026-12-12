@@ -1,7 +1,8 @@
 // Per-platform Chrome locations used by the installer, doctor and test harness.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chromePath, nativeHostsDir, stableNodePath } from '../../scripts/platform.mjs';
+import { join } from 'node:path';
+import { BROWSERS, browserInfo, browserPath, browserRegistrations, chromePath, nativeHostsDir, registrationWarning, sharesHostsWith, stableNodePath, userDataDirLaunch } from '../../scripts/platform.mjs';
 
 test('native host dir: macOS default profile', () => {
   assert.equal(nativeHostsDir('darwin', '/Users/a', {}), '/Users/a/Library/Application Support/Google/Chrome/NativeMessagingHosts');
@@ -30,6 +31,99 @@ test('chrome path: CHROME_PATH wins, else a standard location per platform', () 
     if (saved === undefined) delete process.env.CHROME_PATH;
     else process.env.CHROME_PATH = saved;
   }
+});
+
+test('browser table covers stable Chrome, Brave, Edge and Chromium on macOS and Linux', () => {
+  assert.deepEqual(Object.keys(BROWSERS), ['chrome', 'brave', 'edge', 'chromium']);
+  const expected = {
+    chrome: ['Google Chrome', 'Google/Chrome', 'google-chrome', 'Google Chrome.app/Contents/MacOS/Google Chrome'],
+    // Brave on macOS reads Google Chrome's folder (brave-core overrides the native host dir).
+    brave: ['Brave', 'Google/Chrome', 'BraveSoftware/Brave-Browser', 'Brave Browser.app/Contents/MacOS/Brave Browser'],
+    edge: ['Microsoft Edge', 'Microsoft Edge', 'microsoft-edge', 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge'],
+    chromium: ['Chromium', 'Chromium', 'chromium', 'Chromium.app/Contents/MacOS/Chromium'],
+  };
+  for (const [name, [display, mac, linux, app]] of Object.entries(expected)) {
+    assert.equal(browserInfo(name).displayName, display);
+    assert.equal(nativeHostsDir('darwin', '/Users/a', {}, name), `/Users/a/Library/Application Support/${mac}/NativeMessagingHosts`);
+    assert.equal(nativeHostsDir('linux', '/home/a', {}, name), `/home/a/.config/${linux}/NativeMessagingHosts`);
+    assert.equal(nativeHostsDir('linux', '/home/a', { XDG_CONFIG_HOME: '/x' }, name), `/x/${linux}/NativeMessagingHosts`);
+    assert.equal(browserPath(name, 'darwin', {}, () => false), `/Applications/${app}`);
+    for (const os of ['darwin', 'linux']) {
+      const paths = browserInfo(name).paths[os];
+      assert.ok(paths.length > 0);
+      assert.equal(browserPath(name, os, {}, (p) => p === paths.at(-1)), paths.at(-1));
+      assert.equal(browserPath(name, os, {}, () => false), paths[0]);
+    }
+    assert.equal(browserPath(name, 'win32', {}), null);
+  }
+});
+
+test('Brave on Linux starts from its binary, not the wrapper that keeps Brave as a child', () => {
+  assert.equal(browserPath('brave', 'linux', {}, () => true), '/opt/brave.com/brave/brave');
+  assert.equal(browserPath('brave', 'linux', {}, (p) => p.startsWith('/usr/bin/')), '/usr/bin/brave-browser');
+});
+
+test('browser executable overrides are independent and unknown names fail clearly', () => {
+  const env = { CHROME_PATH: '/custom/chrome', BRAVE_PATH: '/custom/brave', EDGE_PATH: '/custom/edge', CHROMIUM_PATH: '/custom/chromium' };
+  for (const name of Object.keys(BROWSERS)) {
+    assert.equal(browserPath(name, 'linux', env), `/custom/${name}`);
+  }
+  assert.notEqual(browserPath('brave', 'linux', { CHROME_PATH: '/custom/chrome' }, () => false), '/custom/chrome');
+  for (const name of ['unknown', 'toString', '__proto__']) {
+    assert.throws(() => browserPath(name), /Unknown browser.*chrome, brave, edge, chromium/);
+    assert.throws(() => nativeHostsDir('linux', '/home/a', {}, name), /Unknown browser/);
+  }
+  assert.equal(nativeHostsDir('linux', '/home/a', { CHROME_CONFIG_HOME: '/c' }, 'chromium'), '/c/chromium/NativeMessagingHosts');
+});
+
+test('user-data-dir launch: Chrome-like browsers read the profile\'s own host folder', () => {
+  for (const name of ['chrome', 'chromium', 'edge']) {
+    for (const os of ['darwin', 'linux']) {
+      assert.deepEqual(userDataDirLaunch(name, '/p', os), { hostDir: '/p/NativeMessagingHosts', env: {}, args: [] });
+    }
+  }
+});
+
+test('user-data-dir launch: Brave is pointed at a host folder inside the profile', () => {
+  // Brave ignores --user-data-dir for native hosts, so its per-user folder moves instead.
+  assert.deepEqual(userDataDirLaunch('brave', '/p', 'linux'), {
+    hostDir: '/p/NativeHostsHome/BraveSoftware/Brave-Browser/NativeMessagingHosts',
+    env: { XDG_CONFIG_HOME: '/p/NativeHostsHome' }, args: [],
+  });
+  assert.deepEqual(userDataDirLaunch('brave', '/p', 'darwin'), {
+    hostDir: '/p/NativeHostsHome/Library/Application Support/Google/Chrome/NativeMessagingHosts',
+    env: { CFFIXED_USER_HOME: '/p/NativeHostsHome' }, args: ['--use-mock-keychain'],
+  });
+  // The folder Brave reads under that environment is the one the installer writes.
+  const { hostDir, env } = userDataDirLaunch('brave', '/p', 'linux');
+  assert.equal(nativeHostsDir('linux', '/home/a', env, 'brave'), hostDir);
+  assert.throws(() => userDataDirLaunch('brave', '/p', 'win32'), /macOS and Linux/);
+  assert.throws(() => userDataDirLaunch('unknown', '/p', 'linux'), /Unknown browser/);
+});
+
+test('registrations: a manifest Brave and Chrome share on macOS is named for the installed browsers and warned about once', () => {
+  const shared = '/Users/a/Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.overtake.broker.json';
+  const chromeExe = browserInfo('chrome').paths.darwin[0];
+  const braveExe = browserInfo('brave').paths.darwin[0];
+  const regs = (files: string[]) => browserRegistrations('darwin', '/Users/a', {}, (p) => files.includes(p));
+  assert.deepEqual(regs([shared, chromeExe]).map((r) => r.key), ['chrome']);
+  assert.deepEqual(regs([shared, braveExe]).map((r) => r.key), ['brave']);
+  assert.deepEqual(regs([shared]).map((r) => r.key), ['chrome']);
+  const both = regs([shared, chromeExe, braveExe]);
+  assert.deepEqual(both.map((r) => r.key), ['chrome', 'brave']);
+  assert.equal(registrationWarning(both), '', 'one manifest is one registration');
+  const edge = '/Users/a/Library/Application Support/Microsoft Edge/NativeMessagingHosts/dev.overtake.broker.json';
+  const three = regs([shared, edge, chromeExe, braveExe]);
+  assert.match(registrationWarning(three), /registered with Google Chrome and Brave, Microsoft Edge\. Only the first/);
+  assert.equal(registrationWarning(three).match(/--uninstall/g)?.length, 2);
+  assert.deepEqual(sharesHostsWith('brave', 'darwin', '/Users/a', {}), ['Google Chrome']);
+  assert.deepEqual(sharesHostsWith('chrome', 'darwin', '/Users/a', {}), ['Brave']);
+  assert.deepEqual(sharesHostsWith('edge', 'darwin', '/Users/a', {}), []);
+  // On Linux each browser has its own folder.
+  for (const name of Object.keys(BROWSERS)) assert.deepEqual(sharesHostsWith(name, 'linux', '/home/a', {}), []);
+  const linux = (files: string[]) => browserRegistrations('linux', '/home/a', {}, (p) => files.includes(p)).map((r) => r.key);
+  assert.deepEqual(linux([join('/home/a/.config/google-chrome/NativeMessagingHosts', 'dev.overtake.broker.json'),
+    join('/home/a/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts', 'dev.overtake.broker.json')]), ['chrome', 'brave']);
 });
 
 test('stable node path keeps non-Homebrew paths as they are', () => {

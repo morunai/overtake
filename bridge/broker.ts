@@ -20,8 +20,9 @@ import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 import { ensureHome, readOrCreateToken, paths } from './paths.ts';
 import { NativeReader, writeNative } from './native-io.ts';
 import { FocusGuard, gnomeWayland, guardEnabledInSettings } from './focus-guard.ts';
+import { identifyBrowser } from './browser.ts';
 import { PROTOCOL_VERSION, ErrorCode, OPERATIONS } from '../shared/protocol.ts';
-import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation } from '../shared/protocol.ts';
+import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation, WelcomeMessage } from '../shared/protocol.ts';
 
 const MAX_LINE = 1_000_000; // Chrome refuses host->extension messages over 1 MB.
 const AGENT_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -29,6 +30,7 @@ const AGENT_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const p = ensureHome();
 const token = readOrCreateToken();
 const tokenBuf = Buffer.from(token);
+const browser = await identifyBrowser();
 
 function log(...args: unknown[]) {
   const line = `[${new Date().toISOString()}] ${args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}\n`;
@@ -60,7 +62,7 @@ function sendToExtension(msg: BrokerToExtension) {
   writeNative(process.stdout, msg);
 }
 
-function sendToClient(c: Client, msg: ResponseMessage | EventMessage | { t: 'welcome'; agentKey: string; extensionReady: boolean } | { t: 'bye'; error: { code: string; message: string } }) {
+function sendToClient(c: Client, msg: ResponseMessage | EventMessage | WelcomeMessage | { t: 'bye'; error: { code: string; message: string } }) {
   if (c.sock.destroyed) return;
   c.sock.write(JSON.stringify(msg) + '\n');
 }
@@ -109,7 +111,7 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
     log('agent connected', c.agentName, c.agentKey.slice(0, 6));
     // Before 'ready' the extension learns about agents from the announcement that follows it.
     if (extensionReady) sendToExtension({ t: 'agent', agentKey: c.agentKey, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
-    sendToClient(c, { t: 'welcome', agentKey: c.agentKey, extensionReady });
+    sendToClient(c, { t: 'welcome', agentKey: c.agentKey, extensionReady, browser });
     return;
   }
   if (msg.t !== 'req' || typeof msg.id !== 'number') return;
@@ -181,6 +183,7 @@ function onExtensionMessage(msg: ExtensionToBroker) {
 }
 
 async function listen() {
+  log('browser', browser);
   if (existsSync(p.socket)) {
     const alive = await new Promise<boolean>((resolve) => {
       const s = net.connect(p.socket, () => {
@@ -190,7 +193,7 @@ async function listen() {
       s.on('error', () => resolve(false));
     });
     if (alive) {
-      log('another broker already owns', p.socket, '- this Chrome instance cannot serve agents');
+      log('another broker already owns', p.socket, '- this browser instance cannot serve agents');
       // Keep the native port open so the extension can show the reason, but serve nothing.
       return null;
     }

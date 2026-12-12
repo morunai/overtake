@@ -9,7 +9,7 @@ People installing by hand can follow the same steps.
 - Do not install, upgrade or remove other software (Node.js, Chrome, Homebrew, ffmpeg) without
   asking the person first.
 - Do not use `sudo`. Nothing here needs it.
-- Do not read, copy or change anything in the person's Chrome profile. The installer only writes
+- Do not read, copy or change anything in the person's browser profile. The installer only writes
   the files listed in step 3.
 - Loading the extension is a step only the person can do (Chrome does not let programs do it).
   Explain it, then wait for them.
@@ -17,9 +17,13 @@ People installing by hand can follow the same steps.
 ## 1. Check the requirements
 
 Overtake runs on macOS or Linux with Google Chrome 125 or later (the stable channel from Google)
-and Node.js 24 or later. On Linux, Chrome must run in an X11 or Wayland desktop session, or under
-Xvfb. Wayland is tested with GNOME's compositor (mutter) only; the `*.manual.ts` scripts and real
+or current Brave stable, and Node.js 24 or later. On Linux, the browser must run in an X11 or
+Wayland desktop session, or under Xvfb. Wayland is tested with GNOME's compositor (mutter) only;
+the `*.manual.ts` scripts and real
 desktop sign-in flows are untested on Linux.
+
+For Brave, use the version checks in [Installing for Brave](#installing-for-brave) instead of
+the Chrome version checks below. The platform, Node.js and display checks still apply.
 
 macOS:
 
@@ -70,6 +74,58 @@ npm run install:host
     values: if your terminal sets them but your desktop session does not, Chrome looks in
     `~/.config` and cannot start the broker.
 - `.mcp.json` in the Overtake folder.
+
+### Installing for Brave
+
+Use current Brave stable. To check its version on macOS, run:
+
+```bash
+plutil -extract CFBundleShortVersionString raw "/Applications/Brave Browser.app/Contents/Info.plist"
+```
+
+On Linux, run `brave-browser --version`. Ask before installing Brave if it is missing.
+Use Brave's native package; Chromium browsers installed as Linux snaps usually block native messaging.
+
+In step 3, select Brave instead of the default Chrome registration:
+
+```bash
+npm install
+npm run install:host -- --browser brave
+```
+
+The state, broker, fixed extension id and `.mcp.json` stay the same. The native host manifest goes
+where Brave reads it:
+
+- macOS: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`. Brave's source sets
+  Google Chrome's folder on macOS, not its own, so this is the same file as the Chrome
+  registration: one install registers both browsers, and uninstalling for either removes both
+  (the installer says so).
+- Linux: `~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/` (under `$XDG_CONFIG_HOME`
+  instead of `~/.config` when set; the browser must use the same value).
+
+Brave reads this per-user folder even when started with `--user-data-dir`. Isolated mode and the
+e2e tests therefore start Brave with that folder moved inside their profile (`XDG_CONFIG_HOME` on
+Linux, `CFFIXED_USER_HOME` and `--use-mock-keychain` on macOS); see `userDataDirLaunch` in
+`scripts/platform.mjs`. The macOS variant is checked only by the Brave macOS job in CI.
+
+In step 5, tell the person to open `brave://extensions` in Brave, then follow the same Developer
+mode and **Load unpacked** steps. Keep Brave running while doctor waits for the extension.
+Use `npm run install:host -- --browser brave` for updates, and
+`node scripts/install.mjs --browser brave --uninstall` to remove the Brave registration.
+
+One browser serves agents at a time. The first registered browser started owns the shared
+broker. `spaces_list` and doctor show which browser serves agents. If more than one browser
+has the host registered, install and doctor warn you to unregister the others with
+`node scripts/install.mjs --uninstall --browser <name>`. Doctor checks versions for registered
+browsers and the browser serving agents. An installed but unregistered browser is informational.
+
+Edge and Chromium should work with `--browser edge` and `--browser chromium`. For another Chromium
+browser, use `--host-dir "/path/to/NativeMessagingHosts"`. This is the host directory itself,
+not a profile directory. Validate that registration with
+`npm run doctor -- --host-dir "/path/to/NativeMessagingHosts"`; doctor does not require a known
+browser executable in this mode. `--host-dir` overrides `--browser`; it cannot be combined with
+`--user-data-dir`. `--home` still selects Overtake's state directory. See
+[Other Chromium browsers](README.md#other-chromium-browsers) for CI coverage and limitations.
 
 ## 4. Register the MCP server with your agent
 

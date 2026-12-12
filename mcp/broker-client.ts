@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { paths, readToken } from '../bridge/paths.ts';
 import { OvertakeError, ErrorCode, PROTOCOL_VERSION } from '../shared/protocol.ts';
-import type { AgentEvent, Operation, ResponseMessage } from '../shared/protocol.ts';
+import type { AgentEvent, Operation, ResponseMessage, BrowserIdentity } from '../shared/protocol.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 /** Per-call context for requests: browser_run tags its requests with its runId, so the
@@ -25,6 +25,7 @@ export interface BrokerClientOptions {
 export class BrokerClient extends EventEmitter {
   readonly agentKey: string;
   readonly agentName: string;
+  browser: BrowserIdentity | null = null;
   #opts: BrokerClientOptions;
   #sock: net.Socket | null = null;
   #ready: Promise<void> | null = null;
@@ -74,6 +75,8 @@ export class BrokerClient extends EventEmitter {
             continue;
           }
           if (msg.t === 'welcome') {
+            const browser = msg.browser as BrowserIdentity | undefined;
+            this.browser = browser && typeof browser.key === 'string' && typeof browser.name === 'string' ? browser : null;
             welcomed = true;
             this.#sock = sock;
             resolve();
@@ -93,6 +96,7 @@ export class BrokerClient extends EventEmitter {
         }
       });
       sock.on('close', () => {
+        this.browser = null;
         this.#sock = null;
         this.#ready = null;
         this.#buf = '';

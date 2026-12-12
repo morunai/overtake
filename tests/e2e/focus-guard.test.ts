@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Harness, SITE, sleep } from './harness.ts';
 import { gnomeWayland } from '../../bridge/focus-guard.ts';
-import { chromePath } from '../../scripts/platform.mjs';
+import { browserPath } from '../../scripts/platform.mjs';
 
 const KEY = ['org.gnome.desktop.wm.preferences', 'focus-new-windows'];
 const gs = (...a: string[]) => execFileSync('gsettings', a, { encoding: 'utf8' }).trim();
@@ -57,7 +57,7 @@ test('a new agent Space opens without taking the focus, and focus-new-windows is
 
   // Another application takes the focus: a second Chrome with its own profile stands in for it.
   otherProfile = mkdtempSync(join(tmpdir(), 'overtake-other-app-'));
-  other = spawn(chromePath()!, [`--user-data-dir=${otherProfile}`, '--no-first-run', '--no-default-browser-check', '--ozone-platform=wayland', 'data:text/html,<title>OTHER-APP</title>other'], { stdio: 'ignore' });
+  other = spawn(browserPath(process.env.E2E_BROWSER || 'chrome')!, [`--user-data-dir=${otherProfile}`, '--no-first-run', '--no-default-browser-check', '--ozone-platform=wayland', 'data:text/html,<title>OTHER-APP</title>other'], { stdio: 'ignore' });
   for (let i = 0; i < 100 && (await focusedWindows(sw)).length; i++) await sleep(100);
   assert.deepEqual(await focusedWindows(sw), [], 'the other application has the focus');
 

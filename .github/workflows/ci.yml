@@ -3,9 +3,10 @@ name: CI
 # Two tiers. An ordinary pull request runs the jobs `checks` and `e2e`: typecheck and unit
 # tests on Linux x86_64 and macOS, and the e2e passes most likely to catch a regression (Linux
 # headless, Linux with a window manager, GNOME on Wayland, macOS headful). The full matrix adds
-# `checks-extra` and `e2e-extra`: Linux arm64 and the bare Xvfb pass, which mostly repeats the
-# others. macOS runs headful only: Overtake drives the user's own headful Chrome, and Linux
-# covers headless Chrome. The `plan` job decides: the full matrix runs on pushes to main, the
+# `checks-extra` and `e2e-extra`: Linux arm64, the bare Xvfb pass, and Brave stable on Linux
+# x86_64 (Xvfb + openbox) and macOS arm64 (headful). macOS runs headful only: Overtake drives
+# the user's own headful browser, and Linux covers headless Chrome. The `plan` job decides:
+# the full matrix runs on pushes to main, the
 # nightly schedule and manual runs, and on a pull request that touches platform-sensitive files
 # or carries the label `full-ci` (read when the pull request is opened, reopened or pushed to).
 # Changes that only touch docs or the landing page do not run CI.
@@ -111,6 +112,8 @@ jobs:
     name: E2E ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      E2E_BROWSER: ${{ matrix.browser || 'chrome' }}
     strategy:
       fail-fast: false
       matrix:
@@ -128,7 +131,7 @@ jobs:
           cache: npm
 
       - name: Install current Google Chrome stable and prepare Xvfb
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.browser != 'brave'
         run: |
           # The runner image can lag the stable release used on the Debian VM.
           # Google publishes a .deb for amd64 and arm64.
@@ -143,8 +146,22 @@ jobs:
           df -h /dev/shm
           uptime
 
+      - name: Install Brave stable from its official apt repository and prepare Xvfb
+        if: runner.os == 'Linux' && matrix.browser == 'brave'
+        run: |
+          # https://brave.com/linux/ (release channel, signed apt repository).
+          sudo curl --fail --location --silent --show-error --retry 3 https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg -o /usr/share/keyrings/brave-browser-archive-keyring.gpg
+          sudo curl --fail --location --silent --show-error --retry 3 https://brave-browser-apt-release.s3.brave.com/brave-browser.sources -o /etc/apt/sources.list.d/brave-browser-release.sources
+          sudo apt-get update
+          sudo apt-get install -y brave-browser xvfb xauth openbox x11-utils ffmpeg
+          brave-browser --version
+          printf 'Available CPUs: '; nproc
+          free -h
+          df -h /dev/shm
+          uptime
+
       - name: Install current Google Chrome stable and ffmpeg
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.browser != 'brave'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -170,6 +187,21 @@ jobs:
           printf 'Available CPUs: '; sysctl -n hw.ncpu
           uptime
           top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
+
+      - name: Install Brave stable and ffmpeg
+        if: runner.os == 'macOS' && matrix.browser == 'brave'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          sudo mdutil -a -i off
+          brew install --cask brave-browser
+          plutil -extract CFBundleShortVersionString raw "/Applications/Brave Browser.app/Contents/Info.plist"
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -version | head -1
+          sw_vers
+          printf 'Available CPUs: '; sysctl -n hw.ncpu
+          uptime
 
       # The tests open a 1280x860 window; a smaller screen shrinks it and the test pages wrap
       # and scroll. Switch the main display to the smallest mode of at least 1920x1080.
@@ -209,11 +241,11 @@ jobs:
           done
           top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
 
-      - name: E2E (headless Chrome)
+      - name: E2E (headless browser)
         if: runner.os == 'Linux' && matrix.pass == 'headless'
         run: xvfb-run -a npm run test:e2e
 
-      - name: E2E (headful Chrome on Xvfb)
+      - name: E2E (headful browser on Xvfb)
         if: matrix.pass == 'xvfb'
         env:
           E2E_HEADFUL: '1'
@@ -221,7 +253,7 @@ jobs:
 
       # A desktop session has a window manager: windows get activated, and the X pointer
       # rests over them. Openbox is a small one that behaves that way.
-      - name: E2E (headful Chrome on Xvfb with a window manager)
+      - name: E2E (headful browser on Xvfb with a window manager)
         if: matrix.pass == 'openbox'
         env:
           E2E_HEADFUL: '1'
@@ -234,7 +266,7 @@ jobs:
 
       # Runs as a GNOME session: the broker's GNOME focus guard is on (tests/e2e/focus-guard.test.ts).
       # Mutter can take over 10 seconds to open its socket on an arm64 runner; wait up to 30.
-      - name: E2E (headful Chrome on Wayland, GNOME's mutter headless)
+      - name: E2E (headful browser on Wayland, GNOME's mutter headless)
         if: matrix.pass == 'wayland'
         env:
           E2E_HEADFUL: '1'
@@ -255,7 +287,7 @@ jobs:
             kill $m
             exit $s'
 
-      - name: E2E (headful Chrome)
+      - name: E2E (headful browser)
         if: runner.os == 'macOS' && matrix.pass == 'headful'
         env:
           E2E_HEADFUL: '1'
@@ -267,6 +299,8 @@ jobs:
     if: needs.plan.outputs.full == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      E2E_BROWSER: ${{ matrix.browser || 'chrome' }}
     strategy:
       fail-fast: false
       matrix:
@@ -276,4 +310,6 @@ jobs:
           - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb }
           - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox }
           - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland }
+          - { label: 'Brave Linux x86_64: headful on Xvfb + openbox', runner: ubuntu-latest, pass: openbox, browser: brave }
+          - { label: 'Brave macOS arm64: headful', runner: macos-latest, pass: headful, browser: brave }
     steps: *e2e-steps
