@@ -116,6 +116,29 @@ jobs:
           sw_vers
           printf 'Available CPUs: '; sysctl -n hw.ncpu
           uptime
+          top -l 1 -o cpu -n 12 -stats pid,command,cpu | tail -13
+
+      # The tests open a 1280x860 window; a smaller screen shrinks it and the test pages wrap
+      # and scroll. Switch the main display to the smallest mode of at least 1920x1080.
+      - name: Use a 1920x1080 display
+        if: runner.os == 'macOS' && matrix.pass == 'headful'
+        run: |
+          cat > "$RUNNER_TEMP/display.swift" <<'EOF'
+          import CoreGraphics
+          let d = CGMainDisplayID()
+          print("Display before: \(CGDisplayPixelsWide(d))x\(CGDisplayPixelsHigh(d))")
+          let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+          let modes = (CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode]) ?? []
+          print("Modes: " + modes.map { "\($0.width)x\($0.height)" }.joined(separator: " "))
+          if let m = modes.filter({ $0.width >= 1920 && $0.height >= 1080 }).min(by: { $0.width * $0.height < $1.width * $1.height }) {
+            var cfg: CGDisplayConfigRef?
+            CGBeginDisplayConfiguration(&cfg)
+            CGConfigureDisplayWithDisplayMode(cfg, d, m, nil)
+            print("Configure: \(CGCompleteDisplayConfiguration(cfg, .forSession).rawValue)")
+          }
+          print("Display after: \(CGDisplayPixelsWide(d))x\(CGDisplayPixelsHigh(d))")
+          EOF
+          swift "$RUNNER_TEMP/display.swift"
 
       - run: npm ci
 
