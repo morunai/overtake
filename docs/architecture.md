@@ -83,6 +83,14 @@ or a paused request would deadlock the queue. Every queued command has a 45 s de
 (callers can raise it to 300 s), so a hung CDP call fails with `TIMEOUT` instead of wedging
 a Space. A real Claude Code session hit exactly this before it was fixed.
 
+For input, `TIMEOUT` means that nothing was dispatched, since an agent retries on it. The
+deadline's timer and the input burst share one deadline object: the timer marks it expired
+before it answers, so the burst starts no step afterwards, even when `Date.now()` still lags the
+timer. A step counts as dispatched from the moment its command goes to Chrome. Once one has,
+an input that runs out of time, or whose debugger session ends, fails with `INPUT_INTERRUPTED`
+and says how many steps went out. Other errors keep their code and add the same count. Once
+the last step has gone out, a passed deadline or an ended session no longer fails the input.
+
 ## Input gate
 
 A native browser could block human input with a view above the page that CDP input bypasses.

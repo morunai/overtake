@@ -12,6 +12,7 @@ import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSummary } from '../shared/protocol.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
+import { inputFailure } from './input-error.ts';
 
 type Json = Record<string, unknown>;
 
@@ -894,6 +895,15 @@ export class Engine {
 
   // -------------------------------------------------------------------------
   // Transport helpers
+
+  /** One input batch. `earlier` says what this action's previous batch already did. */
+  async #input<T = unknown>(args: { tabId: number; steps: InputStep[]; label?: string }, earlier?: string): Promise<T> {
+    try {
+      return await this.client.request<T>('input.batch', args);
+    } catch (e) {
+      throw inputFailure(e, earlier);
+    }
+  }
 
   cdp<T = Json>(tabId: number, method: string, params: Json = {}, sessionId?: string, timeoutMs?: number): Promise<T> {
     return this.client.request<T>('cdp', { tabId, method, params, ...(sessionId ? { sessionId } : {}), ...(timeoutMs ? { deadlineMs: timeoutMs } : {}) }, timeoutMs ? timeoutMs + 5000 : undefined);
@@ -2087,7 +2097,7 @@ export class Engine {
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pt.x, y: pt.y, button, clickCount: i, modifiers: opts.modifiers || 0 }, delayMs: i === 1 ? 0 : 40 });
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: pt.x, y: pt.y, button, clickCount: i, modifiers: opts.modifiers || 0 } });
       }
-      await this.client.request('input.batch', { tabId, steps, label: opts.label || `click ${r.desc}`.slice(0, 60) });
+      await this.#input({ tabId, steps, label: opts.label || `click ${r.desc}`.slice(0, 60) });
       lap('input');
       const receipt = await this.#receiptAfter(t, navBefore);
       lap('receipt');
@@ -2175,7 +2185,7 @@ export class Engine {
       const pt = await this.#pointFor(t, r.node, opts.force);
       const named = await this.#named(t, r);
       const at = Date.now();
-      await this.client.request('input.batch', { tabId, steps: this.#jump(t, pt), label: opts.label || `select in ${r.desc}`.slice(0, 60) });
+      await this.#input({ tabId, steps: this.#jump(t, pt), label: opts.label || `select in ${r.desc}`.slice(0, 60) });
       const sid = r.node.sessionId;
       let objectId = sid ? undefined : r.node.objectId;
       if (!objectId) {
@@ -2233,7 +2243,7 @@ export class Engine {
       const pt = r.point ?? (await this.#pointFor(t, r.node!, true));
       const named = await this.#named(t, r);
       const at = Date.now();
-      await this.client.request('input.batch', { tabId, steps: this.#path(t, pt), label: label || `hover ${r.desc}`.slice(0, 60) });
+      await this.#input({ tabId, steps: this.#path(t, pt), label: label || `hover ${r.desc}`.slice(0, 60) });
       this.#acted({ tabId, kind: 'hover', at, desc: named, point: pt });
       return { hovered: r.desc, at: pt };
     });
@@ -2256,7 +2266,7 @@ export class Engine {
         steps.push(...this.#jump(t, pt));
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
-        await this.client.request('input.batch', { tabId, steps: steps.splice(0), label: opts.label || `type into ${desc}`.slice(0, 60) });
+        await this.#input({ tabId, steps: steps.splice(0), label: opts.label || `type into ${desc}`.slice(0, 60) });
       }
       // Classify the actual input before typing: submit or page scripts may remove it or
       // move focus, and a password's visible label need not say 'password'. Fail closed.
@@ -2268,7 +2278,7 @@ export class Engine {
       else if (opts.text) steps.push({ method: 'Input.insertText', params: { text: opts.text } });
       if (opts.submit) steps.push(...chordSteps('Enter'));
       const navBefore = Date.now();
-      if (steps.length) await this.client.request('input.batch', { tabId, steps });
+      if (steps.length) await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
       // The field's value, to check what was typed. Null when focus is not on an editable
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
@@ -2306,7 +2316,7 @@ export class Engine {
       const steps: InputStep[] = [];
       for (let i = 0; i < Math.min(repeat, 50); i++) steps.push(...chordSteps(keys));
       const navBefore = Date.now();
-      await this.client.request('input.batch', { tabId, steps });
+      await this.#input({ tabId, steps });
       const receipt = await this.#receiptAfter(t, navBefore);
       this.#acted({ tabId, kind: 'press', at: navBefore, keys, ...(repeat > 1 ? { count: Math.min(repeat, 50) } : {}) });
       return { pressed: keys, repeat, ...receipt };
@@ -2329,7 +2339,7 @@ export class Engine {
       const n = Math.max(1, Math.min(20, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 200)));
       for (let i = 0; i < n; i++) steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: pt.x, y: pt.y, deltaX: dx / n, deltaY: dy / n }, delayMs: 24 });
       const at = Date.now();
-      await this.client.request('input.batch', { tabId, steps, label: opts.label || 'scroll' });
+      await this.#input({ tabId, steps, label: opts.label || 'scroll' });
       this.#acted({ tabId, kind: 'scroll', at, point: pt, desc: dy > 0 ? 'down' : dy < 0 ? 'up' : dx > 0 ? 'right' : 'left' });
       await sleep(250);
       const pos = await this.cdp<{ result: { value: { x: number; y: number; maxY: number } } }>(tabId, 'Runtime.evaluate', {
@@ -2371,7 +2381,7 @@ export class Engine {
       // (out-of-process) iframe. The extension hit-tests the press origin and, right before
       // the drop, the drop point; if either is such an iframe it cancels the drag (the source
       // gets dragend) and reports crossFrame, rather than claim a drop that never happened.
-      const r = await this.client.request<{ nativeDrag?: boolean; crossFrame?: boolean }>('input.batch', { tabId, steps, label: label || `drag ${a.desc} → ${b.desc}`.slice(0, 60) });
+      const r = await this.#input<{ nativeDrag?: boolean; crossFrame?: boolean }>({ tabId, steps, label: label || `drag ${a.desc} → ${b.desc}`.slice(0, 60) });
       if (r.nativeDrag && r.crossFrame) {
         throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page started a native HTML5 drag, and native drags into or out of a cross-site iframe cannot be completed from here; the drag was cancelled. Try the page\'s own alternative (a menu, buttons or keyboard reordering), or browser_evaluate.');
       }
