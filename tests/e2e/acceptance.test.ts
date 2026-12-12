@@ -725,10 +725,26 @@ test('browser_drag completes native HTML5 drags and still does pointer drags', a
   const d3 = await A.call('browser_drag', { tabId: space.tabId, from: 'text=Pointer one', to: 'text=Pointer three' });
   assert.equal(d3.kind, 'pointer');
   assert.equal(await ev(`document.getElementById('pointer').dataset.order`), 'p2,p3,p1');
-  // A pointer drag does not wait out the native steps it skips.
-  const t0 = Date.now();
-  await A.call('browser_drag', { tabId: space.tabId, from: 'text=Pointer one', to: 'text=Pointer two' });
-  assert.ok(Date.now() - t0 < 1500, `pointer drag took ${Date.now() - t0} ms`);
+  // A pointer drag does not wait out the native steps it skips: the extension polls for a late
+  // native drag once (at most 10 polls of 15 ms), not once per skipped step. Counted in the
+  // service worker rather than timed, so a slow machine does not fail it.
+  const { targetInfos } = await h.browser.send('Target.getTargets');
+  const worker = targetInfos.find((t: { url: string; type: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
+  assert.ok(worker);
+  const { sessionId: sw } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+  try {
+    await h.eval(sw, `(() => {
+      const st = globalThis.setTimeout;
+      globalThis.nativePolls = { n: 0, restore: () => { globalThis.setTimeout = st; } };
+      globalThis.setTimeout = (fn, ms, ...rest) => { if (ms === 15) nativePolls.n++; return st(fn, ms, ...rest); };
+    })()`);
+    await A.call('browser_drag', { tabId: space.tabId, from: 'text=Pointer one', to: 'text=Pointer two' });
+    const polls = Number(await h.eval(sw, 'nativePolls.n'));
+    assert.ok(polls >= 1 && polls <= 10, `a pointer drag polled for a late native drag ${polls} times; one wait is at most 10`);
+  } finally {
+    await h.eval(sw, 'globalThis.nativePolls?.restore(); delete globalThis.nativePolls');
+    await h.browser.send('Target.detachFromTarget', { sessionId: sw });
+  }
   // waitForText needs the text to appear because of the action: text already there does not count.
   await assert.rejects(A.call('browser_click', { tabId: space.tabId, target: '#after', waitForText: 'Drag Test Page', waitTimeoutMs: 500 }),
     (e: Error) => code(e) === 'TIMEOUT' && /already there does not count/.test(e.message));
