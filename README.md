@@ -402,6 +402,13 @@ reasons:
   refused too; it then returns `switched: false`. Other Wayland compositors (KDE, wlroots based)
   are untested.
 
+On GNOME, new windows can be kept in the background with
+`gsettings set org.gnome.desktop.wm.preferences focus-new-windows 'strict'` (the default is
+`'smart'`). With it, a new Space opens without taking focus, so on Wayland a Space stays beside
+your work. The setting applies to every application: windows that do not come from your own
+action, such as an app started from a terminal or a script, no longer take focus either. We
+tested it with headless mutter, not a full GNOME Shell desktop.
+
 For now, use Linux where nobody shares the screen with the agent (a separate machine, a VM, Xvfb),
 or expect the Space window to come forward.
 
