@@ -83,8 +83,13 @@ export class Harness {
 
   async start({ headful = process.env.E2E_HEADFUL === '1' } = {}) {
     // Reuse a test site that is already running (e.g. `npm run test-site`).
-    const running = await fetch(`${SITE}/api/data`).then((r) => r.ok, () => false);
-    this.server = running ? { close: () => {} } : ((await startTestServer(8765)) as unknown as { close: () => void });
+    const running = await fetch(`${SITE}/api/data`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok, () => false);
+    this.server = running ? { close: () => {} } : ((await startTestServer(8765).catch((e: NodeJS.ErrnoException) => {
+      // Something holds the port but does not answer as the test site, e.g. a VM or container port
+      // forward that outlived its server (Lima forwards guest ports to the host's 127.0.0.1).
+      if (e.code === 'EADDRINUSE') throw new Error(`port 8765 is taken by a process that is not the test site; free it and rerun (lsof -nP -iTCP:8765)`);
+      throw e;
+    })) as unknown as { close: () => void });
     this.profile = mkdtempSync(join(tmpdir(), 'overtake-chrome-'));
     this.home = mkdtempSync(join(tmpdir(), 'overtake-home-'));
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--user-data-dir', this.profile, '--home', this.home], { stdio: 'pipe' });
@@ -250,8 +255,10 @@ export class Harness {
     this.chrome?.kill();
     this.server?.close();
     await sleep(500);
-    rmSync(this.profile, { recursive: true, force: true });
-    rmSync(this.home, { recursive: true, force: true });
+    // A start that failed early has no profile or home yet. Throwing here would skip the rest
+    // of a test's after hook (its own servers), and the open handles keep the file running.
+    if (this.profile) rmSync(this.profile, { recursive: true, force: true });
+    if (this.home) rmSync(this.home, { recursive: true, force: true });
   }
 }
 
