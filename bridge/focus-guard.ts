@@ -93,7 +93,14 @@ export class FocusGuard {
       if (current === 'strict') return true; // the user's own choice: nothing to do or undo
       writeFileSync(this.#stateFile, JSON.stringify({ restore: current }) + '\n', { mode: 0o600 });
       if (!(await this.#write('strict'))) {
-        this.#forget();
+        // A failed or timed-out set may still have been applied. Drop the record only when a
+        // read shows the value unchanged; otherwise restore it as for any lease.
+        if ((await this.#read()) === current) {
+          this.#forget();
+          return false;
+        }
+        this.#saved = current;
+        this.#extend(Date.now());
         return false;
       }
       this.#saved = current;
@@ -169,10 +176,13 @@ export class FocusGuard {
     }
   }
 
+  /** Sets the value and reads it back: gsettings can exit 0 when dconf did not take it. */
   async #write(mode: Mode): Promise<boolean> {
     try {
       await this.#gs(['set', SCHEMA, KEY, mode]);
-      return true;
+      if ((await this.#read()) === mode) return true;
+      this.#log('GNOME focus guard: focus-new-windows did not change to', mode);
+      return false;
     } catch (e) {
       this.#log('GNOME focus guard: gsettings set failed', String((e as Error)?.message || e).slice(0, 200));
       return false;

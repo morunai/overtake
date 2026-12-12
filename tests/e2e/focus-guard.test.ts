@@ -21,7 +21,11 @@ function gsettingsWorks() {
     return false;
   }
 }
-const skip = gnomeWayland() && gsettingsWorks() ? false : 'needs a GNOME Wayland session with gsettings (CI: the mutter pass)';
+// Headful only: a headless browser takes no part in the compositor's focus. In a Wayland
+// session headful Chrome runs on Wayland.
+const skip = gnomeWayland() && process.env.E2E_HEADFUL === '1' && gsettingsWorks()
+  ? false
+  : 'needs headful Chrome (E2E_HEADFUL=1) in a GNOME Wayland session with gsettings (CI: the mutter pass)';
 
 let h: Harness | null = null;
 let other: ChildProcess | null = null;

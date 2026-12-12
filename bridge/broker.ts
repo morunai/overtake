@@ -268,16 +268,19 @@ function shutdown() {
     sendToClient(c, { t: 'evt', event: { type: 'extension', connected: false } });
     c.sock.end();
   }
-  if (server) {
-    server.close();
-    try {
-      unlinkSync(paths().socket);
-    } catch {
-      /* already gone */
+  // Put a GNOME setting the guard holds back while this broker still owns the socket, so a
+  // replacement cannot start its own lease meanwhile. Bounded below the extension's 1 s
+  // reconnect delay, and never longer than that before exit.
+  const released = Promise.race([focusGuard.release().catch(() => {}), new Promise((r) => setTimeout(r, 800))]);
+  void released.then(() => {
+    if (server) {
+      server.close();
+      try {
+        unlinkSync(paths().socket);
+      } catch {
+        /* already gone */
+      }
     }
-  }
-  // Put a GNOME setting the guard holds back before exiting (bounded: never hang the exit).
-  const exit = () => process.exit(0);
-  setTimeout(exit, 1500);
-  void focusGuard.release().catch(() => {}).then(() => setTimeout(exit, 50));
+    setTimeout(() => process.exit(0), 50);
+  });
 }

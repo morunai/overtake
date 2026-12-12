@@ -183,6 +183,34 @@ test('a lease is measured from the switch, not from the request', async () => {
   assert.equal(fake.state.value, 'smart');
 });
 
+test('a switch that failed but took effect is still restored', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'overtake-guard-'));
+  const stateFile = join(dir, 'focus-guard.json');
+  const fake = fakeGSettings('smart');
+  const guard = new FocusGuard({
+    stateFile,
+    gsettings: async (args) => {
+      const out = await fake.gs(args);
+      if (args[0] === 'set' && args[3] === 'strict') throw new Error('gsettings timed out after writing');
+      return out;
+    },
+  });
+  await guard.init(true);
+  assert.equal(await guard.hold(1000), false, 'not reported as a lease');
+  await sleep(30);
+  assert.equal(fake.state.value, 'smart', 'put back at once');
+  assert.equal(existsSync(stateFile), false);
+});
+
+test('a set that exits 0 without taking effect is a failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'overtake-guard-'));
+  const stateFile = join(dir, 'focus-guard.json');
+  const guard = new FocusGuard({ stateFile, gsettings: async (args) => (args[0] === 'get' ? "'smart'" : '') });
+  await guard.init(true);
+  assert.equal(await guard.hold(50), false);
+  assert.equal(existsSync(stateFile), false, 'the value never changed, so there is nothing to restore');
+});
+
 test('applies on GNOME Wayland only', () => {
   assert.equal(gnomeWayland({ XDG_SESSION_TYPE: 'wayland', XDG_CURRENT_DESKTOP: 'ubuntu:GNOME' }, 'linux'), true);
   assert.equal(gnomeWayland({ WAYLAND_DISPLAY: 'wayland-0', XDG_CURRENT_DESKTOP: 'GNOME' }, 'linux'), true);
