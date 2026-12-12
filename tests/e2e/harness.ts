@@ -14,9 +14,10 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startTestServer } from '../../test-site/server.mjs';
+import { chromePath } from '../../scripts/platform.mjs';
 
 const ROOT = join(import.meta.dirname, '..', '..');
-const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME = chromePath() ?? '';
 export const SITE = 'http://127.0.0.1:8765';
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -74,11 +75,21 @@ export class Harness {
   server!: { close: () => void };
   extensionId = readFileSync(join(ROOT, 'keys', 'extension-id.txt'), 'utf8').trim();
   agents: Agent[] = [];
+  softwareWebGL: boolean;
+
+  constructor({ softwareWebGL = false } = {}) {
+    this.softwareWebGL = softwareWebGL;
+  }
 
   async start({ headful = process.env.E2E_HEADFUL === '1' } = {}) {
     // Reuse a test site that is already running (e.g. `npm run test-site`).
-    const running = await fetch(`${SITE}/api/data`).then((r) => r.ok, () => false);
-    this.server = running ? { close: () => {} } : ((await startTestServer(8765)) as unknown as { close: () => void });
+    const running = await fetch(`${SITE}/api/data`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok, () => false);
+    this.server = running ? { close: () => {} } : ((await startTestServer(8765).catch((e: NodeJS.ErrnoException) => {
+      // Something holds the port but does not answer as the test site, e.g. a VM or container port
+      // forward that outlived its server (Lima forwards guest ports to the host's 127.0.0.1).
+      if (e.code === 'EADDRINUSE') throw new Error(`port 8765 is taken by a process that is not the test site; free it and rerun (lsof -nP -iTCP:8765)`);
+      throw e;
+    })) as unknown as { close: () => void });
     this.profile = mkdtempSync(join(tmpdir(), 'overtake-chrome-'));
     this.home = mkdtempSync(join(tmpdir(), 'overtake-home-'));
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--user-data-dir', this.profile, '--home', this.home], { stdio: 'pipe' });
@@ -97,6 +108,10 @@ export class Harness {
       '--no-default-browser-check', '--disable-search-engine-choice-screen', '--window-size=1280,860', '--force-device-scale-factor=1', 'about:blank',
     ];
     if (!headful) args.unshift('--headless=new');
+    // Linux VMs and CI runners have no GPU, and Chrome no longer falls back to software WebGL
+    // by itself. Tests that need WebGL allow the SwiftShader fallback in this throwaway browser.
+    // Off by default: software WebGL for every Space's overlay would load the CPU.
+    if (this.softwareWebGL && process.platform === 'linux') args.push('--enable-unsafe-swiftshader');
     this.chrome = spawn(CHROME, args, { stdio: 'ignore' });
     for (let i = 0; i < 100 && !existsSync(portFile); i++) await sleep(100);
     const [port, path] = readFileSync(portFile, 'utf8').trim().split('\n');
@@ -210,8 +225,14 @@ export class Harness {
   }
 
   /** Open an extension page (overview) and act like the human clicking its buttons. */
-  async extensionPage(path: string): Promise<string> {
-    const { targetId } = await this.browser.send<{ targetId: string }>('Target.createTarget', { url: `chrome-extension://${this.extensionId}/${path}` });
+  /**
+   * Open an extension page. `background` keeps the current tab in front: on an X server
+   * with no window manager (Xvfb), a page brought to the front makes Chrome report the
+   * idle X pointer to the tab behind it during the next press, which ends that press's
+   * pointer capture. Use it when a test only reads state through the page.
+   */
+  async extensionPage(path: string, { background = false } = {}): Promise<string> {
+    const { targetId } = await this.browser.send<{ targetId: string }>('Target.createTarget', { url: `chrome-extension://${this.extensionId}/${path}`, background });
     const { sessionId } = await this.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
     await sleep(500);
     return sessionId;
@@ -234,8 +255,10 @@ export class Harness {
     this.chrome?.kill();
     this.server?.close();
     await sleep(500);
-    rmSync(this.profile, { recursive: true, force: true });
-    rmSync(this.home, { recursive: true, force: true });
+    // A start that failed early has no profile or home yet. Throwing here would skip the rest
+    // of a test's after hook (its own servers), and the open handles keep the file running.
+    if (this.profile) rmSync(this.profile, { recursive: true, force: true });
+    if (this.home) rmSync(this.home, { recursive: true, force: true });
   }
 }
 

@@ -17,13 +17,14 @@
 //   R4+N submit  type name, submit, wait "Saved:", screenshot, snap (needs the score page)
 //   R5+N close   spaces_close / task.finish({keep: []})            (needs confirmation)
 // Checkpoints are reported by the page to the quiz server (site.mjs) and read out of band.
-import { spawn, execSync } from 'node:child_process';
+import { spawn, execSync, execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { cpus } from 'node:os';
+import { cpus, loadavg } from 'node:os';
 import { startQuizServer, checkpoints } from './site.mjs';
 import { OvertakeEnv, SNAP } from './overtake-env.ts';
+import { chromePath } from '../scripts/platform.mjs';
 
 // The batching CLI browser under comparison. Set CLI_BROWSER_BIN to its command; it must accept
 // `<bin> nodejs` with a script on stdin. CLI_BROWSER_APP is a regex for its app process (load gate).
@@ -96,11 +97,11 @@ const policy = {
 // ---------------------------------------------------------------- clean-environment gate
 function envSnapshot() {
   const up = execSync('uptime').toString().trim();
-  const top = execSync('ps -Ao pcpu,comm -r | head -12').toString();
-  const load1 = Number(/load averages?: ([\d.]+)/.exec(up)?.[1] ?? 99);
+  const top = execSync(process.platform === 'linux' ? 'ps -Ao pcpu,comm --sort=-pcpu | head -12' : 'ps -Ao pcpu,comm -r | head -12').toString();
+  const [load1] = loadavg();
   const busy = top.split('\n').slice(1).map((l) => { const m = /^\s*([\d.]+)\s+(.*)$/.exec(l); return m ? { cpu: Number(m[1]), comm: m[2] } : null; }).filter(Boolean) as { cpu: number; comm: string }[];
   const ps = execSync('ps -Ao args').toString();
-  const otherTestChrome = ps.split('\n').filter((l) => /Google Chrome/.test(l) && /--user-data-dir=\S*(overtake-chrome-|rr-chrome-)/.test(l) && !l.includes('rr-chrome-') ).length;
+  const otherTestChrome = ps.split('\n').filter((l) => /Google Chrome|\/chrome(?: |$)/.test(l) && /--user-data-dir=\S*(overtake-chrome-|rr-chrome-)/.test(l) && !l.includes('rr-chrome-') ).length;
   const hot = busy.filter((b) => b.cpu > 60 && !/WindowServer|kernel_task/.test(b.comm));
   const cliCpu = busy.filter((b) => CLI_APP.test(b.comm)).reduce((n, b) => n + b.cpu, 0);
   return { uptime: up, load1, top: top.trim(), otherTestChrome, hot, cliCpu, clean: load1 <= MAX_LOAD && otherTestChrome === 0 && hot.length === 0 };
@@ -408,7 +409,7 @@ async function baselines(env: OvertakeEnv | null, tools: string[]) {
 const tools = ONLY ? [ONLY] : ['overtake', 'cli'];
 const manifest = existsSync(join(SNAP, 'MANIFEST.sha256')) ? readFileSync(join(SNAP, 'MANIFEST.sha256'), 'utf8') : '';
 const cliVersion = execSync(`${CLI_BIN} --version 2>&1`).toString().trim();
-writeFileSync(join(OUT, 'config.json'), JSON.stringify({ stamp, runs: RUNS, questions: QUESTIONS, modes: MODES, tools, cliFocus: CLI_FOCUS, cliStrategy: CLI_STRATEGY, headful: HEADFUL, maxLoad: MAX_LOAD, node: process.version, cliVersion, snapshot: SNAP, snapshotTime: existsSync(join(SNAP, 'SNAPSHOT_TIME')) ? readFileSync(join(SNAP, 'SNAPSHOT_TIME'), 'utf8').trim() : null, chrome: execSync(`'${process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'}' --version`).toString().trim() }, null, 2));
+writeFileSync(join(OUT, 'config.json'), JSON.stringify({ stamp, runs: RUNS, questions: QUESTIONS, modes: MODES, tools, cliFocus: CLI_FOCUS, cliStrategy: CLI_STRATEGY, headful: HEADFUL, maxLoad: MAX_LOAD, node: process.version, cliVersion, snapshot: SNAP, snapshotTime: existsSync(join(SNAP, 'SNAPSHOT_TIME')) ? readFileSync(join(SNAP, 'SNAPSHOT_TIME'), 'utf8').trim() : null, chrome: execFileSync(chromePath() ?? 'google-chrome', ['--version']).toString().trim() }, null, 2));
 writeFileSync(join(OUT, 'snapshot-manifest.sha256'), manifest);
 
 const quiz = (await startQuizServer(PORT)) as unknown as { close: () => void };

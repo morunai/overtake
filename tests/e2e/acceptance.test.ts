@@ -295,7 +295,9 @@ test('browser_run stops at once when the human stops the agent, even if the scri
     timeoutMs: 20_000,
     script: `for (let i = 0; i < 200; i++) { try { await click('#btn'); await sleep(50); } catch (e) { log('caught', e.code); } }`,
   });
-  await sleep(1500);
+  // Stop once the script is visibly running (a few clicks in), however fast the machine clicks.
+  const clicks = () => h.eval<string>(page, `document.getElementById('count').dataset.count`).then((n) => Number(n) || 0);
+  for (let end = Date.now() + 15_000; (await clicks()) <= 3 && Date.now() < end;) await sleep(100);
   await h.humanAction(ext, 'stop', s.spaceId);
   const r = await run;
   assert.ok(r.isError, 'a hard stop is a tool error');
@@ -973,9 +975,14 @@ test('human input during an agent burst is dropped by the browser-level gate', a
     }
     return n;
   })();
-  await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'x'.repeat(60), slowly: true });
-  stop = true;
-  const humanClicks = await spam;
+  let humanClicks: number;
+  try {
+    await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'x'.repeat(60), slowly: true });
+  } finally {
+    // A failed burst must not keep clicking the page during the next test.
+    stop = true;
+    humanClicks = await spam;
+  }
   assert.ok(humanClicks > 5, `human clicked ${humanClicks} times during the burst`);
   console.log(`  ${humanClicks} human click attempts during a ${60 * 2}-event agent burst`);
   assert.equal(await count(), before, 'no human click landed during agent control');
@@ -1030,6 +1037,28 @@ test('click receipts: navigation is detected from events, humanlike clicks still
   assert.equal(link.navigated, true, 'link click reports the navigation');
   assert.match(link.url, /via=link/, 'and returns after the new page loaded');
   assert.ok(Date.now() - t0 < 5000);
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/` });
+});
+
+test('click receipts: a hash link or history.pushState does not wait for a commit that never comes', async () => {
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/` });
+  await A.call('browser_evaluate', {
+    tabId: space.tabId,
+    expression: `(() => {
+      const a = Object.assign(document.createElement('a'), { id: 'hashlink', href: '#section', textContent: 'hash link' });
+      const b = Object.assign(document.createElement('button'), { id: 'pushbtn', textContent: 'push route' });
+      b.onclick = () => history.pushState({}, '', '/?route=2');
+      document.body.prepend(a, b);
+    })()`,
+  });
+  // Chrome starts and stops loading for these with no commit; waiting for one costs 3 s.
+  for (const target of ['#hashlink', '#pushbtn']) {
+    const t0 = Date.now();
+    const r = await A.call('browser_click', { tabId: space.tabId, target });
+    assert.equal(r.navigated, false, `${target} is not a document navigation`);
+    assert.ok(Date.now() - t0 < 2500, `${target} click returned in ${Date.now() - t0} ms`);
+  }
+  assert.match((await A.call('browser_evaluate', { tabId: space.tabId, expression: 'location.href' })).value, /\/\?route=2$/);
   await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/` });
 });
 

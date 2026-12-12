@@ -2,7 +2,7 @@
 // An agent may only aim them at the site of the tab it owns (evaluation report A-1).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { Harness, SITE, type Agent } from './harness.ts';
+import { Harness, SITE, sleep, type Agent } from './harness.ts';
 
 const h = new Harness();
 const OTHER = 'http://localhost:8765';
@@ -59,7 +59,12 @@ test('raw CDP still works on the tab\'s own origin', async () => {
   jar = await A.call('browser_cdp', { tabId: own.tabId, method: 'Network.getCookies', params: {} });
   assert.ok(!jar.cookies.some((c: { name: string }) => c.name === 'mine'));
   await A.call('browser_cdp', { tabId: own.tabId, method: 'Storage.clearDataForOrigin', params: { origin: SITE, storageTypes: 'local_storage' } });
-  const ls = await A.call('browser_evaluate', { tabId: own.tabId, expression: `localStorage.getItem('mine')` });
+  // The browser clears its copy before replying; the page's cached copy hears of it a moment
+  // later (slow on software-rendered runners). Give that notice up to 3 s to arrive.
+  let ls = await A.call('browser_evaluate', { tabId: own.tabId, expression: `localStorage.getItem('mine')` });
+  for (let end = Date.now() + 3000; ls.value !== null && Date.now() < end; await sleep(100)) {
+    ls = await A.call('browser_evaluate', { tabId: own.tabId, expression: `localStorage.getItem('mine')` });
+  }
   assert.equal(ls.value, null);
 });
 

@@ -44,7 +44,7 @@ export type OverlayMessage =
   | { type: 'overtake:permit'; permit: Permit | null; burstId: string } // native drop or revocation
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
-  | { type: 'overtake:paint' }
+  | { type: 'overtake:paint'; since?: number }
   | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }

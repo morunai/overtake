@@ -2,7 +2,7 @@
 // Installs the Overtake native messaging host (the broker) for Google Chrome and
 // writes the project's .mcp.json for Claude Code.
 //
-//   node scripts/install.mjs                      # your Chrome (default profile dir)
+//   node scripts/install.mjs                      # your Chrome (default profile dir, macOS or Linux)
 //   node scripts/install.mjs --user-data-dir DIR  # a specific Chrome user-data dir (tests)
 //   node scripts/install.mjs --home DIR           # alternative OVERTAKE_HOME (tests)
 //   node scripts/install.mjs --skip-build         # leave dist/extension untouched (tests)
@@ -16,6 +16,7 @@ import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { shellQuote } from './shell-quote.mjs';
+import { nativeHostsDir, stableNodePath } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -29,7 +30,7 @@ const home = opt('--home') || process.env.OVERTAKE_HOME || join(homedir(), '.ove
 const userDataDir = opt('--user-data-dir');
 const hostDirs = userDataDir
   ? [join(userDataDir, 'NativeMessagingHosts')]
-  : [join(homedir(), 'Library', 'Application Support', 'Google', 'Chrome', 'NativeMessagingHosts')];
+  : [nativeHostsDir()];
 
 if (args.includes('--uninstall')) {
   for (const d of hostDirs) rmSync(join(d, `${HOST}.json`), { force: true });
@@ -51,7 +52,7 @@ chmodSync(tokenPath, 0o600);
 //    native host must not depend on the repository location. Chrome also starts
 //    native hosts with a minimal environment, so pin the absolute node binary.
 // Prefer a stable symlink over Homebrew's versioned Cellar path (survives `brew upgrade`).
-const node = ['/opt/homebrew/bin/node', '/usr/local/bin/node'].find((p) => process.execPath.includes('/Cellar/') && existsSync(p)) || process.execPath;
+const node = stableNodePath();
 const brokerBundle = join(home, 'bin', 'broker.mjs');
 await build({
   entryPoints: [join(root, 'bridge', 'broker.ts')], bundle: true, platform: 'node', format: 'esm', target: 'node22',

@@ -62,6 +62,7 @@ test('a bad checkpoint still connects the bridge; saved Spaces wait until reclai
       getAll: async () => [],
       create: async () => { const w = { id: 50 + created.length }; created.push(w); const t = { id: nextId++, windowId: w.id, index: 0, url: 'about:blank', active: true }; tabs.set(t.id, t); return { ...w, tabs: [t] }; },
       onRemoved: event(),
+      onFocusChanged: event(),
     },
     debugger: { onEvent: event(), onDetach: event(), getTargets: async () => [], attach: async () => {} },
     runtime,

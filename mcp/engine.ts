@@ -110,6 +110,7 @@ interface TabState {
   loadWaiters: Set<() => void>;
   lastNavAt: number;
   navRequestedAt: number; // main-frame renderer-initiated navigation requested (link, form, location=)
+  sameDocAt: number; // main-frame same-document navigation (hash link, history.pushState): it never commits
   lastLoadAt: number; // main-frame load event
   downloadAt: number; // a navigation turned into a download
   mainFrameId: string | null;
@@ -231,7 +232,11 @@ const FRAME_DOCS = (function frameDocs() {
  *  single match, or { count } when there are none or several. Visible matches in the top
  *  document come first, then visible ones in iframes, then hidden ones anywhere. With `all`,
  *  returns every match in every document. */
-const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, docs: Document[], visibleOnly = false) {
+// A target the page removed or replaced. Chrome may or may not still resolve its node,
+// so every path that finds it gone reports it the same way.
+const STALE_ELEMENT = 'The element is no longer in the page (it was removed or re-rendered, so this ref is stale). Take a new browser_snapshot.';
+
+const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, docs: Document[] | (() => Document[]), visibleOnly = false) {
       const deepAll = (root: Document | ShadowRoot, css: string): Element[] => {
         const out = [...root.querySelectorAll(css)];
         for (const e of root.querySelectorAll('*')) if (e.shadowRoot) out.push(...deepAll(e.shadowRoot, css));
@@ -257,7 +262,8 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
         }
         return m;
       };
-      if (all) return docs.flatMap(inDoc);
+      const documents = () => typeof docs === 'function' ? docs() : docs;
+      if (all) return documents().flatMap(inDoc);
       // Visible, and so is every iframe it sits in (as far up as this document can see).
       const shown = (e: Element) => {
         if (!((e as HTMLElement).checkVisibility?.({ visibilityProperty: true }) ?? true)) return false;
@@ -272,10 +278,10 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
         return true;
       };
       // The top document first: frames are searched only when it has no visible match.
-      const top = inDoc(docs[0]);
+      const top = inDoc(document);
       const topVis = top.filter(shown);
       if (topVis.length) return topVis.length === 1 ? topVis[0] : { count: topVis.length };
-      const inFrames = docs.slice(1).flatMap(inDoc);
+      const inFrames = documents().slice(1).flatMap(inDoc);
       const frameVis = inFrames.filter(shown);
       const pick = frameVis.length ? frameVis : visibleOnly ? [] : [...top, ...inFrames];
       if (pick.length === 1) return pick[0];
@@ -319,7 +325,7 @@ function frameGone(e: unknown) {
 
 /** Page-side expression: the single match for a selector as a node, or "count:N". */
 function finderExpr(sel: string, kind: string, ownDocOnly = false, visibleOnly = false) {
-  return `(() => { const r = (${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, false, ${ownDocOnly ? '[document]' : `(${FRAME_DOCS})()`}, ${visibleOnly}); return r && r.nodeType ? r : 'count:' + r.count; })()`;
+  return `(() => { const r = (${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, false, ${ownDocOnly ? '[document]' : `(${FRAME_DOCS})`}, ${visibleOnly}); return r && r.nodeType ? r : 'count:' + r.count; })()`;
 }
 
 /** A document the top document's script cannot reach, to search on its own. */
@@ -491,7 +497,7 @@ export class Engine {
     if (!t) {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
-        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, lastLoadAt: 0, downloadAt: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
+        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
       };
       this.#tabs.set(tabId, t);
     }
@@ -831,6 +837,15 @@ export class Engine {
         }
         break;
       }
+      case 'Page.frameStartedLoading':
+        // Some renderer navigations start loading before the request event reaches us.
+        // Only a subsequent main-frame commit is reported as a navigation.
+        if (!sessionId && p.frameId === t.mainFrameId) t.navRequestedAt = Date.now();
+        break;
+      case 'Page.navigatedWithinDocument':
+        // A hash link or history.pushState also starts loading, but ends here with no commit.
+        if (!sessionId && p.frameId === t.mainFrameId) t.sameDocAt = Date.now();
+        break;
       case 'Page.frameRequestedNavigation':
         // Sent while the click is being dispatched, before the input reply arrives,
         // so a click knows at once whether it started a navigation.
@@ -1656,13 +1671,15 @@ export class Engine {
     let objectId = node.objectId;
     if (!objectId || sid) {
       const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
-      if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, 'The element is no longer in the document. Take a new snapshot.');
+      if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
       objectId = res.object.objectId;
     }
     const check = await this.cdp<{ result: { value: { ok: boolean; reason?: string; top?: string; disabled?: boolean; detached?: boolean; inFrame?: boolean; cx?: number; cy?: number } } }>(tabId, 'Runtime.callFunctionOn', {
       objectId,
       returnByValue: true,
-      functionDeclaration: `function(){
+      // Drag and other force callers only use this probe to reject stale targets.
+      // The point still comes from CDP's content quad, not the renderer hit test.
+      functionDeclaration: force ? 'function () { return { detached: !this.isConnected }; }' : `function(){
         if (!this.isConnected) return { ok: false, detached: true };
         const r = this.getBoundingClientRect();
         if (!r.width || !r.height) return { ok: false, reason: 'the element has no size (hidden?)' };
@@ -1704,7 +1721,7 @@ export class Engine {
     }, sid);
     const v = check.result.value;
     // Pages that re-render replace their elements: an old ref then points at a removed one.
-    if (v.detached) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, 'The element is no longer in the page (it was removed or re-rendered, so this ref is stale). Take a new browser_snapshot.');
+    if (v.detached) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
     if (!force) {
       if (v.reason) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Cannot act on the element: ${v.reason}.`);
       if (!v.ok) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${v.top} at its center. Close the covering element or pass force:true.`);
@@ -1991,6 +2008,7 @@ export class Engine {
             if (r?.result.value === 'complete' && t.lastNavAt > navBefore) break;
           }
         } else if (now > commitBy) break; // requested but never committed (cancelled, or very slow)
+        else if (t.sameDocAt > navBefore && t.sameDocAt >= t.navRequestedAt) break; // a same-document navigation, which never commits
         await sleep(10);
       }
     }
@@ -2059,12 +2077,12 @@ export class Engine {
       }
       await this.client.request('input.batch', { tabId, steps, label: opts.label || `click ${r.desc}`.slice(0, 60) });
       lap('input');
-      if (r.node?.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }).catch(() => {});
       const receipt = await this.#receiptAfter(t, navBefore);
       lap('receipt');
       // A checkbox, switch, toggle button or disclosure: its state after the click, so the
       // agent does not need another call to see whether it took.
       const state = r.node && !receipt.navigated ? await this.#controlState(tabId, r.node) : null;
+      if (r.node?.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }, r.node.sessionId).catch(() => {});
       const popups = await this.#popups(tabId, before).catch(() => []);
       lap('popups');
       this.#acted({ tabId, kind: 'click', at, desc: named, point: pt, ...(button !== 'left' ? { button } : {}), ...(count > 1 ? { count } : {}) });
@@ -2082,10 +2100,11 @@ export class Engine {
    *  inert region"), or null when it is enabled or the check fails. */
   async #disabled(tabId: number, node: RefTarget & { objectId?: string }): Promise<string | null> {
     const sid = node.sessionId;
-    const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
-    if (!res) return null;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
     const r = await this.cdp<{ result: { value?: string | null } }>(tabId, 'Runtime.callFunctionOn', {
-      objectId: res.object.objectId, returnByValue: true,
+      objectId, returnByValue: true,
       functionDeclaration: `function () {
         let e = this.nodeType === 1 ? this : this.parentElement;
         if (!e) return null;
@@ -2100,7 +2119,7 @@ export class Engine {
         return null;
       }`,
     }, sid).catch(() => null);
-    void this.cdp(tabId, 'Runtime.releaseObject', { objectId: res.object.objectId }, sid).catch(() => {});
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     return r?.result.value ?? null;
   }
 
@@ -2108,10 +2127,11 @@ export class Engine {
    *  is for), or null when it has none. */
   async #controlState(tabId: number, node: RefTarget & { objectId?: string }): Promise<Record<string, boolean | string> | null> {
     const sid = node.sessionId;
-    const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
-    if (!res) return null;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
     const r = await this.cdp<{ result: { value?: Record<string, boolean | string> | null } }>(tabId, 'Runtime.callFunctionOn', {
-      objectId: res.object.objectId, returnByValue: true,
+      objectId, returnByValue: true,
       functionDeclaration: `function () {
         if (!this.isConnected) return null; // replaced by the page: its state would be stale
         let e = this.nodeType === 1 ? this : this.parentElement;
@@ -2128,7 +2148,7 @@ export class Engine {
         return Object.keys(out).length ? out : null;
       }`,
     }, sid).catch(() => null);
-    void this.cdp(tabId, 'Runtime.releaseObject', { objectId: res.object.objectId }, sid).catch(() => {});
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     return r?.result.value ?? null;
   }
 
@@ -2148,7 +2168,7 @@ export class Engine {
       let objectId = sid ? undefined : r.node.objectId;
       if (!objectId) {
         const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: r.node.backendNodeId }, sid).catch(() => null);
-        if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, 'The element is no longer in the document. Take a new snapshot.');
+        if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
         objectId = res.object.objectId;
       }
       const want = (Array.isArray(values) ? values : [values]).map(String);
@@ -2315,14 +2335,20 @@ export class Engine {
       const pb = b.point ?? (await this.#pointFor(t, b.node!, true));
       const namedA = await this.#named(t, a);
       const namedB = await this.#named(t, b);
-      const steps: InputStep[] = this.#path(t, pa);
+      // Move to the handle once; interpolated moves belong to the drag itself.
+      const steps: InputStep[] = this.#jump(t, pa);
       steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pa.x, y: pa.y, button: 'left', clickCount: 1, buttons: 1 }, delayMs: 40 });
-      const n = 12;
+      // Short drags need only a few points to cross the drag threshold and reach the
+      // destination. Every real move still goes through the full input gate. The button
+      // stays down as long as with 12 moves (about 216 ms), so pages that start a drag
+      // only after a press delay (sortable lists, touch-style handles) still get one.
+      const n = Math.max(3, Math.min(12, Math.ceil(Math.hypot(pb.x - pa.x, pb.y - pa.y) / 24)));
+      const moveDelay = Math.ceil(216 / n);
       const at = (i: number) => ({ x: pa.x + ((pb.x - pa.x) * i) / n, y: pa.y + ((pb.y - pa.y) * i) / n });
       // Pointer moves first. If the page starts a native HTML5 drag on one of them, the
       // extension intercepts it, skips the remaining pointer steps and runs the native ones
       // (drag events with the page's own drag data) instead; otherwise those are skipped.
-      for (let i = 1; i <= n; i++) steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', ...at(i), button: 'left', buttons: 1 }, delayMs: 18, drag: 'pointer' });
+      for (let i = 1; i <= n; i++) steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', ...at(i), button: 'left', buttons: 1 }, delayMs: moveDelay, drag: 'pointer' });
       steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: pb.x, y: pb.y, button: 'left', clickCount: 1 }, delayMs: 40, drag: 'pointer' });
       steps.push({ method: 'Input.dispatchDragEvent', params: { type: 'dragEnter', ...at(1) }, drag: 'native' });
       for (let i = 2; i <= n; i++) steps.push({ method: 'Input.dispatchDragEvent', params: { type: 'dragOver', ...at(i) }, delayMs: 18, drag: 'native' });

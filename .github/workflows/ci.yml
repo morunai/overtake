@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux x86_64 (unit + e2e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install current Google Chrome stable and prepare Xvfb
+        run: |
+          # The runner image can lag the stable release used on the Debian VM.
+          test "$(dpkg --print-architecture)" = amd64
+          curl --fail --location --silent --show-error --retry 3 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o "$RUNNER_TEMP/chrome.deb"
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/chrome.deb" xvfb xauth openbox x11-utils ffmpeg
+          google-chrome-stable --version
+          printf 'Available CPUs: '; nproc
+          free -h
+          df -h /dev/shm
+          uptime
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+      - name: E2E (headless Chrome)
+        run: xvfb-run -a npm run test:e2e
+
+      - name: E2E (headful Chrome on Xvfb)
+        env:
+          E2E_HEADFUL: '1'
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
+
+      # A desktop session has a window manager: windows get activated, and the X pointer
+      # rests over them. Openbox is a small one that behaves that way.
+      - name: E2E (headful Chrome on Xvfb with a window manager)
+        env:
+          E2E_HEADFUL: '1'
+        run: |
+          xvfb-run -a -s "-screen 0 1920x1080x24" sh -c '
+            openbox &
+            for i in $(seq 1 50); do xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id" && break; sleep 0.1; done
+            xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" || { echo "openbox did not start"; exit 1; }
+            npm run test:e2e'

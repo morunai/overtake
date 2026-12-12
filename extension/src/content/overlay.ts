@@ -111,13 +111,24 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   }
 
   const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
+  // When this document last let a permitted event through, for steps that must see it arrive.
+  let permittedAt = 0;
+  const permittedWaiters = new Set<() => void>();
 
   function onInput(e: Event) {
     if (!alive || !e.isTrusted) return;
     if (host && e.composedPath().includes(host)) return; // the dock stays usable
     // Only the top document has a hit-test blocker to lower. A native drop can reach a
     // frame created mid-burst and has its own one-use permit.
-    const cleanup = permit?.cleanup && Date.now() <= permit.until ? permit : null;
+    let cleanup = permit?.cleanup && Date.now() <= permit.until ? permit : null;
+    if (cleanup && !state?.shield && (e.type === 'pointerdown' || e.type === 'mousedown')) {
+      // A cleanup permit only releases a press that is already down. With the shield down, a
+      // new press is the person's own, so the interrupted one is over: never eat the click it
+      // leads to. While the shield is up the press is blocked anyway, and the agent's release
+      // still needs the permit.
+      permit = null;
+      cleanup = null;
+    }
     const abortedClick = !!cleanup && ACTIVATION.includes(e.type) && matchesPoint(e, cleanup);
     if (cleanup && (abortedClick || (e.type === 'mouseup' && matchesPoint(e, cleanup)))) {
       // A cleanup permit releases one interrupted press. Once its release went through (and the
@@ -125,7 +136,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       // even when the background could not revoke it.
       setTimeout(() => { if (permit === cleanup) permit = null; }, abortedClick ? 0 : 100);
     }
-    if (!abortedClick && (!state?.shield || ((!isTop || pass || e.type === 'drop') && permitted(e)))) return;
+    if (!abortedClick && !state?.shield) return;
+    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e)) {
+      permittedAt = Date.now();
+      for (const wake of permittedWaiters) wake();
+      return;
+    }
     e.preventDefault();
     e.stopImmediatePropagation();
   }
@@ -746,6 +762,22 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     render();
   }
 
+  function ackAfterPermitted(sendResponse: (response: string) => void, since: number, timeout: number): true {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      permittedWaiters.delete(check);
+      clearTimeout(timer);
+      sendResponse('ack');
+    };
+    const check = () => { if (permittedAt >= since) finish(); };
+    const timer = setTimeout(finish, timeout);
+    permittedWaiters.add(check);
+    check();
+    return true;
+  }
+
   function ackAfterPaint(sendResponse: (response: string) => void, timeout: number): true {
     let done = false;
     const finish = () => {
@@ -783,6 +815,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       case 'overtake:paint':
+        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, 350);
         return ackAfterPaint(sendResponse, 50);
       case 'overtake:mouse-capture':
         sendResponse(capturedPointers.has(msg.pointerType));
@@ -838,8 +871,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       case 'overtake:busy':
-        busy = !!msg.busy;
-        render();
+        // Every broker command signals activity. Only the busy CSS class depends on
+        // this message; don't rebuild the dock or read page styles on every command.
+        if (busy !== msg.busy) {
+          busy = msg.busy;
+          el.wrap?.classList.toggle('busy', busy && state?.control === 'AGENT_CONTROL');
+        }
         return false;
     }
     return false;

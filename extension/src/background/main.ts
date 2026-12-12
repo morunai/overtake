@@ -574,6 +574,33 @@ async function setNativeIgnore(tabId: number, ignore: boolean) {
   }
 }
 
+// On Linux (X11 with a window manager), a press in a window that is not the active one makes
+// Chrome activate it. The window manager then reports where the real mouse pointer rests, and
+// Chrome delivers that as a move in the middle of the agent's press: the click is lost. Chrome
+// activates the window on the press anyway, so do it first, while it ignores human input, and
+// let that report arrive (and be dropped) before the press. macOS does not activate windows
+// for these presses and is left alone.
+let linuxDesktop: Promise<boolean> | null = null;
+// The window Chrome last reported focused, so a press in the active window costs nothing.
+let focusedWindowId: number | null = null;
+chrome.windows.onFocusChanged.addListener((windowId) => { focusedWindowId = windowId; });
+async function activateBeforePress(tabId: number) {
+  linuxDesktop ??= chrome.runtime.getPlatformInfo().then((p) => p.os === 'linux', () => false);
+  if (!(await linuxDesktop)) return;
+  const windowId = spaceOfTab(tabId)?.windowId;
+  if (windowId == null || windowId === focusedWindowId) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab?.active || tab.windowId !== windowId) return;
+  const win = await chrome.windows.get(windowId).catch(() => null);
+  if (!win) return;
+  if (win.focused) {
+    focusedWindowId = windowId;
+    return;
+  }
+  await chrome.windows.update(windowId, { focused: true }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 120));
+}
+
 // Touch stays in the document where the sequence started. Chrome sends its end and
 // cancel steps without coordinates, so retain the last points and route.
 const activeTouches = new Map<number, { points: Point[]; sessionId?: string; route?: FrameRoute }>();
@@ -658,6 +685,10 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     checkControl();
     await setNativeIgnore(tabId, true);
     checkControl();
+    if (steps.some((st) => st.method === 'Input.dispatchMouseEvent' && st.params.type === 'mousePressed')) {
+      await activateBeforePress(tabId);
+      checkControl();
+    }
     if (shield) {
       routing = new FrameInput(tabId, dbg, burstId);
       await routing.begin(dbg.childSessions(tabId).some((c) => c.type === 'iframe'));
@@ -754,10 +785,18 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         checkControl();
         if (synthetic) stopRenewing = routing?.renewUntil(deadline, () => !!ownsGate() && gate(s.ctl, agentKey).run);
         const mouseDispatch = step.method === 'Input.dispatchMouseEvent' ? route?.dispatch : undefined;
+        const sentAt = Date.now();
         await dbg.send(tabId, step.method, mouseDispatch ? { ...step.params, ...mouseDispatch.point } : step.params,
           mouseDispatch?.sessionId ?? step.sessionId);
-        // The legacy CDP method returns before its compositor callback forwards the event.
-        if (step.method === 'Input.emulateTouchFromMouseEvent' && route) await routing?.afterPaint(route);
+        // The legacy CDP method returns before its compositor callback forwards the event, and
+        // Chrome drops it if native input is ignored again by then: wait until it arrived.
+        if (step.method === 'Input.emulateTouchFromMouseEvent' && route) {
+          // Only a press, a release or a move with a button held becomes touch input.
+          const p = step.params as { type?: string; button?: string; buttons?: number };
+          const touches = p.type === 'mousePressed' || p.type === 'mouseReleased' ||
+            (p.type === 'mouseMoved' && ((p.buttons ?? 0) > 0 || (p.button !== undefined && p.button !== 'none')));
+          await routing?.afterPaint(route, touches ? sentAt : undefined);
+        }
         if (step.method === 'Input.dispatchMouseEvent') {
           if (step.params.type === 'mousePressed') {
             pressed = step;

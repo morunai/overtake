@@ -6,7 +6,7 @@ import { build } from 'esbuild';
 import { join } from 'node:path';
 import { Harness, SITE, sleep } from './harness.ts';
 
-const h = new Harness();
+const h = new Harness({ softwareWebGL: true }); // the webgl case needs WebGL on GPU-less Linux too
 let bundle: string;
 const OUT = join(import.meta.dirname, '../../artifacts/field');
 
@@ -58,7 +58,8 @@ for (const renderer of ['webgl', 'canvas', 'shader-failure'] as const) {
           };
         }
         let dirty = false;
-        for (const [proto, method] of [[WebGLRenderingContext.prototype, 'drawArrays'], [CanvasRenderingContext2D.prototype, 'clearRect']]) {
+        // The last hidden WebGL frame can clear the buffer without drawing a quad.
+        for (const [proto, method] of [[WebGLRenderingContext.prototype, 'clear'], [WebGLRenderingContext.prototype, 'drawArrays'], [CanvasRenderingContext2D.prototype, 'clearRect']]) {
           const original = proto[method];
           proto[method] = function(...args) { const result = original.apply(this, args); dirty = true; return result; };
         }

@@ -77,7 +77,14 @@ export function startTestServer(p = port) {
       res.writeHead(404); res.end('not found');
     }
   });
-  return new Promise((resolve) => server.listen(p, '127.0.0.1', () => resolve(server)));
+  // Reject when the port is taken: without an error listener the failed listen never settles.
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(p, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve(server);
+    });
+  });
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

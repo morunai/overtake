@@ -12,7 +12,7 @@ Report it privately through GitHub instead: open the repository's **Security** t
 - what an attacker can do, and from where (a web page, another local process, an agent, another
   extension);
 - steps to reproduce, ideally with a minimal page or script;
-- your macOS, Chrome and Overtake versions (`chrome://version`, `git rev-parse HEAD`).
+- your operating system (macOS or Linux and its version), Chrome and Overtake versions (`chrome://version`, `git rev-parse HEAD`).
 
 You can expect an acknowledgement within 7 days. Once a fix is available, the report will be
 credited in the release notes unless you prefer otherwise.

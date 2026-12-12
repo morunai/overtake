@@ -16,7 +16,11 @@ People installing by hand can follow the same steps.
 
 ## 1. Check the requirements
 
-Overtake runs on macOS with Google Chrome 125 or later and Node.js 24 or later.
+Overtake runs on macOS or Linux with Google Chrome 125 or later (the stable channel from Google)
+and Node.js 24 or later. On Linux, Chrome must run in an X11 desktop session or under Xvfb;
+Wayland sessions, the `*.manual.ts` scripts and real desktop sign-in flows are untested on Linux.
+
+macOS:
 
 ```bash
 sw_vers -productVersion
@@ -24,7 +28,17 @@ node -v
 plutil -extract CFBundleShortVersionString raw "/Applications/Google Chrome.app/Contents/Info.plist"
 ```
 
+Linux:
+
+```bash
+uname -sm
+node -v
+google-chrome-stable --version
+echo "DISPLAY=$DISPLAY WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
+```
+
 If something is missing or too old, tell the person what is needed and ask before installing it.
+`npm run doctor` (step 5) checks all of this too.
 
 ## 2. Get the code
 
@@ -47,8 +61,13 @@ npm run install:host
 `install:host` builds the extension into `dist/extension` and writes:
 
 - `~/.overtake/`: the access token (owner only), the bundled broker, the socket directory and logs.
-- `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.overtake.broker.json`,
-  which lets only the Overtake extension start the broker.
+- `dev.overtake.broker.json` in Chrome's `NativeMessagingHosts` folder, which lets only the
+  Overtake extension start the broker:
+  - macOS: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`
+  - Linux: `~/.config/google-chrome/NativeMessagingHosts/` (under `$CHROME_CONFIG_HOME` or
+    `$XDG_CONFIG_HOME` instead of `~/.config` when those are set). Chrome must see the same
+    values: if your terminal sets them but your desktop session does not, Chrome looks in
+    `~/.config` and cannot start the broker.
 - `.mcp.json` in the Overtake folder.
 
 ## 4. Register the MCP server with your agent
@@ -76,7 +95,7 @@ Other MCP clients (Cursor, Windsurf, and others) take a stdio server entry like 
 
 ## 5. The person loads the extension
 
-Put the extension path on the clipboard and show the folder:
+On macOS, put the extension path on the clipboard and show the folder:
 
 ```bash
 printf %s "$HOME/overtake/dist/extension" | pbcopy
@@ -88,6 +107,12 @@ Then tell the person, in these words or close to them:
 > In Chrome, open `chrome://extensions`, turn on **Developer mode** (top right), click
 > **Load unpacked**, press Cmd+Shift+G, paste the path that is on your clipboard, press Enter
 > and click **Select**. Overtake appears in the list and its icon in the toolbar.
+
+On Linux, print the path instead (clipboard tools differ between desktops) and tell the person:
+
+> In Chrome, open `chrome://extensions`, turn on **Developer mode** (top right), click
+> **Load unpacked**, press Ctrl+L, type or paste this path, press Enter and click **Open**:
+> `/home/NAME/overtake/dist/extension`. Overtake appears in the list and its icon in the toolbar.
 
 While they do it, wait for the extension to connect:
 
@@ -111,7 +136,7 @@ Suggest one, for example:
 > Open a Space, go to news.ycombinator.com and list the top five stories.
 
 The agent works in its own window (a Space). The person can take over at any time from the dock
-on the agent's tab or with Option+Shift+E, and give control back the same way.
+on the agent's tab or with Option+Shift+E (Alt+Shift+E on Linux), and give control back the same way.
 
 To try repro reports and recordings on a shop with real bugs, run `npm run demo-shop` in the
 Overtake folder and ask the agent to reproduce SHOP-12.
