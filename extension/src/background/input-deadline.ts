@@ -2,7 +2,11 @@
 // page may have reacted, so the answer must say so: an agent told TIMEOUT retries, and a
 // retried click is a second click. TIMEOUT therefore means nothing was dispatched.
 
-import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
+import { OvertakeError, ErrorCode, type InputStep } from '../../../shared/protocol.ts';
+
+/** What the timer answers instead of its plain TIMEOUT: an error, or the finished result of
+ *  work whose effect was complete and whose cleanup ran over. */
+export type ExpiryAnswer = { error: OvertakeError } | { value: unknown };
 
 /** One gated command's deadline, shared by the timer that answers the agent and the work it
  *  runs. The timer marks it expired before it answers, so work that checks `passed()` starts
@@ -11,7 +15,8 @@ export class CommandDeadline {
   readonly at: number;
   readonly ms: number;
   #expired = false;
-  #describe?: () => OvertakeError | undefined;
+  #describe?: () => ExpiryAnswer | undefined;
+  #shape?: (value: unknown) => unknown;
 
   constructor(ms: number, now = Date.now()) {
     this.ms = ms;
@@ -24,32 +29,89 @@ export class CommandDeadline {
   }
 
   /** Work that may already have done something it cannot take back says what to report. */
-  onExpire(describe: () => OvertakeError | undefined) {
+  onExpire(describe: () => ExpiryAnswer | undefined) {
     this.#describe = describe;
   }
 
-  /** The timer ends the command: from here on `passed()` holds. Returns the answer. */
-  expire(fallback: OvertakeError): OvertakeError {
-    this.#expired = true;
-    return this.#describe?.() ?? fallback;
+  /** The command returns something else than the work it wraps: shape a finished result alike. */
+  shapeValue(shape: (value: unknown) => unknown) {
+    this.#shape = shape;
   }
+
+  /** The timer ends the command: from here on `passed()` holds. Returns the answer. */
+  expire(fallback: OvertakeError): ExpiryAnswer {
+    this.#expired = true;
+    const answer = this.#describe?.();
+    if (!answer) return { error: fallback };
+    return 'value' in answer && this.#shape ? { value: this.#shape(answer.value) } : answer;
+  }
+}
+
+/** Whether the page took a pointer drag over as a native HTML5 drag, and whether that drag was
+ *  cancelled because it cannot be completed from the top page. */
+export interface DragPath { native: boolean; cancelled: boolean }
+
+/** Whether a step runs on the burst's current path. A drag carries two mutually exclusive
+ *  tails: pointer steps (moves and the release) unless the page started a native drag, and
+ *  native drag events only if it did and the drag was not cancelled. */
+export function onPath(step: InputStep, path: DragPath): boolean {
+  if (step.drag === 'pointer') return !path.native;
+  if (step.drag === 'native') return path.native && !path.cancelled;
+  return true;
 }
 
 /** Counts the steps of one burst that went to Chrome, and words errors after that. */
 export class InputLedger {
-  readonly total: number;
-  /** Steps handed to Chrome: dispatched, or in flight when the burst ended. */
+  readonly #steps: InputStep[];
+  readonly #path: () => DragPath;
+  /** Steps handed to Chrome: dispatched, or in flight. */
   sent = 0;
+  /** Steps Chrome confirmed. */
+  confirmed = 0;
+  /** Index of the first step not yet handed to Chrome; earlier ones that were not sent were
+   *  skipped off the path. */
+  #next = 0;
 
-  constructor(total: number) {
-    this.total = total;
+  constructor(steps: InputStep[], path: () => DragPath = () => ({ native: false, cancelled: false })) {
+    this.#steps = steps;
+    this.#path = path;
+  }
+
+  /** Steps on the current path: the ones sent, and the ones still to run. */
+  get total(): number {
+    const path = this.#path();
+    let left = 0;
+    for (let i = this.#next; i < this.#steps.length; i++) if (onPath(this.#steps[i], path)) left++;
+    return this.sent + left;
+  }
+
+  /** Step `index` goes to Chrome now. */
+  sending(index: number) {
+    this.sent++;
+    this.#next = index + 1;
+  }
+
+  /** Chrome refused the step's command, so it dispatched nothing. */
+  refused() {
+    this.sent--;
+  }
+
+  /** Chrome confirmed the step. */
+  confirm() {
+    this.confirmed++;
+  }
+
+  /** Every step on the path went out and was confirmed: only cleanup is left. */
+  complete(): boolean {
+    return this.confirmed === this.sent && this.total === this.sent;
   }
 
   #count(): string {
-    if (this.total === 1) return 'The input step had been dispatched';
-    return this.sent >= this.total
-      ? `All ${this.total} input steps had been dispatched`
-      : `${this.sent} of ${this.total} input steps had been dispatched`;
+    const total = this.total;
+    if (total === 1 && this.sent === 1) return 'The input step had been dispatched';
+    return this.sent >= total
+      ? `All ${total} input steps had been dispatched`
+      : `${this.sent} of ${total} input steps had been dispatched`;
   }
 
   /** The burst may not start another step: its time ran out, or the tab's debugger session

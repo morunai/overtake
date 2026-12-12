@@ -1,9 +1,26 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CommandDeadline, InputLedger } from '../../extension/src/background/input-deadline.ts';
-import { ErrorCode, OvertakeError } from '../../shared/protocol.ts';
+import { CommandDeadline, InputLedger, onPath, type DragPath } from '../../extension/src/background/input-deadline.ts';
+import { ErrorCode, OvertakeError, type InputStep } from '../../shared/protocol.ts';
 
 const fallback = () => new OvertakeError(ErrorCode.TIMEOUT, 'did not finish');
+const mouse = (type: string, drag?: 'pointer'): InputStep => ({ method: 'Input.dispatchMouseEvent', params: { type, x: 1, y: 1 }, ...(drag ? { drag } : {}) });
+const native = (type: string): InputStep => ({ method: 'Input.dispatchDragEvent', params: { type, x: 1, y: 1 }, drag: 'native' });
+const click = () => [mouse('mouseMoved'), mouse('mousePressed'), mouse('mouseReleased')];
+// The shape Engine.drag() sends: press, pointer moves and release, then the native tail.
+const drag = () => [
+  mouse('mouseMoved'), mouse('mousePressed'),
+  mouse('mouseMoved', 'pointer'), mouse('mouseMoved', 'pointer'), mouse('mouseReleased', 'pointer'),
+  native('dragEnter'), native('dragOver'), native('drop'),
+];
+
+/** Send and confirm steps by index, the way runInputBurst does. */
+function run(ledger: InputLedger, ...indexes: number[]) {
+  for (const i of indexes) {
+    ledger.sending(i);
+    ledger.confirm();
+  }
+}
 
 test('a deadline counts as passed once its timer expired it, even if the clock lags', () => {
   const d = new CommandDeadline(1000, 5000);
@@ -14,46 +31,99 @@ test('a deadline counts as passed once its timer expired it, even if the clock l
   assert.equal(d.passed(5000), true, 'the timer answered, so nothing may start any more');
 });
 
-test('the timer answers TIMEOUT while nothing was sent, and the dispatched count after that', () => {
+test('the timer answers its own TIMEOUT unless the work says otherwise', () => {
   const d = new CommandDeadline(1000);
-  const ledger = new InputLedger(3);
-  d.onExpire(() => (ledger.sent ? ledger.cutOff('deadline', d.ms) : undefined));
-  assert.equal(d.expire(fallback()).code, ErrorCode.TIMEOUT);
+  const answer = d.expire(fallback());
+  assert.ok('error' in answer && answer.error.code === ErrorCode.TIMEOUT);
+  const done = new CommandDeadline(1000);
+  done.onExpire(() => ({ value: { dispatched: 3 } }));
+  assert.deepEqual(done.expire(fallback()), { value: { dispatched: 3 } });
+  const shaped = new CommandDeadline(1000);
+  shaped.onExpire(() => ({ value: { dispatched: 1 } }));
+  shaped.shapeValue(() => ({}));
+  assert.deepEqual(shaped.expire(fallback()), { value: {} }, 'a raw CDP input call answers {} as it does when it finishes');
+});
 
-  const late = new CommandDeadline(1000);
-  late.onExpire(() => (ledger.sent ? ledger.cutOff('deadline', late.ms) : undefined));
-  ledger.sent = 2;
-  const e = late.expire(fallback());
-  assert.equal(e.code, ErrorCode.INPUT_INTERRUPTED);
-  assert.match(e.message, /^2 of 3 input steps had been dispatched when the action ran out of time \(1000 ms\)\./);
-  assert.deepEqual(e.data, { dispatched: 2, steps: 3 });
+test('the steps of a drag are those of the path it takes', () => {
+  const pointer: DragPath = { native: false, cancelled: false };
+  const html5: DragPath = { native: true, cancelled: false };
+  const cancelled: DragPath = { native: true, cancelled: true };
+  assert.deepEqual(drag().map((st) => onPath(st, pointer)), [true, true, true, true, true, false, false, false]);
+  assert.deepEqual(drag().map((st) => onPath(st, html5)), [true, true, false, false, false, true, true, true]);
+  assert.deepEqual(drag().map((st) => onPath(st, cancelled)), [true, true, false, false, false, false, false, false]);
+  assert.equal(new InputLedger(drag()).total, 5, 'a pointer drag has 5 steps, not 8');
+  const path = { native: false, cancelled: false };
+  const ledger = new InputLedger(drag(), () => path);
+  run(ledger, 0, 1, 2);
+  path.native = true; // the page started a native drag on the second move
+  assert.equal(ledger.total, 6, 'press, move, move, then the 3 native events');
+});
+
+test('input is complete only once every step on its path went out and was confirmed', () => {
+  const ledger = new InputLedger(click());
+  assert.equal(ledger.complete(), false);
+  run(ledger, 0, 1);
+  assert.equal(ledger.complete(), false);
+  ledger.sending(2);
+  assert.equal(ledger.complete(), false, 'the release is in flight');
+  ledger.confirm();
+  assert.equal(ledger.complete(), true);
+
+  // A pointer drag is complete after its release: the native tail is skipped.
+  const pointer = new InputLedger(drag());
+  run(pointer, 0, 1, 2, 3);
+  assert.equal(pointer.complete(), false);
+  run(pointer, 4);
+  assert.equal(pointer.complete(), true);
+  assert.equal(pointer.cutOff('session').code, ErrorCode.INPUT_INTERRUPTED);
+  assert.match(pointer.cutOff('session').message, /^All 5 input steps had been dispatched/);
+
+  // A cancelled native drag ends with its cancel.
+  const path = { native: false, cancelled: false };
+  const cancelled = new InputLedger(drag(), () => path);
+  run(cancelled, 0, 1, 2);
+  path.native = true;
+  path.cancelled = true; // the first native step is sent as a dragCancel
+  run(cancelled, 5);
+  assert.equal(cancelled.complete(), true);
+  assert.equal(cancelled.total, 4);
+});
+
+test('a refused step is neither sent nor still to run', () => {
+  const ledger = new InputLedger(click());
+  run(ledger, 0);
+  ledger.sending(1);
+  ledger.refused();
+  assert.equal(ledger.sent, 1);
+  assert.equal(ledger.total, 2);
 });
 
 test('a cut-off before any step is TIMEOUT; after one it never says "before dispatch"', () => {
-  const ledger = new InputLedger(3);
+  const ledger = new InputLedger(click());
   assert.equal(ledger.cutOff('deadline').code, ErrorCode.TIMEOUT);
   assert.equal(ledger.cutOff('deadline').message, 'The input burst expired before dispatch.');
   assert.equal(ledger.cutOff('session').code, ErrorCode.TIMEOUT);
-  ledger.sent = 1;
+  run(ledger, 0);
   for (const why of ['deadline', 'session'] as const) {
     const e = ledger.cutOff(why);
     assert.equal(e.code, ErrorCode.INPUT_INTERRUPTED);
     assert.doesNotMatch(e.message, /before dispatch/);
-    assert.match(e.message, /1 of 3 input steps had been dispatched/);
+    assert.match(e.message, /^1 of 3 input steps had been dispatched/);
   }
-  ledger.sent = 3;
-  assert.match(ledger.cutOff('session').message, /^All 3 input steps had been dispatched when the debugger session for the tab ended\./);
-  assert.match(new InputLedger(1).cutOff('deadline').message, /before dispatch/);
-  const one = new InputLedger(1);
-  one.sent = 1;
+  const e = ledger.cutOff('deadline', 1000);
+  assert.match(e.message, /when the action ran out of time \(1000 ms\)\./);
+  assert.deepEqual(e.data, { dispatched: 1, steps: 3 });
+  const one = new InputLedger([mouse('mousePressed')]);
+  assert.match(one.cutOff('deadline').message, /before dispatch/);
+  run(one, 0);
   assert.match(one.cutOff('deadline', 1000).message, /^The input step had been dispatched when/);
 });
 
 test('other errors keep their code and gain the dispatched count once input went out', () => {
-  const ledger = new InputLedger(3);
+  const ledger = new InputLedger(click());
   const paused = new OvertakeError(ErrorCode.USER_IN_CONTROL, 'The human paused the agent mid-action.');
   assert.equal(ledger.explain(paused), paused, 'unchanged while nothing was sent');
-  ledger.sent = 2;
+  run(ledger, 0, 1);
   const e = ledger.explain(paused) as OvertakeError;
   assert.equal(e.code, ErrorCode.USER_IN_CONTROL);
   assert.equal(e.message, 'The human paused the agent mid-action. 2 of 3 input steps had been dispatched.');

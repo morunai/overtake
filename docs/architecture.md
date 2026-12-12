@@ -88,8 +88,11 @@ deadline's timer and the input burst share one deadline object: the timer marks 
 before it answers, so the burst starts no step afterwards, even when `Date.now()` still lags the
 timer. A step counts as dispatched from the moment its command goes to Chrome. Once one has,
 an input that runs out of time, or whose debugger session ends, fails with `INPUT_INTERRUPTED`
-and says how many steps went out. Other errors keep their code and add the same count. Once
-the last step has gone out, a passed deadline or an ended session no longer fails the input.
+and says how many steps went out. Other errors keep their code and add the same count. Steps
+are counted on the path a drag takes: its pointer moves and release, or the native drag events
+when the page started an HTML5 drag, never both. Once every step on that path went out and
+Chrome confirmed it, a passed deadline or an ended session no longer fails the input, and if
+the timer fires while only the gate is being restored, it answers with the input's result.
 
 ## Input gate
 

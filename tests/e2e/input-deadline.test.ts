@@ -170,3 +170,80 @@ test('a click whose release ends the debugger session reports the click, not "ex
     for (const s of spaces) await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
   }
 });
+
+test('input that completed is not reported as interrupted when only restoring the gate runs over', async () => {
+  const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
+    'spaces.create', { name: 'slow cleanup', url: `${SITE}/?slow-cleanup=1` },
+  );
+  try {
+    await loaded(tabId, 'slow-cleanup=1');
+    // The press goes through and Chrome confirms it at once. Closing Chrome's input gate
+    // again after it is held past the deadline: only cleanup is late.
+    await hookCommands(tabId, `
+      if (args[1] === 'Input.setIgnoreInputEvents' && args[2].ignore && hooked.sent.includes('mousePressed') && !hooked.done) {
+        await new Promise((resolve) => { hooked.done = resolve; });
+      }
+      return send(...args);`);
+    const t0 = Date.now();
+    const pending = client.request('cdp', {
+      tabId, method: 'Input.dispatchMouseEvent',
+      params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
+    });
+    void pending.catch(() => {});
+    await waitFor('!!hooked.done', 'cleanup to be held');
+    const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
+    assert.ok(!('error' in outcome), `the press completed, but the agent was told: ${'error' in outcome ? `${code(outcome.error)}: ${outcome.error.message}` : ''}`);
+    assert.deepEqual(outcome.value, {}, 'the same answer as an input call that finishes');
+    assert.ok(Date.now() - t0 < 5000, 'answered by the command deadline, not after the held cleanup');
+    assert.deepEqual(await h.eval(sw, 'hooked.sent'), ['mousePressed']);
+  } finally {
+    await unhook();
+    await client.request('spaces.close', { spaceId }).catch(() => {});
+  }
+});
+
+test('a pointer drag whose release ends the debugger session reports the drag, not an interruption', async () => {
+  const { tabId } = await A.call('spaces_create', { name: 'drag session ends', url: `${SITE}/?drag-session-ends=1` });
+  try {
+    await A.call('browser_wait', { tabId, selector: '#btn' });
+    // A pointer-event drag: no draggable element, so no native drag starts and the native
+    // drag events Engine.drag() appends after the release are skipped.
+    await A.call('browser_evaluate', { tabId, expression: `(() => {
+      for (const [id, top] of [['from', 300], ['to', 300]]) {
+        const d = document.createElement('div'); d.id = id;
+        d.style.cssText = 'position:fixed;top:' + top + 'px;left:' + (id === 'from' ? 40 : 400) + 'px;width:80px;height:80px;background:#ccd';
+        document.body.append(d);
+      }
+      window.drag = { down: 0, up: 0 };
+      addEventListener('pointerdown', () => drag.down++, true);
+      addEventListener('pointerup', () => drag.up++, true);
+      return 1;
+    })()` });
+    const human = await h.humanSession('drag-session-ends=1');
+    await hookCommands(tabId, `
+      const result = await send(...args);
+      if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mouseReleased') {
+        await new Promise((resolve) => { hooked.done = resolve; });
+        const detached = new Promise((resolve) => chrome.debugger.onDetach.addListener(function seen(source) {
+          if (source.tabId === args[0].tabId) { chrome.debugger.onDetach.removeListener(seen); resolve(); }
+        }));
+        await chrome.tabs.update(args[0].tabId, { url: 'chrome://version/' });
+        await detached;
+      }
+      return result;`);
+    const dragged = A.call('browser_drag', { tabId, from: '#from', to: '#to' });
+    void dragged.catch(() => {});
+    await waitFor('!!hooked.done', 'the release to be sent');
+    assert.deepEqual(await h.eval(human, 'window.drag'), { down: 1, up: 1 }, 'the drag reached the page');
+    await h.eval(sw, 'hooked.done()');
+    const outcome = await dragged.then(() => null, (e: Error) => e);
+    assert.ok(!outcome || !['INPUT_INTERRUPTED', 'TIMEOUT'].includes(code(outcome)!),
+      `the drag completed, but the agent was told: ${outcome?.message}`);
+    const sent: string[] = await h.eval(sw, 'hooked.sent');
+    assert.equal(sent.at(-1), 'mouseReleased', 'no native drag event after the pointer release');
+  } finally {
+    await unhook();
+    const { spaces } = await A.call('spaces_list');
+    for (const s of spaces) await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
