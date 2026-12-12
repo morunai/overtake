@@ -327,6 +327,10 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   It is compared in constant time and redacted from logs.
 - **Origin restriction.** Chrome starts the broker only for the extension's fixed origin.
 - **Per-session authorization.** Each agent can act only in the Spaces it owns.
+- **One fixed system command.** On GNOME Wayland the broker runs `gsettings` to switch
+  `focus-new-windows` for about a second while a Space window opens
+  ([Linux](#linux-experimental)). Only the extension can ask for it, agents cannot, and nothing in
+  the request reaches the command line.
 - **CDP policy.** Profile-wide cookie access, cache clearing, background service data, web app
   and extension management, and browser shutdown are denied. Raw commands that name a site
   (cookies, storage, IndexedDB, Cache Storage, service workers, permissions, credentialed
@@ -390,27 +394,31 @@ used. Human actions are simulated as trusted mouse and keyboard events.
 ## Linux (experimental)
 
 Overtake works on Linux in an X11 session, under Xvfb, and in a Wayland session with GNOME's
-compositor (mutter). In none of them can a Space yet stay quietly beside your work, for different
-reasons:
+compositor (mutter). How a Space window behaves differs:
 
 - **X11:** every agent click or tap brings the Space window to the front and gives it keyboard
   focus, even when you are in another application, and restores the window if it was minimized.
   Typing, key presses, scrolling and mouse moves do not.
 - **Wayland (GNOME):** agent clicks do not bring the window forward, because the compositor refuses
-  activation requests from apps. In our tests with mutter, though, every new Space opened in front
-  and took focus, and Chrome cannot open it in the background there. `spaces_switch` can be
-  refused too; it then returns `switched: false`. Other Wayland compositors (KDE, wlroots based)
-  are untested.
+  activation requests from apps. `spaces_switch` can be refused too; it then returns
+  `switched: false`. Other Wayland compositors (KDE, wlroots based) are untested.
 
-On GNOME, new windows can be kept in the background with
-`gsettings set org.gnome.desktop.wm.preferences focus-new-windows 'strict'` (the default is
-`'smart'`). With it, a new Space opens without taking focus, so on Wayland a Space stays beside
-your work. The setting applies to every application: windows that do not come from your own
-action, such as an app started from a terminal or a script, no longer take focus either. We
-tested it with headless mutter, not a full GNOME Shell desktop.
+On GNOME, mutter gives every new window the focus under its default
+`focus-new-windows 'smart'`, and Chrome cannot open one in the background there. So while it opens
+a Space window, Overtake switches that setting to `'strict'` for about a second and then puts your
+value back (the GNOME focus guard, on Wayland only). A new Space then opens without taking the
+focus. If you already use `'strict'`, nothing is changed. During that second the value to restore
+is kept in `~/.overtake/run/focus-guard.json`, so if Overtake stops mid-way it is put back the next
+time Chrome starts Overtake. An application you start yourself in that second does not get the
+focus either. To turn the guard off, put `{"gnomeFocusGuard": false}` in
+`~/.overtake/settings.json`; new Spaces then open in front, unless you set
+`gsettings set org.gnome.desktop.wm.preferences focus-new-windows 'strict'` yourself, which applies
+to every application. We tested the guard with headless mutter, not a full GNOME Shell desktop;
+there mutter did not mark the new Space as needing attention, so no "is ready" notification is
+expected.
 
-For now, use Linux where nobody shares the screen with the agent (a separate machine, a VM, Xvfb),
-or expect the Space window to come forward.
+So on GNOME Wayland a Space can stay beside your work. On X11, use Linux where nobody shares the
+screen with the agent (a separate machine, a VM, Xvfb), or expect the Space window to come forward.
 
 The X11 behaviour comes from Chrome, not from Overtake. Since mid-2026, Chrome on Linux and ChromeOS activates
 the window when a mouse press or touch reaches its page

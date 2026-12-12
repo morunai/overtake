@@ -281,6 +281,13 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   (the manifest `key` pins the id).
 * Per-session authorization: the broker stamps each request with the connection's agentKey
   (clients cannot spoof one; tested), and the extension enforces ownership per Space and tab.
+* GNOME focus guard (`bridge/focus-guard.ts`): on GNOME Wayland the extension sends the broker
+  `quiet` before it opens an unfocused Space window, and the broker runs
+  `gsettings set org.gnome.desktop.wm.preferences focus-new-windows strict` for a lease of at
+  most 3 s, then restores the user's value (only if it is still `strict`). The command and its
+  arguments are fixed; the request carries only the lease length. Agents cannot send `quiet`: it
+  is a native messaging message, not a broker operation. The value to restore is written
+  (0600) to `run/focus-guard.json` first and repaired on the next broker start.
 * Human actions come only from the extension's own pages, or from a content script acting
   on its own tab's Space. Dock buttons ignore untrusted (script-generated) clicks.
 * CDP deny-list: profile-wide cookie reads and writes, cache clearing, browser close/crash,

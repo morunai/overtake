@@ -14,10 +14,12 @@
 //    clients cannot act as another agent. The extension enforces ownership.
 
 import net from 'node:net';
+import { join } from 'node:path';
 import { appendFileSync, unlinkSync, chmodSync, existsSync } from 'node:fs';
 import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 import { ensureHome, readOrCreateToken, paths } from './paths.ts';
 import { NativeReader, writeNative } from './native-io.ts';
+import { FocusGuard, gnomeWayland, guardEnabledInSettings } from './focus-guard.ts';
 import { PROTOCOL_VERSION, ErrorCode, OPERATIONS } from '../shared/protocol.ts';
 import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation } from '../shared/protocol.ts';
 
@@ -50,6 +52,8 @@ const byAgent = new Map<string, Client>();
 const pending = new Map<number, { client: Client; id: number }>();
 let nextId = 1;
 let extensionReady = false;
+const focusGuard = new FocusGuard({ stateFile: join(p.run, 'focus-guard.json'), log });
+const focusGuardReady = focusGuard.init(gnomeWayland() && guardEnabledInSettings(p.home)).catch(() => false);
 
 function sendToExtension(msg: BrokerToExtension) {
   writeNative(process.stdout, msg);
@@ -139,6 +143,7 @@ function onExtensionMessage(msg: ExtensionToBroker) {
       // Re-announce agents that connected before the extension finished starting.
       for (const c of byAgent.values()) sendToExtension({ t: 'agent', agentKey: c.agentKey!, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
       for (const c of byAgent.values()) sendToClient(c, { t: 'evt', event: { type: 'extension', connected: true } });
+      void focusGuardReady.then((on) => sendToExtension({ t: 'features', focusGuard: on }));
       return;
     case 'res': {
       const entry = pending.get(msg.id);
@@ -153,6 +158,15 @@ function onExtensionMessage(msg: ExtensionToBroker) {
         const c = byAgent.get(msg.agentKey);
         if (c) sendToClient(c, { t: 'evt', event: msg.event });
       }
+      return;
+    }
+    case 'quiet': {
+      const id = msg.id;
+      if (typeof id !== 'number') return;
+      void focusGuardReady
+        .then(() => focusGuard.hold(Number(msg.ms)))
+        .catch(() => false)
+        .then((ok) => sendToExtension({ t: 'quietDone', id, ok }));
       return;
     }
     case 'pong':
@@ -238,7 +252,10 @@ process.stdin.on('error', shutdown);
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
+let shuttingDown = false;
 function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   log('shutting down');
   for (const c of clients) {
     sendToClient(c, { t: 'evt', event: { type: 'extension', connected: false } });
@@ -252,5 +269,8 @@ function shutdown() {
       /* already gone */
     }
   }
-  setTimeout(() => process.exit(0), 50);
+  // Put a GNOME setting the guard holds back before exiting (bounded: never hang the exit).
+  const exit = () => process.exit(0);
+  setTimeout(exit, 1500);
+  void focusGuard.release().catch(() => {}).then(() => setTimeout(exit, 50));
 }

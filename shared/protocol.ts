@@ -196,13 +196,18 @@ export const OPERATIONS: readonly Operation[] = [
 export type BrokerToExtension =
   | { t: 'req'; id: number; agentKey: string; op: Operation; args: Record<string, unknown> }
   | { t: 'agent'; agentKey: string; agentName: string; connected: boolean; reconnectProof?: string }
-  | { t: 'ping'; n: number };
+  | { t: 'ping'; n: number }
+  // Sent after 'ready': what the host can do for the extension (older brokers send nothing).
+  | { t: 'features'; focusGuard: boolean }
+  | { t: 'quietDone'; id: number; ok: boolean };
 
 export type ExtensionToBroker =
   | { t: 'res'; id: number; ok: boolean; result?: unknown; error?: WireError }
   | { t: 'evt'; agentKey: string | null; event: AgentEvent } // null = broadcast to every agent
   | { t: 'pong'; n: number }
-  | { t: 'ready'; extensionVersion: string; protocol: number };
+  | { t: 'ready'; extensionVersion: string; protocol: number }
+  // Keep new windows from taking the focus for `ms` (GNOME focus guard), before opening a Space.
+  | { t: 'quiet'; id: number; ms: number };
 
 const inputMethods = [
   'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText', 'Input.dispatchDragEvent',

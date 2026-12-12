@@ -149,3 +149,11 @@ test('reconnect proof is derived from a private secret and never sent to other c
   raw.destroy();
   await nextMsg((m) => m.t === 'agent' && m.agentKey === 'proofagent_1' && m.connected === false);
 });
+
+test('after ready the broker says whether the GNOME focus guard applies, and answers quiet requests', async () => {
+  // This test process is not a GNOME Wayland session, so the guard is off and a lease is refused.
+  const features = await nextMsg((m) => m.t === 'features');
+  assert.equal(features.focusGuard, false);
+  toBroker({ t: 'quiet', id: 7, ms: 1000 });
+  assert.deepEqual(await nextMsg((m) => m.t === 'quietDone'), { t: 'quietDone', id: 7, ok: false });
+});
