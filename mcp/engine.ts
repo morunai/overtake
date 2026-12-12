@@ -1250,6 +1250,18 @@ export class Engine {
   async #waitIn(t: TabState, cond: { selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number }) {
     const tabId = t.tabId;
     {
+      // A selector the page cannot parse is a bad request whatever timeoutMs is. Check it once
+      // before the clock starts, so a slow first probe cannot turn it into a timeout.
+      if (cond.selector) {
+        const { kind, sel } = parseSelector(cond.selector);
+        if (kind !== 'text') {
+          const expression = kind === 'xpath'
+            ? `(document.evaluate(${JSON.stringify(sel)}, document, null, 0, null), true)`
+            : `(document.querySelector(${JSON.stringify(sel)}), true)`;
+          const r = await within(this.cdp<{ exceptionDetails?: unknown }>(tabId, 'Runtime.evaluate', { expression, returnByValue: true }).catch(() => null), 5000, null);
+          if (r?.exceptionDetails) throw badSelector(cond.selector);
+        }
+      }
       const timeoutMs = cond.timeoutMs ?? 10_000;
       const deadline = Date.now() + timeoutMs;
       // Selector and text are checked in every frame: the page with its same-origin iframes,

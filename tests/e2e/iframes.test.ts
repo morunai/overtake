@@ -44,6 +44,9 @@ test('waits find selectors and text inside same-origin and cross-site iframes', 
   await A.call('browser_wait', { tabId, selector: 'text=Nope not here', state: 'hidden' });
   await assert.rejects(A.call('browser_wait', { tabId, selector: 'text=Nope not here', timeoutMs: 300 }), (e: Error) => code(e) === 'TIMEOUT');
   await assert.rejects(A.call('browser_wait', { tabId, selector: 'xpath=//[', timeoutMs: 300 }), (e: Error) => code(e) === 'BAD_REQUEST');
+  // Checked before the clock starts: even a timeout too short for any probe reports the syntax.
+  await assert.rejects(A.call('browser_wait', { tabId, selector: 'xpath=//[', timeoutMs: 1 }), (e: Error) => code(e) === 'BAD_REQUEST');
+  await assert.rejects(A.call('browser_wait', { tabId, selector: 'div[', timeoutMs: 1 }), (e: Error) => code(e) === 'BAD_REQUEST');
 });
 
 test('actions resolve selectors in iframes: the top document first, then same-origin, then cross-site', async () => {

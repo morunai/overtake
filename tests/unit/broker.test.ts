@@ -13,6 +13,8 @@ import { BrokerClient } from '../../mcp/broker-client.ts';
 const home = mkdtempSync(join(tmpdir(), 'overtake-broker-'));
 const TOKEN = 'a'.repeat(64);
 writeFileSync(join(home, 'token'), TOKEN + '\n', { mode: 0o600 });
+// Keep the GNOME focus guard off even when this runs on a GNOME Wayland desktop.
+writeFileSync(join(home, 'settings.json'), '{"gnomeFocusGuard": false}');
 const sock = join(home, 'run', 'broker.sock');
 let broker: ChildProcess;
 const fromBroker: Record<string, unknown>[] = [];
@@ -148,4 +150,12 @@ test('reconnect proof is derived from a private secret and never sent to other c
   assert.doesNotMatch(welcome, /reconnectProof|reconnectSecret/);
   raw.destroy();
   await nextMsg((m) => m.t === 'agent' && m.agentKey === 'proofagent_1' && m.connected === false);
+});
+
+test('after ready the broker says whether the GNOME focus guard applies, and answers quiet requests', async () => {
+  // settings.json turns the guard off, so it is off and a lease is refused.
+  const features = await nextMsg((m) => m.t === 'features');
+  assert.equal(features.focusGuard, false);
+  toBroker({ t: 'quiet', id: 7, ms: 1000 });
+  assert.deepEqual(await nextMsg((m) => m.t === 'quietDone'), { t: 'quietDone', id: 7, ok: false });
 });

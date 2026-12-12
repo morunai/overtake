@@ -208,6 +208,7 @@ async function reopen(spaceId: number): Promise<Space> {
     // avoids turning an unrelated, identical URL into an agent tab. Create an inert first
     // tab, then use only ids returned by our own creates.
     const tabs = s.tabs.length ? s.tabs : [{ tabId: 0, openedBy: 'user' as const, managed: false, url: 'about:blank', active: true }];
+    await quietNewWindow();
     const win = await chrome.windows.create({ url: 'about:blank', focused: false });
     const firstId = win?.tabs?.[0]?.id;
     if (win?.id === undefined || firstId === undefined) throw new Error('Chrome did not open a window for the Space');
@@ -943,6 +944,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
     ? { left: ref.left, top: ref.top, width: ref.width, height: ref.height }
     : { width: 1440, height: 900 };
   const opts = { url: url || 'about:blank', focused: createdBy === 'user' };
+  if (!opts.focused) await quietNewWindow();
   // Chrome rejects bounds less than 50% on-screen (e.g. a window across monitors): fall back.
   const win = await chrome.windows.create({ ...opts, ...bounds }).catch(() => chrome.windows.create(opts));
   if (!win) throw new OvertakeError(ErrorCode.INTERNAL, 'Chrome did not create a window.');
@@ -1773,6 +1775,29 @@ chrome.runtime.onConnect.addListener((port) => {
 
 let brokerPort: chrome.runtime.Port | null = null;
 let brokerBackoff = 1000;
+// GNOME focus guard (see bridge/focus-guard.ts): the broker says whether it applies.
+let focusGuard = false;
+let nextQuietId = 1;
+const quietWaiters = new Map<number, () => void>();
+
+/** Before opening a window that must not take the focus: on GNOME, the broker holds
+ *  focus-new-windows at 'strict' for a moment. Elsewhere, or if it does not answer, this
+ *  returns at once and the window opens as before. */
+async function quietNewWindow() {
+  if (!focusGuard || !brokerPort) return;
+  const id = nextQuietId++;
+  await new Promise<void>((resolve) => {
+    const wait = 1500;
+    const timer = setTimeout(done, wait);
+    function done() {
+      clearTimeout(timer);
+      quietWaiters.delete(id);
+      resolve();
+    }
+    quietWaiters.set(id, done);
+    brokerSend({ t: 'quiet', id, ms: 1000, expires: Date.now() + wait - 100 });
+  });
+}
 
 function brokerSend(msg: ExtensionToBroker) {
   try {
@@ -1795,6 +1820,8 @@ function connectBroker() {
   port.onMessage.addListener((msg: BrokerToExtension) => {
     brokerBackoff = 1000;
     if (msg.t === 'ping') brokerSend({ t: 'pong', n: msg.n });
+    else if (msg.t === 'features') focusGuard = msg.focusGuard === true;
+    else if (msg.t === 'quietDone') quietWaiters.get(msg.id)?.();
     else if (msg.t === 'agent') onAgent(msg.agentKey, msg.agentName, msg.connected, msg.reconnectProof);
     else if (msg.t === 'req') {
       void (reopening.get(msg.agentKey) ?? Promise.resolve()).then(() => handleRequest(msg.agentKey, msg.op, msg.args || {})).then(async (result) => {
@@ -1805,6 +1832,8 @@ function connectBroker() {
   port.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
     brokerPort = null;
+    focusGuard = false;
+    for (const done of [...quietWaiters.values()]) done();
     for (const [key, a] of agents) if (a.connected) onAgent(key, a.name, false);
     pushUi();
     scheduleReconnect();

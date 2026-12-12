@@ -14,10 +14,12 @@
 //    clients cannot act as another agent. The extension enforces ownership.
 
 import net from 'node:net';
+import { join } from 'node:path';
 import { appendFileSync, unlinkSync, chmodSync, existsSync } from 'node:fs';
 import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 import { ensureHome, readOrCreateToken, paths } from './paths.ts';
 import { NativeReader, writeNative } from './native-io.ts';
+import { FocusGuard, gnomeWayland, guardEnabledInSettings } from './focus-guard.ts';
 import { PROTOCOL_VERSION, ErrorCode, OPERATIONS } from '../shared/protocol.ts';
 import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation } from '../shared/protocol.ts';
 
@@ -50,6 +52,9 @@ const byAgent = new Map<string, Client>();
 const pending = new Map<number, { client: Client; id: number }>();
 let nextId = 1;
 let extensionReady = false;
+const focusGuard = new FocusGuard({ stateFile: join(p.run, 'focus-guard.json'), log });
+// Set once this broker owns the socket: a second broker must not touch another's lease.
+let focusGuardReady: Promise<boolean> = Promise.resolve(false);
 
 function sendToExtension(msg: BrokerToExtension) {
   writeNative(process.stdout, msg);
@@ -102,7 +107,8 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
     c.reconnectProof = createHash('sha256').update(secret).digest('hex');
     byAgent.set(c.agentKey, c);
     log('agent connected', c.agentName, c.agentKey.slice(0, 6));
-    sendToExtension({ t: 'agent', agentKey: c.agentKey, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
+    // Before 'ready' the extension learns about agents from the announcement that follows it.
+    if (extensionReady) sendToExtension({ t: 'agent', agentKey: c.agentKey, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
     sendToClient(c, { t: 'welcome', agentKey: c.agentKey, extensionReady });
     return;
   }
@@ -134,11 +140,16 @@ function dropClient(c: Client) {
 function onExtensionMessage(msg: ExtensionToBroker) {
   switch (msg.t) {
     case 'ready':
-      extensionReady = true;
-      log('extension ready', msg.extensionVersion);
-      // Re-announce agents that connected before the extension finished starting.
-      for (const c of byAgent.values()) sendToExtension({ t: 'agent', agentKey: c.agentKey!, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
-      for (const c of byAgent.values()) sendToClient(c, { t: 'evt', event: { type: 'extension', connected: true } });
+      // Features first: an agent announcement can reopen Spaces, and their windows need to
+      // know about the focus guard.
+      void focusGuardReady.then((on) => {
+        sendToExtension({ t: 'features', focusGuard: on });
+        extensionReady = true;
+        log('extension ready', msg.extensionVersion);
+        // Announce agents that connected before the extension finished starting.
+        for (const c of byAgent.values()) sendToExtension({ t: 'agent', agentKey: c.agentKey!, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
+        for (const c of byAgent.values()) sendToClient(c, { t: 'evt', event: { type: 'extension', connected: true } });
+      });
       return;
     case 'res': {
       const entry = pending.get(msg.id);
@@ -153,6 +164,15 @@ function onExtensionMessage(msg: ExtensionToBroker) {
         const c = byAgent.get(msg.agentKey);
         if (c) sendToClient(c, { t: 'evt', event: msg.event });
       }
+      return;
+    }
+    case 'quiet': {
+      const id = msg.id;
+      if (typeof id !== 'number') return;
+      void focusGuardReady
+        .then(() => focusGuard.hold(Number(msg.ms), typeof msg.expires === 'number' ? msg.expires : undefined))
+        .catch(() => false)
+        .then((ok) => sendToExtension({ t: 'quietDone', id, ok }));
       return;
     }
     case 'pong':
@@ -230,6 +250,7 @@ async function listen() {
 }
 
 const server = await listen();
+if (server) focusGuardReady = focusGuard.init(gnomeWayland() && guardEnabledInSettings(p.home)).catch(() => false);
 
 const reader = new NativeReader((msg) => onExtensionMessage(msg as ExtensionToBroker));
 process.stdin.on('data', (chunk: Buffer) => reader.push(chunk));
@@ -238,19 +259,28 @@ process.stdin.on('error', shutdown);
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
+let shuttingDown = false;
 function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   log('shutting down');
   for (const c of clients) {
     sendToClient(c, { t: 'evt', event: { type: 'extension', connected: false } });
     c.sock.end();
   }
-  if (server) {
-    server.close();
-    try {
-      unlinkSync(paths().socket);
-    } catch {
-      /* already gone */
+  // Put a GNOME setting the guard holds back while this broker still owns the socket, so a
+  // replacement cannot start its own lease meanwhile. Bounded below the extension's 1 s
+  // reconnect delay, and never longer than that before exit.
+  const released = Promise.race([focusGuard.release().catch(() => {}), new Promise((r) => setTimeout(r, 800))]);
+  void released.then(() => {
+    if (server) {
+      server.close();
+      try {
+        unlinkSync(paths().socket);
+      } catch {
+        /* already gone */
+      }
     }
-  }
-  setTimeout(() => process.exit(0), 50);
+    setTimeout(() => process.exit(0), 50);
+  });
 }

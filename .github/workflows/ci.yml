@@ -32,7 +32,7 @@ jobs:
           test "$(dpkg --print-architecture)" = amd64
           curl --fail --location --silent --show-error --retry 3 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o "$RUNNER_TEMP/chrome.deb"
           sudo apt-get update
-          sudo apt-get install -y "$RUNNER_TEMP/chrome.deb" xvfb xauth openbox x11-utils ffmpeg mutter dbus-daemon
+          sudo apt-get install -y "$RUNNER_TEMP/chrome.deb" xvfb xauth openbox x11-utils ffmpeg mutter dbus-daemon dconf-service libglib2.0-bin gsettings-desktop-schemas
           google-chrome-stable --version
           printf 'Available CPUs: '; nproc
           free -h
@@ -63,11 +63,13 @@ jobs:
             xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" || { echo "openbox did not start"; exit 1; }
             npm run test:e2e'
 
+      # Runs as a GNOME session: the broker's GNOME focus guard is on (tests/e2e/focus-guard.test.ts).
       - name: E2E (headful Chrome on Wayland, GNOME's mutter headless)
         env:
           E2E_HEADFUL: '1'
           E2E_CHROME_FLAGS: --ozone-platform=wayland
           XDG_SESSION_TYPE: wayland
+          XDG_CURRENT_DESKTOP: GNOME
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           chmod 700 "$XDG_RUNTIME_DIR"
