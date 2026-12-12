@@ -48,7 +48,62 @@ async function hookCommands(tabId: number, hook: string) {
 }
 
 async function unhook() {
-  await h.eval(sw, `(() => { if (!globalThis.hooked) return; hooked.restore(); hooked.done?.(); delete globalThis.hooked; Date.now = globalThis.realNow ?? Date.now; })()`);
+  await h.eval(sw, `(() => {
+    if (globalThis.realSetTimeout) { globalThis.setTimeout = realSetTimeout; delete globalThis.realSetTimeout; }
+    if (!globalThis.hooked) return;
+    hooked.restore(); hooked.done?.(); hooked.resumeWait?.(); hooked.go?.();
+    delete globalThis.hooked; Date.now = globalThis.realNow ?? Date.now;
+  })()`);
+}
+
+/** Take control of the worker's timers once hookCommands ran: the 45 s timer of the next gated
+ *  command is captured (it still runs too), so the test fires it at a chosen moment with
+ *  hooked.fire(). Once hooked.holdWait is set, the next 15 ms timer (the wait for a late native
+ *  drag) is held until hooked.resumeWait(). */
+async function hookTimers() {
+  await h.eval(sw, `(() => {
+    globalThis.realSetTimeout = setTimeout;
+    hooked.timers = [];
+    hooked.fire = () => hooked.timers.at(-1)();
+    globalThis.setTimeout = (fn, ms, ...rest) => {
+      if (ms === 45000) hooked.timers.push(fn);
+      if (ms === 15 && hooked.holdWait && !hooked.waitHeld) {
+        hooked.waitHeld = true;
+        hooked.resumeWait = () => realSetTimeout(fn, 0);
+        return 0;
+      }
+      return realSetTimeout(fn, ms, ...rest);
+    };
+  })()`);
+}
+
+/** Steps shaped like Engine.drag(): press, pointer moves and release, then the native tail. */
+function dragSteps(from: { x: number; y: number }, to: { x: number; y: number }) {
+  const n = 6;
+  const at = (i: number) => ({ x: from.x + ((to.x - from.x) * i) / n, y: from.y + ((to.y - from.y) * i) / n });
+  return [
+    { method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', ...from, button: 'none' } },
+    { method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', ...from, button: 'left', clickCount: 1, buttons: 1 }, delayMs: 40 },
+    ...Array.from({ length: n }, (_, k) => ({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', ...at(k + 1), button: 'left', buttons: 1 }, delayMs: 36, drag: 'pointer' })),
+    { method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', ...to, button: 'left', clickCount: 1 }, delayMs: 40, drag: 'pointer' },
+    { method: 'Input.dispatchDragEvent', params: { type: 'dragEnter', ...at(1) }, drag: 'native' },
+    ...Array.from({ length: n - 1 }, (_, k) => ({ method: 'Input.dispatchDragEvent', params: { type: 'dragOver', ...at(k + 2) }, delayMs: 18, drag: 'native' })),
+    { method: 'Input.dispatchDragEvent', params: { type: 'drop', ...to }, delayMs: 40, drag: 'native' },
+  ];
+}
+
+/** Two boxes on the page, the first optionally draggable (a native HTML5 drag source). */
+async function boxes(tabId: number, draggable: boolean) {
+  await client.request('cdp', { tabId, method: 'Runtime.evaluate', params: { expression: `(() => {
+    for (const [id, left] of [['from', 40], ['to', 400]]) {
+      const d = document.createElement('div'); d.id = id; d.textContent = id;
+      if (id === 'from' && ${draggable}) d.draggable = true;
+      d.style.cssText = 'position:fixed;top:300px;left:' + left + 'px;width:80px;height:80px;background:#ccd';
+      document.body.append(d);
+    }
+    document.getElementById('to').addEventListener('dragover', (e) => e.preventDefault());
+    return 1;
+  })()` } });
 }
 
 /** Wait until the Space's tab shows the test page. */
@@ -245,5 +300,101 @@ test('a pointer drag whose release ends the debugger session reports the drag, n
     await unhook();
     const { spaces } = await A.call('spaces_list');
     for (const s of spaces) await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
+test('a refused step never counts as completed input, even when cleanup runs over', async () => {
+  const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
+    'spaces.create', { name: 'refused step', url: `${SITE}/?refused-step=1` },
+  );
+  try {
+    await loaded(tabId, 'refused-step=1');
+    // Chrome refuses the press; closing the input gate after it is then held past the deadline.
+    await hookCommands(tabId, `
+      if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed') {
+        hooked.refused = true;
+        throw new Error('Invalid parameters (refused by the test)');
+      }
+      if (args[1] === 'Input.setIgnoreInputEvents' && args[2].ignore && hooked.refused && !hooked.done) {
+        await new Promise((resolve) => { hooked.done = resolve; });
+      }
+      return send(...args);`);
+    const pending = client.request('cdp', {
+      tabId, method: 'Input.dispatchMouseEvent',
+      params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
+    });
+    void pending.catch(() => {});
+    await waitFor('!!hooked.done', 'cleanup after the refusal to be held');
+    const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
+    assert.ok('error' in outcome, `a refused press was reported as done: ${JSON.stringify('value' in outcome ? outcome.value : null)}`);
+    assert.equal(code(outcome.error), 'TIMEOUT', `${code(outcome.error)}: ${outcome.error.message}`);
+  } finally {
+    await unhook();
+    await client.request('spaces.close', { spaceId }).catch(() => {});
+  }
+});
+
+test('a drag is not reported as done while it still waits for a late native drag', async () => {
+  const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
+    'spaces.create', { name: 'deciding drag', url: `${SITE}/?deciding-drag=1` },
+  );
+  try {
+    await loaded(tabId, 'deciding-drag=1');
+    await boxes(tabId, false);
+    // After the pointer release the burst waits for Chrome's interception event; the command's
+    // timer fires during that wait.
+    await hookCommands(tabId, `
+      const result = await send(...args);
+      if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mouseReleased') hooked.holdWait = true;
+      return result;`);
+    await hookTimers();
+    const pending = client.request('input.batch', { tabId, steps: dragSteps({ x: 80, y: 340 }, { x: 440, y: 340 }) });
+    void pending.catch(() => {});
+    await waitFor('!!hooked.waitHeld', 'the wait for a native drag');
+    await h.eval(sw, 'hooked.fire()');
+    const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
+    assert.ok('error' in outcome, `the drag was reported as done before its path was settled: ${JSON.stringify('value' in outcome ? outcome.value : null)}`);
+    assert.equal(code(outcome.error), 'INPUT_INTERRUPTED', outcome.error.message);
+    await h.eval(sw, 'hooked.resumeWait()');
+    await sleep(200);
+    assert.equal(await h.eval(sw, 'hooked.sent.at(-1)'), 'mouseReleased', 'nothing after the timer answered');
+  } finally {
+    await unhook();
+    await client.request('spaces.close', { spaceId }).catch(() => {});
+  }
+});
+
+test('a native drag cancel is not counted until Chrome has it', async () => {
+  const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
+    'spaces.create', { name: 'pending cancel', url: `${SITE}/?pending-cancel=1` },
+  );
+  try {
+    await loaded(tabId, 'pending-cancel=1');
+    await boxes(tabId, true);
+    // The page starts a native drag. Its source is made to look like a cross-site frame, so the
+    // burst replaces the first native step with a dragCancel; opening the gate for it is held
+    // while the command's timer fires.
+    await hookCommands(tabId, `
+      if (args[1] === 'DOM.describeNode' && hooked.fakeFrame) {
+        hooked.faked = true;
+        return { node: { nodeName: 'IFRAME' } };
+      }
+      if (args[1] === 'Input.setIgnoreInputEvents' && !args[2].ignore && hooked.faked && !hooked.go) {
+        await new Promise((resolve) => { hooked.go = resolve; });
+      }
+      return send(...args);`);
+    await hookTimers();
+    await h.eval(sw, 'hooked.fakeFrame = true');
+    const pending = client.request('input.batch', { tabId, steps: dragSteps({ x: 80, y: 340 }, { x: 440, y: 340 }) });
+    void pending.catch(() => {});
+    await waitFor('!!hooked.go', 'the gate to open for the cancel');
+    await h.eval(sw, 'hooked.fire()');
+    const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
+    assert.ok('error' in outcome, `the drag was reported as cancelled before the cancel was sent: ${JSON.stringify('value' in outcome ? outcome.value : null)}`);
+    assert.equal(code(outcome.error), 'INPUT_INTERRUPTED', outcome.error.message);
+    assert.ok(!(await h.eval<string[]>(sw, 'hooked.sent')).includes('dragCancel'), 'the cancel had not been sent');
+  } finally {
+    await unhook();
+    await client.request('spaces.close', { spaceId }).catch(() => {});
   }
 });

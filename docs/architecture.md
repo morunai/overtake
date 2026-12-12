@@ -90,9 +90,13 @@ timer. A step counts as dispatched from the moment its command goes to Chrome. O
 an input that runs out of time, or whose debugger session ends, fails with `INPUT_INTERRUPTED`
 and says how many steps went out. Other errors keep their code and add the same count. Steps
 are counted on the path a drag takes: its pointer moves and release, or the native drag events
-when the page started an HTML5 drag, never both. Once every step on that path went out and
-Chrome confirmed it, a passed deadline or an ended session no longer fails the input, and if
-the timer fires while only the gate is being restored, it answers with the input's result.
+when the page started an HTML5 drag, never both. The input is complete only when every step on
+that path went out, Chrome confirmed it, and none was refused or failed. A drag's path is
+settled only after the short wait for a late native drag, or once its debugger session ended,
+and a cancelled native drag counts as ended only once Chrome confirmed the cancel. Once the
+input is complete, a passed deadline or an ended session no longer fails it, and if the timer
+fires while only the gate is being restored, it answers with the input's result. Otherwise the
+timer answers `TIMEOUT` when nothing was sent and `INPUT_INTERRUPTED` when something was.
 
 ## Input gate
 

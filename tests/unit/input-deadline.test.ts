@@ -78,15 +78,61 @@ test('input is complete only once every step on its path went out and was confir
   assert.equal(pointer.cutOff('session').code, ErrorCode.INPUT_INTERRUPTED);
   assert.match(pointer.cutOff('session').message, /^All 5 input steps had been dispatched/);
 
-  // A cancelled native drag ends with its cancel.
+  // A cancelled native drag ends with its confirmed cancel.
   const path = { native: false, cancelled: false };
   const cancelled = new InputLedger(drag(), () => path);
   run(cancelled, 0, 1, 2);
   path.native = true;
-  path.cancelled = true; // the first native step is sent as a dragCancel
-  run(cancelled, 5);
+  run(cancelled, 5); // the first native step is sent as a dragCancel, and confirmed
+  path.cancelled = true;
   assert.equal(cancelled.complete(), true);
   assert.equal(cancelled.total, 4);
+});
+
+test('a refused or failed step keeps the input from ever counting as complete', () => {
+  const last = new InputLedger(click());
+  run(last, 0, 1);
+  last.sending(2);
+  last.refused(); // Chrome refused the release
+  assert.equal(last.complete(), false);
+  assert.equal(last.sent, 2);
+  const only = new InputLedger([mouse('mousePressed')]);
+  only.sending(0);
+  only.refused();
+  assert.equal(only.total, 0);
+  assert.equal(only.complete(), false, 'nothing was dispatched, so nothing completed');
+  const failed = new InputLedger(click());
+  run(failed, 0, 1, 2);
+  assert.equal(failed.complete(), true);
+  failed.fail();
+  assert.equal(failed.complete(), false);
+});
+
+test('a drag is not complete while it still waits to learn whether a native drag started', () => {
+  const path: DragPath = { native: false, cancelled: false, deciding: true };
+  const ledger = new InputLedger(drag(), () => path);
+  run(ledger, 0, 1, 2, 3, 4); // through the pointer release
+  assert.equal(ledger.complete(), false, 'a late interception can still switch to the native tail');
+  assert.equal(ledger.total, 5);
+  path.deciding = false; // the wait ended with no native drag
+  assert.equal(ledger.complete(), true);
+  const click3 = new InputLedger(click(), () => ({ native: false, cancelled: false, deciding: true }));
+  run(click3, 0, 1, 2);
+  assert.equal(click3.complete(), true, 'input without a native tail has nothing to decide');
+});
+
+test('a native drag cancel counts only once Chrome confirmed it', () => {
+  const path: DragPath = { native: false, cancelled: false };
+  const ledger = new InputLedger(drag(), () => path);
+  run(ledger, 0, 1, 2);
+  path.native = true; // the page started a native drag; its source is in a cross-site frame
+  assert.equal(ledger.complete(), false, 'the cancel has not been sent');
+  ledger.sending(5); // dragEnter, sent as a dragCancel
+  assert.equal(ledger.complete(), false, 'the cancel is in flight');
+  ledger.confirm();
+  assert.equal(ledger.complete(), false, 'not yet marked as the confirmed cancel');
+  path.cancelled = true;
+  assert.equal(ledger.complete(), true);
 });
 
 test('a refused step is neither sent nor still to run', () => {

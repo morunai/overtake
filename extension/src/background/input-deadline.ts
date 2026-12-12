@@ -47,9 +47,13 @@ export class CommandDeadline {
   }
 }
 
-/** Whether the page took a pointer drag over as a native HTML5 drag, and whether that drag was
- *  cancelled because it cannot be completed from the top page. */
-export interface DragPath { native: boolean; cancelled: boolean }
+/** The path a drag burst takes.
+ *  - native: the page took the pointer drag over as a native HTML5 drag.
+ *  - cancelled: that drag cannot be completed from the top page, and the dragCancel that ends
+ *    it was dispatched and confirmed. Until then the cancel is a step still to run.
+ *  - deciding: the burst still waits to learn whether the page starts a native drag (Chrome's
+ *    interception event can arrive just after the pointer release). */
+export interface DragPath { native: boolean; cancelled: boolean; deciding?: boolean }
 
 /** Whether a step runs on the burst's current path. A drag carries two mutually exclusive
  *  tails: pointer steps (moves and the release) unless the page started a native drag, and
@@ -71,6 +75,8 @@ export class InputLedger {
   /** Index of the first step not yet handed to Chrome; earlier ones that were not sent were
    *  skipped off the path. */
   #next = 0;
+  /** A step was refused or failed: the input as planned did not happen. */
+  #failed = false;
 
   constructor(steps: InputStep[], path: () => DragPath = () => ({ native: false, cancelled: false })) {
     this.#steps = steps;
@@ -91,9 +97,15 @@ export class InputLedger {
     this.#next = index + 1;
   }
 
-  /** Chrome refused the step's command, so it dispatched nothing. */
+  /** Chrome refused the step's command, so it dispatched nothing, and the input is not whole. */
   refused() {
     this.sent--;
+    this.#failed = true;
+  }
+
+  /** The burst failed: whatever was sent, it cannot count as complete any more. */
+  fail() {
+    this.#failed = true;
   }
 
   /** Chrome confirmed the step. */
@@ -101,9 +113,14 @@ export class InputLedger {
     this.confirmed++;
   }
 
-  /** Every step on the path went out and was confirmed: only cleanup is left. */
+  /** Every step on the settled path went out and was confirmed, and none was refused or
+   *  failed: only cleanup is left. While the burst still decides between the pointer and the
+   *  native tail of a drag, a native step ahead keeps the input incomplete. */
   complete(): boolean {
-    return this.confirmed === this.sent && this.total === this.sent;
+    if (this.#failed || this.confirmed !== this.sent || this.total !== this.sent) return false;
+    if (!this.#path().deciding) return true;
+    for (let i = this.#next; i < this.#steps.length; i++) if (this.#steps[i].drag === 'native') return false;
+    return true;
   }
 
   #count(): string {

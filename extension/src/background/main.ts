@@ -692,8 +692,12 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   let sourceChecked = false;
   let nativeWaited = false;
   let last = { x: 0, y: 0 };
+  // Whether the wait for a late native drag after the pointer steps is over, and whether the
+  // dragCancel that ends an uncompletable native drag was dispatched and confirmed.
+  let nativeDecided = false;
+  let cancelConfirmed = false;
   // Counted on the path the drag takes: pointer steps, or the native drag events instead.
-  const ledger = new InputLedger(steps, () => ({ native: !!dragData, cancelled: crossFrame }));
+  const ledger = new InputLedger(steps, () => ({ native: !!dragData, cancelled: cancelConfirmed, deciding: !dragData && !nativeDecided }));
   const result = () => {
     const dispatched = ledger.sent;
     return dragBurst ? { dispatched, nativeDrag: !!dragData, ...(crossFrame ? { crossFrame } : {}) } : { dispatched };
@@ -721,6 +725,9 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   // more input follows. A step that does follow is checked in full before it is sent.
   const checkControl = (between = false) => {
     if (!stillManaged()) throw new OvertakeError(ErrorCode.TAB_CLOSED, 'The tab left the Space during input.');
+    // A burst whose debugger session ended gets no interception event any more: whether the
+    // page started a native drag is settled (it did not, as far as this burst can act on).
+    if (between && !dragData && activeInputBursts.get(tabId) !== burstId) nativeDecided = true;
     const settled = between && ledger.complete();
     if (!settled && deadline.passed()) throw ledger.cutOff('deadline', deadline.ms);
     if (!settled && activeInputBursts.get(tabId) !== burstId) throw ledger.cutOff('session');
@@ -765,6 +772,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             checkControl(true);
             await new Promise((r) => setTimeout(r, 15));
           }
+          nativeDecided = true;
         }
         if (!dragData) continue;
         if (crossFrame) continue; // already cancelled
@@ -869,6 +877,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         }
         // Chrome confirmed the step (for the legacy touch method: the event arrived).
         ledger.confirm();
+        if (step.method === 'Input.dispatchDragEvent' && step.params.type === 'dragCancel') cancelConfirmed = true;
         if (step.method === 'Input.dispatchMouseEvent') {
           if (step.params.type === 'mousePressed') {
             pressed = step;
@@ -895,6 +904,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       checkControl(true);
     }
   } catch (e) {
+    // A failed burst never counts as complete, even if the timer fires during the cleanup below.
+    ledger.fail();
     // Worded now: what went to the page before this failure, not the cleanup below.
     const reported = ledger.explain(e, deadline.ms);
     // Never leave a native drag or a held button in the page after an aborted burst.
