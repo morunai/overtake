@@ -38,7 +38,8 @@ to do it yourself? See [Install by hand](#install-by-hand).
 </p>
 
 > [!NOTE]
-> **Early preview.** Overtake runs on macOS and Linux with Google Chrome only, and its tools and UI may still
+> **Early preview.** Overtake runs on macOS and, as an experiment, Linux, with Google Chrome only (see
+> [Linux (experimental)](#linux-experimental)). Its tools and UI may still
 > change between versions. Bug reports and feedback are welcome in
 > [Issues](https://github.com/morunai/overtake/issues).
 
@@ -92,7 +93,8 @@ remote debugging port.
 
 ## Quick start
 
-Requirements: macOS or Linux (an X11 session or Xvfb), Google Chrome 125 or later (stable channel),
+Requirements: macOS, or Linux with an X11 session or Xvfb ([experimental](#linux-experimental)),
+Google Chrome 125 or later (stable channel),
 Node.js 24 or later.
 
 ### Let your agent set it up
@@ -385,6 +387,45 @@ used. Human actions are simulated as trusted mouse and keyboard events.
 | `tests/` | Unit and end-to-end tests |
 | `bench/` | Benchmark harness and results |
 
+## Linux (experimental)
+
+Overtake works on Linux, but there a Space cannot yet stay quietly beside your work. Every agent
+click or tap brings the Space window to the front and gives it keyboard focus, even when you are
+in another application, and restores the window if it was minimized. Typing, key presses, scrolling
+and mouse moves do not. For now, use Linux where nobody shares the screen with the agent (a
+separate machine, a VM, Xvfb), or expect the window to come forward while the agent clicks.
+
+This comes from Chrome, not from Overtake. Since mid-2026, Chrome on Linux and ChromeOS activates
+the window when a mouse press or touch reaches its page
+([`ContentsWebView::DidGetUserInteraction`](https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/ui/views/frame/contents_web_view.cc),
+added by [a split view security fix](https://chromium.googlesource.com/chromium/src/+/ed05567436ea5cb1afaf32ee255fae6a58360709)).
+It does this for input sent through the DevTools protocol too, so Playwright and Puppeteer in
+headed mode are affected the same way. Chrome on macOS has no such code. Overtake activates the
+window just before each press: otherwise the window manager reports the real mouse pointer in the
+middle of the press and the click can be lost.
+
+We are reporting this to the Chromium project with a proposed fix. Chrome already exempts its own
+built-in agent from this activation, and it marks every event sent through DevTools with
+`kFromDebugger`, so the change is to skip those events as well:
+
+```diff
+ void ContentsWebView::DidGetUserInteraction(const blink::WebInputEvent& event) {
+   ...
+   if (actor::HaveActiveTaskForContents(web_contents())) {
+     return;
+   }
++
++  // Input injected through DevTools is not a user interaction with this window.
++  if (event.GetModifiers() & blink::WebInputEvent::kFromDebugger) {
++    return;
++  }
+```
+
+A Chromium build with this change should avoid the problem, but we have not built or tested one,
+and we do not suggest it for daily use: a self-built browser does not update itself, so it must be
+rebuilt for every security release; it does not share your Google Chrome profile and its saved
+sign-ins; and Overtake supports Google Chrome only.
+
 ## Limitations
 
 - The overlay and dock live inside the page, so they do not cover the omnibox, tab strip or
@@ -432,8 +473,8 @@ used. Human actions are simulated as trusted mouse and keyboard events.
   with Google Chrome stable on X11 or Xvfb. Untested there: Wayland sessions,
   Chromium or other Chrome channels, the `*.manual.ts` scripts (some require macOS screen capture),
   and real desktop sign-in flows (keyring prompts, password manager integration). Window manager
-  behaviour is tested with openbox only, not a full desktop such as GNOME or KDE. On Linux, Chrome
-  brings a Space window to the front when the agent clicks in it, so that window takes focus.
+  behaviour is tested with openbox only, not a full desktop such as GNOME or KDE. On Linux, an
+  agent click brings its Space window to the front; see [Linux (experimental)](#linux-experimental).
 
 ## Contributing
 
