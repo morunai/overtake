@@ -1188,7 +1188,7 @@ export class Engine {
     try {
       await this.wait(tabId, { function: fn, timeoutMs });
     } catch (e) {
-      if (e instanceof OvertakeError && e.code === ErrorCode.TIMEOUT) throw new OvertakeError(ErrorCode.TIMEOUT, `The action ran, but "${text.slice(0, 80)}" did not appear on the page within ${timeoutMs} ms (text that was already there does not count).`);
+      if (e instanceof OvertakeError && e.code === ErrorCode.TIMEOUT) throw new OvertakeError(ErrorCode.TIMEOUT, `The action ran, but "${text.slice(0, 80)}" did not appear on the page within ${timeoutMs} ms (text that was already there does not count).`, { actionRan: true });
       throw e;
     }
     return { appeared: text };
