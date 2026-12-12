@@ -198,7 +198,7 @@ server.registerTool('spaces_create', {
 server.registerTool('spaces_close', { description: 'Close a Space you own and its agent tabs. User-opened tabs are protected: then the Space is released instead.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('spaces.close', { spaceId })));
 
-server.registerTool('spaces_switch', { description: 'Bring a Space window you own to the front (this takes focus from the user; only do it when asked).', inputSchema: { spaceId } },
+server.registerTool('spaces_switch', { description: 'Bring a Space window you own to the front (this takes focus from the user; only do it when asked). Returns switched: false when the window manager refuses (some Wayland desktops do).', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('spaces.switch', { spaceId })));
 
 server.registerTool('spaces_rename', { description: 'Rename a Space you own.', inputSchema: { spaceId, name: z.string().min(1).max(80) } },

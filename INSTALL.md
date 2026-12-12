@@ -17,8 +17,9 @@ People installing by hand can follow the same steps.
 ## 1. Check the requirements
 
 Overtake runs on macOS or Linux with Google Chrome 125 or later (the stable channel from Google)
-and Node.js 24 or later. On Linux, Chrome must run in an X11 desktop session or under Xvfb;
-Wayland sessions, the `*.manual.ts` scripts and real desktop sign-in flows are untested on Linux.
+and Node.js 24 or later. On Linux, Chrome must run in an X11 or Wayland desktop session, or under
+Xvfb. Wayland is tested with GNOME's compositor (mutter) only; the `*.manual.ts` scripts and real
+desktop sign-in flows are untested on Linux.
 
 macOS:
 
