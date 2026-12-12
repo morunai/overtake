@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Optional isolated mode: a separate Google Chrome process with its own profile
+// Optional isolated mode: a separate Chromium browser process with its own profile
 // (cookies, storage, logins fully separate from your everyday Chrome), running
 // the same Overtake extension and its own broker/socket.
 //
-//   node scripts/isolated-chrome.mjs <name> [--headless] [--url URL]
+//   node scripts/isolated-chrome.mjs <name> [--browser chrome|brave|edge|chromium] [--headless] [--url URL]
 //
 // Tab groups / windows in your main Chrome are organisation only; they share the
 // profile's cookies. Use this mode
@@ -18,29 +18,32 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromePath } from './platform.mjs';
+import { browserInfo, browserPath } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
-const name = args.find((a) => !a.startsWith('--') && args[args.indexOf(a) - 1] !== '--url');
+const name = args.find((a, i) => !a.startsWith('--') && !['--url', '--browser'].includes(args[i - 1]));
 if (!name || !/^[\w-]{1,40}$/.test(name)) {
-  console.error('usage: node scripts/isolated-chrome.mjs <name> [--headless] [--url URL]   (name: letters, digits, - or _)');
+  console.error('usage: node scripts/isolated-chrome.mjs <name> [--browser chrome|brave|edge|chromium] [--headless] [--url URL]   (name: letters, digits, - or _)');
   process.exit(2);
 }
 const headless = args.includes('--headless');
+const browser = args.includes('--browser') ? args[args.indexOf('--browser') + 1] : 'chrome';
+if (!browser || browser.startsWith('--')) throw new Error('--browser requires a value.');
+const info = browserInfo(browser);
+const CHROME = browserPath(browser);
+if (!CHROME || !existsSync(CHROME)) {
+  console.error(`${info.displayName} was not found; set ${browser.toUpperCase()}_PATH.`);
+  process.exit(1);
+}
 const url = args.includes('--url') ? args[args.indexOf('--url') + 1] : 'about:blank';
 const base = process.env.OVERTAKE_ISOLATED_ROOT || join(homedir(), '.overtake', 'isolated');
 const home = join(base, name, 'state');
 const profile = join(base, name, 'profile');
 mkdirSync(profile, { recursive: true, mode: 0o700 });
 
-execFileSync(process.execPath, [join(root, 'scripts', 'install.mjs'), '--user-data-dir', profile, '--home', home], { stdio: 'ignore' });
+execFileSync(process.execPath, [join(root, 'scripts', 'install.mjs'), '--browser', browser, '--user-data-dir', profile, '--home', home], { stdio: 'ignore' });
 
-const CHROME = chromePath();
-if (!CHROME) {
-  console.error('Google Chrome was not found; set CHROME_PATH.');
-  process.exit(1);
-}
 const chromeArgs = [
   `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
   '--no-first-run', '--no-default-browser-check', '--disable-search-engine-choice-screen', url,

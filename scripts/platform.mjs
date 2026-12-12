@@ -1,4 +1,4 @@
-// Where Google Chrome stable lives on each supported platform (macOS and Linux).
+// Standard Chromium browser locations on each supported platform (macOS and Linux).
 // Used by the installer, doctor, isolated mode and the e2e harness.
 
 import { existsSync, realpathSync } from 'node:fs';
@@ -8,18 +8,84 @@ import { join } from 'node:path';
 
 export const SUPPORTED_PLATFORMS = ['darwin', 'linux'];
 
-const MAC_APP = '/Applications/Google Chrome.app';
-const CHROME_CANDIDATES = {
-  darwin: [join(MAC_APP, 'Contents', 'MacOS', 'Google Chrome')],
-  linux: ['/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/opt/google/chrome/chrome'],
+// Stable channels and native packages only. Custom installs can use <BROWSER>_PATH
+// for executables and install.mjs --host-dir for native messaging registration.
+// Host locations: https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging
+// https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging
+// https://chromium.googlesource.com/chromium/src/+/main/docs/user_data_dir.md
+export const BROWSERS = {
+  chrome: {
+    displayName: 'Google Chrome',
+    paths: {
+      darwin: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
+      linux: ['/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/opt/google/chrome/chrome'],
+    },
+    nativeHosts: {
+      darwin: 'Library/Application Support/Google/Chrome/NativeMessagingHosts',
+      linux: 'google-chrome/NativeMessagingHosts',
+    },
+    configHomeEnv: 'CHROME_CONFIG_HOME',
+  },
+  brave: {
+    displayName: 'Brave',
+    paths: {
+      darwin: ['/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'],
+      linux: ['/usr/bin/brave-browser', '/usr/bin/brave-browser-stable'],
+    },
+    // Standard Brave user-data locations with the Chromium NativeMessagingHosts suffix.
+    // Unverified here with a live browser; full CI exercises macOS and Linux.
+    nativeHosts: {
+      darwin: 'Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts',
+      linux: 'BraveSoftware/Brave-Browser/NativeMessagingHosts',
+    },
+  },
+  edge: {
+    displayName: 'Microsoft Edge',
+    paths: {
+      darwin: ['/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'],
+      linux: ['/usr/bin/microsoft-edge-stable', '/usr/bin/microsoft-edge'],
+    },
+    nativeHosts: {
+      darwin: 'Library/Application Support/Microsoft Edge/NativeMessagingHosts',
+      linux: 'microsoft-edge/NativeMessagingHosts',
+    },
+  },
+  chromium: {
+    displayName: 'Chromium',
+    paths: {
+      darwin: ['/Applications/Chromium.app/Contents/MacOS/Chromium'],
+      // Common distro package locations. Snap installs usually block native messaging.
+      linux: ['/usr/bin/chromium', '/usr/bin/chromium-browser'],
+    },
+    nativeHosts: {
+      darwin: 'Library/Application Support/Chromium/NativeMessagingHosts',
+      linux: 'chromium/NativeMessagingHosts',
+    },
+    configHomeEnv: 'CHROME_CONFIG_HOME',
+  },
 };
+
+export function browserInfo(browser = 'chrome') {
+  if (!Object.hasOwn(BROWSERS, browser)) {
+    throw new Error(`Unknown browser ${JSON.stringify(browser)}. Choose ${Object.keys(BROWSERS).join(', ')}; use --host-dir for another Chromium browser.`);
+  }
+  return BROWSERS[browser];
+}
+
+/** First existing standard executable, or the first candidate for diagnostics.
+ *  Each browser has an independent <BROWSER>_PATH override. */
+export function browserPath(browser = 'chrome', os = platform(), env = process.env, exists = existsSync) {
+  const info = browserInfo(browser);
+  const override = env[`${browser.toUpperCase()}_PATH`];
+  if (override) return override;
+  const candidates = info.paths[os] || [];
+  return candidates.find((p) => exists(p)) || candidates[0] || null;
+}
 
 /** The Chrome executable: CHROME_PATH if set, else the first standard location that exists
  *  (or the first candidate, so error messages can name it). Null on unsupported platforms. */
 export function chromePath(os = platform()) {
-  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
-  const candidates = CHROME_CANDIDATES[os] || [];
-  return candidates.find((p) => existsSync(p)) || candidates[0] || null;
+  return browserPath('chrome', os);
 }
 
 /** Chrome's installed version ("143.0.7499.40"), or '' if it cannot be read. */
@@ -27,7 +93,7 @@ export function chromeVersion(os = platform()) {
   try {
     // macOS: read the bundle's Info.plist rather than starting Chrome.
     if (os === 'darwin' && !process.env.CHROME_PATH) {
-      return execFileSync('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', join(MAC_APP, 'Contents', 'Info.plist')], { encoding: 'utf8' }).trim();
+      return execFileSync('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '/Applications/Google Chrome.app/Contents/Info.plist'], { encoding: 'utf8' }).trim();
     }
     // Linux: `chrome --version` prints "Google Chrome 143.0.7499.40" and exits without opening a window.
     const exe = chromePath(os);
@@ -39,13 +105,14 @@ export function chromeVersion(os = platform()) {
   }
 }
 
-/** The per-user NativeMessagingHosts directory of Chrome's default user-data dir.
- *  Linux follows Chrome's own lookup: CHROME_CONFIG_HOME, then XDG_CONFIG_HOME, then ~/.config. */
-export function nativeHostsDir(os = platform(), home = homedir(), env = process.env) {
-  if (os === 'darwin') return join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'NativeMessagingHosts');
+/** Per-user NativeMessagingHosts for the selected browser's default user-data dir.
+ *  Linux uses XDG_CONFIG_HOME, then ~/.config; Chrome and Chromium also check CHROME_CONFIG_HOME first. */
+export function nativeHostsDir(os = platform(), home = homedir(), env = process.env, browser = 'chrome') {
+  const info = browserInfo(browser);
+  if (os === 'darwin') return join(home, info.nativeHosts.darwin);
   if (os === 'linux') {
-    const config = env.CHROME_CONFIG_HOME || env.XDG_CONFIG_HOME || join(home, '.config');
-    return join(config, 'google-chrome', 'NativeMessagingHosts');
+    const config = (info.configHomeEnv && env[info.configHomeEnv]) || env.XDG_CONFIG_HOME || join(home, '.config');
+    return join(config, info.nativeHosts.linux);
   }
   throw new Error(`Overtake supports macOS and Linux; this is ${os}.`);
 }

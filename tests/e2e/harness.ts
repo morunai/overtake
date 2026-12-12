@@ -1,5 +1,5 @@
 // Real-browser E2E harness.
-//  * Launches the installed Google Chrome with a throwaway profile (the user's
+//  * Launches E2E_BROWSER (default chrome) with a throwaway profile (the user's
 //    profile is never touched) and loads the unpacked extension via CDP
 //    Extensions.loadUnpacked (branded Chrome ignores --load-extension).
 //  * Installs the native host into that profile only; Chrome launches the real broker.
@@ -15,10 +15,19 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startTestServer } from '../../test-site/server.mjs';
-import { chromePath } from '../../scripts/platform.mjs';
+import { browserInfo, browserPath } from '../../scripts/platform.mjs';
 
 const ROOT = join(import.meta.dirname, '..', '..');
-const CHROME = chromePath() ?? '';
+export const E2E_BROWSER = process.env.E2E_BROWSER || 'chrome';
+const BROWSER = browserInfo(E2E_BROWSER);
+const EXECUTABLE = browserPath(E2E_BROWSER);
+
+function requireBrowser() {
+  if (!EXECUTABLE || !existsSync(EXECUTABLE)) {
+    throw new Error(`${BROWSER.displayName} (E2E_BROWSER=${E2E_BROWSER}) was not found at ${EXECUTABLE ?? 'a supported location'}. Install it or set ${E2E_BROWSER.toUpperCase()}_PATH.`);
+  }
+  return EXECUTABLE;
+}
 
 /**
  * A TCP port from the environment, or the default. The e2e ports can be moved so that two copies
@@ -137,6 +146,7 @@ export class Harness {
   }
 
   async start({ headful = process.env.E2E_HEADFUL === '1' } = {}) {
+    requireBrowser();
     // Reuse a test site that is already running (e.g. `npm run test-site`), if it serves these
     // pages with their cross-site frames on this port (an older copy leaves the placeholder).
     const running = await fetch(`${SITE}/api/data`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok, () => false);
@@ -149,7 +159,7 @@ export class Harness {
     this.server = running ? { close: () => {} } : await startSite(SITE_PORT, 'E2E_SITE_PORT');
     this.profile = mkdtempSync(join(tmpdir(), 'overtake-chrome-'));
     this.home = mkdtempSync(join(tmpdir(), 'overtake-home-'));
-    execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--user-data-dir', this.profile, '--home', this.home], { stdio: 'pipe' });
+    execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--browser', E2E_BROWSER, '--user-data-dir', this.profile, '--home', this.home], { stdio: 'pipe' });
     await this.launchChrome(headful);
     const sock = join(this.home, 'run', 'broker.sock');
     for (let i = 0; i < 100 && !existsSync(sock); i++) await sleep(100);
@@ -158,6 +168,7 @@ export class Harness {
 
   /** Relaunch only the throwaway Chrome, keeping its profile and MCP processes. */
   async launchChrome(headful = process.env.E2E_HEADFUL === '1') {
+    const executable = requireBrowser();
     const portFile = join(this.profile, 'DevToolsActivePort');
     rmSync(portFile, { force: true });
     const args = [
@@ -171,8 +182,7 @@ export class Harness {
     if (this.softwareWebGL && process.platform === 'linux') args.push('--enable-unsafe-swiftshader');
     // Extra flags for this throwaway Chrome, e.g. E2E_CHROME_FLAGS=--ozone-platform=wayland.
     args.push(...(process.env.E2E_CHROME_FLAGS ?? '').split(/\s+/).filter(Boolean));
-    if (!CHROME) throw new Error('Google Chrome was not found (see chromePath in scripts/platform.mjs)');
-    const chrome = spawn(CHROME, args, { stdio: 'ignore' });
+    const chrome = spawn(executable, args, { stdio: 'ignore' });
     this.chrome = chrome;
     // Without a listener, a failed spawn (e.g. ENOENT) would crash the test process.
     chrome.on('error', () => {});

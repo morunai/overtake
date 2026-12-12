@@ -1,8 +1,10 @@
 #!/usr/bin/env node
-// Installs the Overtake native messaging host (the broker) for Google Chrome and
+// Installs the Overtake native messaging host (the broker) for a Chromium browser and
 // writes the project's .mcp.json for Claude Code.
 //
 //   node scripts/install.mjs                      # your Chrome (default profile dir, macOS or Linux)
+//   node scripts/install.mjs --browser brave      # chrome (default), brave, edge or chromium
+//   node scripts/install.mjs --host-dir DIR       # any Chromium NativeMessagingHosts dir
 //   node scripts/install.mjs --user-data-dir DIR  # a specific Chrome user-data dir (tests)
 //   node scripts/install.mjs --home DIR           # alternative OVERTAKE_HOME (tests)
 //   node scripts/install.mjs --skip-build         # leave dist/extension untouched (tests)
@@ -16,21 +18,26 @@ import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { shellQuote } from './shell-quote.mjs';
-import { nativeHostsDir, stableNodePath } from './platform.mjs';
+import { browserInfo, nativeHostsDir, stableNodePath } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const opt = (n) => {
   const i = args.indexOf(n);
+  if (i >= 0 && (!args[i + 1] || args[i + 1].startsWith('--'))) throw new Error(`${n} requires a value.`);
   return i >= 0 ? args[i + 1] : undefined;
 };
 const HOST = 'dev.overtake.broker';
 const extId = readFileSync(join(root, 'keys', 'extension-id.txt'), 'utf8').trim();
 const home = opt('--home') || process.env.OVERTAKE_HOME || join(homedir(), '.overtake');
 const userDataDir = opt('--user-data-dir');
-const hostDirs = userDataDir
-  ? [join(userDataDir, 'NativeMessagingHosts')]
-  : [nativeHostsDir()];
+const browser = opt('--browser') || 'chrome';
+browserInfo(browser); // Reject typos before writing or removing anything.
+const hostDir = opt('--host-dir');
+if (hostDir && userDataDir) throw new Error('Use either --host-dir or --user-data-dir, not both.');
+const hostDirs = [hostDir || (userDataDir
+  ? join(userDataDir, 'NativeMessagingHosts')
+  : nativeHostsDir(undefined, undefined, undefined, browser))];
 
 if (args.includes('--uninstall')) {
   for (const d of hostDirs) rmSync(join(d, `${HOST}.json`), { force: true });

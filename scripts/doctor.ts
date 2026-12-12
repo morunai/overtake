@@ -14,7 +14,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths } from '../bridge/paths.ts';
 import { BrokerClient } from '../mcp/broker-client.ts';
-import { chromePath, chromeVersion as readChromeVersion, nativeHostsDir, stableNodePath } from './platform.mjs';
+import { BROWSERS, browserPath, chromePath, chromeVersion as readChromeVersion, nativeHostsDir, stableNodePath } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -54,8 +54,17 @@ const nodeMajor = Number(process.versions.node.split('.')[0]);
 if (nodeMajor >= 24) ok('Node.js', process.versions.node);
 else fail(`Node.js ${process.versions.node}`, 'Overtake needs Node.js 24 or later. Ask the user before installing or upgrading it.');
 
+const browsers = Object.entries(BROWSERS).map(([name, info]) => {
+  const executable = browserPath(name);
+  const found = !!executable && existsSync(executable);
+  if (found) ok(`${info.displayName} executable`, executable!);
+  else note(`${info.displayName} executable`, `not found at ${executable ?? 'a supported location'} (${name.toUpperCase()}_PATH overrides it)`);
+  return { name, info, found };
+});
 const chromeVersion = readChromeVersion();
-if (!chromeVersion) fail('Google Chrome', `Google Chrome was not found at ${chromePath() ?? 'its standard location'} (CHROME_PATH overrides it). Ask the user to install Google Chrome stable.`);
+if (!chromeVersion && browsers.some((b) => b.name !== 'chrome' && b.found) && !browsers[0].found) {
+  note('Google Chrome', 'not installed; using another Chromium browser. It needs chrome.debugger and Chromium 125 or later.');
+} else if (!chromeVersion) fail('Google Chrome', `Google Chrome was not found at ${chromePath() ?? 'its standard location'} (CHROME_PATH overrides it). Ask the user to install Google Chrome stable.`);
 else if (Number(chromeVersion.split('.')[0]) < 125) fail(`Google Chrome ${chromeVersion}`, 'Overtake needs Chrome 125 or later. Ask the user to update Chrome.');
 else ok('Google Chrome', process.env.CHROME_PATH ? `${chromeVersion} (CHROME_PATH: ${process.env.CHROME_PATH})` : chromeVersion);
 
@@ -68,30 +77,42 @@ if (!existsSync(p.token)) fail('access token', needInstall);
 else if (statSync(p.token).mode & 0o077) fail('access token', `${p.token} is readable by other users. Run \`npm run install:host\` again.`);
 else ok('access token', `${p.token} (owner only)`);
 
-let manifestPath = '';
-try {
-  manifestPath = join(nativeHostsDir(), `${HOST}.json`);
-} catch {}
-let launcher = '';
-try {
-  launcher = JSON.parse(readFileSync(manifestPath, 'utf8')).path;
-} catch {}
-if (!launcher) fail('broker registered with Chrome', needInstall);
-else if (!existsSync(launcher)) fail('broker registered with Chrome', `The registered broker ${launcher} is missing. Run \`npm run install:host\` again.`);
-else ok('broker registered with Chrome');
+let registered = false;
+for (const { name, info } of browsers) {
+  // Keep the existing Chrome label for existing installs.
+  const label = `broker registered with ${name === 'chrome' ? 'Chrome' : info.displayName}`;
+  let manifestPath = '';
+  try {
+    manifestPath = join(nativeHostsDir(undefined, undefined, undefined, name), `${HOST}.json`);
+  } catch {}
+  if (!manifestPath || !existsSync(manifestPath)) {
+    note(label, `not installed; run \`npm run install:host -- --browser ${name}\``);
+    continue;
+  }
+  registered = true;
+  let launcher = '';
+  try {
+    launcher = JSON.parse(readFileSync(manifestPath, 'utf8')).path;
+  } catch {}
+  const reinstall = name === 'chrome' ? needInstall : `Run \`npm run install:host -- --browser ${name}\` again.`;
+  if (typeof launcher !== 'string' || !launcher) fail(label, reinstall);
+  else if (!existsSync(launcher)) fail(label, `The registered broker ${launcher} is missing. ${reinstall}`);
+  else ok(label);
+}
+if (!registered) fail('broker registered with Chrome', needInstall);
 
 const extensionDir = join(root, 'dist', 'extension');
 if (!existsSync(join(extensionDir, 'manifest.json'))) fail('extension built', needInstall);
 else ok('extension built', extensionDir);
 
-// 3. The extension, through the broker. Chrome starts the broker when the extension loads.
+// 3. The extension, through the broker. The browser starts it when the extension loads.
 const loadExtension =
-  `The user loads the extension once: open chrome://extensions in Chrome, turn on Developer mode, ` +
+  `The user loads the extension once: open chrome://extensions in your Chromium browser, turn on Developer mode, ` +
   `click Load unpacked and select ${extensionDir}. If it is already loaded, click its reload button. ` +
-  'Chrome must be running.';
+  'The browser must be running.';
 
 async function probe(): Promise<{ ok: true; version: string } | { ok: false; reason: string }> {
-  if (!existsSync(p.socket)) return { ok: false, reason: 'The broker is not running, so the extension is not loaded or Chrome is closed.' };
+  if (!existsSync(p.socket)) return { ok: false, reason: 'The broker is not running, so the extension is not loaded or the browser is closed.' };
   const client = new BrokerClient({ agentName: 'overtake-doctor', requestTimeoutMs: 5000 });
   try {
     const hello = await client.request<{ extensionVersion?: string }>('hello');

@@ -1,6 +1,15 @@
 // Types for platform.mjs (imported by doctor.ts and the e2e harness).
 export declare const SUPPORTED_PLATFORMS: readonly string[];
+export interface BrowserInfo {
+  displayName: string;
+  paths: Record<string, string[]>;
+  nativeHosts: { darwin: string; linux: string };
+  configHomeEnv?: string;
+}
+export declare const BROWSERS: Record<'chrome' | 'brave' | 'edge' | 'chromium', BrowserInfo>;
+export declare function browserInfo(browser?: string): BrowserInfo;
+export declare function browserPath(browser?: string, os?: string, env?: Record<string, string | undefined>, exists?: (path: string) => boolean): string | null;
 export declare function chromePath(os?: string): string | null;
 export declare function chromeVersion(os?: string): string;
-export declare function nativeHostsDir(os?: string, home?: string, env?: Record<string, string | undefined>): string;
+export declare function nativeHostsDir(os?: string, home?: string, env?: Record<string, string | undefined>, browser?: string): string;
 export declare function stableNodePath(execPath?: string, real?: (path: string) => string): string;

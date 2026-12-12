@@ -7,7 +7,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Harness, SITE, type Agent } from './harness.ts';
+import { E2E_BROWSER, Harness, SITE, type Agent } from './harness.ts';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const h = new Harness();
@@ -21,7 +21,7 @@ const readStore = (a: Agent, tabId: number) => a.call('browser_evaluate', { tabI
 
 before(async () => {
   await h.start();
-  iso = spawn(process.execPath, [join(ROOT, 'scripts', 'isolated-chrome.mjs'), 'e2e', '--headless'], { env: { ...process.env, OVERTAKE_ISOLATED_ROOT: isoRoot }, stdio: ['ignore', 'pipe', 'inherit'] });
+  iso = spawn(process.execPath, [join(ROOT, 'scripts', 'isolated-chrome.mjs'), 'e2e', '--browser', E2E_BROWSER, '--headless'], { env: { ...process.env, OVERTAKE_ISOLATED_ROOT: isoRoot }, stdio: ['ignore', 'pipe', 'inherit'] });
   isoInfo = await new Promise((resolve, reject) => {
     let out = '';
     iso.stdout!.on('data', (d) => {
