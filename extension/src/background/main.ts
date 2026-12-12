@@ -582,12 +582,19 @@ async function setNativeIgnore(tabId: number, ignore: boolean) {
 // for these presses and is left alone. A Wayland compositor such as GNOME's mutter refuses
 // activation requests from apps (the press then neither raises the window nor loses the
 // click), so after two refused requests in a row the request is no longer made: it would only
-// cost time and mark the window as needing attention on every press.
+// cost time and mark the window as needing attention on every press. A request only counts as
+// refused when no Chrome window gained focus meanwhile: with several agents at work, another
+// Space can take focus in between, and that is not a refusal.
 let linuxDesktop: Promise<boolean> | null = null;
 // The window Chrome last reported focused, so a press in the active window costs nothing.
 let focusedWindowId: number | null = null;
 let refusedActivations = 0;
-chrome.windows.onFocusChanged.addListener((windowId) => { focusedWindowId = windowId; });
+// Counts the times a Chrome window gained focus.
+let chromeFocusGains = 0;
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  focusedWindowId = windowId;
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) chromeFocusGains++;
+});
 
 /** Whether the window reports focus within `ms`. */
 async function windowFocusedWithin(windowId: number, ms: number): Promise<boolean> {
@@ -612,10 +619,11 @@ async function activateBeforePress(tabId: number) {
     focusedWindowId = windowId;
     return;
   }
+  const gainsBefore = chromeFocusGains;
   await chrome.windows.update(windowId, { focused: true }).catch(() => {});
   await new Promise((r) => setTimeout(r, 120));
   if (await windowFocusedWithin(windowId, 400)) refusedActivations = 0;
-  else refusedActivations++;
+  else if (chromeFocusGains === gainsBefore) refusedActivations++;
 }
 
 // Touch stays in the document where the sequence started. Chrome sends its end and
