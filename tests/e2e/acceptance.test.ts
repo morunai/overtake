@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { createServer as createHttpsServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { Harness, SITE, sleep, pngSize, type Agent } from './harness.ts';
+import { Harness, SITE, SITE_PORT, sleep, pngSize, type Agent } from './harness.ts';
 
 // Test captures go to artifacts/ (gitignored). docs/screenshots holds the curated README images
 // (made with tests/e2e/showcase.manual.ts) and must not be overwritten by a test run.
@@ -924,7 +924,7 @@ test('console, exceptions, interception, emulation, tracing, debugging', async (
   assert.ok(tr.eventCount > 50, `trace events: ${tr.eventCount}`);
 
   await A.call('browser_debug', { tabId: space.tabId, action: 'enable' });
-  const bp = await A.call('browser_debug', { tabId: space.tabId, action: 'set_breakpoint', urlRegex: '127\\.0\\.0\\.1:8765/\\?nav=3', line: 35 });
+  const bp = await A.call('browser_debug', { tabId: space.tabId, action: 'set_breakpoint', urlRegex: `127\\.0\\.0\\.1:${SITE_PORT}/\\?nav=3`, line: 35 });
   assert.ok(bp.breakpointId);
   // Clicking calls slowWork(); the breakpoint pauses the page while the click receipt waits.
   const clicking = A.call('browser_click', { tabId: space.tabId, target: '#slow' }).catch((e) => e);

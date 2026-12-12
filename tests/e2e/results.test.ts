@@ -2,7 +2,7 @@
 // stable refs, waiting for text to go away, control state after a click, frame owners.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { Harness, SITE, type Agent } from './harness.ts';
+import { Harness, SITE, reEscape, type Agent } from './harness.ts';
 
 const h = new Harness();
 let A: Agent;
@@ -22,16 +22,16 @@ after(async () => {
 
 test('snapshots: links to the page print short, and the header after an action only on change', async () => {
   const s = await A.call('browser_snapshot', { tabId, scope: 'full_page' });
-  assert.match(s, /^url: http:\/\/127\.0\.0\.1:8765\/console\.html#state=q+…\(\+\d+ chars\)$/m, 'a long url is cut in the header');
+  assert.match(s, new RegExp(`^url: ${reEscape(SITE)}/console\\.html#state=q+…\\(\\+\\d+ chars\\)$`, 'm'), 'a long url is cut in the header');
   assert.match(s, /link "Service 0" @\d+\n/, 'a bare "#" link has no href');
-  assert.doesNotMatch(s, /href=http:\/\/127\.0\.0\.1:8765\/console\.html/);
+  assert.doesNotMatch(s, new RegExp(`href=${reEscape(SITE)}/console\\.html`));
   assert.match(s, /link "Docs" @\d+ \[href=\/docs\/start\?x=1\]/, 'same-origin links print their path');
   // An action with snapshot: true, nothing changed: no url/title header.
   let r = await A.callRaw('browser_click', { tabId, target: '#more', snapshot: true });
   assert.doesNotMatch(snapText(r), /^url: /m);
   // The url changes: the receipt says so once, and the snapshot does not repeat it.
   r = await A.callRaw('browser_click', { tabId, target: '#hash', snapshot: true });
-  assert.match(snapText(r), /"url": "http:\/\/127\.0\.0\.1:8765\/console\.html#state=v+…\(\+\d+ chars\)"/);
+  assert.match(snapText(r), new RegExp(`"url": "${reEscape(SITE)}/console\\.html#state=v+…\\(\\+\\d+ chars\\)"`));
   assert.doesNotMatch(snapText(r), /^url: /m);
 });
 

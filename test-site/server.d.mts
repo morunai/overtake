@@ -1,3 +1,3 @@
 import type { Server } from 'node:http';
 
-export function startTestServer(port?: number): Promise<Server>;
+export function startTestServer(port?: number, options?: { sitePort?: number }): Promise<Server>;
