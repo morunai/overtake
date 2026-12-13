@@ -98,13 +98,18 @@ if (dev) {
 } else {
   // The release layout: this checkout, built as a release, becomes versions/<version>.
   const { releaseFiles } = await import('./release-files.mjs');
-  const { writeVersion, activate, currentVersion, pruneVersions, layout } = await import('../bridge/layout.ts');
-  const before = currentVersion(home);
-  migrating = !before;
+  const { writeVersion, activate, currentVersion, pruneVersions, layout, withUpdateLock } = await import('../bridge/layout.ts');
   const { version, files } = await releaseFiles(root);
-  writeVersion(home, version, files);
-  activate(home, version);
-  pruneVersions(home, [version, ...(before ? [before] : [])]);
+  // Under the update lock, so a running broker's updater does not switch at the same moment
+  // (it re-reads `current` under the lock and drops its pending update when it moved).
+  const before = await withUpdateLock(home, () => {
+    const was = currentVersion(home);
+    writeVersion(home, version, files);
+    activate(home, version);
+    pruneVersions(home, [version, ...(was ? [was] : [])]);
+    return was;
+  });
+  migrating = !before;
   releaseVersion = version;
   brokerBundle = join(layout(home).current, 'broker.mjs');
   // The development layout's broker is not used any more.

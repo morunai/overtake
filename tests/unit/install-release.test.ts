@@ -134,8 +134,10 @@ test('the installed broker confirms an update when the new extension connects, a
   activate(home, '99.0.0');
   assert.equal(readlinkSync(join(home, 'current')), join('versions', '99.0.0'));
   saveState(home, { lastCheck: null, bad: [], pending: null, status: 'switching', message: null, switch: { from: v, to: '99.0.0', at: Date.now() - 61_000, phase: 'switched' } });
-  const watchdog = spawnSync(process.execPath, [join(home, 'versions', v, 'broker.mjs'), '--update-watchdog'], { env: { ...process.env, OVERTAKE_HOME: home }, encoding: 'utf8', timeout: 15_000 });
-  assert.equal(watchdog.status, 0, watchdog.stderr);
+  // Started the way the updater starts it: detached, and only trusted once it says it runs.
+  const { spawnWatchdog } = await import('../../bridge/updater.ts');
+  await spawnWatchdog(home, join(home, 'versions', v, 'broker.mjs'));
+  for (let i = 0; i < 100 && !/watchdog done/.test(readFileSync(join(home, 'logs', 'broker.log'), 'utf8')); i++) await new Promise((res) => setTimeout(res, 50));
   assert.equal(readlinkSync(join(home, 'current')), join('versions', v));
   assert.equal(JSON.parse(readFileSync(join(home, 'extension', 'manifest.json'), 'utf8')).version, v);
   assert.deepEqual(loadState(home).bad, ['99.0.0']);

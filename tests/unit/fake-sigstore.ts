@@ -71,6 +71,8 @@ export interface Identity {
   ref: string;
   issuer: string;
   runner?: string;
+  /** The certificate's SAN, when it should differ from the one the fields above make. */
+  san?: string;
 }
 
 export const OVERTAKE_IDENTITY = (version: string): Identity => ({
@@ -112,7 +114,7 @@ export class FakeSigstore {
 
   /** A short-lived signing certificate for `id`, with an SCT from the fake CT log. */
   #leaf(id: Identity, key: KeyObject, at: Date, issuedBy = this.ca.privateKey): Buffer {
-    const san = `https://github.com/${id.repo}/${id.workflow}@${id.ref}`;
+    const san = id.san ?? `https://github.com/${id.repo}/${id.workflow}@${id.ref}`;
     const exts = [
       ext('2.5.29.15', bits(Buffer.from([0x80]), 7), true), // digitalSignature
       ext('2.5.29.37', seq(oid('1.3.6.1.5.5.7.3.3'))), // codeSigning

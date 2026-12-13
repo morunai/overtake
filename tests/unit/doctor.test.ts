@@ -256,3 +256,15 @@ test('doctor rejects host-dir without a value', () => {
     assert.match(result.stderr, /--host-dir requires a value/);
   }
 });
+
+test('doctor goes by the launcher: a development install with a release left behind is a development install', () => {
+  const { env, run } = fixture();
+  const state = env.OVERTAKE_HOME;
+  mkdirSync(join(state, 'versions', '0.2.0'), { recursive: true });
+  symlinkSync(join('versions', '0.2.0'), join(state, 'current'));
+  mkdirSync(join(state, 'bin'), { recursive: true });
+  writeFileSync(join(state, 'bin', 'overtake-broker'), `#!/bin/sh\nexec node '${join(state, 'bin', 'broker.mjs')}' "$@"\n`);
+  const output = run();
+  assert.match(output, /ok    extension built/);
+  assert.doesNotMatch(output, /installed release/);
+});

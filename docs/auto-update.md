@@ -118,8 +118,9 @@ update up, so in that case nothing is checked.
    - the bundle is a valid Sigstore bundle whose signature, certificate chain (to the Fulcio CA
      in the pinned trust root), embedded SCT, transparency log entry (inclusion promise and
      proof) and timestamp all verify, with `@sigstore/verify` (sigstore-js);
-   - the certificate was issued to `https://github.com/morunai/overtake/.github/workflows/release.yml@refs/tags/vX.Y.Z`
-     by the issuer `https://token.actions.githubusercontent.com`, and its Fulcio extensions name
+   - the certificate was issued to exactly `https://github.com/morunai/overtake/.github/workflows/release.yml@refs/tags/vX.Y.Z`
+     (compared literally: `@sigstore/verify` matches a SAN as a pattern, so it gets an escaped,
+     anchored one and the SAN is compared again as a string) by the issuer `https://token.actions.githubusercontent.com`, and its Fulcio extensions name
      the source repository `https://github.com/morunai/overtake`, the ref `refs/tags/vX.Y.Z`, the
      repository id `1467542766` and the owner id `69038704` (so a repository deleted and
      re-created under the same name does not match), and a GitHub-hosted runner;
@@ -135,11 +136,20 @@ update up, so in that case nothing is checked.
    hand-off or take-over) and no command is in flight, re-checking every minute without a
    deadline. The broker counts its commands in flight; the extension answers the Space question
    from its own state.
-6. **Switch**: the broker stops taking agent requests (they get "Overtake is installing an update
-   and restarts in a few seconds"), starts the rollback watchdog, replaces the extension folder
-   (a fresh copy renamed into place), moves `current`, and asks the extension to reload
-   (`chrome.runtime.reload()`, after its Space checkpoint is saved). The reload ends the old
-   broker; the reloaded extension starts the new one through the native host.
+6. **Switch**, under the update lock (`run/update.lock`, which the installer takes too): the
+   updater re-reads `update.json` and `current` from disk. If the active install is no longer
+   the running broker's version (someone installed by hand meanwhile), the pending update is
+   dropped: there is never a switch from a version that is not active, to the same version, or
+   below the active one. It asks the extension about idle again (the lock may have taken a
+   while) and, in the same turn, the broker stops taking agent requests (they get "Overtake is
+   installing an update and restarts in a few seconds"). The switch record is written to
+   `update.json` (a failed write stops the switch), the rollback watchdog is started and must
+   report that it runs and has read the record (else the switch stops). Only then is the
+   extension folder replaced (a fresh copy renamed into place) and `current` moved, and the
+   extension asked to reload (`chrome.runtime.reload()`, after its Space checkpoint is saved).
+   The reload ends the old broker; the reloaded extension starts the new one through the native
+   host. If the switch fails, the previous version is put back at once; if that fails too, the
+   switch record stays so the watchdog restores it.
 7. **Confirm or roll back**: the new broker marks the update applied when the extension of the
    same version connects. The watchdog is a detached process running the previous version's
    `broker.mjs --update-watchdog`; if nothing confirms within 60 s, it switches the extension
@@ -163,15 +173,17 @@ their own. So:
 - The broker's welcome carries its version. When an MCP server sees a broker newer than itself,
   it adds one line to its next tool result: "Overtake was updated to X; restart this agent
   session to use the new tools." It never stops working on its own.
-- A server two releases behind may lose `browser_run` and recording export: they load files from
-  its version folder, which is removed once two newer versions are installed.
+- `browser_run` and recording export load files from the server's own version folder, so a
+  server running from an installed release marks its version in `run/mcp-<pid>.version`, and
+  pruning keeps every version a live server runs from (marks of exited processes are removed).
 
 ## The person stays in control
 
 - `{"autoUpdate": false}` in `~/.overtake/settings.json` turns updates off: no request is made.
   Updating by hand is `git pull && npm install && npm run install:host`.
 - `npm run doctor` names the installed release, and says so when the extension or broker runs
-  another version.
+  another version. It tells the layouts apart by what the launcher starts, not by `current`
+  (which remains after a switch to `--dev`).
 - `node scripts/verify-release.mjs X.Y.Z <tarball> <bundle>` checks a release by hand, offline.
 
 ## Security notes
@@ -187,8 +199,12 @@ their own. So:
   this repository's release workflow on a release tag. An attacker who can push a `v*` tag to
   this repository, or change `release.yml` on such a tag, can ship an update: the same trust as
   `git pull` today. Protect `v*` tags and the default branch, and keep `release.yml` pinned by SHA.
-- The watchdog and the new broker take a short lock (`run/update.lock`) so a confirmation and a
-  rollback cannot both happen.
+- The updater, the watchdog, a new broker and the installer take a short lock
+  (`run/update.lock`) so a confirmation and a rollback, or a manual install and a switch, cannot
+  both happen. Each reads the state from disk under the lock; a broker never writes back an
+  older copy (for example after a rollback by the watchdog, which it then reports to the
+  extension).
+- Scheduled updater work catches and logs its own errors: it cannot take the broker down.
 
 ## Known limits
 

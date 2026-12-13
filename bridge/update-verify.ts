@@ -94,9 +94,13 @@ export function verifyAttestation(bundleJson: unknown, policy: AttestationPolicy
   // Signature, certificate chain to the pinned Fulcio CA, SCT, transparency log inclusion and
   // timestamp, then the signer's identity.
   const identity = `https://github.com/${policy.repo}/${policy.workflow}@${policy.ref}`;
+  let signerIdentity: string | undefined;
   try {
-    verifierFor(trustedRoot).verify(toSignedEntity(bundle), {
-      subjectAlternativeName: identity,
+    // @sigstore/verify matches the SAN with String.prototype.match, so a plain string would be an
+    // unanchored pattern with wildcard dots: pass an escaped, anchored one, and compare the
+    // signer's SAN literally below as well.
+    const signer = verifierFor(trustedRoot).verify(toSignedEntity(bundle), {
+      subjectAlternativeName: new RegExp(`^${identity.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$`),
       extensions: { issuer: GITHUB_ACTIONS_ISSUER },
       oids: [
         oid(OID.sourceRepositoryUri, `https://github.com/${policy.repo}`),
@@ -106,11 +110,13 @@ export function verifyAttestation(bundleJson: unknown, policy: AttestationPolicy
         oid(OID.runnerEnvironment, 'github-hosted'),
       ],
     });
+    signerIdentity = signer.identity?.subjectAlternativeName;
   } catch (e) {
     const err = e as Error & { code?: string };
     throw new AttestationError(err.code === 'UNTRUSTED_SIGNER_ERROR' || err.name === 'PolicyError' ? 'WRONG_SIGNER' : 'SIGNATURE_INVALID',
       `${err.message}${err.cause instanceof Error ? ` (${err.cause.message})` : ''}`);
   }
+  if (signerIdentity !== identity) throw new AttestationError('WRONG_SIGNER', `certificate identity ${String(signerIdentity)} is not ${identity}`);
 
   // The signed statement must name this artifact by its digest.
   let statement: { _type?: unknown; predicateType?: unknown; subject?: unknown };

@@ -153,7 +153,74 @@ export function activate(home: string, version: string) {
   renameSync(link, L.current);
 }
 
-/** Removes versions other than those kept, and leftovers of interrupted writes. */
+const MCP_MARK = /^mcp-(\d+)\.version$/;
+
+/** An MCP server running from an installed release records its version here while it runs
+ *  (run/mcp-<pid>.version), so pruning keeps that version's folder: its browser_run worker and
+ *  recording template load from there long after the server started. Returns a cleanup. */
+export function markVersionInUse(home: string, file: string): () => void {
+  const versions = (() => {
+    try {
+      return realpathSync(layout(home).versions) + sep;
+    } catch {
+      return null;
+    }
+  })();
+  let real: string;
+  try {
+    real = realpathSync(file);
+  } catch {
+    return () => {};
+  }
+  if (!versions || !real.startsWith(versions)) return () => {};
+  const version = real.slice(versions.length).split(sep)[0];
+  if (!parseVersion(version)) return () => {};
+  const mark = join(home, 'run', `mcp-${process.pid}.version`);
+  try {
+    ownerDir(join(home, 'run'));
+    writeFileSync(mark, version + '\n', { mode: 0o600 });
+  } catch {
+    return () => {};
+  }
+  return () => rmSync(mark, { force: true });
+}
+
+/** Versions that live MCP servers run from. Marks of processes that are gone are removed. */
+export function versionsInUse(home: string): Set<string> {
+  const used = new Set<string>();
+  const run = join(home, 'run');
+  let names: string[] = [];
+  try {
+    names = readdirSync(run);
+  } catch {
+    return used;
+  }
+  for (const name of names) {
+    const m = MCP_MARK.exec(name);
+    if (!m) continue;
+    let alive = false;
+    try {
+      process.kill(Number(m[1]), 0);
+      alive = true;
+    } catch (e) {
+      alive = (e as NodeJS.ErrnoException).code === 'EPERM';
+    }
+    if (!alive) {
+      rmSync(join(run, name), { force: true });
+      continue;
+    }
+    try {
+      const v = readFileSync(join(run, name), 'utf8').trim();
+      if (parseVersion(v)) used.add(v);
+    } catch {
+      /* gone meanwhile */
+    }
+  }
+  return used;
+}
+
+/** Removes versions other than those kept and those live MCP servers run from, and leftovers
+ *  of interrupted writes. */
 export function pruneVersions(home: string, keep: string[]) {
   const L = layout(home);
   let names: string[] = [];
@@ -163,12 +230,27 @@ export function pruneVersions(home: string, keep: string[]) {
     return;
   }
   const cur = currentVersion(home);
+  const used = versionsInUse(home);
   for (const name of names) {
-    if (keep.includes(name) || name === cur) continue;
+    if (keep.includes(name) || name === cur || used.has(name)) continue;
     rmSync(join(L.versions, name), { recursive: true, force: true });
   }
   for (const name of readdirSync(home)) {
     if (/^(extension|current|update\.json)\.tmp-[0-9a-f]+$/.test(name)) rmSync(join(home, name), { recursive: true, force: true });
+  }
+}
+
+/** Which layout the launcher starts: the release one (current/broker.mjs) or the development
+ *  one (bin/broker.mjs). A `current` link can outlive a switch to --dev, so it decides nothing. */
+export function installedLayout(home: string): 'release' | 'dev' | null {
+  try {
+    const launcher = readFileSync(join(home, 'bin', 'overtake-broker'), 'utf8');
+    // The paths are shell-quoted in the launcher; their last parts are enough.
+    if (launcher.includes('/current/broker.mjs')) return 'release';
+    if (launcher.includes('/bin/broker.mjs')) return 'dev';
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -184,9 +266,10 @@ export function runsFromRelease(home: string, file: string | undefined): boolean
   }
 }
 
-/** A short-lived lock between the updater, the rollback watchdog and a new broker. Taken by
- *  creating a directory; one older than 10 s is a leftover (its holder died) and is taken
- *  over. Holders only do a few file operations. */
+/** A short-lived lock between the updater, the rollback watchdog, a new broker and the
+ *  installer. Taken by creating a directory; one older than 30 s is a leftover (its holder
+ *  died) and is taken over. Holders do a few file operations and at most wait for the
+ *  extension's idle answer (3 s) and the watchdog's start (10 s). */
 export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>): Promise<T> {
   const lock = layout(home).lock;
   ownerDir(dirname(lock));
@@ -197,11 +280,11 @@ export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>):
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       try {
-        if (Date.now() - statSync(lock).mtimeMs > 10_000) rmSync(lock, { recursive: true, force: true });
+        if (Date.now() - statSync(lock).mtimeMs > 30_000) rmSync(lock, { recursive: true, force: true });
       } catch {
         /* gone already */
       }
-      if (i > 300) throw new Error('the update lock is held');
+      if (i > 800) throw new Error('the update lock is held');
       await new Promise((r) => setTimeout(r, 50));
     }
   }

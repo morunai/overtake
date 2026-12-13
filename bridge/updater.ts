@@ -156,10 +156,13 @@ export interface UpdaterOptions {
   onState: (s: UpdateState) => void;
   fetch?: typeof fetch;
   now?: () => number;
-  /** Starts the rollback watchdog (a detached process running this version's broker). */
-  spawnWatchdog?: () => void;
+  /** Starts the rollback watchdog (a detached process running this version's broker) and
+   *  resolves once it runs and has read the switch record; rejects if it cannot start. */
+  spawnWatchdog: () => Promise<void>;
   /** Tests: a trust root for generated attestations. */
   trustedRoot?: unknown;
+  /** Tests: replaces layout.activate to make a switch fail. */
+  activate?: typeof activate;
 }
 
 export class Updater {
@@ -196,7 +199,7 @@ export class Updater {
     };
   }
 
-  #set(status: UpdateState['status'], message: string | null = null) {
+  #set(status: UpdateState['status'], message: string | null = null, opts: { strict?: boolean } = {}) {
     this.#status = status;
     this.#message = message;
     this.#state.status = status;
@@ -205,16 +208,41 @@ export class Updater {
       try {
         saveState(this.#o.home, this.#state);
       } catch (e) {
+        // A switch record that is not on disk has no rollback: the caller must not go on.
+        if (opts.strict) throw e;
         this.#o.log('update: cannot save state', String(e));
       }
     }
     this.#o.onState(this.state());
   }
 
+  /** Takes the state on disk as the truth: another process (the rollback watchdog, a newer
+   *  broker) may have changed it, and this broker must not write an older copy back. */
+  #refresh() {
+    if (!this.#o.installed) return;
+    const s = loadState(this.#o.home);
+    const before = JSON.stringify(this.state());
+    this.#state = s;
+    this.#status = s.status === 'switching' || s.status === 'downloading' || s.status === 'checking' ? 'idle' : s.status;
+    this.#message = s.message;
+    if (JSON.stringify(this.state()) !== before) this.#o.onState(this.state());
+  }
+
+  /** One scheduled round: check when due, then apply when idle. Never rejects: an updater
+   *  error must not take the broker (and its agents) down. */
+  async tick() {
+    try {
+      await this.maybeCheck();
+      await this.tryApply();
+    } catch (e) {
+      this.#o.log('update: scheduled run failed', String((e as Error)?.stack ?? e));
+    }
+  }
+
   /** Daily checks and the idle wait. Timers do not keep the broker alive. */
   start() {
     if (!this.#o.installed) return;
-    const tick = () => void this.maybeCheck().then(() => this.tryApply());
+    const tick = () => void this.tick();
     const first = setTimeout(tick, 30_000);
     first.unref?.();
     const every = setInterval(tick, IDLE_RETRY_MS);
@@ -268,6 +296,7 @@ export class Updater {
 
   async maybeCheck(force = false) {
     if (this.mode() !== 'auto' || this.#busy) return;
+    this.#refresh();
     if (!force && this.#state.lastCheck !== null && this.#now - this.#state.lastCheck < CHECK_INTERVAL_MS) return;
     // An extension loaded from a development build would not pick the update up.
     if (!this.#extensionFromRelease) return;
@@ -330,8 +359,10 @@ export class Updater {
 
   /** Switches to the pending version if nothing is going on. */
   async tryApply(): Promise<boolean> {
+    if (this.mode() !== 'auto' || this.#busy || !this.#extensionFromRelease) return false;
+    this.#refresh();
     const to = this.#state.pending;
-    if (!to || this.mode() !== 'auto' || this.#busy || !this.#extensionFromRelease) return false;
+    if (!to) return false;
     if (compareVersions(to, this.#o.version) <= 0 || this.#state.bad.includes(to)) {
       this.#state.pending = null;
       this.#set('idle');
@@ -343,7 +374,20 @@ export class Updater {
     }
     this.#busy = true;
     try {
-      const switched = await withUpdateLock(this.#o.home, () => {
+      const switched = await withUpdateLock(this.#o.home, async () => {
+        // Under the lock, from disk: a watchdog or an install may have acted meanwhile.
+        this.#refresh();
+        if (this.#state.pending !== to || this.#state.bad.includes(to)) return false;
+        // The active install must still be this broker's version: after a manual install
+        // (same, newer or older) the pending update is stale. This also rules out from === to
+        // and a switch below the active version.
+        const from = currentVersion(this.#o.home);
+        if (from !== this.#o.version) {
+          this.#o.log('update: the active install is', from, 'not', this.#o.version, '; dropping the pending', to);
+          this.#state.pending = null;
+          this.#set('idle');
+          return false;
+        }
         try {
           checkVersionFolder(this.#o.home, to);
         } catch (e) {
@@ -351,24 +395,39 @@ export class Updater {
           this.#set('failed', `The downloaded ${to} is incomplete: ${(e as Error).message}`);
           return false;
         }
+        // Waiting for the lock takes time, in which an agent may have claimed a Space: ask
+        // again, and stop taking requests in the same turn as the answer.
+        if (!(await this.#o.isIdle())) return false;
         if (!this.#o.beginSwitch()) return false;
-        const from = currentVersion(this.#o.home) ?? this.#o.version;
+        // The rollback must exist before anything changes: the switch record on disk, then a
+        // running watchdog that has read it.
+        this.#state.switch = { from, to, at: this.#now, phase: 'switched' };
+        this.#state.pending = null;
         try {
-          this.#state.switch = { from, to, at: this.#now, phase: 'switched' };
-          this.#state.pending = null;
-          this.#set('switching');
-          // The watchdog starts first, so an interrupted switch is still undone.
-          this.#o.spawnWatchdog?.();
-          activate(this.#o.home, to);
+          this.#set('switching', null, { strict: true });
+          await this.#o.spawnWatchdog();
+        } catch (e) {
+          this.#o.log('update: no rollback possible, not switching:', String(e));
+          this.#state.switch = null;
+          this.#state.pending = to;
+          this.#set('failed', `Could not prepare the switch to ${to}: ${(e as Error).message}`);
+          this.#o.endSwitch();
+          return false;
+        }
+        const act = this.#o.activate ?? activate;
+        try {
+          act(this.#o.home, to);
         } catch (e) {
           this.#o.log('update: switch failed', String(e));
           try {
-            activate(this.#o.home, from);
-          } catch {
-            /* the watchdog will retry */
+            act(this.#o.home, from);
+            this.#state.switch = null;
+            this.#set('failed', `Could not switch to ${to}: ${(e as Error).message}`);
+          } catch (e2) {
+            // Keep the switch record: the watchdog retries the restore when its time is up.
+            this.#o.log('update: restoring', from, 'failed too; the watchdog will retry', String(e2));
+            this.#set('failed', `Could not switch to ${to}, and ${from} is not restored yet: ${(e as Error).message}`);
           }
-          this.#state.switch = null;
-          this.#set('failed', `Could not switch to ${to}: ${(e as Error).message}`);
           this.#o.endSwitch();
           return false;
         }
@@ -387,12 +446,13 @@ export class Updater {
 /** The rollback watchdog: waits for the new version to confirm it came up; if it does not
  *  within `timeoutMs`, switches back, marks the version bad and removes it. Runs in its own
  *  process (the previous version's broker.mjs --update-watchdog), outlives the old broker. */
-export async function runWatchdog(home: string, opts: { timeoutMs?: number; pollMs?: number; log?: (...a: unknown[]) => void } = {}) {
+export async function runWatchdog(home: string, opts: { timeoutMs?: number; pollMs?: number; log?: (...a: unknown[]) => void; onReady?: () => void } = {}) {
   const timeoutMs = opts.timeoutMs ?? ROLLBACK_AFTER_MS;
   const pollMs = opts.pollMs ?? 1000;
   const log = opts.log ?? (() => {});
   const start = loadState(home).switch;
   if (!start || start.phase !== 'switched') return 'nothing';
+  opts.onReady?.();
   const deadline = start.at + timeoutMs;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
@@ -416,12 +476,46 @@ export async function runWatchdog(home: string, opts: { timeoutMs?: number; poll
 }
 
 /** Starts the watchdog as a detached process (its own process group: Chrome ends the native
- *  host's group when the extension reloads). */
-export function spawnWatchdog(home: string, brokerFile: string, log: (...a: unknown[]) => void) {
-  if (!existsSync(brokerFile)) return;
-  const child = spawn(process.execPath, [brokerFile, '--update-watchdog'], {
-    detached: true, stdio: 'ignore', env: { ...process.env, OVERTAKE_HOME: home },
+ *  host's group when the extension reloads). Resolves when the watchdog says it is running
+ *  and has read the switch record; rejects if the file is missing, the process cannot start,
+ *  or it does not report within `timeoutMs`. */
+export function spawnWatchdog(home: string, brokerFile: string | undefined, timeoutMs = 10_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!brokerFile || !existsSync(brokerFile)) {
+      reject(new Error(`the rollback watchdog ${brokerFile ?? '(unknown)'} is missing`));
+      return;
+    }
+    const child = spawn(process.execPath, [brokerFile, '--update-watchdog'], {
+      detached: true, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, OVERTAKE_HOME: home },
+    });
+    let out = '';
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout?.removeAllListeners('data');
+      child.stdout?.destroy();
+      child.unref();
+      if (err) {
+        try {
+          child.kill();
+        } catch {
+          /* gone */
+        }
+        reject(err);
+      } else resolve();
+    };
+    const timer = setTimeout(() => finish(new Error('the rollback watchdog did not start in time')), timeoutMs);
+    child.on('error', (e) => finish(new Error(`the rollback watchdog did not start: ${e.message}`)));
+    child.on('exit', (code) => finish(new Error(`the rollback watchdog exited (${code}) before it was ready`)));
+    child.stdout!.setEncoding('utf8');
+    child.stdout!.on('data', (d: string) => {
+      out += d;
+      if (out.includes(WATCHDOG_READY)) finish();
+    });
   });
-  child.on('error', (e) => log('update: watchdog did not start', String(e)));
-  child.unref();
 }
+
+/** What the watchdog prints on stdout once it watches a switch. */
+export const WATCHDOG_READY = 'overtake-watchdog-ready';

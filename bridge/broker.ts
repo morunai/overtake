@@ -24,7 +24,7 @@ import { identifyBrowser } from './browser.ts';
 import { PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, ErrorCode, OPERATIONS, protocolSupported } from '../shared/protocol.ts';
 import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation, WelcomeMessage } from '../shared/protocol.ts';
 import { OVERTAKE_VERSION } from '../shared/version.ts';
-import { Updater, runWatchdog, spawnWatchdog } from './updater.ts';
+import { Updater, runWatchdog, spawnWatchdog, WATCHDOG_READY } from './updater.ts';
 import { runsFromRelease } from './layout.ts';
 
 // The rollback watchdog of an update (bridge/updater.ts) runs this file in its own process.
@@ -37,7 +37,8 @@ if (process.argv[2] === '--update-watchdog') {
       /* best effort */
     }
   };
-  const outcome = await runWatchdog(home, { log: wlog }).catch((e) => `error ${String(e)}`);
+  // The updater waits for this line before it switches anything.
+  const outcome = await runWatchdog(home, { log: wlog, onReady: () => process.stdout.write(WATCHDOG_READY + '\n') }).catch((e) => `error ${String(e)}`);
   wlog('done:', outcome);
   process.exit(0);
 }
@@ -340,7 +341,7 @@ const updater: Updater | null = server ? new Updater({
   onState: (state) => {
     if (extensionReady) sendToExtension({ t: 'update', state });
   },
-  spawnWatchdog: () => spawnWatchdog(p.home, self!, log),
+  spawnWatchdog: () => spawnWatchdog(p.home, self),
 }) : null;
 if (updater) {
   log('version', OVERTAKE_VERSION, 'updates', updater.mode());

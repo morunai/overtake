@@ -61,6 +61,21 @@ test('a build from a branch, or from the tag of another version, is refused', ()
   rejects(() => verifyRelease(V, otherTag.tarball, otherTag.bundle, { trustedRoot }), 'WRONG_SIGNER', /v0\.2\.9/);
 });
 
+test('the signer identity is compared literally: look-alike SANs that a pattern would match are refused', () => {
+  const real = `https://github.com/morunai/overtake/.github/workflows/release.yml@refs/tags/v${V}`;
+  for (const san of [
+    `https://github.com/morunai/overtake/.github/workflows/releaseXyml@refs/tags/v${V}`, // dots as wildcards
+    `https://githubXcom/morunai/overtake/.github/workflows/release.yml@refs/tags/v${V}`,
+    `https://evil.example/${real}`, // unanchored start
+    `${real}/../other.yml`, // unanchored end
+    `${real}.1`,
+  ]) {
+    // Every other certificate field is right: only the SAN differs.
+    const { tarball, bundle } = signedRelease(sigstore, V, { identity: { ...OVERTAKE_IDENTITY(V), san } });
+    rejects(() => verifyRelease(V, tarball, bundle, { trustedRoot }), 'WRONG_SIGNER', undefined);
+  }
+});
+
 test('a certificate from another OIDC issuer, or for a self-hosted runner, is refused', () => {
   const issuer = signedRelease(sigstore, V, { identity: { ...OVERTAKE_IDENTITY(V), issuer: 'https://accounts.example.com' } });
   rejects(() => verifyRelease(V, issuer.tarball, issuer.bundle, { trustedRoot }), 'WRONG_SIGNER', /issuer/);

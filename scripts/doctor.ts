@@ -14,7 +14,7 @@ import { platform } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths } from '../bridge/paths.ts';
-import { currentVersion } from '../bridge/layout.ts';
+import { currentVersion, installedLayout } from '../bridge/layout.ts';
 import { BrokerClient } from '../mcp/broker-client.ts';
 import { BROWSERS, browserPath, browserVersion, browserRegistrations, parseOptions, registrationWarning, stableNodePath } from './platform.mjs';
 import type { BrowserIdentity } from '../shared/protocol.ts';
@@ -161,7 +161,8 @@ export async function runDoctor({ args = process.argv.slice(2), probe = probeBro
   } else if (!registrations.length) fail('broker registered with Chrome', needInstall);
 
   // The release layout (docs/auto-update.md) or the development layout (install.mjs --dev).
-  const release = currentVersion(p.home);
+  // Decided by what the launcher starts: a `current` link can remain after a switch to --dev.
+  const release = installedLayout(p.home) === 'release' ? currentVersion(p.home) : null;
   const extensionDir = release ? join(p.home, 'extension') : join(root, 'dist', 'extension');
   if (release) {
     if (!existsSync(join(extensionDir, 'manifest.json'))) fail('installed release', `${extensionDir} is missing. ${needInstall}`);

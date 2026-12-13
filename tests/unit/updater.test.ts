@@ -3,11 +3,11 @@
 // wait for idle, switch, confirm, roll back. No test touches the network.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Updater, runWatchdog, loadState, fetchChecked, parseLatest, FetchRefused } from '../../bridge/updater.ts';
-import { activate, currentVersion, layout, writeVersion, RELEASE_MARKER } from '../../bridge/layout.ts';
+import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog } from '../../bridge/updater.ts';
+import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, RELEASE_MARKER } from '../../bridge/layout.ts';
 import { tarballName, bundleName } from '../../bridge/release.ts';
 import { FakeSigstore, OVERTAKE_IDENTITY } from './fake-sigstore.ts';
 import { releaseFiles, signedRelease } from './release-fixture.ts';
@@ -62,7 +62,7 @@ function updater(home: string, version: string, o: Partial<ConstructorParameters
     endSwitch: () => { events.ended++; },
     requestReload: (r) => events.reloads.push(r),
     onState: (s) => events.states.push(s),
-    spawnWatchdog: () => events.watchdogs.push(currentVersion(home)),
+    spawnWatchdog: async () => { events.watchdogs.push(currentVersion(home)); },
     ...o,
   });
   return { u, events, setIdle: (v: boolean) => { idle = v; } };
@@ -278,4 +278,206 @@ test('only published, final releases with both assets are offered', () => {
   assert.equal(parseLatest({ ...ok, tag_name: '0.3.0' }), null);
   assert.equal(parseLatest({ ...ok, assets: [{ name: tarballName('0.3.0') }] }), null, 'no attestation, no update');
   assert.equal(parseLatest(null), null);
+});
+
+/** OLD installed, NEW downloaded, verified and pending, and the extension idle. */
+async function pendingUpdate(o: Partial<ConstructorParameters<typeof Updater>[0]> = {}) {
+  const home = installedHome();
+  const gh = fakeGitHub(signedRelease(sigstore, NEW));
+  const t = updater(home, OLD, { fetch: gh.fetchFn, ...o });
+  await t.u.onExtensionReady(OLD, true);
+  await t.u.maybeCheck(true);
+  assert.equal(t.u.state().pending, NEW);
+  t.setIdle(true);
+  return { home, gh, ...t };
+}
+
+test('no switch without a rollback: the switch record must be on disk and the watchdog running', async () => {
+  // The watchdog cannot start.
+  const a = await pendingUpdate({ spawnWatchdog: async () => { throw new Error('spawn EAGAIN'); } });
+  try {
+    assert.equal(await a.u.tryApply(), false);
+    assert.equal(currentVersion(a.home), OLD);
+    assert.equal(ext(a.home, 'background.js'), `// background ${OLD}\n`);
+    assert.deepEqual(a.events.reloads, []);
+    assert.equal(a.events.ended, 1, 'agent requests are taken again');
+    assert.equal(loadState(a.home).switch, null);
+    assert.equal(a.u.state().status, 'failed');
+    assert.equal(a.u.state().pending, NEW, 'tried again later');
+  } finally {
+    rmSync(a.home, { recursive: true, force: true });
+  }
+  // The switch record cannot be written (the home is read-only; update.json still reads).
+  const b = await pendingUpdate();
+  try {
+    chmodSync(b.home, 0o500);
+    assert.equal(await b.u.tryApply(), false);
+    chmodSync(b.home, 0o700);
+    assert.equal(currentVersion(b.home), OLD);
+    assert.deepEqual(b.events.watchdogs, [], 'no watchdog for a record that is not there');
+    assert.deepEqual(b.events.reloads, []);
+    assert.equal(b.events.ended, 1);
+  } finally {
+    chmodSync(b.home, 0o700);
+    rmSync(b.home, { recursive: true, force: true });
+  }
+});
+
+test('the real watchdog process reports that it runs before the switch, and a missing one refuses', async () => {
+  const home = installedHome();
+  try {
+    await assert.rejects(spawnWatchdog(home, join(home, 'nope.mjs')), /missing/);
+    // A stand-in watchdog: prints the ready line the way broker.mjs --update-watchdog does.
+    const script = join(home, 'watchdog.mjs');
+    writeFileSync(script, "if (process.argv[2] === '--update-watchdog') process.stdout.write('overtake-watchdog-ready\\n'); setTimeout(() => {}, 200);");
+    await spawnWatchdog(home, script, 5000);
+    writeFileSync(script, 'process.exit(3)');
+    await assert.rejects(spawnWatchdog(home, script, 5000), /exited \(3\)/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a failed switch whose restore also fails keeps the switch record, so the watchdog restores later', async () => {
+  const t = await pendingUpdate({ activate: () => { throw new Error('disk full'); } });
+  try {
+    assert.equal(await t.u.tryApply(), false);
+    assert.deepEqual(t.events.reloads, []);
+    assert.equal(t.events.ended, 1);
+    const s = loadState(t.home);
+    assert.equal(s.switch?.phase, 'switched', 'kept for the watchdog');
+    assert.equal(s.switch?.to, NEW);
+    // The watchdog (with the real activate) puts OLD back in place.
+    assert.equal(await runWatchdog(t.home, { timeoutMs: 50, pollMs: 10 }), 'rolled-back');
+    assert.equal(currentVersion(t.home), OLD);
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+  // When the restore works, the record is cleared at once.
+  let calls = 0;
+  const u = await pendingUpdate({ activate: (home, v) => { if (calls++ === 0) throw new Error('disk full'); activate(home, v); } });
+  try {
+    assert.equal(await u.u.tryApply(), false);
+    assert.equal(loadState(u.home).switch, null);
+    assert.equal(currentVersion(u.home), OLD);
+  } finally {
+    rmSync(u.home, { recursive: true, force: true });
+  }
+});
+
+test('after a manual install the pending update is dropped: no switch from a version that is not active', async () => {
+  for (const manual of [NEW, '0.4.0']) {
+    const t = await pendingUpdate();
+    try {
+      // The person installs from a checkout while this (OLD) broker keeps running.
+      writeVersion(t.home, manual, releaseFiles(manual));
+      activate(t.home, manual);
+      assert.equal(await t.u.tryApply(), false, manual);
+      assert.equal(currentVersion(t.home), manual, 'the manual install stays');
+      assert.deepEqual(t.events.watchdogs, []);
+      assert.deepEqual(t.events.reloads, []);
+      assert.equal(loadState(t.home).pending, null);
+      assert.ok(existsSync(layout(t.home).versionDir(manual)));
+    } finally {
+      rmSync(t.home, { recursive: true, force: true });
+    }
+  }
+});
+
+test('idle is asked again under the update lock: an agent that claimed a Space meanwhile stops the switch', async () => {
+  let asked = 0;
+  const t = await pendingUpdate({ isIdle: async () => ++asked === 1 });
+  try {
+    assert.equal(await t.u.tryApply(), false);
+    assert.equal(asked, 2);
+    assert.equal(currentVersion(t.home), OLD);
+    assert.deepEqual(t.events.watchdogs, []);
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('a broker that survives a rollback by another process takes the rolled-back state from disk', async () => {
+  const t = await pendingUpdate();
+  try {
+    assert.equal(await t.u.tryApply(), true);
+    // The extension never reloads; the watchdog process rolls back on its own.
+    assert.equal(await runWatchdog(t.home, { timeoutMs: 50, pollMs: 10 }), 'rolled-back');
+    t.events.states.length = 0;
+    t.gh.requests.length = 0;
+    await t.u.maybeCheck(true);
+    const s = loadState(t.home);
+    assert.deepEqual(s.bad, [NEW], 'not overwritten with a stale copy');
+    assert.equal(s.switch?.phase, 'rolled-back');
+    assert.deepEqual(t.gh.requests.map((r) => new URL(r.url).hostname), ['api.github.com'], 'the bad version is not downloaded again');
+    assert.ok(t.events.states.some((x) => x.status === 'rolled-back'), 'the extension hears of the rollback');
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('a scheduled round never rejects, whatever fails inside', async () => {
+  const logs: string[] = [];
+  const t = await pendingUpdate({ isIdle: async () => { throw new Error('port gone'); }, log: (...a) => logs.push(a.join(' ')) });
+  try {
+    await t.u.tick();
+    assert.ok(logs.some((l) => l.includes('scheduled run failed') && l.includes('port gone')), logs.join('\n'));
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('pruning keeps the folders of versions that live MCP servers run from', () => {
+  const home = installedHome();
+  try {
+    for (const v of ['0.0.8', '0.0.9']) writeVersion(home, v, releaseFiles(v));
+    // This process plays an MCP server started from 0.0.8.
+    const unmark = markVersionInUse(home, join(layout(home).versionDir('0.0.8'), 'mcp', 'server.mjs'));
+    // A server from 0.0.9 that has exited left its mark behind.
+    writeFileSync(join(home, 'run', 'mcp-999999.version'), '0.0.9\n');
+    assert.deepEqual([...versionsInUse(home)], ['0.0.8']);
+    assert.equal(existsSync(join(home, 'run', 'mcp-999999.version')), false, 'a dead server\'s mark is removed');
+    pruneVersions(home, [OLD]);
+    assert.ok(existsSync(layout(home).versionDir('0.0.8')));
+    assert.equal(existsSync(layout(home).versionDir('0.0.9')), false);
+    unmark();
+    pruneVersions(home, [OLD]);
+    assert.equal(existsSync(layout(home).versionDir('0.0.8')), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('the launcher, not a leftover current link, says which layout is installed', () => {
+  const home = installedHome();
+  try {
+    mkdirSync(join(home, 'bin'), { recursive: true });
+    assert.equal(installedLayout(home), null);
+    writeFileSync(join(home, 'bin', 'overtake-broker'), `#!/bin/sh\nexec node '${join(home, 'bin', 'broker.mjs')}' "$@"\n`);
+    assert.equal(installedLayout(home), 'dev', 'current still exists from the release install');
+    writeFileSync(join(home, 'bin', 'overtake-broker'), `#!/bin/sh\nexec node '${join(home, 'current', 'broker.mjs')}' "$@"\n`);
+    assert.equal(installedLayout(home), 'release');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('state changed by another process while the lock was awaited is honoured', async () => {
+  let home = '';
+  const t = await pendingUpdate({
+    // While this broker waits, another one (or a watchdog) marks the version bad.
+    isIdle: async () => {
+      const s = loadState(home);
+      if (!s.bad.includes(NEW)) saveState(home, { ...s, bad: [NEW], pending: null });
+      return true;
+    },
+  });
+  home = t.home;
+  try {
+    assert.equal(await t.u.tryApply(), false);
+    assert.equal(currentVersion(t.home), OLD);
+    assert.deepEqual(t.events.watchdogs, []);
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
 });

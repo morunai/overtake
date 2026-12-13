@@ -13,6 +13,8 @@ import { Reports } from './report.ts';
 import { Recorder } from './recorder.ts';
 import { OvertakeError, toWireError } from '../shared/protocol.ts';
 import { overtakeHome } from '../bridge/paths.ts';
+import { markVersionInUse } from '../bridge/layout.ts';
+import { fileURLToPath } from 'node:url';
 import { OVERTAKE_VERSION } from '../shared/version.ts';
 import { updateNotice } from './update-notice.ts';
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -571,6 +573,11 @@ server.registerTool('browser_cdp', {
 
 server.registerTool('browser_capabilities', { description: 'Probe which CDP domains work on this tab through the extension-owned debugger, and whether the browser-level input gate is available.', inputSchema: { tabId } },
   wrap(async ({ tabId }: { tabId: number }) => client.request('capabilities', { tabId }, 60_000)));
+
+// While this server runs, its release folder is kept (browser_run and recording export load
+// files from it). No-op when it runs from the checkout.
+const unmarkVersion = markVersionInUse(overtakeHome(), fileURLToPath(import.meta.url));
+process.on('exit', unmarkVersion);
 
 await server.connect(new StdioServerTransport());
 process.stdin.on('end', () => {
