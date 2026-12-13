@@ -1,6 +1,6 @@
 {
   "name": "overtake",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "MIT",
   "description": "Agent Spaces for your own Google Chrome: MV3 extension + secure local broker + MCP server",
@@ -11,6 +11,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:site": "node scripts/build-site.mjs",
+    "build:release": "node scripts/build-release.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test tests/unit/*.test.ts",
     "test:e2e": "node --test --test-concurrency=1 tests/e2e/*.test.ts",
@@ -22,6 +23,9 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@sigstore/bundle": "^5.0.1",
+    "@sigstore/protobuf-specs": "^0.5.2",
+    "@sigstore/verify": "^4.1.5",
     "zod": "^4.6.7"
   },
   "devDependencies": {

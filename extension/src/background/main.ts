@@ -11,11 +11,11 @@ import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, InputLedger } from './input-deadline.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
-import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
+import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
 import {
   OvertakeError, ErrorCode, NATIVE_HOST_NAME, PROTOCOL_VERSION, toWireError,
-  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab,
+  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab, type UpdateState,
 } from '../../../shared/protocol.ts';
 
 // ---------------------------------------------------------------------------
@@ -355,6 +355,9 @@ function uiSnapshot() {
     saved: [...dormant.values()].map((d) => ({ spaceId: d.id, name: d.name, tabCount: d.tabs.length, savedAt: d.dormantSince ?? 0 })),
     brokerConnected: brokerPort !== null,
     strictInputGate,
+    version: chrome.runtime.getManifest().version,
+    // The broker's updater (docs/auto-update.md); null until a broker that has one says so.
+    update: updateState,
   };
 }
 
@@ -1991,6 +1994,19 @@ chrome.runtime.onConnect.addListener((port) => {
 
 let brokerPort: chrome.runtime.Port | null = null;
 let brokerBackoff = 1000;
+let updateState: UpdateState | null = null;
+// Loaded from ~/.overtake/extension, the folder the updater replaces (it holds release.json),
+// or from a development build. Checked once: the folder does not change under a running worker.
+let extensionLayoutCheck: Promise<'release' | 'dev'> | null = null;
+function extensionLayout(): Promise<'release' | 'dev'> {
+  try {
+    extensionLayoutCheck ??= fetch(chrome.runtime.getURL('release.json'))
+      .then((r) => (r.ok ? 'release' as const : 'dev' as const), () => 'dev' as const);
+  } catch {
+    extensionLayoutCheck = Promise.resolve('dev');
+  }
+  return extensionLayoutCheck;
+}
 // GNOME focus guard (see bridge/focus-guard.ts): the broker says whether it applies.
 let focusGuard = false;
 let nextQuietId = 1;
@@ -2038,6 +2054,16 @@ function connectBroker() {
     if (msg.t === 'ping') brokerSend({ t: 'pong', n: msg.n });
     else if (msg.t === 'features') focusGuard = msg.focusGuard === true;
     else if (msg.t === 'quietDone') quietWaiters.get(msg.id)?.();
+    else if (msg.t === 'update') {
+      updateState = msg.state;
+      pushUi();
+    } else if (msg.t === 'idle?') brokerSend({ t: 'idle', id: msg.id, idle: ![...spaces.values()].some((s) => agentHolds(s.ctl)) });
+    else if (msg.t === 'reload') {
+      // The broker switched to a new release (or back): load its files. Spaces are saved
+      // first; the reloaded worker adopts their windows, released.
+      console.info('Overtake: reloading for', msg.reason);
+      void saving.catch(() => {}).then(() => chrome.runtime.reload());
+    }
     else if (msg.t === 'agent') onAgent(msg.agentKey, msg.agentName, msg.connected, msg.reconnectProof);
     else if (msg.t === 'req') {
       void (reopening.get(msg.agentKey) ?? Promise.resolve()).then(() => handleRequest(msg.agentKey, msg.op, msg.args || {})).then(async (result) => {
@@ -2054,7 +2080,9 @@ function connectBroker() {
     pushUi();
     scheduleReconnect();
   });
-  brokerSend({ t: 'ready', extensionVersion: chrome.runtime.getManifest().version, protocol: PROTOCOL_VERSION });
+  void extensionLayout().then((layout) => {
+    if (brokerPort === port) brokerSend({ t: 'ready', extensionVersion: chrome.runtime.getManifest().version, protocol: PROTOCOL_VERSION, layout });
+  });
   pushUi();
 }
 

@@ -14,6 +14,7 @@ import { platform } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths } from '../bridge/paths.ts';
+import { currentVersion } from '../bridge/layout.ts';
 import { BrokerClient } from '../mcp/broker-client.ts';
 import { BROWSERS, browserPath, browserVersion, browserRegistrations, parseOptions, registrationWarning, stableNodePath } from './platform.mjs';
 import type { BrowserIdentity } from '../shared/protocol.ts';
@@ -21,7 +22,7 @@ import type { BrowserIdentity } from '../shared/protocol.ts';
 import { shellQuote } from './shell-quote.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-export type ProbeResult = { ok: true; version: string; browser: BrowserIdentity | null } | { ok: false; reason: string; browser?: BrowserIdentity | null };
+export type ProbeResult = { ok: true; version: string; browser: BrowserIdentity | null; brokerVersion?: string | null } | { ok: false; reason: string; browser?: BrowserIdentity | null };
 
 async function probeBroker(): Promise<ProbeResult> {
   const p = paths();
@@ -29,7 +30,7 @@ async function probeBroker(): Promise<ProbeResult> {
   const client = new BrokerClient({ agentName: 'overtake-doctor', requestTimeoutMs: 5000 });
   try {
     const hello = await client.request<{ extensionVersion?: string }>('hello');
-    return { ok: true, version: hello.extensionVersion ?? '?', browser: client.browser };
+    return { ok: true, version: hello.extensionVersion ?? '?', browser: client.browser, brokerVersion: client.brokerVersion };
   } catch (e) {
     return { ok: false, reason: (e as Error).message, browser: client.browser };
   } finally {
@@ -159,8 +160,13 @@ export async function runDoctor({ args = process.argv.slice(2), probe = probeBro
     fail('broker registered in custom host directory', `Run \`npm run install:host -- --host-dir ${shellQuote(hostDir)}\` again.`);
   } else if (!registrations.length) fail('broker registered with Chrome', needInstall);
 
-  const extensionDir = join(root, 'dist', 'extension');
-  if (!existsSync(join(extensionDir, 'manifest.json'))) fail('extension built', needInstall);
+  // The release layout (docs/auto-update.md) or the development layout (install.mjs --dev).
+  const release = currentVersion(p.home);
+  const extensionDir = release ? join(p.home, 'extension') : join(root, 'dist', 'extension');
+  if (release) {
+    if (!existsSync(join(extensionDir, 'manifest.json'))) fail('installed release', `${extensionDir} is missing. ${needInstall}`);
+    else ok('installed release', `${release} (${join(p.home, 'current')})`);
+  } else if (!existsSync(join(extensionDir, 'manifest.json'))) fail('extension built', needInstall);
   else ok('extension built', extensionDir);
 
   // 3. The extension, through the broker. The browser starts it when the extension loads.
@@ -185,6 +191,11 @@ export async function runDoctor({ args = process.argv.slice(2), probe = probeBro
   }
   if (result.ok) {
     ok('extension connected', `version ${result.version}`);
+    // After an update, or with the extension still loaded from another folder, the parts differ.
+    if (release && (result.version !== release || (result.brokerVersion && result.brokerVersion !== release))) {
+      note('versions', `installed ${release}, extension ${result.version}, broker ${result.brokerVersion ?? 'before 0.2.0'}. ` +
+        `The browser must load ${extensionDir}; reload Overtake in its extensions page.`);
+    }
   } else fail(`extension: ${result.reason}`, loadExtension);
   if (result.ok || result.browser) {
     ok('served by', result.browser ? `${result.browser.name} (${result.browser.key})` : 'unknown (restart the browser to update the broker)');
@@ -196,7 +207,7 @@ export async function runDoctor({ args = process.argv.slice(2), probe = probeBro
   const node = stableNodePath();
   console.log(`
 All set. Register the MCP server with your agent if you have not yet:
-  claude mcp add --scope user overtake -- '${node}' '${join(root, 'mcp', 'server.ts')}'
+  claude mcp add --scope user overtake -- '${node}' '${release ? join(p.home, 'current', 'mcp', 'server.mjs') : join(root, 'mcp', 'server.ts')}'
 Then restart the agent (or run /mcp in Claude Code) so it loads the overtake tools.`);
   return 0;
 }

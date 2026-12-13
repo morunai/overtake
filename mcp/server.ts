@@ -13,6 +13,8 @@ import { Reports } from './report.ts';
 import { Recorder } from './recorder.ts';
 import { OvertakeError, toWireError } from '../shared/protocol.ts';
 import { overtakeHome } from '../bridge/paths.ts';
+import { OVERTAKE_VERSION } from '../shared/version.ts';
+import { updateNotice } from './update-notice.ts';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -55,7 +57,7 @@ engine.subscribe((e) => {
       .catch(() => {});
   }
 });
-const server = new McpServer({ name: 'overtake', version: '0.1.0' }, { instructions: INSTRUCTIONS });
+const server = new McpServer({ name: 'overtake', version: OVERTAKE_VERSION }, { instructions: INSTRUCTIONS });
 
 function text(v: unknown): ToolResult {
   return { content: [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v, null, 1) }] };
@@ -91,6 +93,8 @@ function wrap<A>(fn: (args: A) => Promise<ToolResult | unknown>) {
   };
 }
 
+const noticeOnce = updateNotice(OVERTAKE_VERSION);
+
 // Time every tool call by name.
 const register = server.registerTool.bind(server);
 (server as unknown as { registerTool: typeof register }).registerTool = ((name: string, config: never, cb: (a: unknown) => Promise<ToolResult>) => {
@@ -98,7 +102,9 @@ const register = server.registerTool.bind(server);
     const t0 = Date.now();
     const r = await cb(a);
     logCall(name, Date.now() - t0, r.isError ? (r.content[0] as { text: string }).text.split(':')[0] : 'ok');
-    return r;
+    // After an update the broker is newer than this process: say so once. Tools keep working.
+    const notice = noticeOnce(client.brokerVersion);
+    return notice ? { ...r, content: [...r.content, { type: 'text', text: notice }] } : r;
   };
   return register(name, config, timed as never);
 }) as typeof register;

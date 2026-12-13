@@ -1,15 +1,18 @@
-// Builds the MV3 extension into dist/extension.
+// Builds the MV3 extension into dist/extension, or into the folder given with --out DIR
+// (scripts/release-files.mjs builds a release's extension that way).
 import { build } from 'esbuild';
 import { mkdirSync, copyFileSync, rmSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const out = join(root, 'dist', 'extension');
+const outArg = process.argv.indexOf('--out');
+if (outArg >= 0 && !process.argv[outArg + 1]) throw new Error('--out needs a folder');
+const out = outArg >= 0 ? resolve(process.argv[outArg + 1]) : join(root, 'dist', 'extension');
 rmSync(out, { recursive: true, force: true });
 mkdirSync(join(out, 'icons'), { recursive: true });
 
-const common = { bundle: true, target: 'chrome125', sourcemap: 'linked', logLevel: 'warning', legalComments: 'none' };
+const common = { absWorkingDir: root, bundle: true, target: 'chrome125', sourcemap: 'linked', logLevel: 'warning', legalComments: 'none' };
 await build({ ...common, entryPoints: { background: join(root, 'extension/src/background/main.ts') }, format: 'esm', outdir: out });
 await build({ ...common, entryPoints: { overlay: join(root, 'extension/src/content/overlay.ts') }, format: 'iife', outdir: out });
 await build({

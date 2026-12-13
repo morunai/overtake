@@ -63,9 +63,14 @@ npm install
 npm run install:host
 ```
 
-`install:host` builds the extension into `dist/extension` and writes:
+`install:host` builds this checkout as a release and installs it under `~/.overtake`:
 
-- `~/.overtake/`: the access token (owner only), the bundled broker, the socket directory and logs.
+- `~/.overtake/`: the access token (owner only), `versions/<version>/` (the bundled broker, MCP
+  server and extension), `current` (a link to the active version), `extension/` (the folder Chrome
+  loads), the socket directory and logs. Overtake updates itself from GitHub releases from then
+  on, after checking that each release was built by this repository's release workflow; see
+  [docs/auto-update.md](docs/auto-update.md). `{"autoUpdate": false}` in
+  `~/.overtake/settings.json` turns that off.
 - `dev.overtake.broker.json` in Chrome's `NativeMessagingHosts` folder, which lets only the
   Overtake extension start the broker:
   - macOS: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`
@@ -74,6 +79,10 @@ npm run install:host
     values: if your terminal sets them but your desktop session does not, Chrome looks in
     `~/.config` and cannot start the broker.
 - `.mcp.json` in the Overtake folder.
+
+Contributors who work on Overtake itself use `npm run install:host -- --dev` instead: the
+extension is built into `dist/extension`, the MCP server runs from this folder, and nothing
+updates by itself.
 
 ### Installing for Brave
 
@@ -131,25 +140,25 @@ browser executable in this mode. `--host-dir` overrides `--browser`; it cannot b
 
 ## 4. Register the MCP server with your agent
 
-Use the absolute path of the Overtake folder. The last lines of `npm run install:host` print the
-exact command with the node path filled in.
+The MCP server is the installed one, `~/.overtake/current/mcp/server.mjs`, so it follows updates.
+The last lines of `npm run install:host` print the exact command with the node path filled in.
 
 Claude Code:
 
 ```bash
-claude mcp add --scope user overtake -- "$(command -v node)" "$HOME/overtake/mcp/server.ts"
+claude mcp add --scope user overtake -- "$(command -v node)" "$HOME/.overtake/current/mcp/server.mjs"
 ```
 
 Codex:
 
 ```bash
-codex mcp add overtake -- "$(command -v node)" "$HOME/overtake/mcp/server.ts"
+codex mcp add overtake -- "$(command -v node)" "$HOME/.overtake/current/mcp/server.mjs"
 ```
 
 Other MCP clients (Cursor, Windsurf, and others) take a stdio server entry like this:
 
 ```json
-{ "mcpServers": { "overtake": { "command": "/absolute/path/to/node", "args": ["/Users/NAME/overtake/mcp/server.ts"] } } }
+{ "mcpServers": { "overtake": { "command": "/absolute/path/to/node", "args": ["/Users/NAME/.overtake/current/mcp/server.mjs"] } } }
 ```
 
 ## 5. The person loads the extension
@@ -157,8 +166,8 @@ Other MCP clients (Cursor, Windsurf, and others) take a stdio server entry like 
 On macOS, put the extension path on the clipboard and show the folder:
 
 ```bash
-printf %s "$HOME/overtake/dist/extension" | pbcopy
-open -R "$HOME/overtake/dist/extension"
+printf %s "$HOME/.overtake/extension" | pbcopy
+open -R "$HOME/.overtake/extension"
 ```
 
 Then tell the person, in these words or close to them:
@@ -171,7 +180,9 @@ On Linux, print the path instead (clipboard tools differ between desktops) and t
 
 > In Chrome, open `chrome://extensions`, turn on **Developer mode** (top right), click
 > **Load unpacked**, press Ctrl+L, type or paste this path, press Enter and click **Open**:
-> `/home/NAME/overtake/dist/extension`. Overtake appears in the list and its icon in the toolbar.
+> `/home/NAME/.overtake/extension`. Overtake appears in the list and its icon in the toolbar.
+
+The folder stays the same across updates, so this is needed once.
 
 While they do it, wait for the extension to connect:
 
@@ -202,6 +213,10 @@ Overtake folder and ask the agent to reproduce SHOP-12.
 
 ## Updating
 
+Updates install by themselves, once no agent controls a Space. An agent session started before
+an update keeps working and is told once, in a tool result, to restart. To update by hand (or
+with `autoUpdate` off):
+
 ```bash
 cd ~/overtake
 git pull
@@ -209,8 +224,15 @@ npm install
 npm run install:host
 ```
 
-Then the person clicks the reload button on Overtake in `chrome://extensions`, and the agent is
-restarted.
+Then restart the agent. The extension reloads itself when the broker switches versions; if it
+does not, the person clicks the reload button on Overtake in `chrome://extensions`.
+
+### From 0.1.x
+
+0.1.x ran the extension from `dist/extension` in the Overtake folder. The first
+`npm run install:host` of 0.2.0 moves to the layout above and prints a one-time step: in
+`chrome://extensions`, click **Load unpacked** and select `~/.overtake/extension` (step 5). Chrome
+keeps the same extension id. Register the MCP server again with the new path (step 4).
 
 ## Uninstalling
 

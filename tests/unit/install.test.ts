@@ -63,7 +63,9 @@ function installFixture() {
     ...process.env, HOME: userHome, XDG_CONFIG_HOME: '', CHROME_CONFIG_HOME: '',
     CHROME_PATH: join(fixture, 'no-chrome'), BRAVE_PATH: join(fixture, 'no-brave'), EDGE_PATH: join(fixture, 'no-edge'), CHROMIUM_PATH: join(fixture, 'no-chromium'),
   };
-  const run = (...args: string[]) => spawnSync(process.execPath, [join(fixture, 'scripts', 'install.mjs'), '--home', state, '--skip-build', ...args], { env, encoding: 'utf8' });
+  // --dev: these tests are about browser registration, the same in both layouts; the release
+  // layout has its own tests (install-release.test.ts) with a fuller checkout.
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(fixture, 'scripts', 'install.mjs'), '--home', state, '--skip-build', '--dev', ...args], { env, encoding: 'utf8' });
   return { fixture, userHome, state, run };
 }
 
@@ -193,7 +195,7 @@ test('installer counts only registrations that start the same broker', () => {
   const { fixture, run } = installFixture();
   assert.equal(run().status, 0);
   // Another broker home (isolated mode, tests) has its own socket: no conflict.
-  const elsewhere = spawnSync(process.execPath, [join(fixture, 'scripts', 'install.mjs'), '--home', join(fixture, 'other home'), '--skip-build', '--browser', 'edge'], {
+  const elsewhere = spawnSync(process.execPath, [join(fixture, 'scripts', 'install.mjs'), '--home', join(fixture, 'other home'), '--skip-build', '--dev', '--browser', 'edge'], {
     env: { ...process.env, HOME: join(fixture, 'user'), XDG_CONFIG_HOME: '', CHROME_CONFIG_HOME: '', CHROME_PATH: join(fixture, 'no'), BRAVE_PATH: join(fixture, 'no'), EDGE_PATH: join(fixture, 'no'), CHROMIUM_PATH: join(fixture, 'no') },
     encoding: 'utf8',
   });

@@ -194,7 +194,9 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     },
   };
 
-  const worker = new Worker(new URL('./run-worker.ts', import.meta.url), { resourceLimits: { maxOldGenerationSizeMb: 256 } });
+  // From the repository this file is run.ts; in an installed release it is bundled into
+  // mcp/server.mjs, next to run-worker.mjs.
+  const worker = new Worker(new URL(import.meta.url.endsWith('.ts') ? './run-worker.ts' : './run-worker.mjs', import.meta.url), { resourceLimits: { maxOldGenerationSizeMb: 256 } });
   status('Running a script', true);
 
   const outcome = await new Promise<RunOutcome>((resolve) => {

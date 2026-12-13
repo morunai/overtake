@@ -26,6 +26,8 @@ export class BrokerClient extends EventEmitter {
   readonly agentKey: string;
   readonly agentName: string;
   browser: BrowserIdentity | null = null;
+  /** Release version of the broker last connected to (null for brokers before 0.2.0). */
+  brokerVersion: string | null = null;
   #opts: BrokerClientOptions;
   #sock: net.Socket | null = null;
   #ready: Promise<void> | null = null;
@@ -77,6 +79,7 @@ export class BrokerClient extends EventEmitter {
           if (msg.t === 'welcome') {
             const browser = msg.browser as BrowserIdentity | undefined;
             this.browser = browser && typeof browser.key === 'string' && typeof browser.name === 'string' ? browser : null;
+            this.brokerVersion = typeof msg.version === 'string' ? msg.version : null;
             welcomed = true;
             this.#sock = sock;
             resolve();

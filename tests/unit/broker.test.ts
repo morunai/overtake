@@ -10,6 +10,8 @@ import net from 'node:net';
 import { NativeReader, encodeNative } from '../../bridge/native-io.ts';
 import { BrokerClient } from '../../mcp/broker-client.ts';
 import { identifyBrowser } from '../../bridge/browser.ts';
+import { OVERTAKE_VERSION } from '../../shared/version.ts';
+import { PROTOCOL_VERSION } from '../../shared/protocol.ts';
 
 const home = mkdtempSync(join(tmpdir(), 'overtake-broker-'));
 const TOKEN = 'a'.repeat(64);
@@ -167,4 +169,28 @@ test('after ready the broker says whether the GNOME focus guard applies, and ans
   assert.equal(features.focusGuard, false);
   toBroker({ t: 'quiet', id: 7, ms: 1000 });
   assert.deepEqual(await nextMsg((m) => m.t === 'quietDone'), { t: 'quietDone', id: 7, ok: false });
+});
+
+test('the welcome names the broker version, and a client with an unknown protocol is told to restart', async () => {
+  const c = new BrokerClient({ socketPath: sock, token: TOKEN, agentKey: 'versioned_1' });
+  await c.connect();
+  assert.equal(c.brokerVersion, OVERTAKE_VERSION);
+  c.close();
+  for (const protocol of [0, PROTOCOL_VERSION + 1]) {
+    const s = net.connect(sock);
+    await new Promise((r) => s.on('connect', r));
+    s.write(JSON.stringify({ t: 'hello', protocol, token: TOKEN, agentKey: `proto_${protocol}_x`, agentName: 'p' }) + '\n');
+    const reply = JSON.parse(await new Promise<string>((r) => s.once('data', (d) => r(String(d)))));
+    assert.equal(reply.t, 'bye');
+    assert.match(reply.error.message, new RegExp(`Protocol ${protocol} unsupported; broker ${OVERTAKE_VERSION.replaceAll('.', '\\.')} speaks .*Restart the agent session`));
+    s.destroy();
+  }
+});
+
+test('an extension that is not an installed release gets the update state, development mode, no checks', async () => {
+  toBroker({ t: 'ready', extensionVersion: 'test', protocol: 1, layout: 'dev' });
+  const m = await nextMsg((x) => x.t === 'update');
+  const state = m.state as { mode: string; version: string; status: string };
+  assert.equal(state.mode, 'dev', 'the broker runs from the checkout, not from versions/');
+  assert.equal(state.version, OVERTAKE_VERSION);
 });

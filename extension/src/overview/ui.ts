@@ -9,7 +9,33 @@ export interface SpaceV {
 }
 export interface AgentV { agentKey: string; name: string; connected: boolean }
 export interface SavedV { spaceId: number; name: string; tabCount: number; savedAt: number }
-export interface Snapshot { spaces: SpaceV[]; agents: AgentV[]; saved?: SavedV[]; brokerConnected: boolean; strictInputGate: boolean | null }
+export interface UpdateV { version: string; mode: 'auto' | 'off' | 'dev'; status: string; lastCheck: number | null; pending: string | null; previous: string | null; message: string | null }
+export interface Snapshot { spaces: SpaceV[]; agents: AgentV[]; saved?: SavedV[]; brokerConnected: boolean; strictInputGate: boolean | null; version?: string; update?: UpdateV | null }
+
+const RELEASES = 'https://github.com/morunai/overtake/releases/tag/v';
+
+/** One plain line about updates for the overview, and the release it is about, if any. */
+export function updateSummary(u: UpdateV | null | undefined, ago: (t: number) => string): { text: string; release: string | null } {
+  if (!u) return { text: 'unknown until the bridge connects', release: null };
+  if (u.mode === 'dev') return { text: 'off: development install', release: null };
+  if (u.mode === 'off') return { text: 'off (autoUpdate in ~/.overtake/settings.json)', release: null };
+  const checked = u.lastCheck ? `checked ${ago(u.lastCheck)}` : 'not checked yet';
+  switch (u.status) {
+    case 'checking': return { text: 'checking for updates', release: null };
+    case 'downloading': return { text: 'downloading an update', release: null };
+    case 'switching': return { text: 'installing the update', release: null };
+    case 'waiting':
+      if (u.pending) return { text: `${u.pending} is ready; it installs once no agent holds a Space`, release: RELEASES + u.pending };
+      break;
+    case 'updated':
+      if (u.previous) return { text: `updated to ${u.version} (from ${u.previous}). What's new`, release: RELEASES + u.version };
+      break;
+    case 'rolled-back':
+    case 'failed':
+      return { text: u.message || 'the last update failed', release: null };
+  }
+  return { text: u.message ? `${u.message} (${checked})` : `up to date, ${checked}`, release: null };
+}
 
 export async function human(action: string, spaceId?: number, extra: Record<string, unknown> = {}) {
   const r = await chrome.runtime.sendMessage({ type: 'overtake:human', action, spaceId, extra });

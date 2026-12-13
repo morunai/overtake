@@ -15,14 +15,32 @@
 
 import net from 'node:net';
 import { join } from 'node:path';
-import { appendFileSync, unlinkSync, chmodSync, existsSync } from 'node:fs';
+import { appendFileSync, unlinkSync, chmodSync, existsSync, realpathSync } from 'node:fs';
 import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
-import { ensureHome, readOrCreateToken, paths } from './paths.ts';
+import { ensureHome, readOrCreateToken, paths, overtakeHome } from './paths.ts';
 import { NativeReader, writeNative } from './native-io.ts';
 import { FocusGuard, gnomeWayland, guardEnabledInSettings } from './focus-guard.ts';
 import { identifyBrowser } from './browser.ts';
-import { PROTOCOL_VERSION, ErrorCode, OPERATIONS } from '../shared/protocol.ts';
+import { PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, ErrorCode, OPERATIONS, protocolSupported } from '../shared/protocol.ts';
 import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation, WelcomeMessage } from '../shared/protocol.ts';
+import { OVERTAKE_VERSION } from '../shared/version.ts';
+import { Updater, runWatchdog, spawnWatchdog } from './updater.ts';
+import { runsFromRelease } from './layout.ts';
+
+// The rollback watchdog of an update (bridge/updater.ts) runs this file in its own process.
+if (process.argv[2] === '--update-watchdog') {
+  const home = overtakeHome();
+  const wlog = (...a: unknown[]) => {
+    try {
+      appendFileSync(paths(home).brokerLog, `[${new Date().toISOString()}] watchdog ${a.map(String).join(' ')}\n`, { mode: 0o600 });
+    } catch {
+      /* best effort */
+    }
+  };
+  const outcome = await runWatchdog(home, { log: wlog }).catch((e) => `error ${String(e)}`);
+  wlog('done:', outcome);
+  process.exit(0);
+}
 
 const MAX_LINE = 1_000_000; // Chrome refuses host->extension messages over 1 MB.
 const AGENT_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -54,6 +72,10 @@ const byAgent = new Map<string, Client>();
 const pending = new Map<number, { client: Client; id: number }>();
 let nextId = 1;
 let extensionReady = false;
+// Set while an update switches versions: agent requests are refused until the reload.
+let switching = false;
+let nextIdleId = 1;
+const idleWaiters = new Map<number, (idle: boolean) => void>();
 const focusGuard = new FocusGuard({ stateFile: join(p.run, 'focus-guard.json'), log });
 // Set once this broker owns the socket: a second broker must not touch another's lease.
 let focusGuardReady: Promise<boolean> = Promise.resolve(false);
@@ -85,8 +107,9 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
       c.sock.end();
       return;
     }
-    if (msg.protocol !== PROTOCOL_VERSION) {
-      sendToClient(c, { t: 'bye', error: { code: ErrorCode.BAD_REQUEST, message: `Protocol ${msg.protocol} unsupported; broker speaks ${PROTOCOL_VERSION}.` } });
+    if (!protocolSupported(msg.protocol)) {
+      const speaks = MIN_PROTOCOL_VERSION === PROTOCOL_VERSION ? `${PROTOCOL_VERSION}` : `${MIN_PROTOCOL_VERSION} to ${PROTOCOL_VERSION}`;
+      sendToClient(c, { t: 'bye', error: { code: ErrorCode.BAD_REQUEST, message: `Protocol ${msg.protocol} unsupported; broker ${OVERTAKE_VERSION} speaks ${speaks}. Restart the agent session.` } });
       c.sock.end();
       return;
     }
@@ -111,7 +134,7 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
     log('agent connected', c.agentName, c.agentKey.slice(0, 6));
     // Before 'ready' the extension learns about agents from the announcement that follows it.
     if (extensionReady) sendToExtension({ t: 'agent', agentKey: c.agentKey, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
-    sendToClient(c, { t: 'welcome', agentKey: c.agentKey, extensionReady, browser });
+    sendToClient(c, { t: 'welcome', agentKey: c.agentKey, extensionReady, browser, version: OVERTAKE_VERSION });
     return;
   }
   if (msg.t !== 'req' || typeof msg.id !== 'number') return;
@@ -121,6 +144,10 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
   }
   if (!extensionReady) {
     reject(c, msg.id, ErrorCode.EXTENSION_NOT_CONNECTED, 'The Overtake extension has not finished connecting.');
+    return;
+  }
+  if (switching) {
+    reject(c, msg.id, ErrorCode.EXTENSION_NOT_CONNECTED, 'Overtake is installing an update and restarts in a few seconds. Retry then.');
     return;
   }
   const id = nextId++;
@@ -147,7 +174,11 @@ function onExtensionMessage(msg: ExtensionToBroker) {
       void focusGuardReady.then((on) => {
         sendToExtension({ t: 'features', focusGuard: on });
         extensionReady = true;
-        log('extension ready', msg.extensionVersion);
+        log('extension ready', msg.extensionVersion, msg.layout ?? '');
+        if (updater) {
+          sendToExtension({ t: 'update', state: updater.state() });
+          void updater.onExtensionReady(String(msg.extensionVersion), msg.layout === 'release').catch((e) => log('update:', String(e)));
+        }
         // Announce agents that connected before the extension finished starting.
         for (const c of byAgent.values()) sendToExtension({ t: 'agent', agentKey: c.agentKey!, agentName: c.agentName, connected: true, reconnectProof: c.reconnectProof });
         for (const c of byAgent.values()) sendToClient(c, { t: 'evt', event: { type: 'extension', connected: true } });
@@ -177,9 +208,28 @@ function onExtensionMessage(msg: ExtensionToBroker) {
         .then((ok) => sendToExtension({ t: 'quietDone', id, ok }));
       return;
     }
+    case 'idle':
+      idleWaiters.get(msg.id)?.(msg.idle === true);
+      return;
     case 'pong':
       return;
   }
+}
+
+/** No command in flight and, by the extension's own account, no Space held by an agent. */
+function extensionIdle(): Promise<boolean> {
+  if (!extensionReady || pending.size) return Promise.resolve(false);
+  const id = nextIdleId++;
+  return new Promise((resolve) => {
+    const done = (idle: boolean) => {
+      clearTimeout(timer);
+      idleWaiters.delete(id);
+      resolve(idle && pending.size === 0);
+    };
+    const timer = setTimeout(() => done(false), 3000);
+    idleWaiters.set(id, done);
+    sendToExtension({ t: 'idle?', id });
+  });
 }
 
 async function listen() {
@@ -255,6 +305,48 @@ async function listen() {
 const server = await listen();
 if (server) focusGuardReady = focusGuard.init(gnomeWayland() && guardEnabledInSettings(p.home)).catch(() => false);
 
+// Auto-update, only for the broker that owns the socket and runs from an installed release.
+// The launcher starts current/broker.mjs; the real path names this version's folder, which the
+// rollback watchdog must run from (current moves to the new version during the switch).
+let self: string | undefined;
+try {
+  self = process.argv[1] ? realpathSync(process.argv[1]) : undefined;
+} catch {
+  self = undefined;
+}
+const updater: Updater | null = server ? new Updater({
+  home: p.home,
+  version: OVERTAKE_VERSION,
+  installed: runsFromRelease(p.home, self),
+  log,
+  isIdle: extensionIdle,
+  beginSwitch: () => {
+    if (pending.size) return false;
+    switching = true;
+    return true;
+  },
+  endSwitch: () => {
+    switching = false;
+  },
+  requestReload: (reason) => {
+    sendToExtension({ t: 'reload', reason });
+    // The reload ends this process. If it does not come (an extension that cannot reload),
+    // take requests again; the watchdog puts the previous version back.
+    setTimeout(() => {
+      if (switching) log('update: the extension did not reload; serving again');
+      switching = false;
+    }, 20_000).unref();
+  },
+  onState: (state) => {
+    if (extensionReady) sendToExtension({ t: 'update', state });
+  },
+  spawnWatchdog: () => spawnWatchdog(p.home, self!, log),
+}) : null;
+if (updater) {
+  log('version', OVERTAKE_VERSION, 'updates', updater.mode());
+  updater.start();
+}
+
 const reader = new NativeReader((msg) => onExtensionMessage(msg as ExtensionToBroker));
 process.stdin.on('data', (chunk: Buffer) => reader.push(chunk));
 process.stdin.on('end', shutdown);
@@ -267,6 +359,7 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   log('shutting down');
+  updater?.stop();
   for (const c of clients) {
     sendToClient(c, { t: 'evt', event: { type: 'extension', connected: false } });
     c.sock.end();
