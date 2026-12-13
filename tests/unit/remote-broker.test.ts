@@ -109,11 +109,14 @@ async function remoteHandoff(b: Broker, agent: BrokerClient, spaceId: number) {
   const p = agent.request<Msg>('space.handoff', { spaceId, reason: 'Sign in', remote: true });
   const req = await b.next((m) => m.t === 'req' && m.op === 'space.handoff');
   assert.equal(req.args.remote, true);
-  b.send({ t: 'res', id: req.id, ok: true, result: { spaceId, control: 'USER_CONTROL', userReason: 'handoff', actionRequired: 'Sign in' } });
-  return p;
+  b.send({ t: 'res', id: req.id, ok: true, result: { spaceId, control: 'USER_CONTROL', userReason: 'handoff', actionRequired: 'Sign in', handoffId: ++handoffs } });
+  const r = await p;
+  assert.equal(r.handoffId, undefined, 'the handoff id stays between broker and extension');
+  return r;
 }
 
 const tokenOf = (url: string) => url.split('/h/')[1];
+let handoffs = 0;
 
 let on: Broker;
 let off: Broker;
@@ -154,6 +157,12 @@ test('flag off: no listener, and a remote handoff says how to turn it on', async
 test('flag on: the listener binds 127.0.0.1 only and the extension learns its origins', async () => {
   const features = await on.next((m) => m.t === 'features');
   assert.deepEqual(features.remote.origins, [`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+  // No link until the extension confirms agent tabs cannot open the page.
+  const early = await remoteHandoff(on, agent, 4);
+  assert.equal(early.remote.enabled, false);
+  assert.match(early.remote.message, /not ready/);
+  on.send({ t: 'remoteReady', ok: true });
+  await new Promise((r) => setTimeout(r, 100));
   assert.equal(await connects('127.0.0.1', port), true);
   const external = Object.values(networkInterfaces()).flat().find((i) => i && i.family === 'IPv4' && !i.internal)?.address;
   if (external) assert.equal(await connects(external, port), false, `not reachable on ${external}`);
@@ -190,6 +199,7 @@ test('handoff, one use of the token, input to the extension only, frames, Give b
   assert.match(r.remote.url, new RegExp(`^http://127\\.0\\.0\\.1:${port}/h/[A-Za-z0-9_-]{43}$`));
   const arm = await on.next((m) => m.t === 'remote' && m.op === 'arm');
   assert.equal(arm.spaceId, 5);
+  assert.equal(arm.handoffId, handoffs, 'the session is bound to this handoff');
 
   const phone = await Phone.connect(port);
   phone.hello(tokenOf(r.remote.url), { width: 390, height: 700, dpr: 2 });
@@ -240,7 +250,7 @@ test('handoff, one use of the token, input to the extension only, frames, Give b
   assert.match(log, /remote session closed, Space 5 reason given-back/);
   assert.ok(!log.includes('hunter2'), 'typed text is never logged');
   assert.ok(!log.includes(tokenOf(r.remote.url)), 'the token is never logged');
-  assert.ok(!agentEvents.length, 'no agent event at all came from the remote session');
+  assert.ok(!agentEvents.length, 'the broker itself sends agents nothing about the session');
 });
 
 test('a page that disconnects can resume with its key; nothing else can', async () => {
@@ -255,13 +265,23 @@ test('a page that disconnects can resume with its key; nothing else can', async 
   const thief = await Phone.connect(port);
   thief.send({ type: 'resume', sid: session.sid, resumeKey: 'guess' });
   await thief.next((m) => m.type === 'closed');
-  const back = await Phone.connect(port);
+  const back = await Phone.connect(port, { keepOpen: true });
   back.send({ type: 'resume', sid: session.sid, resumeKey: session.resumeKey, viewport: { width: 400, height: 800, dpr: 3 } });
   await back.next((m) => m.type === 'session');
   const view = await on.next((m) => m.t === 'remote' && m.op === 'view' && m.sid === arm.sid);
   assert.deepEqual(view.viewport, { width: 400, height: 800, dpr: 3 });
+  // A second resume replaces the first page at once: the old one can send nothing more.
+  const other = await Phone.connect(port);
+  other.send({ type: 'resume', sid: session.sid, resumeKey: session.resumeKey });
+  await other.next((m) => m.type === 'session');
+  await on.next((m) => m.t === 'remote' && m.op === 'view' && m.sid === arm.sid);
+  await back.next((m) => m.type === 'closed');
+  back.send({ type: 'input', input: { type: 'text', text: 'from-the-old-page' } });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(!on.msgs.some((m) => m.t === 'remote' && m.op === 'input'), 'the replaced page is revoked');
+  back.close();
   on.send({ t: 'remoteEnded', sid: arm.sid, reason: 'takeover' });
-  assert.match(String((await back.next((m) => m.type === 'closed')).reason), /took over/);
+  assert.match(String((await other.next((m) => m.type === 'closed')).reason), /took over/);
 });
 
 test('the link expires: the extension is told to end, the page is closed', async () => {
@@ -290,4 +310,23 @@ test('a new remote handoff for a Space replaces its old link', async () => {
   const phone = await Phone.connect(port);
   phone.hello(tokenOf(first.remote.url));
   await phone.next((m) => m.type === 'closed');
+});
+
+test('strangers cannot crowd out the page, and a flood of input is cut', async () => {
+  await new Promise((r) => setTimeout(r, 2500)); // refused pages from earlier tests are gone by now
+  const idle = await Promise.all([1, 2, 3, 4].map(() => Phone.connect(port)));
+  await assert.rejects(Phone.connect(port), /503/, 'a fifth socket without a session is refused');
+  for (const p of idle) p.close();
+  await new Promise((r) => setTimeout(r, 200));
+  const r = await remoteHandoff(on, agent, 10);
+  const arm = await on.next((m) => m.t === 'remote' && m.op === 'arm' && m.spaceId === 10);
+  const phone = await Phone.connect(port);
+  phone.hello(tokenOf(r.remote.url));
+  await phone.next((m) => m.type === 'session');
+  await on.next((m) => m.t === 'remote' && m.op === 'view' && m.sid === arm.sid);
+  for (let i = 0; i < 200; i++) phone.send({ type: 'input', input: { type: 'key', key: 'Tab' } });
+  await new Promise((r) => setTimeout(r, 300));
+  const got = on.msgs.filter((m) => m.t === 'remote' && m.op === 'input' && m.sid === arm.sid).length;
+  assert.ok(got > 0 && got <= 60, `at most 60 messages a second pass (${got})`);
+  on.send({ t: 'remoteEnded', sid: arm.sid, reason: 'left' });
 });

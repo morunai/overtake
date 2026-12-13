@@ -14,14 +14,14 @@ export class Phone {
   #waiters = new Set<() => void>();
   #isClosed = false;
 
-  private constructor(sock: Duplex, head: Buffer) {
+  private constructor(sock: Duplex, head: Buffer, keepOpen: boolean) {
     this.#sock = sock;
     const reader = new FrameReader({ maxPayload: 20_000_000, requireMask: false });
     const take = (chunk: Buffer) => {
       for (const f of reader.push(chunk)) {
         if (f.opcode === OP.binary) this.messages.push({ type: 'frame', jpeg: f.payload });
         else if (f.opcode === OP.text) this.messages.push(JSON.parse(f.payload.toString('utf8')));
-        else if (f.opcode === OP.close) sock.end();
+        else if (f.opcode === OP.close && !keepOpen) sock.end();
       }
       for (const w of [...this.#waiters]) w();
     };
@@ -36,7 +36,8 @@ export class Phone {
   }
 
   /** Open the WebSocket. Rejects with the HTTP status when the upgrade is refused. */
-  static connect(port: number, opts: { host?: string; origin?: string | null } = {}): Promise<Phone> {
+  /** keepOpen: do not answer the server's close (a page that keeps sending after it). */
+  static connect(port: number, opts: { host?: string; origin?: string | null; keepOpen?: boolean } = {}): Promise<Phone> {
     const host = opts.host ?? `127.0.0.1:${port}`;
     const headers: Record<string, string> = {
       host, connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': randomBytes(16).toString('base64'),
@@ -45,7 +46,7 @@ export class Phone {
     if (origin) headers.origin = origin;
     return new Promise((resolve, reject) => {
       const req = http.request({ host: '127.0.0.1', port, path: '/ws', headers });
-      req.on('upgrade', (_res, sock, head) => resolve(new Phone(sock, head)));
+      req.on('upgrade', (_res, sock, head) => resolve(new Phone(sock, head, opts.keepOpen === true)));
       req.on('response', (res) => reject(Object.assign(new Error(`upgrade refused: ${res.statusCode}`), { status: res.statusCode })));
       req.on('error', reject);
       req.end();

@@ -205,7 +205,7 @@ export type BrokerToExtension =
   | { t: 'quietDone'; id: number; ok: boolean }
   // Remote handoff (bridge/remote.ts). 'arm' follows a handoff the agent asked to be remote;
   // 'view' and 'unview' follow the person's page; 'end' comes from the broker (expiry).
-  | { t: 'remote'; sid: string; spaceId: number; op: 'arm' | 'view' | 'unview' | 'giveback' | 'end'; viewport?: RemoteViewport; reason?: string }
+  | { t: 'remote'; sid: string; spaceId: number; op: 'arm' | 'view' | 'unview' | 'giveback' | 'end'; viewport?: RemoteViewport; reason?: string; handoffId?: number }
   | { t: 'remote'; sid: string; spaceId: number; op: 'input'; input: RemoteInput };
 
 export type ExtensionToBroker =
@@ -219,7 +219,9 @@ export type ExtensionToBroker =
   // Remote handoff: a screencast frame (base64 JPEG, CSS-pixel size of the page) for the
   // person's page, and the end of a session with its reason.
   | { t: 'remoteFrame'; sid: string; data: string; width: number; height: number }
-  | { t: 'remoteEnded'; sid: string; reason: string };
+  | { t: 'remoteEnded'; sid: string; reason: string }
+  // The remote page's origins are blocked in the browser (or could not be): links only then.
+  | { t: 'remoteReady'; ok: boolean };
 
 /** Remote handoff: what the person's page may send (validated in bridge/remote.ts). */
 export type RemoteKey = 'Enter' | 'Backspace' | 'Tab' | 'Escape' | 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight';

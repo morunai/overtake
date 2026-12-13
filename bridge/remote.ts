@@ -137,7 +137,12 @@ export class RemoteSessions {
 
   get(sid: string): RemoteSession | undefined {
     const s = this.#bySid.get(sid);
-    return s && !s.ended ? s : undefined;
+    if (!s || s.ended) return undefined;
+    if (this.#now() >= s.expiresAt) {
+      this.end(sid, 'expired');
+      return undefined;
+    }
+    return s;
   }
 
   forSpace(spaceId: number): RemoteSession | undefined {
@@ -224,7 +229,7 @@ export interface RemoteHooks {
   log(...args: unknown[]): void;
 }
 
-interface Peer { sock: Duplex; sid: string | null }
+interface Peer { sock: Duplex; sid: string | null; revoked: boolean; window: number; count: number }
 
 const SECURITY_HEADERS = {
   'cache-control': 'no-store',
@@ -251,7 +256,7 @@ export class RemoteServer {
   /** Listen on 127.0.0.1 only. */
   async listen(): Promise<{ host: string; port: number }> {
     const server = http.createServer((req, res) => this.#request(req, res));
-    server.on('upgrade', (req, sock) => this.#upgrade(req, sock));
+    server.on('upgrade', (req, sock, head) => this.#upgrade(req, sock, head));
     server.on('clientError', (_e, sock) => sock.destroy());
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
@@ -332,7 +337,7 @@ export class RemoteServer {
     deny(404);
   }
 
-  #upgrade(req: http.IncomingMessage, sock: Duplex) {
+  #upgrade(req: http.IncomingMessage, sock: Duplex, head: Buffer) {
     const refuse = (status: string) => {
       sock.end(`HTTP/1.1 ${status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
     };
@@ -343,16 +348,19 @@ export class RemoteServer {
     if (origin !== `http://${host}` && origin !== `https://${host}`) return refuse('403 Forbidden');
     const key = req.headers['sec-websocket-key'];
     if (typeof key !== 'string' || req.headers['sec-websocket-version'] !== '13' || !/websocket/i.test(String(req.headers.upgrade))) return refuse('400 Bad Request');
-    if (this.#peers.size >= 8) return refuse('503 Service Unavailable');
+    // Sockets that have not presented a session yet are capped apart from those that have, so
+    // reconnecting strangers cannot crowd out the person's page.
+    const pending = [...this.#peers].filter((p) => !p.sid).length;
+    if (pending >= 4 || this.#peers.size >= 12) return refuse('503 Service Unavailable');
     sock.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${acceptKey(key)}\r\n\r\n`);
-    const peer: Peer = { sock, sid: null };
+    const peer: Peer = { sock, sid: null, revoked: false, window: 0, count: 0 };
     this.#peers.add(peer);
     const reader = new FrameReader({ maxPayload: 16_384, requireMask: true });
     // A socket that presents no session within 5 s is dropped.
     const authTimer = setTimeout(() => {
       if (!peer.sid) sock.destroy();
     }, 5000);
-    sock.on('data', (chunk: Buffer) => {
+    const onData = (chunk: Buffer) => {
       let frames;
       try {
         frames = reader.push(chunk);
@@ -361,6 +369,10 @@ export class RemoteServer {
         return;
       }
       for (const f of frames) {
+        if (f.opcode >= 0x8 && f.payload.length > 125) {
+          sock.destroy(); // control frames are at most 125 bytes
+          return;
+        }
         if (f.opcode === OP.close) {
           sock.end(encodeFrame(OP.close, Buffer.alloc(0)));
           return;
@@ -379,7 +391,9 @@ export class RemoteServer {
         }
         this.#message(peer, msg);
       }
-    });
+    };
+    sock.on('data', onData);
+    if (head?.length) onData(head);
     const gone = () => {
       clearTimeout(authTimer);
       if (!this.#peers.delete(peer)) return;
@@ -396,12 +410,23 @@ export class RemoteServer {
     if (!p.sock.destroyed) p.sock.write(encodeFrame(OP.text, JSON.stringify(msg)));
   }
 
+  /** Revoke at once, then close; a page that does not finish the close is dropped. */
   #close(p: Peer, reason: string) {
+    p.revoked = true;
     this.#send(p, { type: 'closed', reason });
     p.sock.end(encodeFrame(OP.close, Buffer.alloc(0)));
+    setTimeout(() => p.sock.destroy(), 2000).unref();
   }
 
   #message(p: Peer, msg: unknown) {
+    if (p.revoked) return;
+    // At most 60 messages a second from one page; the rest are dropped.
+    const now = Date.now();
+    if (now - p.window >= 1000) {
+      p.window = now;
+      p.count = 0;
+    }
+    if (++p.count > 60) return;
     const m = (msg && typeof msg === 'object' ? msg : {}) as Record<string, unknown>;
     if (!p.sid) {
       let session: RemoteSession | null = null;
@@ -430,6 +455,8 @@ export class RemoteServer {
       if (input) this.#hooks.input(s, input);
     } else if (m.type === 'giveback') {
       this.#hooks.giveBack(s);
+    } else if (m.type === 'viewport') {
+      this.#hooks.view(s, parseViewport(m.viewport)); // the phone turned
     }
   }
 

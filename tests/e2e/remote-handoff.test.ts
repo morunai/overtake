@@ -61,6 +61,8 @@ before(async () => {
   human = await h.humanSession(`${SITE}/`);
   ext = await h.extensionPage('overview.html', { background: true });
   desktopWidth = await width();
+  // Capture the tab's network from here on, so the test can show what the agent would see.
+  await A.call('browser_network', { tabId: space.tabId, action: 'clear' });
 });
 
 after(async () => {
@@ -96,6 +98,8 @@ test('handoff gives the agent the reason, a screenshot and a one-time link', asy
   await until('the field has the focus', async () => (await h.eval<string>(human, 'document.activeElement?.id ?? ""')) === 'name');
   phone.send({ type: 'input', input: { type: 'text', text: 'Remote Ada' } });
   await until('the text arrived', async () => (await h.eval<string>(human, `document.getElementById('name').value`)) === 'Remote Ada');
+  // The page submits what the person typed while it is shown remotely.
+  await h.eval(human, `fetch('/api/data?from=remote', { method: 'POST', body: 'code=' + document.getElementById('name').value }).then(() => 1, () => 0)`);
 
   // A second use of the same link is refused.
   const again = await Phone.connect(port);
@@ -111,17 +115,25 @@ test('handoff gives the agent the reason, a screenshot and a one-time link', asy
   assert.equal(w.inControl, true, 'space_wait_for_control returned on the remote Give back');
   await until('the page size is restored', async () => (await width()) === desktopWidth);
   assert.equal(await h.eval<string>(human, `document.getElementById('name').value`), 'Remote Ada', 'the person\'s text stays');
+
+  // Nothing of the remote session reached the agent: no frames, not the request, not its body.
+  const net = JSON.stringify(await A.call('browser_network', { tabId: space.tabId, action: 'list', limit: 400 }));
+  assert.ok(!net.includes('from=remote'), `the request made while shown remotely is not in the agent's network log: ${net.slice(0, 500)}`);
+  assert.ok(!net.includes('Remote Ada'));
 });
 
 test('a desktop Take over ends the remote session', async () => {
   const { token } = await handoff('Check this');
   const phone = await openPhone(token);
   await until('the page has the phone\'s width', async () => (await width()) === 390);
-  await h.humanAction(ext, 'takeover', space.spaceId);
+  // The dock on the computer offers Take over while the tab is shown on the phone.
+  let btn: { x: number; y: number } | null = null;
+  await until('the dock offers Take over', async () => !!(btn = await h.overlayButton(human, 'Take over')));
+  await h.humanClick(human, btn!.x, btn!.y);
   assert.match(String((await phone.next((m) => m.type === 'closed')).reason), /took over/);
   await phone.closed;
   await until('the page size is restored', async () => (await width()) === desktopWidth);
-  // Input after the end goes nowhere: the socket is gone, and a new one has no session.
+  // The link cannot be used again after the end.
   const late = await Phone.connect(port);
   late.hello(token);
   await late.next((m) => m.type === 'closed');

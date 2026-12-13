@@ -1,12 +1,12 @@
 // Remote handoff, extension side (prototype, off unless the broker enables it). While a Space
-// waits for the person after the agent's handoff, the broker's one-time page can show the
-// Space's active tab and send the person's input to it. See bridge/remote.ts.
+// waits for the person after the agent's handoff, the broker's one-time page can show the tab
+// that was handed off and send the person's input to it. See bridge/remote.ts.
 //
 // The input is the person's own. It goes straight to the tab through chrome.debugger, never
 // through the agent's queue, input gate or cursor, and nothing of it reaches the agent: the
 // screencast frames go only to the broker, and no event is emitted for the input. It is
-// accepted only while the Space is still in the agent's handoff (USER_CONTROL, reason handoff,
-// same owner). Anything else ends the session.
+// accepted only while the Space is still in the handoff the session was made for (same handoff,
+// same owner, the same managed tab still in the Space). Anything else ends the session.
 
 import type { ControlSnapshot } from '../../../shared/control.ts';
 import type { ExtensionToBroker, RemoteInput, RemoteViewport } from '../../../shared/protocol.ts';
@@ -14,28 +14,48 @@ import type { ExtensionToBroker, RemoteInput, RemoteViewport } from '../../../sh
 export interface RemoteDeps {
   /** The Space's control state, or null when the Space is gone. */
   control(spaceId: number): ControlSnapshot | null;
-  /** The tab to show: the Space window's active tab, or null. */
-  activeTab(spaceId: number): Promise<number | null>;
+  /** Which handoff the Space is in: a number that changes with every agent handoff. */
+  handoffId(spaceId: number): number | null;
+  /** The managed tab the handoff is about: the Space window's active tab, if the agent manages it. */
+  handoffTab(spaceId: number): Promise<number | null>;
+  /** Whether a tab is still in the Space, and whether the agent manages it. */
+  tabInSpace(spaceId: number, tabId: number): { managed: boolean } | null;
+  /** Bring the tab to the front of its window (a background tab paints no frames). */
+  activate(tabId: number): Promise<void>;
   /** The agent records this Space: a second screencast would disturb its recording. */
   recording(spaceId: number): boolean;
   /** Attach if needed and send one CDP command to the tab. */
   cdp(tabId: number, method: string, params?: Record<string, unknown>): Promise<unknown>;
+  /** Send only if the debugger is still attached (teardown must not attach again). */
+  cdpIfAttached(tabId: number, method: string, params?: Record<string, unknown>): Promise<unknown>;
   /** The human Give back (the same as the dock's button). */
   giveBack(spaceId: number): Promise<void>;
   /** The page size the agent set with Emulation.setDeviceMetricsOverride, to put back. */
   agentMetrics(tabId: number): Record<string, unknown> | null;
+  /** A session started or ended for a Space (the dock shows it). */
+  changed(spaceId: number): void;
   toBroker(msg: ExtensionToBroker): void;
+  now?: () => number;
 }
 
 interface Session {
   sid: string;
   spaceId: number;
   owner: string | null;
-  tabId: number | null;
+  handoffId: number;
+  /** The tab shown: the handed-off tab, or one the person switched to in the Space. */
+  tabId: number;
+  /** Tabs the session may show: the Space's managed tabs, and tabs opened from a shown tab
+   *  during the session (a sign-in popup). Never another tab of the person's. */
+  allowed: Set<number>;
   viewport: RemoteViewport | null;
+  /** Bumped by view and unview: work started for an older value stops. */
+  gen: number;
   viewing: boolean;
   /** Set while the tab carries this session's mobile viewport. */
-  emulated: number | null;
+  emulated: boolean;
+  /** Operations from the page run one after another. */
+  queue: Promise<unknown>;
 }
 
 const KEY_CODES: Record<string, { code: string; vk: number; text?: string }> = {
@@ -49,105 +69,184 @@ const KEY_CODES: Record<string, { code: string; vk: number; text?: string }> = {
   ArrowDown: { code: 'ArrowDown', vk: 40 },
 };
 
+/** Frames that arrive this long after a session stopped are still kept from the agent. */
+const QUIET_MS = 3000;
+
 /** Whether a Space still waits for the person in the handoff its session was made for. */
 export function inHandoff(c: ControlSnapshot | null, owner: string | null): boolean {
-  return !!c && c.control === 'USER_CONTROL' && c.userReason === 'handoff' && c.owner === owner;
+  return !!c && c.control === 'USER_CONTROL' && c.userReason === 'handoff' && c.owner === owner && owner !== null;
 }
 
 export class RemoteRelay {
   #sessions = new Map<string, Session>();
+  #quiet = new Map<number, number>(); // tabId -> time until which its frames stay private
   #deps: RemoteDeps;
+  #now: () => number;
 
   constructor(deps: RemoteDeps) {
     this.#deps = deps;
+    this.#now = deps.now ?? Date.now;
   }
 
-  /** The broker made a session for a handoff that just happened. */
-  arm(sid: string, spaceId: number) {
+  /** The broker made a session for the handoff `handoffId` of a Space. */
+  async arm(sid: string, spaceId: number, handoffId: number) {
     const c = this.#deps.control(spaceId);
-    if (!c || !inHandoff(c, c.owner)) {
+    const owner = c?.owner ?? null;
+    if (!inHandoff(c, owner) || this.#deps.handoffId(spaceId) !== handoffId) {
       this.#deps.toBroker({ t: 'remoteEnded', sid, reason: 'left' });
       return;
     }
-    for (const s of [...this.#sessions.values()]) if (s.spaceId === spaceId) void this.end(s.sid, 'replaced', false);
-    this.#sessions.set(sid, { sid, spaceId, owner: c.owner, tabId: null, viewport: null, viewing: false, emulated: null });
+    const tabId = await this.#deps.handoffTab(spaceId);
+    // The Space may have moved on while the tab was looked up.
+    if (tabId === null || !inHandoff(this.#deps.control(spaceId), owner) || this.#deps.handoffId(spaceId) !== handoffId) {
+      this.#deps.toBroker({ t: 'remoteEnded', sid, reason: tabId === null ? 'no-tab' : 'left' });
+      return;
+    }
+    for (const s of [...this.#sessions.values()]) if (s.spaceId === spaceId) void this.end(s.sid, 'replaced', true);
+    this.#sessions.set(sid, { sid, spaceId, owner, handoffId, tabId, allowed: new Set([tabId]), viewport: null, gen: 0, viewing: false, emulated: false, queue: Promise.resolve() });
+    this.#deps.changed(spaceId);
   }
 
+  /** The session, if it may still act; otherwise it ends. */
   #live(sid: string): Session | null {
     const s = this.#sessions.get(sid);
     if (!s) return null;
-    if (!inHandoff(this.#deps.control(s.spaceId), s.owner)) {
+    if (!inHandoff(this.#deps.control(s.spaceId), s.owner) || this.#deps.handoffId(s.spaceId) !== s.handoffId) {
       void this.end(sid, 'left', true);
+      return null;
+    }
+    if (!this.#deps.tabInSpace(s.spaceId, s.tabId) || !s.allowed.has(s.tabId)) {
+      void this.end(sid, 'detached', true);
       return null;
     }
     return s;
   }
 
-  /** The person's page is open: show the active tab at the phone's size. */
-  async view(sid: string, viewport: RemoteViewport) {
-    const s = this.#live(sid);
-    if (!s) return;
-    if (this.#deps.recording(s.spaceId)) return this.end(sid, 'recording', true);
-    const tabId = await this.#deps.activeTab(s.spaceId);
-    if (tabId === null) return this.end(sid, 'no-tab', true);
-    if (s.viewing && s.tabId !== null && s.tabId !== tabId) await this.#stop(s);
-    s.tabId = tabId;
-    s.viewport = viewport;
-    try {
-      await this.#deps.cdp(tabId, 'Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: viewport.dpr, mobile: true });
-      s.emulated = tabId;
-      await this.#deps.cdp(tabId, 'Page.enable');
-      await this.#deps.cdp(tabId, 'Page.startScreencast', {
-        format: 'jpeg', quality: 60, everyNthFrame: 1,
-        maxWidth: Math.round(Math.min(viewport.width * viewport.dpr, 1280)),
-        maxHeight: Math.round(Math.min(viewport.height * viewport.dpr, 2400)),
-      });
-      s.viewing = true;
-    } catch {
-      return this.end(sid, 'detached', true);
-    }
-    if (!this.#sessions.has(sid)) await this.#stop(s); // ended while starting
+  #enqueue<T>(s: Session, op: () => Promise<T>): Promise<T | undefined> {
+    const run = s.queue.then(op, op).catch(() => undefined);
+    s.queue = run;
+    return run;
   }
 
-  /** The page went away; it may come back with its resume key. Keep the session. */
-  async unview(sid: string) {
+  /** The person's page is open: show the tab at the phone's size. */
+  view(sid: string, viewport: RemoteViewport): Promise<unknown> {
     const s = this.#sessions.get(sid);
-    if (s?.viewing) await this.#stop(s, false);
+    if (!s) return Promise.resolve();
+    const gen = ++s.gen;
+    s.viewport = viewport;
+    return this.#enqueue(s, async () => {
+      const ok = () => this.#live(sid) === s && s.gen === gen;
+      if (!ok()) return;
+      if (this.#deps.recording(s.spaceId)) return this.end(sid, 'recording', true);
+      let started = false;
+      try {
+        await this.#deps.activate(s.tabId);
+        if (!ok()) return;
+        await this.#deps.cdp(s.tabId, 'Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: viewport.dpr, mobile: true });
+        s.emulated = true;
+        if (!ok()) return;
+        await this.#deps.cdp(s.tabId, 'Page.enable');
+        if (!ok()) return;
+        s.viewing = true;
+        await this.#deps.cdp(s.tabId, 'Page.startScreencast', {
+          format: 'jpeg', quality: 60, everyNthFrame: 1,
+          maxWidth: Math.round(Math.min(viewport.width * viewport.dpr, 1280)),
+          maxHeight: Math.round(Math.min(viewport.height * viewport.dpr, 2400)),
+        });
+        started = true;
+      } catch {
+        return this.end(sid, 'detached', true);
+      } finally {
+        // An unview or the end came while this ran: undo what it started after they cleaned up.
+        if (s.gen !== gen || !this.#sessions.has(sid)) {
+          if (started || s.viewing) {
+            s.viewing = false;
+            await this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast').catch(() => {});
+          }
+          if (!this.#sessions.has(sid) && s.emulated) await this.#stop(s);
+        }
+      }
+    });
   }
 
-  /** A screencast frame from a tab: true when it belongs to a remote session (the caller must
-   *  then not pass it to the agent). */
+  /** The person switched tabs in the Space window. Follow to a managed tab of the Space or one
+   *  opened from a shown tab; another tab of theirs is not shown (the page keeps the last one). */
+  async tabActivated(spaceId: number, tabId: number, openerTabId?: number) {
+    for (const s of [...this.#sessions.values()]) {
+      if (s.spaceId !== spaceId || s.tabId === tabId) continue;
+      const info = this.#deps.tabInSpace(spaceId, tabId);
+      if (!info) continue;
+      if (!info.managed && !s.allowed.has(tabId) && !(openerTabId !== undefined && s.allowed.has(openerTabId))) continue;
+      s.allowed.add(tabId);
+      const old = { ...s };
+      const viewport = s.viewport;
+      await this.#enqueue(s, async () => {
+        await this.#stop(old as Session);
+        s.viewing = false;
+        s.emulated = false;
+        s.tabId = tabId;
+      });
+      if (viewport && this.#sessions.get(s.sid) === s) await this.view(s.sid, viewport);
+    }
+  }
+
+  /** The page went away; it may come back with its resume key. Keep the session and its
+   *  phone-sized page, stop sending frames. */
+  unview(sid: string): Promise<unknown> {
+    const s = this.#sessions.get(sid);
+    if (!s) return Promise.resolve();
+    s.gen++;
+    return this.#enqueue(s, async () => {
+      if (s.viewing) await this.#stop(s, false);
+    });
+  }
+
+  /** A screencast frame from a tab: true when the caller must not pass it to the agent. */
   onFrame(tabId: number, params: { data?: string; metadata?: { deviceWidth?: number; deviceHeight?: number } }): boolean {
     let mine = false;
     for (const s of this.#sessions.values()) {
-      if (s.tabId !== tabId || !s.viewing) continue;
+      if (s.tabId !== tabId) continue;
       mine = true;
-      if (typeof params.data === 'string') {
-        this.#deps.toBroker({ t: 'remoteFrame', sid: s.sid, data: params.data, width: params.metadata?.deviceWidth ?? s.viewport?.width ?? 0, height: params.metadata?.deviceHeight ?? s.viewport?.height ?? 0 });
+      if (s.viewing && typeof params.data === 'string') {
+        this.#deps.toBroker({ t: 'remoteFrame', sid: s.sid, data: params.data, width: params.metadata?.deviceWidth ?? 0, height: params.metadata?.deviceHeight ?? 0 });
       }
     }
-    return mine;
+    return mine || this.showing(tabId);
   }
 
-  /** A tab shown remotely. */
+  /** A tab is (or just was) shown remotely: its events must be kept from the agent. */
   showing(tabId: number): boolean {
-    for (const s of this.#sessions.values()) if (s.tabId === tabId && (s.viewing || s.emulated !== null)) return true;
+    for (const s of this.#sessions.values()) if (s.tabId === tabId) return true;
+    const until = this.#quiet.get(tabId);
+    if (until === undefined) return false;
+    if (this.#now() < until) return true;
+    this.#quiet.delete(tabId);
     return false;
   }
 
-  /** The person's input from the page. Refused unless the Space still waits in the handoff. */
-  async input(sid: string, input: RemoteInput): Promise<boolean> {
-    const s = this.#live(sid);
-    if (!s || !s.viewing || s.tabId === null) return false;
-    const tab = s.tabId;
-    const send = (method: string, params: Record<string, unknown>) => this.#deps.cdp(tab, method, params);
-    try {
+  /** Whether a Space has a remote session (the dock offers Take over then). */
+  active(spaceId: number): boolean {
+    for (const s of this.#sessions.values()) if (s.spaceId === spaceId) return true;
+    return false;
+  }
+
+  /** The person's input from the page, in order. Refused unless the session may still act;
+   *  checked again before every step. */
+  input(sid: string, input: RemoteInput): Promise<boolean> {
+    const s = this.#sessions.get(sid);
+    if (!s) return Promise.resolve(false);
+    return this.#enqueue(s, async () => {
+      const send = async (method: string, params: Record<string, unknown>) => {
+        if (this.#live(sid) !== s || !s.viewing) throw new Error('ended');
+        await this.#deps.cdpIfAttached(s.tabId, method, params);
+      };
       switch (input.type) {
         case 'tap': {
           const at = { x: input.x, y: input.y };
           await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
           await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', buttons: 1, clickCount: 1 });
-          await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', buttons: 0, clickCount: 1 });
+          // Release whatever was pressed, even if the session ended in between.
+          await this.#deps.cdpIfAttached(s.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', buttons: 0, clickCount: 1 });
           break;
         }
         case 'scroll':
@@ -160,73 +259,77 @@ export class RemoteRelay {
           const k = KEY_CODES[input.key];
           if (!k) return false;
           await send('Input.dispatchKeyEvent', { type: k.text ? 'keyDown' : 'rawKeyDown', key: input.key, code: k.code, windowsVirtualKeyCode: k.vk, ...(k.text ? { text: k.text } : {}) });
-          await send('Input.dispatchKeyEvent', { type: 'keyUp', key: input.key, code: k.code, windowsVirtualKeyCode: k.vk });
+          await this.#deps.cdpIfAttached(s.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: input.key, code: k.code, windowsVirtualKeyCode: k.vk });
           break;
         }
       }
       return true;
-    } catch {
-      return false;
-    }
+    }).then((r) => r === true);
   }
 
-  /** The page's Give back: the human Give back, which then ends the session. */
-  async giveBack(sid: string) {
-    const s = this.#live(sid);
-    if (!s) return;
-    await this.#deps.giveBack(s.spaceId).catch(() => this.end(sid, 'left', true));
+  /** The page's Give back: the human Give back, after the input sent before it. */
+  giveBack(sid: string): Promise<unknown> {
+    const s = this.#sessions.get(sid);
+    if (!s) return Promise.resolve();
+    return this.#enqueue(s, async () => {
+      if (this.#live(sid) !== s) return;
+      await this.#deps.giveBack(s.spaceId).catch(() => this.end(sid, 'left', true));
+    });
   }
 
   /** A Space's control changed. Anything but the same handoff ends its session. */
   controlChanged(spaceId: number, reason: string) {
     for (const s of [...this.#sessions.values()]) {
-      if (s.spaceId === spaceId && !inHandoff(this.#deps.control(spaceId), s.owner)) void this.end(s.sid, reason, true);
+      if (s.spaceId === spaceId && (!inHandoff(this.#deps.control(spaceId), s.owner) || this.#deps.handoffId(spaceId) !== s.handoffId)) {
+        void this.end(s.sid, reason, true);
+      }
     }
   }
 
   /** End every session of a Space (Take over, Stop, close). */
-  endSpace(spaceId: number, reason: string) {
-    for (const s of [...this.#sessions.values()]) if (s.spaceId === spaceId) void this.end(s.sid, reason, true);
+  endSpace(spaceId: number, reason: string): Promise<unknown> {
+    return Promise.all([...this.#sessions.values()].filter((s) => s.spaceId === spaceId).map((s) => this.end(s.sid, reason, true)));
   }
 
-  /** The debugger left a tab: its session cannot show it any more. */
-  tabDetached(tabId: number) {
-    for (const s of [...this.#sessions.values()]) {
-      if (s.tabId === tabId) {
-        s.viewing = false;
-        s.emulated = null;
-        void this.end(s.sid, 'detached', true);
-      }
-    }
+  /** The tab left its Space, closed, or lost its debugger. */
+  tabGone(tabId: number) {
+    for (const s of [...this.#sessions.values()]) if (s.tabId === tabId) void this.end(s.sid, 'detached', true);
+  }
+
+  /** The broker went away: its timers and pages are gone, so end everything here too. */
+  endAll(reason: string): Promise<unknown> {
+    return Promise.all([...this.#sessions.keys()].map((sid) => this.end(sid, reason, false)));
   }
 
   async end(sid: string, reason: string, tellBroker: boolean) {
     const s = this.#sessions.get(sid);
     if (!s) return;
     this.#sessions.delete(sid);
+    s.gen++;
+    this.#quiet.set(s.tabId, this.#now() + QUIET_MS);
     if (tellBroker) this.#deps.toBroker({ t: 'remoteEnded', sid, reason });
+    this.#deps.changed(s.spaceId);
     await this.#stop(s);
+    this.#quiet.set(s.tabId, this.#now() + QUIET_MS);
   }
 
   get size() {
     return this.#sessions.size;
   }
 
-  /** Stop the screencast and, unless the page may come back, put the agent's page size back. */
+  /** Stop the screencast and, unless the page may come back, put the agent's page size back.
+   *  Only on a tab that still has the debugger: teardown never attaches again. */
   async #stop(s: Session, restore = true) {
-    const tab = s.tabId;
-    if (tab === null) return;
     if (s.viewing) {
       s.viewing = false;
-      await this.#deps.cdp(tab, 'Page.stopScreencast').catch(() => {});
+      await this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast').catch(() => {});
     }
-    if (restore && s.emulated !== null) {
-      const tabId = s.emulated;
-      s.emulated = null;
-      const agent = this.#deps.agentMetrics(tabId);
+    if (restore && s.emulated) {
+      s.emulated = false;
+      const agent = this.#deps.agentMetrics(s.tabId);
       await (agent
-        ? this.#deps.cdp(tabId, 'Emulation.setDeviceMetricsOverride', agent)
-        : this.#deps.cdp(tabId, 'Emulation.clearDeviceMetricsOverride')
+        ? this.#deps.cdpIfAttached(s.tabId, 'Emulation.setDeviceMetricsOverride', agent)
+        : this.#deps.cdpIfAttached(s.tabId, 'Emulation.clearDeviceMetricsOverride')
       ).catch(() => {});
     }
   }

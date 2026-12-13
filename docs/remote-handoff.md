@@ -42,12 +42,15 @@ are away and the feature is on).
 2. You open the link. The first page to present it gets the session; the link then stops
    working for anyone else. If your phone locks or the page reloads, it reconnects with a key
    only that page holds.
-3. While the page is open, the tab is shown at your phone's screen size (a mobile viewport). Tap
+3. While the page is open, the handed-off tab is shown at your phone's screen size (a mobile
+   viewport). If you switch to another agent tab of the Space, or the sign-in opens a new tab in
+   the Space window, the page follows; your own tabs are never shown. Tap
    to click, drag to scroll, type in the box at the bottom and press **Send** (sent as text, so
    any keyboard, IME or password manager works), and use Enter, Delete, Tab and Esc.
 4. **Give back** is the same as the dock's Give back: the agent's `space_wait_for_control`
    returns, and the tab gets its normal size back.
 
+While the tab is shown on the phone, the dock on the computer says so and offers **Take over**.
 The session also ends, and the page says so, when someone at the computer presses Take over or
 Stop, when the agent takes control back, when the Space closes, when a newer link is made for the
 Space, and when the link expires.
@@ -65,18 +68,25 @@ Space, and when the link expires.
   page's own origin. The page is served with a strict Content-Security-Policy, no caching and no
   referrer, and removes the token from the address bar once read.
 - Your input is the person's input: it does not move the agent cursor, pass the agent's input
-  gate, or reach the agent or the MCP server. Screencast frames go only to the page, and request
-  bodies the tab sends while it is shown (a password form, for example) are left out of what
-  the agent receives.
-- Agent Space tabs cannot open the remote page: the extension blocks its addresses in the
-  browser, so an agent cannot use its own link to finish its own handoff.
+  gate, or reach the agent or the MCP server. It is checked again before every step, and runs in
+  the order you sent it. Screencast frames go only to the page. While the tab is shown (and for
+  three seconds after), none of its network events reach the agent, and the bodies of those
+  requests (a password form, for example) cannot be fetched later.
+- Browser tabs cannot open the remote page: the extension blocks its addresses in this Chrome
+  (in every tab, including yours), and the broker gives out no link until that block is in
+  place. So an agent cannot open its own link in a Space tab.
 - The broker log records sessions opening and closing, the Space and the reason. Never frames,
   text, keys or tokens.
 
-What it does not protect against: anyone who can read your chat with the agent can use an unused
-link before you do (it then stops working for you, and you see that). An agent with a shell on
-your computer can reach the link directly; that is outside what Overtake can prevent (see
-[SECURITY.md](../SECURITY.md)).
+What it does not protect against:
+
+- Anyone who can read your chat with the agent can use an unused link before you do (it then
+  stops working for you, and you see that).
+- The agent gets the link, so an agent that can run code on your computer can open it itself
+  and finish its own handoff. That includes a shell and `browser_run`, which is not a sandbox.
+  An agent with that much access can already act as you; see [SECURITY.md](../SECURITY.md).
+  Pairing your phone once at the computer, so a link only works there, would close this; it is
+  not in the prototype.
 
 ## Limits
 
@@ -89,5 +99,8 @@ your computer can reach the link directly; that is outside what Overtake can pre
 - Frames may stop while the Space window is minimized or covered on some systems; headless or
   isolated profiles should not have this problem. Not measured yet.
 - A Space the agent is recording cannot be shown remotely.
-- Network events other than request bodies (URLs, responses) still reach the agent while you
-  work, as with a local handoff.
+- A sign-in popup in a separate window is not followed; only tabs in the Space window are.
+- Text is sent with `Input.insertText`, which fires no key events: a code field split into one
+  box per digit may not move to the next box by itself. Tap each box, or use Tab.
+- After Give back the agent can still read the page itself, including what you typed into a
+  field that is still on screen, as after a local handoff.

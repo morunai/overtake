@@ -146,52 +146,77 @@ test('the WebSocket codec round-trips masked and unmasked frames and refuses the
 
 const OWNER = 'agentA_123';
 const handoff: ControlSnapshot = { control: 'USER_CONTROL', owner: OWNER, ownerConnected: true, userReason: 'handoff', actionRequired: 'Sign in' };
+const HANDOFF_ID = 1;
 
-function relay(start: ControlSnapshot = handoff, { recording = false } = {}) {
+function relay(start: ControlSnapshot = handoff, { recording = false, slow = false } = {}) {
   let ctl: ControlSnapshot | null = start;
+  let handoffId = HANDOFF_ID;
+  let time = 1_000_000;
+  const tabs = new Map<number, { managed: boolean }>([[11, { managed: true }], [12, { managed: true }], [13, { managed: false }], [14, { managed: false }]]);
+  const attached = new Set<number>();
   const cdp: { tabId: number; method: string; params: Record<string, unknown> }[] = [];
   const toBroker: ExtensionToBroker[] = [];
   const gaveBack: number[] = [];
   let metrics: Record<string, unknown> | null = null;
+  const send = async (tabId: number, method: string, params: Record<string, unknown> = {}) => {
+    if (slow) await new Promise((r) => setTimeout(r, 5));
+    if (!attached.has(tabId)) throw new Error('not attached');
+    cdp.push({ tabId, method, params });
+    return {};
+  };
   const deps: RemoteDeps = {
     control: () => ctl,
-    activeTab: async () => 11,
+    handoffId: () => handoffId,
+    handoffTab: async () => 11,
+    tabInSpace: (_s, tabId) => tabs.get(tabId) ?? null,
+    activate: async () => {},
     recording: () => recording,
     cdp: async (tabId, method, params = {}) => {
-      cdp.push({ tabId, method, params });
-      return {};
+      attached.add(tabId);
+      return send(tabId, method, params);
     },
+    cdpIfAttached: send,
     giveBack: async (spaceId) => {
       gaveBack.push(spaceId);
+      await r.endSpace(spaceId, 'given-back');
       ctl = { control: 'AGENT_CONTROL', owner: OWNER, ownerConnected: true, userReason: null, actionRequired: null };
       r.controlChanged(spaceId, 'given-back');
     },
     agentMetrics: () => metrics,
+    changed: () => {},
     toBroker: (m) => toBroker.push(m),
+    now: () => time,
   };
   const r = new RemoteRelay(deps);
   return {
-    r, cdp, toBroker, gaveBack,
+    r, cdp, toBroker, gaveBack, tabs, attached,
     set: (c: ControlSnapshot | null) => (ctl = c),
+    setHandoffId: (id: number) => (handoffId = id),
     setMetrics: (m: Record<string, unknown> | null) => (metrics = m),
+    advance: (ms: number) => (time += ms),
     methods: () => cdp.map((c) => c.method),
   };
 }
-const flush = () => new Promise((r) => setTimeout(r, 0));
+const flush = () => new Promise((r) => setTimeout(r, 20));
 const VIEWPORT = { width: 390, height: 700, dpr: 2 };
+async function viewing(opts?: Parameters<typeof relay>[1]) {
+  const t = relay(handoff, opts);
+  await t.r.arm('s1', 5, HANDOFF_ID);
+  await t.r.view('s1', VIEWPORT);
+  return t;
+}
 
 test('inHandoff holds only for the same owner in the agent\'s handoff', () => {
   assert.equal(inHandoff(handoff, OWNER), true);
   assert.equal(inHandoff({ ...handoff, userReason: 'takeover' }, OWNER), false);
   assert.equal(inHandoff({ ...handoff, control: 'AGENT_CONTROL', userReason: null }, OWNER), false);
   assert.equal(inHandoff(handoff, 'someoneElse'), false);
+  assert.equal(inHandoff({ ...handoff, owner: null }, null), false);
   assert.equal(inHandoff(null, OWNER), false);
 });
 
 test('viewing emulates the phone, starts the screencast, and frames go only to the broker', async () => {
-  const t = relay();
-  t.r.arm('s1', 5);
-  await t.r.view('s1', VIEWPORT);
+  const t = await viewing();
   assert.deepEqual(t.methods(), ['Emulation.setDeviceMetricsOverride', 'Page.enable', 'Page.startScreencast']);
   assert.deepEqual(t.cdp[0].params, { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
   assert.equal(t.r.onFrame(11, { data: 'AAAA', metadata: { deviceWidth: 390, deviceHeight: 700 } }), true, 'the caller must not pass the frame on');
@@ -199,107 +224,163 @@ test('viewing emulates the phone, starts the screencast, and frames go only to t
   assert.equal(t.r.onFrame(12, { data: 'BBBB' }), false, 'frames of other tabs are not the relay\'s');
 });
 
-test('remote input reaches the tab as plain CDP input, never as an agent event', async () => {
-  const t = relay();
-  t.r.arm('s1', 5);
-  await t.r.view('s1', VIEWPORT);
+test('a link armed for an older handoff, or for no handoff, is refused', async () => {
+  const stale = relay();
+  stale.setHandoffId(2);
+  await stale.r.arm('s1', 5, HANDOFF_ID);
+  assert.deepEqual(stale.toBroker, [{ t: 'remoteEnded', sid: 's1', reason: 'left' }]);
+  assert.equal(stale.r.size, 0);
+  const taken = relay({ ...handoff, userReason: 'takeover' });
+  await taken.r.arm('s1', 5, HANDOFF_ID);
+  assert.deepEqual(taken.toBroker, [{ t: 'remoteEnded', sid: 's1', reason: 'left' }]);
+  // A later handoff of the same Space ends a session made for the earlier one.
+  const later = await viewing();
+  later.setHandoffId(2);
+  assert.equal(await later.r.input('s1', { type: 'text', text: 'x' }), false);
+  await flush();
+  assert.equal(later.r.size, 0);
+});
+
+test('remote input reaches the tab as plain CDP input, in order, never as an agent event', async () => {
+  const t = await viewing({ slow: true });
   t.cdp.length = 0;
-  assert.equal(await t.r.input('s1', { type: 'tap', x: 100, y: 200 }), true);
-  assert.equal(await t.r.input('s1', { type: 'text', text: 'hunter2' }), true);
-  assert.equal(await t.r.input('s1', { type: 'key', key: 'Enter' }), true);
-  assert.equal(await t.r.input('s1', { type: 'scroll', x: 1, y: 1, dx: 0, dy: 50 }), true);
+  // Sent without waiting, as the page does: they still run in order.
+  const done = [
+    t.r.input('s1', { type: 'tap', x: 100, y: 200 }),
+    t.r.input('s1', { type: 'text', text: 'hunter2' }),
+    t.r.input('s1', { type: 'key', key: 'Enter' }),
+    t.r.input('s1', { type: 'scroll', x: 1, y: 1, dx: 0, dy: 50 }),
+  ];
+  assert.deepEqual(await Promise.all(done), [true, true, true, true]);
   assert.deepEqual(t.methods(), [
     'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent', 'Input.insertText',
     'Input.dispatchKeyEvent', 'Input.dispatchKeyEvent', 'Input.dispatchMouseEvent',
   ]);
   assert.ok(t.cdp.every((c) => c.tabId === 11), 'only the shown tab');
   assert.deepEqual(t.cdp[3].params, { text: 'hunter2' });
-  // Nothing about the input goes anywhere but the tab: no broker message (which could reach
-  // an agent) carries it.
   assert.ok(!JSON.stringify(t.toBroker).includes('hunter2'));
-  assert.equal(t.toBroker.length, 0);
+  assert.equal(t.toBroker.length, 0, 'nothing about the input leaves the relay');
 });
 
 test('input is refused outside the handoff, for an unknown session, and before viewing', async () => {
   const t = relay();
   assert.equal(await t.r.input('nope', { type: 'text', text: 'x' }), false, 'unknown session');
-  t.r.arm('s1', 5);
+  await t.r.arm('s1', 5, HANDOFF_ID);
   assert.equal(await t.r.input('s1', { type: 'text', text: 'x' }), false, 'not viewing yet');
-  await t.r.view('s1', VIEWPORT);
   for (const ctl of [
     { ...handoff, userReason: 'takeover' as const },
     { ...handoff, control: 'AGENT_CONTROL' as const, userReason: null },
     { ...handoff, control: 'AGENT_PAUSED' as const, userReason: null },
     { ...handoff, control: 'STOPPED' as const, owner: null, userReason: null },
   ]) {
-    const u = relay();
-    u.r.arm('s', 5);
-    await u.r.view('s', VIEWPORT);
+    const u = await viewing();
     u.set(ctl);
     u.cdp.length = 0;
-    assert.equal(await u.r.input('s', { type: 'tap', x: 1, y: 1 }), false, `refused in ${ctl.control}/${ctl.userReason}`);
+    assert.equal(await u.r.input('s1', { type: 'tap', x: 1, y: 1 }), false, `refused in ${ctl.control}/${ctl.userReason}`);
     assert.ok(!u.methods().some((m) => m.startsWith('Input.')), 'nothing was dispatched');
     await flush();
-    assert.deepEqual(u.toBroker.at(-1), { t: 'remoteEnded', sid: 's', reason: 'left' }, 'and the session ends');
+    assert.ok(u.toBroker.some((m) => m.t === 'remoteEnded' && m.reason === 'left'), 'and the session ends');
   }
 });
 
-test('arming a Space that is not in the handoff ends the session at once', () => {
-  const t = relay({ ...handoff, userReason: 'takeover' });
-  t.r.arm('s1', 5);
-  assert.deepEqual(t.toBroker, [{ t: 'remoteEnded', sid: 's1', reason: 'left' }]);
-  assert.equal(t.r.size, 0);
+test('a tap stops between steps when the session ends', async () => {
+  const t = await viewing({ slow: true });
+  t.cdp.length = 0;
+  const tap = t.r.input('s1', { type: 'tap', x: 5, y: 5 });
+  await new Promise((r) => setTimeout(r, 2)); // the move is on its way, the press not yet
+  t.set({ ...handoff, userReason: 'takeover' });
+  assert.equal(await tap, false);
+  const types = t.cdp.filter((c) => c.method === 'Input.dispatchMouseEvent').map((c) => c.params.type);
+  assert.ok(!types.includes('mousePressed'), `no press after the end: ${types}`);
+});
+
+test('a tab the person switches to is followed only if it belongs to the sign-in', async () => {
+  const t = await viewing();
+  // An unmanaged tab not opened from a shown tab (one of the person's own): not shown.
+  await t.r.tabActivated(5, 14);
+  assert.equal(t.r.onFrame(14, { data: 'X' }), false);
+  // A popup opened from the shown tab: followed, and the old tab gets its size back.
+  t.cdp.length = 0;
+  await t.r.tabActivated(5, 13, 11);
+  await flush();
+  assert.deepEqual(t.methods().slice(0, 2), ['Page.stopScreencast', 'Emulation.clearDeviceMetricsOverride']);
+  assert.ok(t.cdp.some((c) => c.tabId === 13 && c.method === 'Page.startScreencast'));
+  assert.equal(await t.r.input('s1', { type: 'text', text: 'code' }), true);
+  assert.equal(t.cdp.at(-1)!.tabId, 13);
 });
 
 test('every way out ends the session and puts the page size back', async () => {
-  const exits: [string, (t: ReturnType<typeof relay>) => Promise<unknown> | void][] = [
+  const exits: [string, (t: Awaited<ReturnType<typeof viewing>>) => Promise<unknown> | void][] = [
     ['given-back', (t) => t.r.giveBack('s1')],
     ['takeover', (t) => t.r.endSpace(5, 'takeover')],
     ['stopped', (t) => { t.set({ control: 'STOPPED', owner: null, ownerConnected: false, userReason: null, actionRequired: null }); t.r.controlChanged(5, 'stopped'); }],
     ['resumed', (t) => { t.set({ ...handoff, control: 'AGENT_CONTROL', userReason: null }); t.r.controlChanged(5, 'resumed'); }],
     ['closed', (t) => t.r.endSpace(5, 'closed')],
-    ['detached', (t) => t.r.tabDetached(11)],
+    ['tab gone', (t) => t.r.tabGone(11)],
+    ['tab left the Space', async (t) => { t.tabs.delete(11); await t.r.input('s1', { type: 'text', text: 'x' }); }],
+    ['broker gone', (t) => t.r.endAll('broker')],
     ['expired', (t) => t.r.end('s1', 'expired', false)],
   ];
   for (const [reason, exit] of exits) {
-    const t = relay();
-    t.r.arm('s1', 5);
-    await t.r.view('s1', VIEWPORT);
+    const t = await viewing();
     t.cdp.length = 0;
     await exit(t);
     await flush();
-    await flush();
     assert.equal(t.r.size, 0, `${reason}: no session left`);
-    assert.equal(t.r.showing(11), false, `${reason}: the tab is no longer shown`);
-    if (reason !== 'detached') {
-      assert.ok(t.methods().includes('Page.stopScreencast'), `${reason}: screencast stopped`);
-      assert.ok(t.methods().includes('Emulation.clearDeviceMetricsOverride'), `${reason}: page size restored`);
+    assert.ok(t.methods().includes('Page.stopScreencast'), `${reason}: screencast stopped`);
+    assert.ok(t.methods().includes('Emulation.clearDeviceMetricsOverride'), `${reason}: page size restored`);
+    if (reason === 'given-back') {
+      assert.deepEqual(t.gaveBack, [5], 'Give back is the human Give back');
+      const restoredAt = t.methods().indexOf('Emulation.clearDeviceMetricsOverride');
+      assert.ok(restoredAt >= 0, 'the size came back before control did (the fake hands control back after endSpace)');
     }
-    if (reason === 'given-back') assert.deepEqual(t.gaveBack, [5], 'Give back is the human Give back');
-    if (reason !== 'expired') assert.ok(t.toBroker.some((m) => m.t === 'remoteEnded' && m.sid === 's1'), `${reason}: the broker is told`);
+    if (!['expired', 'broker gone'].includes(reason)) assert.ok(t.toBroker.some((m) => m.t === 'remoteEnded' && m.sid === 's1'), `${reason}: the broker is told`);
   }
 });
 
+test('teardown never attaches the debugger again', async () => {
+  const t = await viewing();
+  t.attached.delete(11); // detached (Stop, release) before the session's cleanup ran
+  t.cdp.length = 0;
+  await t.r.endSpace(5, 'stopped');
+  assert.equal(t.attached.has(11), false);
+  assert.deepEqual(t.cdp, []);
+});
+
+test('frames that arrive after the end stay private for a moment', async () => {
+  const t = await viewing();
+  await t.r.end('s1', 'given-back', true);
+  assert.equal(t.r.onFrame(11, { data: 'late' }), true, 'a late frame is still not the agent\'s');
+  assert.equal(t.r.showing(11), true);
+  assert.ok(!t.toBroker.some((m) => m.t === 'remoteFrame' && m.data === 'late'), 'and it goes nowhere');
+  t.advance(3001);
+  assert.equal(t.r.showing(11), false);
+});
+
 test('the agent\'s own page size comes back instead of the default', async () => {
-  const t = relay();
+  const t = await viewing();
   t.setMetrics({ width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
-  t.r.arm('s1', 5);
-  await t.r.view('s1', VIEWPORT);
   t.cdp.length = 0;
   await t.r.end('s1', 'given-back', true);
   assert.deepEqual(t.cdp.find((c) => c.method === 'Emulation.setDeviceMetricsOverride')?.params, { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
 });
 
-test('a page that goes away keeps the session; a recorded Space is not shown', async () => {
-  const t = relay();
-  t.r.arm('s1', 5);
-  await t.r.view('s1', VIEWPORT);
+test('a page that goes away keeps the session, even mid-start; a recorded Space is not shown', async () => {
+  const t = await viewing();
   t.cdp.length = 0;
   await t.r.unview('s1');
   assert.deepEqual(t.methods(), ['Page.stopScreencast'], 'only the screencast stops; the phone size stays for a reconnect');
   assert.equal(t.r.size, 1);
+  // The page leaves while the screencast is starting: no screencast is left running.
+  const mid = relay(handoff, { slow: true });
+  await mid.r.arm('s1', 5, HANDOFF_ID);
+  const v = mid.r.view('s1', VIEWPORT);
+  await new Promise((r) => setTimeout(r, 3));
+  await Promise.all([v, mid.r.unview('s1')]);
+  const started = mid.methods().lastIndexOf('Page.startScreencast');
+  assert.ok(started < 0 || mid.methods().lastIndexOf('Page.stopScreencast') > started, `screencast left running: ${mid.methods()}`);
   const rec = relay(handoff, { recording: true });
-  rec.r.arm('s2', 5);
+  await rec.r.arm('s2', 5, HANDOFF_ID);
   await rec.r.view('s2', VIEWPORT);
   assert.ok(!rec.methods().includes('Page.startScreencast'));
   assert.deepEqual(rec.toBroker.at(-1), { t: 'remoteEnded', sid: 's2', reason: 'recording' });

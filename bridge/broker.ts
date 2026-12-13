@@ -170,6 +170,11 @@ function onExtensionMessage(msg: ExtensionToBroker) {
       }
       return;
     }
+    case 'remoteReady': {
+      remoteReady = msg.ok === true;
+      log('remote handoff', remoteReady ? 'ready' : 'not ready: the extension could not block the remote page in tabs');
+      return;
+    }
     case 'remoteEnded': {
       if (remote && typeof msg.sid === 'string') {
         endingFromExtension = msg.sid;
@@ -276,20 +281,26 @@ async function listen() {
  *  passes it to the person (through chat, for example); the token in it works once. */
 function withRemoteLink(result: unknown): unknown {
   const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
+  const { handoffId, ...rest } = r;
   if (!remote) {
-    return { ...r, remote: { enabled: false, message: 'Remote handoff is off. The person can turn it on with {"remoteHandoff": {"enabled": true}} in ~/.overtake/settings.json, then restart Chrome.' } };
+    return { ...rest, remote: { enabled: false, message: 'Remote handoff is off. The person can turn it on with {"remoteHandoff": {"enabled": true}} in ~/.overtake/settings.json, then restart Chrome.' } };
+  }
+  if (!remoteReady) {
+    return { ...rest, remote: { enabled: false, message: 'Remote handoff is on but not ready: the extension could not keep agent tabs away from the remote page. Update and reload the extension.' } };
   }
   const spaceId = Number(r.spaceId);
-  if (!Number.isInteger(spaceId)) return r;
+  if (!Number.isInteger(spaceId) || typeof handoffId !== 'number') return rest;
   const { sid, token, expiresAt } = remote.sessions.create(spaceId);
-  sendToExtension({ t: 'remote', sid, spaceId, op: 'arm' });
+  sendToExtension({ t: 'remote', sid, spaceId, op: 'arm', handoffId });
   log('remote session ready, Space', spaceId);
-  return { ...r, remote: { enabled: true, url: remote.link(token), expiresAt: new Date(expiresAt).toISOString(), note: 'Send this link to the person. It works once, only for this Space, and ends on Give back, Take over, Stop, or expiry.' } };
+  return { ...rest, remote: { enabled: true, url: remote.link(token), expiresAt: new Date(expiresAt).toISOString(), note: 'Send this link to the person. It works once, only for this Space, and ends on Give back, Take over, Stop, or expiry.' } };
 }
 
 const server = await listen();
 let remote: RemoteServer | null = null;
 let endingFromExtension: string | null = null;
+// Links are given out only after the extension blocked the remote page in agent tabs.
+let remoteReady = false;
 const remoteCfg = remoteSettings(p.home);
 if (server && remoteCfg.enabled) {
   const r = new RemoteServer(remoteCfg, {

@@ -26,6 +26,7 @@ interface OverlayState {
   error: string | null;
   suppressForeignFrames: boolean;
   recording?: 'live' | 'clean' | null;
+  remote?: boolean;
 }
 
 import { childAt, installFrameOwnerLookup, nearPath } from './frame-input.ts';
@@ -579,6 +580,11 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           t1 = 'Your turn';
           t2 = s.actionRequired || `${who.label} needs your help`;
           show.giveback = s.ownerConnected;
+          // Shown on the person's phone: Take over here ends that.
+          if (s.remote) {
+            t2 = `On your phone: ${t2}`;
+            show.takeover = true;
+          }
         } else if (s.userReason === 'takeover') {
           t1 = "You're in control";
           t2 = s.ownerConnected ? `${who.label} is waiting` : `${who.label} disconnected`;

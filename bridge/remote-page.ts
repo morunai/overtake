@@ -113,6 +113,7 @@ export const PAGE_JS = `(() => {
   let down = null, moved = false, last = null, pendingScroll = null;
   img.addEventListener('pointerdown', (e) => {
     e.preventDefault();
+    img.setPointerCapture(e.pointerId);
     down = { x: e.clientX, y: e.clientY };
     last = down;
     moved = false;
@@ -157,6 +158,12 @@ export const PAGE_JS = `(() => {
     $('giveback').disabled = true;
     send({ type: 'giveback' });
     status('Giving control back...');
+  });
+
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => send({ type: 'viewport', viewport: viewport() }), 300);
   });
 
   connect(true);
