@@ -141,7 +141,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if ((e.type !== 'mousedown' && e.type !== 'mouseup') || (e as MouseEvent).button !== 0) return;
     const target = e.composedPath()[0];
     if (!admitted) {
-      if (agentPress && !agentPress.up) agentPress.disturbed = true;
+      if (agentPress && !agentPress.up && !agentPress.disturbed) {
+        agentPress.disturbed = true;
+        // Told at once: if this document later cannot answer for the click, the worker knows
+        // the human was in the way, and that the click is in doubt.
+        void chrome.runtime.sendMessage({ type: 'overtake:click-disturbed' }).catch(() => {});
+      }
     } else if (e.type === 'mousedown') agentPress = { down: target, disturbed: false, clicked: false };
     else if (agentPress) {
       agentPress.up = target;

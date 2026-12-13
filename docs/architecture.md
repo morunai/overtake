@@ -161,7 +161,8 @@ them, so two more rules keep it from changing the agent's click:
   release, the document reports what the page saw, and nothing is repeated: when the press and
   release hit the same element and the page saw no click at all, the agent gets
   `INPUT_INTERRUPTED` saying no click event reached the page; when they hit different elements,
-  or a live document does not answer, it says the click could not be confirmed. Each time it adds
+  or a live document does not answer after the page reported a human button event during the
+  burst, it says the click could not be confirmed (a slow answer alone does not fail a click). Each time it adds
   that the page did get the press and release and may have reacted, to check the page before
   retrying, and the dispatched step count; for a double click it says the earlier click went
   through. A pointer drag's release is not reported (it needs no click), and a pause or a

@@ -339,9 +339,8 @@ test('a pause at the same moment is reported as a pause, not as a lost click', a
   }
 });
 
-test('a click whose release the page does not answer for is reported as unconfirmed, not as done', async () => {
-  const page = await openPage('unanswered');
-  // The page never answers the revocation of the release step's permit (the third step).
+/** The page never answers the revocation of the release step's permit (the third revocation). */
+async function holdReleaseRevocation() {
   await h.eval(sw, `(() => {
     const sendMessage = chrome.tabs.sendMessage;
     let revokes = 0;
@@ -352,18 +351,35 @@ test('a click whose release the page does not answer for is reported as unconfir
       return answer;
     };
   })()`);
+}
+
+test('a click whose release the page does not answer for is not failed when nothing was in the way', async () => {
+  // As after a click that starts a download, on a slow machine: the revocation goes unanswered.
+  const page = await openPage('unanswered-alone');
+  await holdReleaseRevocation();
   try {
-    await assert.rejects(A.call('browser_click', { tabId: space.tabId, target: '#btn' }), (e: Error) => {
-      assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
-      assert.match(e.message, /Whether this click reached the page could not be confirmed/);
-      return true;
-    });
+    await A.call('browser_click', { tabId: space.tabId, target: '#btn' });
+    assert.equal(await count(page), '1');
   } finally {
     await h.eval(sw, 'unanswered.restore()');
   }
-  void page;
 });
 
+test('a click whose release the page does not answer for, after a human press, is reported as unconfirmed', async () => {
+  const page = await openPage('unanswered');
+  const away = await center(page, '#fetch');
+  await holdReleaseRevocation();
+  try {
+    const r = await race('before', 'mouseReleased', () => A.call('browser_click', { tabId: space.tabId, target: '#btn' }), () => human(page, away, 'press'));
+    assert.equal(r.status, 'rejected');
+    const e = (r as PromiseRejectedResult).reason as Error;
+    assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
+    assert.match(e.message, /Whether this click reached the page could not be confirmed/);
+  } finally {
+    await h.eval(sw, 'unanswered.restore()');
+    await human(page, away, 'release');
+  }
+});
 
 test('a revocation from another burst does not take the lost-click report of this one', async () => {
   const page = await openPage('other-burst');
