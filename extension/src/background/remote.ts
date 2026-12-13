@@ -52,10 +52,15 @@ interface Session {
   /** Bumped by view and unview: work started for an older value stops. */
   gen: number;
   viewing: boolean;
-  /** Set while the tab carries this session's mobile viewport. */
+  /** Set while the tab carries this session's mobile viewport (or a command for it is out). */
   emulated: boolean;
-  /** Operations from the page run one after another. */
+  /** The viewport last sent, so a page that comes back at the same size sends nothing again. */
+  emulatedAs: string | null;
+  /** Showing the tab (view, unview, tab switches) runs one after another. */
   queue: Promise<unknown>;
+  /** The person's input runs one after another, and Give back after the input sent before it.
+   *  Kept apart from showing: a slow screencast start never holds Give back. */
+  inputs: Promise<unknown>;
 }
 
 const KEY_CODES: Record<string, { code: string; vk: number; text?: string }> = {
@@ -76,17 +81,28 @@ const QUIET_MS = 3000;
 const STEP_MS = 4000;
 const TEARDOWN_MS = 1500;
 
+/** What the relay did lately, for diagnosis: step names, timings, end reasons and Chrome's
+ *  error messages. Never input, text or frames. The service worker keeps the last 100. */
+export const remoteLog: string[] = [];
+function note(text: string) {
+  remoteLog.push(`${new Date().toISOString()} ${text}`);
+  if (remoteLog.length > 100) remoteLog.shift();
+  console.warn(`overtake remote handoff: ${text}`);
+}
+
+class StepTimeout extends Error {}
+
 function bounded<T>(p: Promise<T>, ms: number, what = 'a step'): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   const started = Date.now();
   return Promise.race([p, new Promise<T>((_, reject) => {
     timer = setTimeout(() => {
-      console.warn(`overtake remote handoff: ${what} took over ${ms} ms`);
-      reject(new Error('timeout'));
+      note(`${what} took over ${ms} ms`);
+      reject(new StepTimeout(`${what} timed out`));
     }, ms);
   })]).finally(() => {
     clearTimeout(timer);
-    if (Date.now() - started > 500) console.warn(`overtake remote handoff: ${what} took ${Date.now() - started} ms`);
+    if (Date.now() - started > 500) note(`${what} took ${Date.now() - started} ms`);
   });
 }
 
@@ -129,7 +145,8 @@ export class RemoteRelay {
       return;
     }
     for (const s of [...this.#sessions.values()]) if (s.spaceId === spaceId) void this.end(s.sid, 'replaced', true);
-    this.#sessions.set(sid, { sid, spaceId, owner, handoffId, tabId, allowed: new Set([tabId]), viewport: null, gen: 0, viewing: false, emulated: false, queue: Promise.resolve() });
+    this.#sessions.set(sid, { sid, spaceId, owner, handoffId, tabId, allowed: new Set([tabId]), viewport: null, gen: 0, viewing: false, emulated: false, emulatedAs: null, queue: Promise.resolve(), inputs: Promise.resolve() });
+    note(`session opened for Space ${spaceId}`);
     this.#deps.changed(spaceId);
   }
 
@@ -154,6 +171,12 @@ export class RemoteRelay {
     return run;
   }
 
+  #enqueueInput<T>(s: Session, op: () => Promise<T>): Promise<T | undefined> {
+    const run = s.inputs.then(op, op).catch(() => undefined);
+    s.inputs = run;
+    return run;
+  }
+
   /** The person's page is open: show the tab at the phone's size. */
   async view(sid: string, viewport: RemoteViewport): Promise<unknown> {
     await this.#arming.get(sid);
@@ -169,11 +192,10 @@ export class RemoteRelay {
       try {
         await bounded(this.#deps.activate(s.tabId), STEP_MS, 'activate');
         if (!ok()) return;
-        await bounded(this.#deps.cdp(s.tabId, 'Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: viewport.dpr, mobile: true }), STEP_MS, 'setDeviceMetricsOverride');
-        s.emulated = true;
-        if (!ok()) return;
         await bounded(this.#deps.cdp(s.tabId, 'Page.enable'), STEP_MS, 'Page.enable');
         if (!ok()) return;
+        // The screencast first: while it runs Chrome paints the tab, and a covered or
+        // unfocused window then applies the page size below without waiting for a repaint.
         s.viewing = true;
         await bounded(this.#deps.cdp(s.tabId, 'Page.startScreencast', {
           format: 'jpeg', quality: 60, everyNthFrame: 1,
@@ -181,16 +203,31 @@ export class RemoteRelay {
           maxHeight: Math.round(Math.min(viewport.height * viewport.dpr, 2400)),
         }), STEP_MS, 'startScreencast');
         started = true;
-      } catch {
+        if (!ok()) return;
+        const size = JSON.stringify([viewport.width, viewport.height, viewport.dpr]);
+        if (s.emulatedAs !== size) {
+          // Marked before it is sent: if Chrome holds it, the teardown still puts the size back.
+          s.emulated = true;
+          s.emulatedAs = size;
+          await bounded(this.#deps.cdp(s.tabId, 'Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: viewport.dpr, mobile: true }), STEP_MS, 'setDeviceMetricsOverride');
+        }
+      } catch (e) {
+        // A held command is not the end: Chrome runs it when it paints the tab again, and the
+        // page's next size or reconnect tries again. Anything else means the tab is gone.
+        if (e instanceof StepTimeout) {
+          s.emulatedAs = null;
+          return;
+        }
+        note(`showing the tab failed: ${e instanceof Error ? e.message : String(e)}`);
         return this.end(sid, 'detached', true);
       } finally {
         // An unview or the end came while this ran: undo what it started after they cleaned up.
-        if (s.gen !== gen || !this.#sessions.has(sid)) {
-          if (started || s.viewing) {
-            s.viewing = false;
-            await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS, 'stopScreencast').catch(() => {});
-          }
-          if (!this.#sessions.has(sid) && s.emulated) await this.#stop(s);
+        if (!this.#sessions.has(sid)) {
+          if (started) s.viewing = true;
+          await this.#stop(s);
+        } else if (s.gen !== gen && (started || s.viewing)) {
+          s.viewing = false;
+          await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS, 'stopScreencast').catch(() => {});
         }
       }
     });
@@ -211,6 +248,7 @@ export class RemoteRelay {
         await this.#stop(old as Session);
         s.viewing = false;
         s.emulated = false;
+        s.emulatedAs = null;
         s.tabId = tabId;
       });
       if (viewport && this.#sessions.get(s.sid) === s) await this.view(s.sid, viewport);
@@ -264,7 +302,10 @@ export class RemoteRelay {
     await this.#arming.get(sid);
     const s = this.#sessions.get(sid);
     if (!s) return false;
-    return this.#enqueue(s, async () => {
+    // Input waits for the tab to be shown (what the person tapped on); Give back only for input.
+    const shown = s.queue;
+    return this.#enqueueInput(s, async () => {
+      await shown;
       const send = async (method: string, params: Record<string, unknown>) => {
         if (this.#live(sid) !== s || !s.viewing) throw new Error('ended');
         await bounded(this.#deps.cdpIfAttached(s.tabId, method, params), STEP_MS, method);
@@ -301,7 +342,7 @@ export class RemoteRelay {
     await this.#arming.get(sid);
     const s = this.#sessions.get(sid);
     if (!s) return Promise.resolve();
-    return this.#enqueue(s, async () => {
+    return this.#enqueueInput(s, async () => {
       if (this.#live(sid) !== s) return;
       await this.#deps.giveBack(s.spaceId).catch(() => this.end(sid, 'left', true));
     });
@@ -338,6 +379,7 @@ export class RemoteRelay {
     this.#sessions.delete(sid);
     s.gen++;
     this.#quiet.set(s.tabId, this.#now() + QUIET_MS);
+    note(`session for Space ${s.spaceId} ended: ${reason}`);
     if (tellBroker) this.#deps.toBroker({ t: 'remoteEnded', sid, reason });
     this.#deps.changed(s.spaceId);
     await this.#stop(s);
@@ -351,18 +393,19 @@ export class RemoteRelay {
   /** Stop the screencast and, unless the page may come back, put the agent's page size back.
    *  Only on a tab that still has the debugger: teardown never attaches again. */
   async #stop(s: Session, restore = true) {
-    if (s.viewing) {
-      s.viewing = false;
-      await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS, 'stopScreencast').catch(() => {});
-    }
+    // The page size first, while the screencast still keeps the tab painted: Chrome applies
+    // it at once then. Waited for only briefly, so Give back never hangs on a covered window.
     if (restore && s.emulated) {
       s.emulated = false;
+      s.emulatedAs = null;
       const agent = this.#deps.agentMetrics(s.tabId);
-      // Sent at once; Chrome applies it when it paints the tab again. Waited for only briefly,
-      // so Give back never hangs on a covered window.
       await bounded(agent
         ? this.#deps.cdpIfAttached(s.tabId, 'Emulation.setDeviceMetricsOverride', agent)
         : this.#deps.cdpIfAttached(s.tabId, 'Emulation.clearDeviceMetricsOverride'), TEARDOWN_MS, 'restore page size').catch(() => {});
+    }
+    if (s.viewing) {
+      s.viewing = false;
+      await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS, 'stopScreencast').catch(() => {});
     }
   }
 }

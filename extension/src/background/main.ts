@@ -9,7 +9,7 @@ import { PanelHub } from './panel-hub.ts';
 import { FrameInput, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, InputLedger } from './input-deadline.ts';
-import { RemoteRelay } from './remote.ts';
+import { RemoteRelay, remoteLog } from './remote.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
@@ -1876,6 +1876,9 @@ const remoteRelay = new RemoteRelay({
   },
   toBroker: (msg) => brokerSend(msg),
 });
+
+// The relay's recent steps and end reasons (no input, no frames), for tests and bug reports.
+(globalThis as Record<string, unknown>).overtakeRemoteLog = remoteLog;
 
 function remoteActive(spaceId: number): boolean {
   try {

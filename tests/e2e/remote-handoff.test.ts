@@ -56,8 +56,9 @@ async function openPhone(token: string) {
   return phone;
 }
 
-// The extension's own warnings (slow steps), printed at the end to diagnose CI runs.
+// The relay's log and the test's own marks, printed at the end to diagnose CI runs.
 const workerLog: string[] = [];
+let workerSession: string | null = null;
 
 before(async () => {
   port = await freePort();
@@ -66,13 +67,7 @@ before(async () => {
   const worker = targetInfos.find((t: { type: string; url: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
   if (worker) {
     const { sessionId } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
-    h.browser.listeners.add((m) => {
-      if (m.sessionId === sessionId && m.method === 'Runtime.consoleAPICalled') {
-        const text = (m.params.args ?? []).map((a: { value?: unknown }) => String(a.value ?? '')).join(' ');
-        if (/remote handoff/.test(text)) workerLog.push(`${new Date().toISOString()} ${text}`);
-      }
-    });
-    await h.browser.send('Runtime.enable', {}, sessionId);
+    workerSession = sessionId;
   }
   A = await h.agent('remote handoff');
   const s = await A.call('spaces_create', { name: 'remote handoff', url: `${SITE}/` });
@@ -86,7 +81,12 @@ before(async () => {
 });
 
 after(async () => {
-  if (workerLog.length) console.log(`extension remote handoff log:\n${workerLog.join('\n')}`);
+  // The relay's own log (steps, timings, end reasons), read from the service worker.
+  if (workerSession) {
+    const r = await h.browser.send('Runtime.evaluate', { expression: 'JSON.stringify(globalThis.overtakeRemoteLog ?? [])', returnByValue: true }, workerSession).catch(() => null);
+    for (const line of JSON.parse(r?.result?.value ?? '[]') as string[]) workerLog.push(`${line} (relay)`);
+  }
+  if (workerLog.length) console.log(`extension remote handoff log:\n${workerLog.sort().join('\n')}`);
   await h.stop();
 });
 
@@ -239,7 +239,9 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
 
     // Reload the page: it reconnects with its own key, the token is not needed again.
     mark('reload');
+    await phone.ev('window.beforeReload = true');
     await phone.cdp.send('Page.reload', {}, phone.sessionId);
+    await until('the page reloads', async () => (await phone.ev<boolean>('window.beforeReload === undefined').catch(() => false)) === true, 15_000);
     await until('the page reconnects', async () => /Connected/.test(await phone.status().catch(() => '')), 15_000);
     mark('reconnected');
     await until('a frame is shown again', async () => (await phone.ev<number>(`document.getElementById('frame').naturalWidth`)) > 0, 15_000);

@@ -217,8 +217,9 @@ test('inHandoff holds only for the same owner in the agent\'s handoff', () => {
 
 test('viewing emulates the phone, starts the screencast, and frames go only to the broker', async () => {
   const t = await viewing();
-  assert.deepEqual(t.methods(), ['Emulation.setDeviceMetricsOverride', 'Page.enable', 'Page.startScreencast']);
-  assert.deepEqual(t.cdp[0].params, { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
+  // The screencast first: it keeps the tab painted, so the page size applies at once.
+  assert.deepEqual(t.methods(), ['Page.enable', 'Page.startScreencast', 'Emulation.setDeviceMetricsOverride']);
+  assert.deepEqual(t.cdp[2].params, { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
   assert.equal(t.r.onFrame(11, { data: 'AAAA', metadata: { deviceWidth: 390, deviceHeight: 700 } }), true, 'the caller must not pass the frame on');
   assert.deepEqual(t.toBroker, [{ t: 'remoteFrame', sid: 's1', data: 'AAAA', width: 390, height: 700 }]);
   assert.equal(t.r.onFrame(12, { data: 'BBBB' }), false, 'frames of other tabs are not the relay\'s');
@@ -232,7 +233,7 @@ test('the page\'s first messages wait for the session to be armed', async () => 
   const i = t.r.input('s1', { type: 'text', text: 'early' });
   await Promise.all([armed, v]);
   assert.equal(await i, true);
-  assert.deepEqual(t.methods(), ['Emulation.setDeviceMetricsOverride', 'Page.enable', 'Page.startScreencast', 'Input.insertText']);
+  assert.deepEqual(t.methods(), ['Page.enable', 'Page.startScreencast', 'Emulation.setDeviceMetricsOverride', 'Input.insertText']);
 });
 
 test('a link armed for an older handoff, or for no handoff, is refused', async () => {
@@ -314,7 +315,7 @@ test('a tab the person switches to is followed only if it belongs to the sign-in
   t.cdp.length = 0;
   await t.r.tabActivated(5, 13, 11);
   await flush();
-  assert.deepEqual(t.methods().slice(0, 2), ['Page.stopScreencast', 'Emulation.clearDeviceMetricsOverride']);
+  assert.deepEqual(t.methods().slice(0, 2), ['Emulation.clearDeviceMetricsOverride', 'Page.stopScreencast']);
   assert.ok(t.cdp.some((c) => c.tabId === 13 && c.method === 'Page.startScreencast'));
   assert.equal(await t.r.input('s1', { type: 'text', text: 'code' }), true);
   assert.equal(t.cdp.at(-1)!.tabId, 13);
@@ -365,6 +366,40 @@ test('a command Chrome holds (a covered window) does not wedge Give back', async
   await hang.giveBack('s1');
   assert.equal(gave, true);
   assert.ok(Date.now() - started < 4000, `Give back took ${Date.now() - started} ms`);
+});
+
+test('a slow start of the screencast neither ends the session nor holds Give back', async () => {
+  // Chrome holds the page size for a tab it does not paint (seen on Linux after the page reloads).
+  let gave = false;
+  const ended: string[] = [];
+  const slow = new RemoteRelay({
+    control: () => handoff, handoffId: () => HANDOFF_ID, handoffTab: async () => 11,
+    tabInSpace: () => ({ managed: true }), activate: async () => {}, recording: () => false,
+    cdp: (_t, method) => (method === 'Emulation.setDeviceMetricsOverride' ? new Promise(() => {}) : Promise.resolve({})),
+    cdpIfAttached: async () => ({}),
+    giveBack: async (spaceId) => { await slow.endSpace(spaceId, 'given-back'); gave = true; },
+    agentMetrics: () => null, changed: () => {},
+    toBroker: (m) => { if (m.t === 'remoteEnded') ended.push(m.reason); },
+  });
+  await slow.arm('s1', 5, HANDOFF_ID);
+  const view = slow.view('s1', VIEWPORT);
+  await flush();
+  const started = Date.now();
+  await slow.giveBack('s1');
+  assert.equal(gave, true);
+  assert.ok(Date.now() - started < 1000, `Give back waited ${Date.now() - started} ms for the screencast start`);
+  await view;
+  assert.deepEqual(ended, ['given-back'], 'ended by the Give back, not as a tab that cannot be shown');
+});
+
+test('a page that comes back at the same size does not set the size again', async () => {
+  const t = await viewing();
+  await t.r.unview('s1');
+  t.cdp.length = 0;
+  await t.r.view('s1', VIEWPORT);
+  assert.deepEqual(t.methods(), ['Page.enable', 'Page.startScreencast']);
+  await t.r.view('s1', { ...VIEWPORT, width: 844, height: 390 });
+  assert.equal(t.methods().at(-1), 'Emulation.setDeviceMetricsOverride', 'a turned phone does');
 });
 
 test('teardown never attaches the debugger again', async () => {
