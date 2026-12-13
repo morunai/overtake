@@ -277,6 +277,32 @@ export function versionsInUse(home: string): Set<string> {
   return used;
 }
 
+/** A crash between the two renames in activate() leaves no extension/ folder, only its old and
+ *  new copies as extension.tmp-*. Puts back the copy that matches `current` (the old one: current
+ *  moves after the folder), or else the newest complete copy. Call under the update lock.
+ *  Returns the version restored, or null if nothing was missing or nothing fits. */
+export function restoreExtensionFolder(home: string): string | null {
+  const L = layout(home);
+  if (existsSync(L.extension)) return null;
+  const cur = currentVersion(home);
+  const copies: { path: string; version: string; mtime: number }[] = [];
+  for (const name of readdirSync(home)) {
+    if (!/^extension\.tmp-[0-9a-f]{12}$/.test(name)) continue;
+    const path = join(home, name);
+    try {
+      const v = JSON.parse(readFileSync(join(path, RELEASE_MARKER), 'utf8')).version;
+      if (!parseVersion(v) || !existsSync(join(path, 'manifest.json'))) continue; // incomplete
+      copies.push({ path, version: v, mtime: statSync(path).mtimeMs });
+    } catch {
+      /* incomplete copy */
+    }
+  }
+  const pick = copies.find((c) => c.version === cur) ?? copies.sort((a, b) => b.mtime - a.mtime)[0];
+  if (!pick) return null;
+  renameSync(pick.path, L.extension);
+  return pick.version;
+}
+
 /** Removes versions other than those kept and those live MCP servers run from, and leftovers
  *  of interrupted writes. */
 export function pruneVersions(home: string, keep: string[]) {
@@ -298,7 +324,10 @@ export function pruneVersions(home: string, keep: string[]) {
     rmSync(join(L.versions, name), { recursive: true, force: true });
   }
   for (const name of readdirSync(home)) {
-    if (/^(extension|current|update\.json)\.tmp-[0-9a-f]+$/.test(name)) rmSync(join(home, name), { recursive: true, force: true });
+    if (!/^(extension|current|update\.json)\.tmp-[0-9a-f]+$/.test(name)) continue;
+    // Without extension/, a leftover extension copy is what restoreExtensionFolder needs.
+    if (name.startsWith('extension.') && !existsSync(L.extension)) continue;
+    rmSync(join(home, name), { recursive: true, force: true });
   }
 }
 
@@ -328,13 +357,24 @@ export function runsFromRelease(home: string, file: string | undefined): boolean
   }
 }
 
+/** A holder never keeps the lock this long; past it, a live-looking pid can only be a reused one. */
+const LOCK_MAX_AGE_MS = 10 * 60_000;
+
 /** A short-lived lock between the updater, the rollback watchdog, a new broker and the
- *  installer: a directory holding an `owner` file (pid, a random nonce, the time). A lock whose
- *  holder process is gone, or that is older than 30 s, is a leftover and is taken over, by
- *  renaming it to `<lock>.stale-<its nonce>`. That rename fails when another waiter already
- *  took the same leftover over (the target exists and is not empty), so two waiters can never
- *  both hold the lock. Holders do a few file operations and at most wait for the extension's
- *  answer (a few seconds) and the watchdog's start (10 s). */
+ *  installer: a directory holding an `owner` file (pid, a random nonce, the time).
+ *
+ *  - It is created whole: the owner file is written into `<lock>.tmp-<nonce>`, which is then
+ *    renamed to `<lock>`, so there is never a lock without an owner.
+ *  - It is taken over only when its holder process is gone (or after LOCK_MAX_AGE_MS), by
+ *    renaming it to `<lock>.stale-<its nonce>`. A second waiter that judged the same holder
+ *    stale fails that rename (the target exists and is not empty), so it cannot take a lock
+ *    someone acquired meanwhile.
+ *  - It is released by renaming it to `<lock>.stale-<own nonce>` as well, so a waiter that
+ *    judged this holder stale before the release cannot take the next holder's lock either.
+ *    The `.stale-*` folders are removed after 10 minutes.
+ *
+ *  Holders do a few file operations and at most wait for the extension's answer (a few seconds)
+ *  and the watchdog's start (10 s). */
 export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, hooks: { beforeTakeover?: () => Promise<void> } = {}): Promise<T> {
   const lock = layout(home).lock;
   ownerDir(dirname(lock));
@@ -342,12 +382,13 @@ export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, 
   for (let i = 0; ; i++) {
     if (tryCreateLock(lock, nonce)) break;
     const holder = readLockOwner(lock);
-    // A lock without an owner file is being created, or its creator died right away.
-    const orphan = !holder && lockAge(lock) > 30_000;
-    if ((holder && lockIsStale(holder)) || orphan) {
+    // No readable owner and not empty: garbage. After LOCK_MAX_AGE_MS it is taken over too,
+    // identified by its inode, which a new lock never shares.
+    const id = holder ? holder.nonce : !holder && lockAge(lock) > LOCK_MAX_AGE_MS ? `ino-${lockInode(lock)}` : null;
+    if (id && (!holder || lockIsStale(holder))) {
       await hooks.beforeTakeover?.();
       try {
-        renameSync(lock, `${lock}.stale-${holder ? holder.nonce : `orphan-${Math.round(statSync(lock).mtimeMs)}`}`);
+        renameSync(lock, `${lock}.stale-${id}`);
       } catch {
         /* someone else took it over, or it was released */
       }
@@ -359,21 +400,36 @@ export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, 
   try {
     return await fn();
   } finally {
-    // Release only our own lock.
-    if (readLockOwner(lock)?.nonce === nonce) rmSync(lock, { recursive: true, force: true });
+    // Release only our own lock, out of the way first (see above), then tidy up.
+    if (readLockOwner(lock)?.nonce === nonce) {
+      try {
+        renameSync(lock, `${lock}.stale-${nonce}`);
+      } catch {
+        /* taken over meanwhile */
+      }
+    }
     cleanStaleLocks(lock);
   }
 }
 
 function tryCreateLock(lock: string, nonce: string): boolean {
+  // An empty lock folder older than 30 s was left by an older version between its mkdir and
+  // its owner file: replaced in place by the rename below, which only one waiter can win.
+  if (existsSync(lock) && !(isEmptyDir(lock) && lockAge(lock) > 30_000)) return false;
+  const tmp = `${lock}.tmp-${nonce}`;
+  rmSync(tmp, { recursive: true, force: true });
+  mkdirSync(tmp, { mode: 0o700 });
+  writeFileSync(join(tmp, 'owner'), `${process.pid} ${nonce} ${Date.now()}\n`, { mode: 0o600 });
   try {
-    mkdirSync(lock, { mode: 0o700 });
+    renameSync(tmp, lock);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    rmSync(tmp, { recursive: true, force: true });
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOTEMPTY' || code === 'EEXIST') return false;
     throw e;
   }
-  writeFileSync(join(lock, 'owner'), `${process.pid} ${nonce} ${Date.now()}\n`, { mode: 0o600 });
-  return true;
+  // rename() replaces an empty folder in place: only the owner file says who won.
+  return readLockOwner(lock)?.nonce === nonce;
 }
 
 function readLockOwner(lock: string): { pid: number; nonce: string; at: number } | null {
@@ -382,7 +438,7 @@ function readLockOwner(lock: string): { pid: number; nonce: string; at: number }
     if (!/^[0-9a-f]{16}$/.test(nonce)) return null;
     return { pid: Number(pid), nonce, at: Number(at) };
   } catch {
-    return null; // being created: not stale yet
+    return null;
   }
 }
 
@@ -394,8 +450,25 @@ function lockAge(lock: string): number {
   }
 }
 
+function isEmptyDir(p: string): boolean {
+  try {
+    return readdirSync(p).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+function lockInode(lock: string): string {
+  try {
+    return String(statSync(lock).ino);
+  } catch {
+    return 'gone';
+  }
+}
+
+/** Stale when its holder process is gone, or it is older than any holder keeps it. */
 function lockIsStale(holder: { pid: number; at: number }): boolean {
-  if (Date.now() - holder.at > 30_000) return true;
+  if (Date.now() - holder.at > LOCK_MAX_AGE_MS) return true;
   try {
     process.kill(holder.pid, 0);
     return false;
@@ -407,10 +480,10 @@ function lockIsStale(holder: { pid: number; at: number }): boolean {
 /** Leftovers of taken-over locks, kept a while so a late waiter's rename still fails. */
 function cleanStaleLocks(lock: string) {
   const dir = dirname(lock);
-  const base = `${lock.slice(dir.length + 1)}.stale-`;
+  const name0 = lock.slice(dir.length + 1);
   try {
     for (const name of readdirSync(dir)) {
-      if (!name.startsWith(base)) continue;
+      if (!name.startsWith(`${name0}.stale-`) && !name.startsWith(`${name0}.tmp-`)) continue;
       const p = join(dir, name);
       if (Date.now() - statSync(p).mtimeMs > 10 * 60_000) rmSync(p, { recursive: true, force: true });
     }

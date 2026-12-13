@@ -3,11 +3,11 @@
 // wait for idle, switch, confirm, roll back. No test touches the network.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, renameSync, utimesSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall, markStarted, nodeSupportsUpdater, RELEASE_COOLDOWN_MS } from '../../bridge/updater.ts';
-import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, assertManagedLayout, withUpdateLock, RELEASE_MARKER } from '../../bridge/layout.ts';
+import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, assertManagedLayout, withUpdateLock, restoreExtensionFolder, RELEASE_MARKER } from '../../bridge/layout.ts';
 import { tarballName, bundleName } from '../../bridge/release.ts';
 import { FakeSigstore, OVERTAKE_IDENTITY } from './fake-sigstore.ts';
 import { releaseFiles, signedRelease } from './release-fixture.ts';
@@ -858,6 +858,41 @@ test('a "latest" older than a release this install has seen is ignored', async (
     await t.u.maybeCheck(true);
     assert.deepEqual(gh.requests.map((r) => new URL(r.url).hostname), ['api.github.com']);
     assert.equal(loadState(home).pending, null);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// Pre-release review (fix/updater-hardening).
+
+/** The state a crash between activate()'s two renames leaves: no extension/, its old and new
+ *  copies as extension.tmp-*. */
+function crashMidSwitch(home: string) {
+  writeVersion(home, NEW, releaseFiles(NEW));
+  activate(home, NEW); // gives a complete NEW copy to move aside
+  renameSync(layout(home).extension, join(home, 'extension.tmp-aaaaaaaaaaaa'));
+  activate(home, OLD);
+  renameSync(layout(home).extension, join(home, 'extension.tmp-bbbbbbbbbbbb'));
+  // The new copy is the newer one: the restore must still choose by current, not by age.
+  const later = new Date(Date.now() + 60_000);
+  utimesSync(join(home, 'extension.tmp-aaaaaaaaaaaa'), later, later);
+  // A half-written copy too (no release.json yet).
+  mkdirSync(join(home, 'extension.tmp-cccccccccccc'));
+  writeFileSync(join(home, 'extension.tmp-cccccccccccc', 'manifest.json'), '{}');
+}
+
+test('a missing extension folder is restored from the copy that matches current, and pruning keeps the copies until then', () => {
+  const home = installedHome();
+  try {
+    crashMidSwitch(home);
+    assert.equal(currentVersion(home), OLD);
+    pruneVersions(home, [OLD, NEW]);
+    assert.ok(existsSync(join(home, 'extension.tmp-bbbbbbbbbbbb')), 'not pruned while extension/ is missing');
+    assert.equal(restoreExtensionFolder(home), OLD);
+    assert.deepEqual(JSON.parse(ext(home, RELEASE_MARKER)), { version: OLD });
+    assert.equal(restoreExtensionFolder(home), null, 'nothing to do once it is there');
+    pruneVersions(home, [OLD, NEW]);
+    assert.equal(existsSync(join(home, 'extension.tmp-aaaaaaaaaaaa')), false, 'pruned once extension/ is back');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

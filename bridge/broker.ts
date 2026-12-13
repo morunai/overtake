@@ -25,10 +25,33 @@ import { PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, ErrorCode, OPERATIONS, protocol
 import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation, WelcomeMessage } from '../shared/protocol.ts';
 import { OVERTAKE_VERSION } from '../shared/version.ts';
 import { Updater, runWatchdog, spawnWatchdog, WATCHDOG_READY, loadState, markStarted } from './updater.ts';
-import { runsFromRelease, currentVersion, layout } from './layout.ts';
+import { runsFromRelease, currentVersion, layout, restoreExtensionFolder, withUpdateLock } from './layout.ts';
+import { PrepareRequests } from './prepare.ts';
+import { verifyAttestation } from './update-verify.ts';
+
+// Checks one attestation with the verifier and trust root bundled into this file, offline:
+//   node broker.mjs --verify-attestation <sigstore bundle.json> <policy.json>
+// (policy: bridge/update-verify.ts AttestationPolicy). For tests and release checks: it proves
+// the bundled verifier works, which a check from the TypeScript sources cannot.
+if (process.argv[2] === '--verify-attestation') {
+  try {
+    const [bundlePath, policyPath] = process.argv.slice(3);
+    verifyAttestation(JSON.parse(readFileSync(bundlePath, 'utf8')), JSON.parse(readFileSync(policyPath, 'utf8')));
+    process.stdout.write('ok\n');
+    process.exit(0);
+  } catch (e) {
+    process.stderr.write(`FAILED ${(e as { code?: string }).code ?? ''} ${(e as Error).message}\n`);
+    process.exit(1);
+  }
+}
 
 // The rollback watchdog of an update (bridge/updater.ts) runs this file in its own process.
 if (process.argv[2] === '--update-watchdog') {
+  // Not interrupted by a polite kill (bin/recover.mjs's spawnSync timeout, a process-group
+  // signal): stopping between the renames of a switch could leave no extension folder. Its own
+  // run is bounded (the confirmation window, then a few retries).
+  process.on('SIGTERM', () => {});
+  process.on('SIGHUP', () => {});
   const home = overtakeHome();
   const wlog = (...a: unknown[]) => {
     try {
@@ -40,6 +63,8 @@ if (process.argv[2] === '--update-watchdog') {
   // The updater waits for this line before it switches anything.
   const outcome = await runWatchdog(home, { log: wlog, onReady: () => process.stdout.write(WATCHDOG_READY + '\n') }).catch((e) => `error ${String(e)}`);
   wlog('done:', outcome);
+  const restored = await withUpdateLock(home, () => restoreExtensionFolder(home)).catch(() => null);
+  if (restored) wlog('restored the extension folder', restored);
   // Not 0 when the rollback could not be completed: bin/recover.mjs tries again at the next start.
   process.exit(String(outcome).startsWith('error') ? 1 : 0);
 }
@@ -57,7 +82,15 @@ try {
   self = undefined;
 }
 const installed = runsFromRelease(p.home, self);
-if (installed) markStarted(p.home, OVERTAKE_VERSION);
+if (installed) {
+  markStarted(p.home, OVERTAKE_VERSION);
+  // A crash in the middle of a version switch can leave the extension folder only as a copy.
+  if (!existsSync(layout(p.home).extension)) {
+    await withUpdateLock(p.home, () => restoreExtensionFolder(p.home))
+      .then((v) => v && appendFileSync(p.brokerLog, `[${new Date().toISOString()}] restored the extension folder (${v})\n`, { mode: 0o600 }))
+      .catch(() => {});
+  }
+}
 // The release's manifest may raise the lowest protocol to accept (manifest.json protocol.min).
 const minProtocol = (() => {
   if (!installed) return MIN_PROTOCOL_VERSION;
@@ -98,7 +131,6 @@ let extensionReady = false;
 let switching = false;
 let nextIdleId = 1;
 const idleWaiters = new Map<number, (idle: boolean) => void>();
-const prepareWaiters = new Map<number, (r: { ok: boolean; reason?: string }) => void>();
 const focusGuard = new FocusGuard({ stateFile: join(p.run, 'focus-guard.json'), log });
 // Set once this broker owns the socket: a second broker must not touch another's lease.
 let focusGuardReady: Promise<boolean> = Promise.resolve(false);
@@ -234,7 +266,7 @@ function onExtensionMessage(msg: ExtensionToBroker) {
       idleWaiters.get(msg.id)?.(msg.idle === true);
       return;
     case 'prepared':
-      prepareWaiters.get(msg.id)?.({ ok: msg.ok === true, reason: typeof msg.reason === 'string' ? msg.reason.slice(0, 200) : undefined });
+      prepares.answer(msg.id, msg.ok === true, typeof msg.reason === 'string' ? msg.reason.slice(0, 200) : undefined);
       return;
     case 'reloadDeclined':
       log('update: the extension declined the reload:', String(msg.reason).slice(0, 200));
@@ -247,21 +279,11 @@ function onExtensionMessage(msg: ExtensionToBroker) {
 
 /** No command in flight and, by the extension's own account, no Space held by an agent. */
 /** Asks the extension to get ready for a reload (see 'prepare' in shared/protocol.ts). */
+const prepares = new PrepareRequests({ send: (msg) => sendToExtension(msg), busy: () => (pending.size ? 'a command is in flight' : null) });
 function extensionPrepare(): Promise<{ ok: boolean; reason?: string }> {
   if (!extensionReady) return Promise.resolve({ ok: false, reason: 'the extension is not connected' });
   if (pending.size) return Promise.resolve({ ok: false, reason: 'a command is in flight' });
-  const id = nextIdleId++;
-  return new Promise((resolve) => {
-    const done = (r: { ok: boolean; reason?: string }) => {
-      clearTimeout(timer);
-      prepareWaiters.delete(id);
-      resolve(r.ok && pending.size ? { ok: false, reason: 'a command is in flight' } : r);
-    };
-    // A late 'prepared' after this time is ignored; the reservation then lapses by itself.
-    const timer = setTimeout(() => done({ ok: false, reason: 'the extension did not answer' }), 5000);
-    prepareWaiters.set(id, done);
-    sendToExtension({ t: 'prepare', id });
-  });
+  return prepares.ask();
 }
 
 function extensionIdle(): Promise<boolean> {

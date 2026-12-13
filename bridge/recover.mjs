@@ -3,7 +3,7 @@
 // its rollback window is long over (the watchdog process died, the machine slept or rebooted),
 // it runs the previous version's watchdog, which switches back at once. Plain JavaScript with
 // no imports beyond Node's own, so a broken release cannot break it. Never fails the launch.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, renameSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -22,4 +22,39 @@ try {
   }
 } catch {
   // No state, or unreadable: nothing to recover here.
+}
+
+// A crash between the two renames of a switch leaves no extension/ folder, only its copies
+// (extension.tmp-*): put back the one that matches `current`, or the newest complete one, as
+// bridge/layout.ts restoreExtensionFolder does. Looked at twice, half a second apart, so a
+// switch in progress in another process (a gap of microseconds) is not mistaken for a crash.
+try {
+  const ext = join(home, 'extension');
+  const missing = () => !existsSync(ext);
+  if (missing()) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    if (missing()) {
+      let cur = null;
+      try {
+        cur = JSON.parse(readFileSync(join(home, 'current', 'manifest.json'), 'utf8')).version;
+      } catch {
+        /* no current */
+      }
+      const copies = [];
+      for (const name of readdirSync(home)) {
+        if (!/^extension\.tmp-[0-9a-f]{12}$/.test(name)) continue;
+        const path = join(home, name);
+        try {
+          const v = JSON.parse(readFileSync(join(path, 'release.json'), 'utf8')).version;
+          if (typeof v === 'string' && existsSync(join(path, 'manifest.json'))) copies.push({ path, v, mtime: statSync(path).mtimeMs });
+        } catch {
+          /* incomplete copy */
+        }
+      }
+      const pick = copies.find((c) => c.v === cur) ?? copies.sort((a, b) => b.mtime - a.mtime)[0];
+      if (pick && missing()) renameSync(pick.path, ext);
+    }
+  }
+} catch {
+  // Best effort; the broker tries again under the update lock when it starts.
 }
