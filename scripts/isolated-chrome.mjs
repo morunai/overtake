@@ -43,6 +43,12 @@ if (refusal) {
   process.exit(1);
 }
 const url = parsed.options['--url'] || 'about:blank';
+// The URL goes to the browser as an argument: one that starts with "-" would be read as a
+// switch (another --user-data-dir, say) and open a profile other than the one claimed here.
+if (url.startsWith('-')) {
+  console.error(`--url must be a URL, not a switch: ${JSON.stringify(url)}`);
+  process.exit(2);
+}
 const base = process.env.OVERTAKE_ISOLATED_ROOT || join(homedir(), '.overtake', 'isolated');
 const dir = join(base, name);
 const home = join(dir, 'state');

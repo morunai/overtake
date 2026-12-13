@@ -137,6 +137,27 @@ test('after the agent closed a tab that asks "Leave site?", the person closing t
   void agentClose;
 });
 
+test('when the person answers "Leave site?" with Leave after closing the Space, the agent still learns the tab closed', async () => {
+  const s = await space('leave later', 2);
+  const [dirty] = s.ids;
+  await A.call('browser_navigate', { tabId: dirty, url: `${SITE}/?leave-later=1` });
+  await makeUnsaved(dirty);
+  await A.call('browser_report', { tabId: dirty, action: 'start', title: 'Left later' });
+  await A.call('browser_report', { tabId: dirty, action: 'step', step: 'Edit something' });
+  // Answer the page's question from here, as the person would in the browser.
+  const page = await h.humanSession('?leave-later=1');
+  await h.browser.send('Page.enable', {}, page);
+  const person = await h.eval(ext, `chrome.runtime.sendMessage({ type: 'overtake:human', action: 'close', spaceId: ${s.spaceId} })`);
+  assert.equal(person.ok, false, JSON.stringify(person)); // returned while the page asks
+  await h.browser.send('Page.handleJavaScriptDialog', { accept: true }, page); // Leave
+  let r = await A.callRaw('browser_report', { tabId: dirty, action: 'step', step: 'Too late' });
+  for (let i = 0; i < 30 && !(r.isError && /export still writes it/.test(r.content[0].text)); i++) {
+    await sleep(100);
+    r = await A.callRaw('browser_report', { tabId: dirty, action: 'step', step: 'Too late' });
+  }
+  assert.ok(r.isError && /export still writes it/.test(r.content[0].text), JSON.stringify(r.content));
+});
+
 test('the agent of a Space the person closes still learns its tabs closed, so its report ends', async () => {
   const s = await space('report then close');
   await A.call('browser_report', { tabId: s.ids[0], action: 'start', title: 'Closed by the person' });

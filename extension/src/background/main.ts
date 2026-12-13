@@ -447,6 +447,10 @@ const removals = new RemovalRequests();
 /** The agent that owned a Space when the person's close stopped it: it still gets the
  *  tab-closed events of that close, so its reports and recordings end. */
 const formerOwners = new Map<number, string>();
+/** The same, per tab whose removal the person's close asked for: if the person answers
+ *  "Leave site?" with Leave after that close returned, the agent still hears of it. Kept until
+ *  the tab goes or loads another document. */
+const removalRecipients = new Map<number, string>();
 /** Who hears about a Space's tabs closing. */
 const tabOwner = (s: Space) => s.ctl.owner ?? formerOwners.get(s.id) ?? null;
 /** Tabs a running close removed one by one. Whether they went with their Space or only as
@@ -494,6 +498,8 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
     removeTab: (id) => {
       asked.add(id);
       agentClosingTabs.add(id);
+      const former = by === 'human' ? formerOwners.get(s.id) : undefined;
+      if (former) removalRecipients.set(id, former);
       return removals.request(id, (tab) => chrome.tabs.remove(tab));
     },
     wasAsked: (id) => removals.asked(id),
@@ -1192,11 +1198,14 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
   if (frameId !== 0) return;
   forgetInputRoutes(tabId);
   removals.forget(tabId); // a new document: the question of the old one is over
+  removalRecipients.delete(tabId);
 });
 
 chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   forgetInputRoutes(tabId);
   removals.forget(tabId);
+  const recipient = removalRecipients.get(tabId);
+  removalRecipients.delete(tabId);
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
   const s = spaceOfTab(tabId);
@@ -1222,7 +1231,7 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   else if (endsSpace) rememberGone(tabId, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);
   else rememberGone(tabId, ErrorCode.TAB_CLOSED, byAgent ? `Tab ${tabId} was closed by the agent.` : `The user closed tab ${tabId} in Space ${s.id}.`);
   const gone = goneTabs.get(tabId)!;
-  const owner = tabOwner(s);
+  const owner = tabOwner(s) ?? recipient;
   if (owner) emit(owner, { type: 'tab-closed', tabId, spaceId: s.id, code: gone.code, reason: gone.message });
   if (endsSpace) {
     endSpace(s, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);

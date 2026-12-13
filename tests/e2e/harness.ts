@@ -161,7 +161,7 @@ export class Harness {
     this.server = running ? { close: () => {} } : await startSite(SITE_PORT, 'E2E_SITE_PORT');
     this.profile = mkdtempSync(join(tmpdir(), 'overtake-chrome-'));
     this.home = mkdtempSync(join(tmpdir(), 'overtake-home-'));
-    execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--browser', E2E_BROWSER, '--user-data-dir', this.profile, '--home', this.home], { stdio: 'pipe' });
+    execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--browser', E2E_BROWSER, '--user-data-dir', this.profile, '--home', this.home, '--test-profile-without-keychain'], { stdio: 'pipe' });
     await this.launchChrome(headful);
     const sock = join(this.home, 'run', 'broker.sock');
     for (let i = 0; i < 100 && !existsSync(sock); i++) await sleep(100);

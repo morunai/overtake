@@ -154,7 +154,7 @@ test('installer registers Brave where Brave looks: its own folder on Linux, Chro
 test('installer keeps user-data-dir and home independent of browser selection', () => {
   const { fixture, state, run } = installFixture();
   const profile = join(fixture, "brave's profile");
-  const result = run('--browser', 'brave', '--user-data-dir', profile);
+  const result = run('--browser', 'brave', '--user-data-dir', profile, '--test-profile-without-keychain');
   assert.equal(result.status, 0, result.stderr);
   // Brave ignores --user-data-dir for native hosts: the manifest goes where the launch
   // environment from userDataDirLaunch makes it look, still inside the profile.
@@ -187,6 +187,35 @@ test('installer accepts --option=value, and refuses an unknown option before rem
     assert.match(r.stderr, /Unknown option/);
     assert.ok(existsSync(manifest('chrome')), `${args.join(' ')} removed nothing`);
   }
+});
+
+test('installer counts only registrations that start the same broker', () => {
+  const { fixture, run } = installFixture();
+  assert.equal(run().status, 0);
+  // Another broker home (isolated mode, tests) has its own socket: no conflict.
+  const elsewhere = spawnSync(process.execPath, [join(fixture, 'scripts', 'install.mjs'), '--home', join(fixture, 'other home'), '--skip-build', '--browser', 'edge'], {
+    env: { ...process.env, HOME: join(fixture, 'user'), XDG_CONFIG_HOME: '', CHROME_CONFIG_HOME: '', CHROME_PATH: join(fixture, 'no'), BRAVE_PATH: join(fixture, 'no'), EDGE_PATH: join(fixture, 'no'), CHROMIUM_PATH: join(fixture, 'no') },
+    encoding: 'utf8',
+  });
+  assert.equal(elsewhere.status, 0, elsewhere.stderr);
+  assert.doesNotMatch(elsewhere.stdout, /warn  Overtake/);
+  // The same broker home registered for two browsers does compete.
+  const same = run('--browser', 'chromium');
+  assert.match(same.stdout, /warn  Overtake is registered with/);
+  assert.doesNotMatch(same.stdout, /Microsoft Edge/, 'the other home is not counted');
+});
+
+test('installer asks for an explicit opt-in before a launch that drops Keychain protection', { skip: platform() !== 'darwin' && 'the mock keychain is needed only for Brave on macOS' }, () => {
+  const { fixture, run } = installFixture();
+  const profile = join(fixture, 'test profile');
+  const refused = run('--browser', 'brave', '--user-data-dir', profile);
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /cookies and saved passwords out of the Keychain.*--test-profile-without-keychain/);
+  assert.equal(existsSync(profile), false, 'nothing was registered');
+  const accepted = run('--browser', 'brave', '--user-data-dir', profile, '--test-profile-without-keychain');
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.stdout, /--use-mock-keychain/);
+  assert.equal(run('--browser', 'brave', '--user-data-dir', profile, '--uninstall').status, 0, 'uninstall needs no opt-in');
 });
 
 test('installer refuses invalid browser options before writing state', () => {

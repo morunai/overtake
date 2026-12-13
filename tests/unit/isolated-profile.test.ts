@@ -46,6 +46,15 @@ test('unknown options and forms are refused instead of falling back to Chrome', 
   }
 });
 
+test('a URL that would be read as a browser switch is refused', () => {
+  for (const args of [['url-check', '--url=--user-data-dir=/elsewhere'], ['url-check', '--url', '-incognito'], ['url-check', '--browser=edge', '--url=--profile-directory=Other']]) {
+    const r = launch(...args);
+    assert.equal(r.status, 2, args.join(' '));
+    assert.match(r.stderr, /--url must be a URL, not a switch/);
+  }
+  assert.equal(existsSync(join(base, 'url-check')), false);
+});
+
 test('Brave on macOS is refused for isolated profiles, which keep real sign-ins', () => {
   assert.match(isolatedProfileRefusal('brave', 'darwin'), /Keychain/);
   for (const [browser, os] of [['brave', 'linux'], ['chrome', 'darwin'], ['edge', 'darwin'], ['chromium', 'linux']]) {

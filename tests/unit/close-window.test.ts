@@ -102,3 +102,10 @@ test('removal requests: pending ones are remembered, refused ones forgotten', as
   r.forget(1); // the tab loaded another document
   assert.equal(r.asked(1), false);
 });
+
+test('removal requests: a refused retry does not end the request still pending before it', async () => {
+  const r = new RemovalRequests();
+  void r.request(1, () => new Promise(() => {})); // "Leave site?" is up
+  await assert.rejects(r.request(1, () => Promise.reject(new Error('Tabs cannot be edited right now'))));
+  assert.equal(r.asked(1), true, 'the first request may still close the page');
+});

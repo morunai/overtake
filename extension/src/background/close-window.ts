@@ -40,11 +40,14 @@ export interface CloseOutcome {
  *  request for it closes the page without an answer. Every path that removes a Space tab goes
  *  through one of these. A request the browser refuses is forgotten (no question is up). */
 export class RemovalRequests {
-  #pending = new Set<number>();
+  /** Requests per tab that may still be pending. A refusal ends only its own request. */
+  #pending = new Map<number, number>();
   request(tabId: number, remove: (tabId: number) => Promise<unknown>): Promise<unknown> {
-    this.#pending.add(tabId);
+    this.#pending.set(tabId, (this.#pending.get(tabId) ?? 0) + 1);
     return remove(tabId).catch((e) => {
-      this.#pending.delete(tabId);
+      const left = (this.#pending.get(tabId) ?? 1) - 1;
+      if (left > 0) this.#pending.set(tabId, left);
+      else this.#pending.delete(tabId);
       throw e;
     });
   }
