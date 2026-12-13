@@ -60,7 +60,14 @@ test('a recording start pending across worker restart and reclaim is cancelled',
       assert.ok(versionId, 'the real worker was found');
       await h.browser.send('ServiceWorker.stopWorker', { versionId }, ext);
     } finally { h.browser.listeners.delete(listener); }
-    await sleep(200);
+    // Wait for the old connection to drop before waking the worker. A successful
+    // spaces.list below then proves the replacement worker is serving requests.
+    let attempts = 100;
+    while (!disconnects && attempts > 0) {
+      attempts--;
+      await sleep(50);
+    }
+    assert.ok(disconnects > 0, "the old worker connection dropped");
     await h.eval(ext, `chrome.runtime.sendMessage({ type: 'overtake:ui:get' })`);
     let released = false;
     for (let i = 0; i < 100 && !released; i++) {
@@ -69,7 +76,6 @@ test('a recording start pending across worker restart and reclaim is cancelled',
       if (!released) await sleep(50);
     }
     assert.ok(released);
-    assert.ok(disconnects > 0);
     await client.request('space.claim', { spaceId: space.spaceId });
     release();
     await rejected;
