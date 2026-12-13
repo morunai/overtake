@@ -129,8 +129,11 @@ Two layers follow from that:
      its cleanup permit allows the release events and shields against click activation at
      the release point even after Take over lowers the ordinary shield.
 
-Top-document steps use the same acknowledgement path without CDP frame lookups. A destination that
-cannot acknowledge the permit within the message timeout leaves the step undispatched.
+Top-document steps use the same acknowledgement path without CDP frame lookups. A request the
+destination has not answered within 400 ms is sent again with a fresh permit lifetime, after the
+control check, for up to about 3 s and never past the command's deadline: Chrome can stall for
+over a second while the frame itself is fine. Native input stays ignored while the worker waits,
+and a destination that does not acknowledge within that bound leaves the step undispatched.
 
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would

@@ -1,6 +1,6 @@
 import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
 import type { DebuggerManager, OverlayContext } from './debugger.ts';
-import { askFrame, sendTopAcked, withFrameTimeout, type InputLocation, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
+import { askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
 export interface FrameRoute {
@@ -12,6 +12,10 @@ export interface FrameRoute {
 type FrameDebugger = Pick<DebuggerManager, 'send' | 'childSessions' | 'overlayContexts'>;
 const TOP = { frameId: 0 };
 const PERMIT_MS = 1500;
+/** How long a step waits for its destination to acknowledge the permit. Chrome can stall for
+ *  over a second (seen in the first seconds after it starts on a busy machine) while the frame
+ *  is fine. */
+const ACK_WAIT_MS = 3000;
 
 function unavailable(): OvertakeError {
   return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Could not acknowledge input in the destination document. The frame may be unavailable or changing.');
@@ -33,6 +37,28 @@ export class FrameInput {
     this.#tabId = tabId;
     this.#burstId = burstId;
     this.#debugger = dbg;
+  }
+
+  /**
+   * Ask a frame to install a permit, and wait up to ACK_WAIT_MS (and never past the deadline)
+   * for its answer. A request not answered in time is sent again with a fresh lifetime, after
+   * `check` (the step's control check, which throws when the agent may no longer act). Requests
+   * reach a frame in order, so a late one installs its permit before the next replaces it, and
+   * the burst revokes the permit at the end of the step whatever answered. Undefined when the
+   * frame answered nothing, is gone, or never answered within the bound. Nothing is dispatched
+   * meanwhile: the caller sends the step only after an answer.
+   */
+  async #askRoute<T>(target: Target, message: (until: number) => OverlayMessage, deadline: number | undefined, check: (() => void) | undefined,
+    track: (pending: { target: Target; until: number }) => void): Promise<T | undefined> {
+    const end = Math.min(deadline ?? Infinity, Date.now() + ACK_WAIT_MS);
+    for (let first = true; ; first = false) {
+      if (!first) check?.();
+      const until = Math.min(deadline ?? Infinity, Date.now() + PERMIT_MS);
+      track({ target, until });
+      const reply = await askFrameOnce<T>(this.#tabId, target, message(until));
+      if (reply !== 'late') return reply;
+      if (Date.now() >= end) return undefined;
+    }
   }
 
   async #currentTop(): Promise<string | undefined> {
@@ -134,23 +160,20 @@ export class FrameInput {
   }
 
   /** Dragstart fires in the press document, even when the triggering move leaves it. */
-  async armDragStart(source: FrameRoute, destination: FrameRoute, deadline: number): Promise<void> {
+  async armDragStart(source: FrameRoute, destination: FrameRoute, deadline: number, check?: () => void): Promise<void> {
     const sameDocument = 'documentId' in source.target
       ? 'documentId' in destination.target && source.target.documentId === destination.target.documentId
       : 'frameId' in destination.target && source.target.frameId === destination.target.frameId;
     if (sameDocument) return; // The move permit already admits dragstart here.
-    const until = Math.min(deadline, Date.now() + PERMIT_MS);
-    this.#dragStartPending = { target: source.target, until };
-    const reply = await askFrame(this.#tabId, source.target, {
-      type: 'overtake:route-input', location: { focus: true }, captured: true,
-      permit: { types: ['dragstart'] }, burstId: this.#burstId, until,
-    });
+    const reply = await this.#askRoute(source.target, (until) => ({
+      type: 'overtake:route-input', location: { focus: true }, captured: true, permit: { types: ['dragstart'] }, burstId: this.#burstId, until,
+    }), deadline, check, (pending) => { this.#dragStartPending = pending; });
     if (reply !== 'ack') throw unavailable();
   }
 
   /** Each ancestor only hit-tests. The final document installs and acknowledges the permit. */
-  async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; deadline?: number } = {}): Promise<FrameRoute> {
-    const { sessionId, captured, deadline } = options;
+  async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; deadline?: number; check?: () => void } = {}): Promise<FrameRoute> {
+    const { sessionId, captured, deadline, check } = options;
     const owners: string[] = [];
     let dispatch: FrameRoute['dispatch'];
     let context: OverlayContext | undefined;
@@ -170,12 +193,10 @@ export class FrameInput {
       }
       if (captured && depth === captured.owners.length && 'documentId' in captured.target &&
           (!('documentId' in target) || target.documentId !== captured.target.documentId)) throw unavailable();
-      const until = Math.min(deadline ?? Infinity, Date.now() + PERMIT_MS);
-      this.#pending = { target, until };
-      const reply = await askFrame<RouteReply>(this.#tabId, target, {
+      const reply = await this.#askRoute<RouteReply>(target, (until) => ({
         type: 'overtake:route-input', location, root: depth === 0, permit, burstId: this.#burstId, until,
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
-      });
+      }), deadline, check, (pending) => { this.#pending = pending; });
       if (reply === 'ack') return { target, owners, dispatch };
       if (!reply || reply === 'unavailable') {
         // No answer may still mean a permit was installed: keep it pending, so clear() revokes it.

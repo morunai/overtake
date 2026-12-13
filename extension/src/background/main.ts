@@ -807,12 +807,12 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             scale = zoom * cssVisualViewport.scale;
           }
           route = await routing.arm(locationFor(step, activeTouch?.points, scale), permit, {
-            sessionId: step.sessionId, captured, deadline: deadline.at,
+            sessionId: step.sessionId, captured, deadline: deadline.at, check: () => checkControl(),
           });
           if (permit.loose?.includes('dragstart')) {
             const press = activeMousePresses.get(tabId);
             if (press && press.step.sessionId === step.sessionId) {
-              await routing.armDragStart(press.route, route, deadline.at);
+              await routing.armDragStart(press.route, route, deadline.at, () => checkControl());
             }
           }
         }
