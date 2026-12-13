@@ -282,7 +282,11 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 
 ## Security model
 
-* No TCP listener anywhere. The socket and directories are owner-only; the token is
+* No TCP listener by default. The one opt-in exception is remote handoff
+  (`bridge/remote.ts`, [remote-handoff.md](remote-handoff.md)): off unless settings.json turns it
+  on, bound to 127.0.0.1, one-time Space-scoped tokens, the person's input only while the Space
+  waits in the agent's handoff, and its origins blocked in the browser so agent tabs cannot
+  reach it. The socket and directories are owner-only; the token is
   checked in constant time in the first message, and unauthenticated sockets are dropped
   after 5 s.
 * Origin restriction: Chrome launches the broker only for `chrome-extension://<fixed id>/`
