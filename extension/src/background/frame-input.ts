@@ -7,6 +7,8 @@ type Target = { frameId: number } | { documentId: string };
  *  it installed its permit is not known. */
 interface Armed { target: Target; until: number; late: boolean }
 const targetKey = (target: Target) => ('documentId' in target ? `d:${target.documentId}` : `f:${target.frameId}`);
+/** See FrameInput.clear. */
+export type ClickOutcome = 'lost' | 'unclear' | 'unknown' | undefined;
 export interface FrameRoute {
   target: Target;
   owners: string[];
@@ -67,8 +69,9 @@ export class FrameInput {
    *  the document does not confirm, the step fails before the gate opens (and the permit is still
    *  revoked, or waited out, with the others when the step ends). */
   async #revokeNow(armed: Armed): Promise<void> {
-    const reply = await askFrame(this.#tabId, armed.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId });
-    if (reply !== 'ack') throw unavailable();
+    const reply = await askFrame<string>(this.#tabId, armed.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId });
+    // A click report also confirms the revocation.
+    if (reply !== 'ack' && reply !== 'click-lost' && reply !== 'click-unclear') throw unavailable();
     this.#armed.delete(targetKey(armed.target));
   }
 
@@ -289,22 +292,33 @@ export class FrameInput {
     };
   }
 
-  /** Revokes this step's permits in every document that may hold one. */
-  async clear(): Promise<void> {
+  /** Revokes this step's permits in every document that may hold one. After a release, the
+   *  document also says when a human button event got between the agent's press and release and
+   *  the page saw no click: 'lost' when both hit the same element, 'unclear' when they did not;
+   *  'unknown' when a document that is still live did not answer. */
+  async clear(): Promise<ClickOutcome> {
     const armed = [...this.#armed.values()];
     this.#armed.clear();
     this.#pending = undefined;
     this.#dragStart = undefined;
-    await Promise.all(armed.map((p) => this.#clear(p)));
+    const outcomes = await Promise.all(armed.map((p) => this.#clear(p)));
+    for (const o of ['unclear', 'lost', 'unknown'] as const) if (outcomes.includes(o)) return o;
+    return undefined;
   }
 
-  async #clear(pending: Armed): Promise<void> {
-    if (await askFrame(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId }) === 'ack') return;
+  async #clear(pending: Armed): Promise<ClickOutcome> {
+    const reply = await askFrame<string>(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId });
+    if (reply === 'click-lost') return 'lost';
+    if (reply === 'click-unclear') return 'unclear';
+    if (reply === 'ack') return undefined;
     const doc = 'documentId' in pending.target
       ? await chrome.webNavigation.getFrame({ tabId: this.#tabId, documentId: pending.target.documentId }).catch(() => undefined) : undefined;
-    if (doc === null || (doc && doc.documentLifecycle !== 'active')) return;
+    if (doc === null || (doc && doc.documentLifecycle !== 'active')) return undefined;
+    // The top frame is addressed by frame id: a new document there means the old one is gone.
+    const replaced = 'frameId' in pending.target && this.#topDocument !== undefined && (await this.#currentTop()) !== this.#topDocument;
     // Keep Chrome's gate closed until a permit we could not revoke expires.
     const remaining = pending.until - Date.now();
     if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+    return replaced ? undefined : 'unknown';
   }
 }
