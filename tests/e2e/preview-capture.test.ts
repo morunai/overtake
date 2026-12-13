@@ -41,6 +41,10 @@ before(async () => {
     shots.slow = new Set();
     // shots.never: windows Chrome gives no copy of at all, as one it has never drawn.
     shots.never = new Set();
+    // shots.noAttach: tabs the debugger may not attach to, so no capture can stand in for a copy.
+    shots.noAttach = new Set();
+    const attach = chrome.debugger.attach;
+    chrome.debugger.attach = (...args) => shots.noAttach.has(args[0].tabId) ? Promise.reject(new Error('attach held by the test')) : attach.apply(chrome.debugger, args);
     shots.copies = {};
     chrome.tabs.captureVisibleTab = (...args) => {
       shots.started++;
@@ -48,6 +52,8 @@ before(async () => {
       const copied = copy.apply(chrome.tabs, args);
       if (shots.never.has(args[0])) return new Promise(() => {});
       if (!shots.slow.delete(args[0])) return copied;
+      // shots.onlyFirst: after the slow first copy, the window gives no more copies.
+      if (shots.onlyFirst?.has(args[0])) shots.never.add(args[0]);
       return copied.then((url) => new Promise((resolve) => setTimeout(() => { (shots.slowDone ??= []).push(args[0]); resolve(url); }, 3000)));
     };
   })()`);
@@ -182,3 +188,36 @@ test('a new Space whose window gives no copy gets a first preview before the age
   }
 });
 
+test('a window copy that comes after the loop moved on is still shown, and the card is not rebuilt', async () => {
+  // The first copy takes 3 s, past the loop's 2.5 s wait, and nothing else can give a preview:
+  // the window gives no later copies, the debugger cannot attach to the new Space's tab for a
+  // capture, and the agent does not act in it.
+  await h.eval(ext, `(() => {
+    window.__lateRemoved = [];
+    new MutationObserver((ms) => { for (const m of ms) for (const n of m.removedNodes) if (n.classList?.contains('card')) window.__lateRemoved.push(Number(n.dataset.space)); })
+      .observe(document.getElementById('grid'), { childList: true });
+  })()`);
+  await h.eval(sw, `(() => {
+    shots.onlyFirst = new Set();
+    chrome.windows.onCreated.addListener(globalThis.slowCopy = (w) => { shots.slow.add(w.id); shots.onlyFirst.add(w.id); });
+    chrome.tabs.onCreated.addListener(globalThis.noAttach = (t) => shots.noAttach.add(t.id));
+  })()`);
+  const s = await A.call('spaces_create', { name: 'late copy', url: `${SITE}/?late-copy=1` });
+  try {
+    await h.eval(sw, `chrome.windows.onCreated.removeListener(slowCopy); chrome.tabs.onCreated.removeListener(noAttach)`);
+    const windowId = await h.eval<number>(sw, `chrome.tabs.get(${s.tabId}).then((t) => t.windowId)`);
+    const card = `document.querySelector('.card[data-space="${s.spaceId}"]')`;
+    let shown = false;
+    for (let i = 0; i < 200 && !shown; i++) {
+      shown = await h.eval<boolean>(ext, `!!${card}?.querySelector('.view img')`);
+      if (!shown) await sleep(50);
+    }
+    assert.ok(shown, 'the late first copy was shown');
+    assert.ok((await h.eval<number[]>(sw, 'shots.slowDone ?? []')).includes(windowId), 'the late copy came in');
+    assert.ok(!(await h.eval<number[]>(sw, 'shots.cdp ?? []')).includes(s.tabId), 'no capture stood in for it');
+    assert.ok(!(await h.eval<number[]>(ext, 'window.__lateRemoved')).includes(s.spaceId), 'the card was patched in place, not rebuilt');
+  } finally {
+    await h.eval(sw, 'shots.noAttach.clear()');
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
