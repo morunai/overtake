@@ -158,9 +158,16 @@ function relay(start: ControlSnapshot = handoff, { recording = false, slow = fal
   const toBroker: ExtensionToBroker[] = [];
   const gaveBack: number[] = [];
   let metrics: Record<string, unknown> | null = null;
+  const casting = new Set<number>();
   const send = async (tabId: number, method: string, params: Record<string, unknown> = {}) => {
     if (slow) await new Promise((r) => setTimeout(r, 5));
     if (!attached.has(tabId)) throw new Error('not attached');
+    // As Chrome: one screencast per tab at a time.
+    if (method === 'Page.startScreencast') {
+      if (casting.has(tabId)) throw new Error('Screencast is already active');
+      casting.add(tabId);
+    }
+    if (method === 'Page.stopScreencast') casting.delete(tabId);
     cdp.push({ tabId, method, params });
     return {};
   };
@@ -390,6 +397,17 @@ test('a slow start of the screencast neither ends the session nor holds Give bac
   assert.ok(Date.now() - started < 1000, `Give back waited ${Date.now() - started} ms for the screencast start`);
   await view;
   assert.deepEqual(ended, ['given-back'], 'ended by the Give back, not as a tab that cannot be shown');
+});
+
+test('a page that comes back before its old connection closed, or a turned phone, keeps the session', async () => {
+  const t = await viewing();
+  t.cdp.length = 0;
+  // No unview in between: the broker saw the new page first.
+  await t.r.view('s1', VIEWPORT);
+  await t.r.view('s1', { ...VIEWPORT, width: 844, height: 390 });
+  assert.equal(t.r.size, 1, 'the session goes on');
+  assert.ok(!t.toBroker.some((m) => m.t === 'remoteEnded'), 'and is not ended');
+  assert.deepEqual(t.methods().filter((m) => m.includes('Screencast')), ['Page.stopScreencast', 'Page.startScreencast', 'Page.stopScreencast', 'Page.startScreencast']);
 });
 
 test('a page that comes back at the same size does not set the size again', async () => {

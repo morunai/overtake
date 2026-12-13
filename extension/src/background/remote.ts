@@ -196,6 +196,10 @@ export class RemoteRelay {
         if (!ok()) return;
         // The screencast first: while it runs Chrome paints the tab, and a covered or
         // unfocused window then applies the page size below without waiting for a repaint.
+        // A screencast that still runs (the page came back before its old connection closed,
+        // or the phone turned) is stopped first: Chrome refuses a second one.
+        if (s.viewing) await bounded(this.#deps.cdp(s.tabId, 'Page.stopScreencast'), STEP_MS, 'stopScreencast');
+        if (!ok()) return;
         s.viewing = true;
         await bounded(this.#deps.cdp(s.tabId, 'Page.startScreencast', {
           format: 'jpeg', quality: 60, everyNthFrame: 1,
