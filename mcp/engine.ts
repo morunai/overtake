@@ -967,6 +967,25 @@ export class Engine {
     return spaces;
   }
 
+  /** Hand a Space to the human. A screenshot of its active tab is taken first, while the agent
+   *  still may; with remote, the broker adds a one-time link for the person's phone. */
+  async handoff(spaceId: number, reason: string, opts: { remote?: boolean; screenshot?: boolean } = {}) {
+    let image: { data: string; mimeType: string } | null = null;
+    let tabId: number | null = null;
+    if (opts.screenshot !== false) {
+      const space = (await this.listSpaces()).find((s) => s.spaceId === spaceId);
+      const managed = space?.tabs.filter((t) => t.managed) ?? [];
+      const tab = managed.find((t) => t.active) ?? (managed.length === 1 ? managed[0] : null);
+      tabId = tab?.tabId ?? null;
+      if (tab && space?.control === 'AGENT_CONTROL' && space.owner === this.client.agentKey) {
+        const shot = await this.screenshot(tab.tabId, { format: 'jpeg', quality: 60 }).catch(() => null);
+        if (shot?.data) image = { data: shot.data, mimeType: shot.mimeType };
+      }
+    }
+    const summary = await this.client.request<SpaceSummary & { remote?: unknown }>('space.handoff', { spaceId, reason, ...(opts.remote ? { remote: true } : {}) });
+    return { result: { ...summary, reason: summary.actionRequired ?? reason, tabId, screenshot: image ? 'attached' : 'none' }, image };
+  }
+
   async waitForControl(spaceId: number, timeoutMs: number): Promise<{ inControl: boolean; space: SpaceSummary | null }> {
     const deadline = Date.now() + timeoutMs;
     await this.listSpaces();

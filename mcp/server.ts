@@ -33,7 +33,7 @@ Rules:
 - To confirm an action worked, pass waitForText (for example "Saved") to browser_click, browser_type, browser_select, browser_press or browser_drag: it waits for that text to appear because of the action, not text already on the page. Their results also list the requests the page made (method, URL, status). Action results include url and title only when they changed since you last saw them.
 - A USER_IN_CONTROL error is a hard stop: the human took over. Do not retry or route around it. Tell the user, and resume only after they give control back (space_wait_for_control can wait for that).
 - A TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none of its input reached the page, so retrying is safe, unless the message says "The action ran": then only its waitForText timed out, the action happened, and repeating it would do it twice; check the page instead. INPUT_INTERRUPTED means some of the input reached the page (the message says how much): check the page before you act again.
-- When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume.
+- When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume. If the user is away from the computer and has remote handoff on, pass remote: true and send them the one-time link from the result; never open that link yourself.
 - A CERT_ERROR (untrusted certificate, Chrome's "Privacy error" page) cannot be bypassed from the extension: hand off so the user clicks "Proceed" once, then navigate again.
 - To show a person how to reproduce a bug (QC, another developer), build a report while you reproduce it: browser_report start, then step before each step (in plain words a person can follow), note the key requests by requestId (what the API does, expected vs actual), then export. It writes report.md with screenshots and cURL.
 - To show it as a video too, browser_record start before the first step and stop after the last; export html gives a player page with the steps and requests as captions (mp4 or gif need ffmpeg: if it is missing, ask the user before installing anything).
@@ -212,9 +212,18 @@ server.registerTool('space_release', { description: 'Release ownership of a Spac
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.release', { spaceId })));
 
 server.registerTool('space_handoff', {
-  description: 'Hand control to the human (e.g. login, CAPTCHA, 2FA, a decision). The page shows "Need your action" with your reason and unblocks human input. End your turn afterwards; resume with space_resume when the user says so.',
-  inputSchema: { spaceId, reason: z.string().max(200).describe('What the user should do, shown in the dock.') },
-}, wrap(async (a: { spaceId: number; reason: string }) => client.request('space.handoff', a)));
+  description: 'Hand control to the human (e.g. login, CAPTCHA, 2FA, a decision). The page shows "Need your action" with your reason and unblocks human input. The result repeats the reason and has a screenshot of the tab, so you can tell the user what is waiting. With remote: true, when the user turned remote handoff on, the result also has remote.url: a one-time link that shows only this tab on their phone. Send them that link with the reason; never open it yourself. End your turn afterwards; resume with space_resume when the user says so, or wait with space_wait_for_control.',
+  inputSchema: {
+    spaceId, reason: z.string().max(200).describe('What the user should do, shown in the dock.'),
+    remote: z.boolean().default(false).describe('Also make a one-time link for the user to do it from their phone (needs remote handoff turned on).'),
+    screenshot: z.boolean().default(true).describe('Include a screenshot of the tab before handing off.'),
+  },
+}, wrap(async (a: { spaceId: number; reason: string; remote: boolean; screenshot: boolean }) => {
+  const r = await engine.handoff(a.spaceId, a.reason, { remote: a.remote, screenshot: a.screenshot });
+  const content: Content[] = [{ type: 'text', text: JSON.stringify(r.result, null, 1) }];
+  if (r.image) content.push({ type: 'image', data: r.image.data, mimeType: r.image.mimeType });
+  return { content };
+}));
 
 server.registerTool('space_resume', { description: 'Take control back after your own space_handoff. Fails while the human holds a Take Over (they must press "Return to agent").', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.resume', { spaceId })));
