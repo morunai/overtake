@@ -23,6 +23,11 @@ unverified source, and can be turned off.
 ```
 
 - Directories are 0700 and files 0600, like the rest of `~/.overtake`.
+- Only what Overtake made is ever replaced or removed: `versions/` and each `versions/<v>` carry
+  a `.overtake-managed` file, the extension folder carries `release.json`, and `current` must be
+  a symlink. The installer refuses a home where any of them is something else (for example
+  `--home` pointed at a checkout, whose `extension/` holds the sources), before it writes
+  anything there.
 - `.mcp.json` runs `node ~/.overtake/current/mcp/server.mjs` (with `OVERTAKE_HOME` when
   `--home` was given). The checkout is only needed to install the first time.
 - The extension folder keeps its path across versions, and the manifest `key` keeps the
@@ -131,7 +136,9 @@ update up, so in that case nothing is checked.
    Any failure: the downloads are deleted, the reason is logged and shown in the overview
    ("Update failed verification: ..."), and the current version keeps running. A failure is not
    remembered as bad (it can be a network problem); the next check is a day later.
-4. **Unpack** to a temporary folder in `versions/`, renamed to `versions/X.Y.Z` when complete.
+4. **Unpack**, under the update lock and only while this broker's version is still the active
+   one: an install by hand meanwhile wins, and the active version's folder is never replaced.
+   The files go to a temporary folder in `versions/`, renamed to `versions/X.Y.Z` when complete.
 5. **Wait** until no Space is held by an agent (in control or paused, or with the human during a
    hand-off or take-over) and no command is in flight, re-checking every minute without a
    deadline. The broker counts its commands in flight; the extension answers the Space question
@@ -141,12 +148,15 @@ update up, so in that case nothing is checked.
    the running broker's version (someone installed by hand meanwhile), the pending update is
    dropped: there is never a switch from a version that is not active, to the same version, or
    below the active one. It asks the extension about idle again (the lock may have taken a
-   while) and, in the same turn, the broker stops taking agent requests (they get "Overtake is
+   while), this time reserving it: until the switch ends (or 30 s pass) the overview cannot hand
+   a Space to an agent. In the same turn the broker stops taking agent requests (they get "Overtake is
    installing an update and restarts in a few seconds"). The switch record is written to
    `update.json` (a failed write stops the switch), the rollback watchdog is started and must
    report that it runs and has read the record (else the switch stops). Only then is the
    extension folder replaced (a fresh copy renamed into place) and `current` moved, and the
-   extension asked to reload (`chrome.runtime.reload()`, after its Space checkpoint is saved).
+   extension asked to reload (`chrome.runtime.reload()`). The extension reloads only if no Space
+   is held by an agent and a fresh Space checkpoint was saved; otherwise it answers why, and the
+   broker puts its own version back at once and keeps the update pending.
    The reload ends the old broker; the reloaded extension starts the new one through the native
    host. If the switch fails, the previous version is put back at once; if that fails too, the
    switch record stays so the watchdog restores it.
@@ -155,7 +165,14 @@ update up, so in that case nothing is checked.
    `broker.mjs --update-watchdog`; if nothing confirms within 60 s, it switches the extension
    folder and `current` back, marks the version bad (never offered again) and removes it. The
    next broker to meet an extension of the other version asks it to reload once more, so both
-   end up on the restored version. If the extension itself cannot start, Chrome loads the
+   end up on the restored version; a rolled-back broker that is still connected notices at its
+   next scheduled round and asks for that reload itself. A version that a live MCP server runs
+   from is kept on disk until the server exits.
+8. **After the reload** the worker adopts the open Space windows (released, as after any
+   extension reload) and runs the overlay content script again in every frame of their tabs:
+   Chrome cuts the old content scripts off and injects the new ones into new documents only, so
+   without this the pages that stayed open would have no shield, no dock and no input
+   acknowledgements until they navigate. This applies to a reload by hand as well. If the extension itself cannot start, Chrome loads the
    restored folder at its next start.
 
 The overview's details panel (Bridge) shows the version and one line about updates: up to date
@@ -201,7 +218,8 @@ their own. So:
   `git pull` today. Protect `v*` tags and the default branch, and keep `release.yml` pinned by SHA.
 - The updater, the watchdog, a new broker and the installer take a short lock
   (`run/update.lock`) so a confirmation and a rollback, or a manual install and a switch, cannot
-  both happen. Each reads the state from disk under the lock; a broker never writes back an
+  both happen. A manual install also marks a switch in progress as superseded, so its watchdog
+  stands down instead of undoing the install. Each reads the state from disk under the lock; a broker never writes back an
   older copy (for example after a rollback by the watchdog, which it then reports to the
   extension).
 - Scheduled updater work catches and logs its own errors: it cannot take the broker down.
