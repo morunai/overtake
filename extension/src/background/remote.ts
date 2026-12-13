@@ -71,6 +71,15 @@ const KEY_CODES: Record<string, { code: string; vk: number; text?: string }> = {
 
 /** Frames that arrive this long after a session stopped are still kept from the agent. */
 const QUIET_MS = 3000;
+/** Chrome can hold a command for a tab whose window it does not paint (covered, unfocused)
+ *  until it paints again. No step waits longer than this, so a session never wedges. */
+const STEP_MS = 4000;
+const TEARDOWN_MS = 1500;
+
+function bounded<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([p, new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); })]).finally(() => clearTimeout(timer));
+}
 
 /** Whether a Space still waits for the person in the handoff its session was made for. */
 export function inHandoff(c: ControlSnapshot | null, owner: string | null): boolean {
@@ -149,19 +158,19 @@ export class RemoteRelay {
       if (this.#deps.recording(s.spaceId)) return this.end(sid, 'recording', true);
       let started = false;
       try {
-        await this.#deps.activate(s.tabId);
+        await bounded(this.#deps.activate(s.tabId), STEP_MS);
         if (!ok()) return;
-        await this.#deps.cdp(s.tabId, 'Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: viewport.dpr, mobile: true });
+        await bounded(this.#deps.cdp(s.tabId, 'Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: viewport.dpr, mobile: true }), STEP_MS);
         s.emulated = true;
         if (!ok()) return;
-        await this.#deps.cdp(s.tabId, 'Page.enable');
+        await bounded(this.#deps.cdp(s.tabId, 'Page.enable'), STEP_MS);
         if (!ok()) return;
         s.viewing = true;
-        await this.#deps.cdp(s.tabId, 'Page.startScreencast', {
+        await bounded(this.#deps.cdp(s.tabId, 'Page.startScreencast', {
           format: 'jpeg', quality: 60, everyNthFrame: 1,
           maxWidth: Math.round(Math.min(viewport.width * viewport.dpr, 1280)),
           maxHeight: Math.round(Math.min(viewport.height * viewport.dpr, 2400)),
-        });
+        }), STEP_MS);
         started = true;
       } catch {
         return this.end(sid, 'detached', true);
@@ -170,7 +179,7 @@ export class RemoteRelay {
         if (s.gen !== gen || !this.#sessions.has(sid)) {
           if (started || s.viewing) {
             s.viewing = false;
-            await this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast').catch(() => {});
+            await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS).catch(() => {});
           }
           if (!this.#sessions.has(sid) && s.emulated) await this.#stop(s);
         }
@@ -249,7 +258,7 @@ export class RemoteRelay {
     return this.#enqueue(s, async () => {
       const send = async (method: string, params: Record<string, unknown>) => {
         if (this.#live(sid) !== s || !s.viewing) throw new Error('ended');
-        await this.#deps.cdpIfAttached(s.tabId, method, params);
+        await bounded(this.#deps.cdpIfAttached(s.tabId, method, params), STEP_MS);
       };
       switch (input.type) {
         case 'tap': {
@@ -257,7 +266,7 @@ export class RemoteRelay {
           await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
           await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', buttons: 1, clickCount: 1 });
           // Release whatever was pressed, even if the session ended in between.
-          await this.#deps.cdpIfAttached(s.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', buttons: 0, clickCount: 1 });
+          await bounded(this.#deps.cdpIfAttached(s.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', buttons: 0, clickCount: 1 }), STEP_MS);
           break;
         }
         case 'scroll':
@@ -270,7 +279,7 @@ export class RemoteRelay {
           const k = KEY_CODES[input.key];
           if (!k) return false;
           await send('Input.dispatchKeyEvent', { type: k.text ? 'keyDown' : 'rawKeyDown', key: input.key, code: k.code, windowsVirtualKeyCode: k.vk, ...(k.text ? { text: k.text } : {}) });
-          await this.#deps.cdpIfAttached(s.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: input.key, code: k.code, windowsVirtualKeyCode: k.vk });
+          await bounded(this.#deps.cdpIfAttached(s.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: input.key, code: k.code, windowsVirtualKeyCode: k.vk }), STEP_MS);
           break;
         }
       }
@@ -335,15 +344,16 @@ export class RemoteRelay {
   async #stop(s: Session, restore = true) {
     if (s.viewing) {
       s.viewing = false;
-      await this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast').catch(() => {});
+      await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS).catch(() => {});
     }
     if (restore && s.emulated) {
       s.emulated = false;
       const agent = this.#deps.agentMetrics(s.tabId);
-      await (agent
+      // Sent at once; Chrome applies it when it paints the tab again. Waited for only briefly,
+      // so Give back never hangs on a covered window.
+      await bounded(agent
         ? this.#deps.cdpIfAttached(s.tabId, 'Emulation.setDeviceMetricsOverride', agent)
-        : this.#deps.cdpIfAttached(s.tabId, 'Emulation.clearDeviceMetricsOverride')
-      ).catch(() => {});
+        : this.#deps.cdpIfAttached(s.tabId, 'Emulation.clearDeviceMetricsOverride'), TEARDOWN_MS).catch(() => {});
     }
   }
 }

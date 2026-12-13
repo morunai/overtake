@@ -218,20 +218,6 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
     await phone.touch(steps);
     await until('the tab scrolled', async () => (await h.eval<number>(human, 'scrollY')) > 0);
 
-    // Frames while the Space window is covered (measured, not asserted: the open question).
-    if (h.homeWindowId !== null) {
-      await phone.ev(`window.__n = 0; document.getElementById('frame').addEventListener('load', () => window.__n++); true`);
-      await sleep(2000);
-      const visible = await phone.ev<number>('window.__n');
-      const sw = await h.extensionPage('overview.html', { background: false });
-      await sleep(500);
-      await phone.ev('window.__n = 0');
-      await sleep(2000);
-      const covered = await phone.ev<number>('window.__n');
-      console.log(`remote handoff frames in 2 s: Space window visible ${visible}, covered by another window ${covered} (${process.platform}, ${process.env.E2E_HEADFUL === '1' ? 'headful' : 'headless'})`);
-      await h.browser.send('Target.detachFromTarget', { sessionId: sw }).catch(() => {});
-    }
-
     // Reload the page: it reconnects with its own key, the token is not needed again.
     await phone.cdp.send('Page.reload', {}, phone.sessionId);
     await until('the page reconnects', async () => /Connected/.test(await phone.status().catch(() => '')), 15_000);

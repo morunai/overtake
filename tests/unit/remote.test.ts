@@ -349,6 +349,24 @@ test('every way out ends the session and puts the page size back', async () => {
   }
 });
 
+test('a command Chrome holds (a covered window) does not wedge Give back', async () => {
+  // Every command that waits for a paint hangs, as for a window Chrome does not paint.
+  const hang = new RemoteRelay({
+    control: () => handoff, handoffId: () => HANDOFF_ID, handoffTab: async () => 11,
+    tabInSpace: () => ({ managed: true }), activate: async () => {}, recording: () => false,
+    cdp: async () => ({}), cdpIfAttached: (_t, method) => (method.startsWith('Emulation') || method === 'Page.stopScreencast' ? new Promise(() => {}) : Promise.resolve({})),
+    giveBack: async (spaceId) => { await hang.endSpace(spaceId, 'given-back'); gave = true; },
+    agentMetrics: () => null, changed: () => {}, toBroker: () => {},
+  });
+  let gave = false;
+  await hang.arm('s1', 5, HANDOFF_ID);
+  await hang.view('s1', VIEWPORT);
+  const started = Date.now();
+  await hang.giveBack('s1');
+  assert.equal(gave, true);
+  assert.ok(Date.now() - started < 4000, `Give back took ${Date.now() - started} ms`);
+});
+
 test('teardown never attaches the debugger again', async () => {
   const t = await viewing();
   t.attached.delete(11); // detached (Stop, release) before the session's cleanup ran
