@@ -11,8 +11,8 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Harness, SITE, sleep, connectDevTools, stopProcess, type Agent, type Cdp } from './harness.ts';
-import { chromePath } from '../../scripts/platform.mjs';
+import { Harness, SITE, sleep, connectDevTools, stopProcess, E2E_BROWSER, type Agent, type Cdp } from './harness.ts';
+import { browserPath } from '../../scripts/platform.mjs';
 import { Phone } from '../remote-phone.ts';
 
 const h = new Harness();
@@ -149,7 +149,7 @@ test('handoff gives the agent the reason, a screenshot and a one-time link', asy
 /** A second, headless Chrome that plays the phone: its own profile, a 390 px touch screen. */
 async function phoneBrowser() {
   const profile = mkdtempSync(join(tmpdir(), 'overtake-phone-'));
-  const proc = spawn(chromePath()!, [
+  const proc = spawn(browserPath(E2E_BROWSER)!, [
     '--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check',
     '--disable-search-engine-choice-screen', '--window-size=390,844', 'about:blank',
   ], { stdio: 'ignore' });

@@ -4,6 +4,7 @@
 
 import { reclaimFor, mayReclaim, restorableUrl, reopenableUrl, parseCheckpoint, expired, liveMatch, type Reclaim, type SavedSpace, type SpaceCheckpoint } from './space-recovery.ts';
 import { DebuggerManager } from './debugger.ts';
+import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
 import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
@@ -439,14 +440,119 @@ function addTab(s: Space, entry: Parameters<Space['tabs']['set']>[1]) {
   goneTabs.delete(entry.tabId);
   s.tabs.set(entry.tabId, entry);
 }
-// The reason for a close the extension starts itself, read by windows.onRemoved, which can
-// fire before chrome.windows.remove() resolves.
+// The reason for a close the extension starts itself, read by tabs.onRemoved and
+// windows.onRemoved, which can fire before chrome.windows.remove() resolves. Only while the
+// close runs: if the window stays open, nothing is recorded as gone.
 const closingSpaces = new Map<number, { code: string; message: string }>();
-async function closeSpaceWindow(s: Space, code: string, message: string) {
-  closingSpaces.set(s.id, { code, message });
-  rememberSpaceGone(s, code, message);
-  if (s.windowId !== null) await chrome.windows.remove(s.windowId).catch(() => {});
-  endSpace(s, code, message);
+/** Closes in progress, so a second one (the human's, say) waits for the first. */
+const closesRunning = new Map<number, Promise<unknown>>();
+/** Every removal of a Space tab (closeSpace, tabs.close) is asked through this, so no path
+ *  sends a second request that would answer "Leave site?" for the person. */
+const removals = new RemovalRequests();
+/** The agent that owned a Space when the person's close stopped it: it still gets the
+ *  tab-closed events of that close, so its reports and recordings end. */
+const formerOwners = new Map<number, string>();
+/** The same, per tab whose removal the person's close asked for: if the person answers
+ *  "Leave site?" with Leave after that close returned, the agent still hears of it. Kept until
+ *  the tab goes or loads another document. */
+const removalRecipients = new Map<number, string>();
+/** Who hears about a Space's tabs closing. */
+const tabOwner = (s: Space) => s.ctl.owner ?? formerOwners.get(s.id) ?? null;
+/** Tabs a running close removed one by one. Whether they went with their Space or only as
+ *  tabs is known once the close ends, so their reason is recorded then. */
+const closedWhileClosing = new Map<number, number[]>();
+
+/** Overtake's own pages (the overview, for one) hold nothing of the user's. A tab navigating
+ *  away still reports the extension URL until the navigation commits, with its destination in
+ *  pendingUrl. */
+function isOwnPage(t: chrome.tabs.Tab): boolean {
+  const own = chrome.runtime.getURL('');
+  return (t.url ?? '').startsWith(own) && (!t.pendingUrl || t.pendingUrl.startsWith(own));
+}
+
+/** Close a Space's window for its agent or for the human, tab by tab (see close-window.ts).
+ *  The Space ends only once the window is gone; otherwise it stays as it is and the outcome
+ *  says which tabs are still open. */
+async function closeSpace(s: Space, by: { agent: string } | 'human', message: string): Promise<CloseOutcome> {
+  // The person wants the agent out whether or not the window closes, and before anything
+  // waits: a close the agent is running must not answer "Leave site?" for them either.
+  if (by === 'human' && spaces.get(s.id) === s && s.ctl.owner && s.ctl.control !== 'STOPPED') {
+    formerOwners.set(s.id, s.ctl.owner);
+    await stopAgent(s);
+  }
+  while (closesRunning.has(s.id)) await closesRunning.get(s.id);
+  const ended = () => spaces.get(s.id) !== s;
+  const gone: CloseOutcome = { gone: true, kept: [], left: [] };
+  if (ended()) return gone;
+  if (by !== 'human') requireOwner(s, by.agent); // it may have been stopped while this waited
+  const windowId = s.windowId;
+  if (windowId === null) {
+    endSpace(s, ErrorCode.SPACE_CLOSED, message);
+    return gone;
+  }
+  const startControl = s.ctl.control;
+  const mayContinue = () => by === 'human' || !ended() && s.ctl.owner === by.agent && (s.ctl.control === startControl || s.ctl.control === 'AGENT_CONTROL');
+  const asked = new Set<number>();
+  let wentAway = false;
+  const host: CloseHost = {
+    tabs: async () => {
+      const w = await chrome.windows.get(windowId, { populate: true }).catch(() => null);
+      // The person closing their Space closes all of it, as a window close would.
+      return w && (w.tabs ?? []).flatMap((t) => t.id === undefined ? [] : [{ id: t.id, mine: by === 'human' || s.tabs.get(t.id)?.openedBy === 'agent' || isOwnPage(t) }]);
+    },
+    removeTab: (id) => {
+      asked.add(id);
+      agentClosingTabs.add(id);
+      const former = by === 'human' ? formerOwners.get(s.id) : undefined;
+      if (former) removalRecipients.set(id, former);
+      return removals.request(id, (tab) => chrome.tabs.remove(tab));
+    },
+    wasAsked: (id) => removals.asked(id),
+    mayContinue,
+    // Only the agent's own work is dropped without asking. Once a human drives, or closes the
+    // Space, the page's "Leave site?" is theirs to answer.
+    mayForce: () => by !== 'human' && mayContinue() && s.ctl.control === 'AGENT_CONTROL',
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
+  const close = async (): Promise<CloseOutcome> => {
+    const now = await host.tabs();
+    if (!now) return gone;
+    const before: CloseOutcome = { gone: false, kept: now.filter((t) => !t.mine).map((t) => t.id), left: now.filter((t) => t.mine).map((t) => t.id) };
+    if (by !== 'human' && before.kept.length) {
+      // Human tabs are protected: close only the agent's tabs (and Overtake pages).
+      executorFor(s).cancelQueued(ErrorCode.SPACE_CLOSED, 'The space is being closed.');
+      return closeTabs(host);
+    }
+    closingSpaces.set(s.id, { code: ErrorCode.SPACE_CLOSED, message });
+    return closeTabs(host);
+  };
+  const running = close();
+  closesRunning.set(s.id, running.catch(() => {}));
+  try {
+    const r = await running;
+    if (r.gone || ended()) {
+      wentAway = true;
+      endSpace(s, ErrorCode.SPACE_CLOSED, message);
+      return gone;
+    }
+    return r;
+  } finally {
+    closesRunning.delete(s.id);
+    closingSpaces.delete(s.id);
+    for (const id of closedWhileClosing.get(s.id) ?? []) {
+      // Each tab is reported as closed either way (reports and recordings end on that); the
+      // reason says whether its Space went with it.
+      if (wentAway) rememberGone(id, ErrorCode.SPACE_CLOSED, message);
+      else rememberGone(id, ErrorCode.TAB_CLOSED, `Tab ${id} was closed while Space ${s.id} was being closed; the Space stayed open.`);
+      const g = goneTabs.get(id)!;
+      const owner = tabOwner(s);
+      if (owner) emit(owner, { type: 'tab-closed', tabId: id, spaceId: s.id, code: g.code, reason: g.message });
+    }
+    closedWhileClosing.delete(s.id);
+    if (by === 'human') formerOwners.delete(s.id);
+    // A tab that stayed open and is closed later was not closed by this.
+    for (const id of asked) if (s.tabs.has(id)) agentClosingTabs.delete(id);
+  }
 }
 
 function notInSpace(tabId: number): OvertakeError {
@@ -1043,7 +1149,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
 }
 
 function endSpace(s: Space, code: string, message: string) {
-  if (spaces.get(s.id) !== s) return; // already ended (window close events race with closeSpaceWindow)
+  if (spaces.get(s.id) !== s) return; // already ended (window close events race with closeSpace)
   remoteRelay.endSpace(s.id, 'closed');
   closingSpaces.delete(s.id);
   rememberSpaceGone(s, code, message);
@@ -1060,6 +1166,16 @@ function endSpace(s: Space, code: string, message: string) {
   emit(null, { type: 'space-closed', spaceId: s.id, reason: message });
   pushUi();
   updateBadge();
+}
+
+async function stopAgent(s: Space) {
+  // A Stop ends a remote session first, so the page gets its own size back.
+  await remoteRelay.endSpace(s.id, 'stopped');
+  applyControl(s, { type: 'HUMAN_STOP' });
+  executorFor(s).cancelQueued(ErrorCode.STOPPED, 'The human stopped the agent.');
+  s.statusText = 'Stopped';
+  await detachSpaceDebuggers(s);
+  pushOverlay(s);
 }
 
 async function detachSpaceDebuggers(s: Space) {
@@ -1124,11 +1240,17 @@ chrome.tabs.onDetached.addListener(lifecycle((tabId, info) => {
 const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (tabs.close)
 
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
-  if (frameId === 0) forgetInputRoutes(tabId);
+  if (frameId !== 0) return;
+  forgetInputRoutes(tabId);
+  removals.forget(tabId); // a new document: the question of the old one is over
+  removalRecipients.delete(tabId);
 });
 
 chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   forgetInputRoutes(tabId);
+  removals.forget(tabId);
+  const recipient = removalRecipients.get(tabId);
+  removalRecipients.delete(tabId);
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
   const s = spaceOfTab(tabId);
@@ -1140,13 +1262,23 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   // The human closed the Space's last agent tab (tab ✕, "Close group", ...): that is a
   // close of the Space. Leave any remaining window/tabs to the user as a normal window.
   const endsSpace = wasManaged && !byAgent && !info.isWindowClosing && ![...s.tabs.values()].some((t) => t.managed);
-  // Tabs go before their window does, so a window close is recorded here, per tab. Closes
-  // the extension starts itself record their own reason first (rememberSpaceGone).
-  if (info.isWindowClosing) rememberGone(tabId, closingSpaces.get(s.id)?.code ?? ErrorCode.SPACE_CLOSED, closingSpaces.get(s.id)?.message ?? `The user closed the window of Space ${s.id}.`);
+  // Tabs go before their window does, so a window close is recorded here, per tab, with the
+  // reason of a close the extension started itself (closingSpaces).
+  const closing = closingSpaces.get(s.id);
+  if (byAgent && closing && !info.isWindowClosing) {
+    // Closed one by one by closeSpace, which records the reason once it knows the outcome.
+    closedWhileClosing.set(s.id, [...closedWhileClosing.get(s.id) ?? [], tabId]);
+    refreshTabs(s);
+    persist();
+    pushUi();
+    return;
+  }
+  if (info.isWindowClosing) rememberGone(tabId, closing?.code ?? ErrorCode.SPACE_CLOSED, closing?.message ?? `The user closed the window of Space ${s.id}.`);
   else if (endsSpace) rememberGone(tabId, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);
   else rememberGone(tabId, ErrorCode.TAB_CLOSED, byAgent ? `Tab ${tabId} was closed by the agent.` : `The user closed tab ${tabId} in Space ${s.id}.`);
   const gone = goneTabs.get(tabId)!;
-  if (s.ctl.owner) emit(s.ctl.owner, { type: 'tab-closed', tabId, spaceId: s.id, code: gone.code, reason: gone.message });
+  const owner = tabOwner(s) ?? recipient;
+  if (owner) emit(owner, { type: 'tab-closed', tabId, spaceId: s.id, code: gone.code, reason: gone.message });
   if (endsSpace) {
     endSpace(s, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);
     return;
@@ -1341,32 +1473,23 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'spaces.close': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
-      // Overtake's own pages (the overview, for one) hold nothing of the user's: they do not
-      // keep a Space from closing. Read the tab live: one navigating away still reports the
-      // extension URL until the navigation commits, with its destination in pendingUrl.
-      const own = chrome.runtime.getURL('');
-      const ownTabs = new Set<number>();
-      for (const t of s.tabs.values()) {
-        if (t.openedBy !== 'user') continue;
-        const live = await chrome.tabs.get(t.tabId).catch(() => null);
-        if (live && (live.url ?? '').startsWith(own) && (!live.pendingUrl || live.pendingUrl.startsWith(own))) ownTabs.add(t.tabId);
-      }
-      const ownPage = (id: number) => ownTabs.has(id);
-      const userTabs = [...s.tabs.values()].filter((t) => t.openedBy === 'user' && !ownPage(t.tabId));
-      if (userTabs.length && s.windowId !== null) {
-        // Human tabs are protected: close only the agent's tabs (and Overtake pages) and release the space.
-        const agentTabs = [...s.tabs.values()].filter((t) => t.openedBy === 'agent' || ownPage(t.tabId)).map((t) => t.tabId);
-        executorFor(s).cancelQueued(ErrorCode.SPACE_CLOSED, 'The space is being closed.');
-        for (const id of agentTabs) {
-          agentClosingTabs.add(id);
-          await chrome.tabs.remove(id).catch(() => {});
-        }
+      const r = await closeSpace(s, { agent: agentKey }, `Space ${s.id} was closed by its agent.`);
+      if (r.gone) return { closed: true };
+      requireOwner(s, agentKey); // stopped or reassigned meanwhile
+      if (r.kept.length) {
         applyControl(s, { type: 'AGENT_RELEASE', agent: agentKey });
         await detachSpaceDebuggers(s);
-        return { closed: false, released: true, keptUserTabs: userTabs.map((t) => t.tabId), note: 'User-opened tabs are protected, so the Space was released instead of closed.' };
+        return {
+          closed: false, released: true, keptUserTabs: r.kept, ...(r.left.length ? { openTabs: r.left } : {}),
+          note: r.left.length
+            ? 'User-opened tabs are protected, so the Space was released instead of closed. The openTabs of yours did not close: the browser may be asking in that window. Tell the user.'
+            : 'User-opened tabs are protected, so the Space was released instead of closed.',
+        };
       }
-      await closeSpaceWindow(s, ErrorCode.SPACE_CLOSED, `Space ${s.id} was closed by its agent.`);
-      return { closed: true };
+      return {
+        closed: false, released: false, openTabs: r.left,
+        note: 'The window is still open and the Space is still yours. The browser may be asking a question in it, such as "Leave site?" for unsaved changes. Ask the user to answer it or close the window, then check spaces_list.',
+      };
     }
 
     case 'spaces.switch': {
@@ -1490,7 +1613,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       return gated(space, agentKey, 'closing a tab', async () => {
         agentClosingTabs.add(tabId);
         await detachDebugger(tabId);
-        await chrome.tabs.remove(tabId);
+        await removals.request(tabId, (tab) => chrome.tabs.remove(tab));
         return { closed: true };
       }, { tabId });
     }
@@ -1677,17 +1800,13 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
       return summary(s);
     }
     case 'stop': {
-      await remoteRelay.endSpace(s.id, 'stopped');
-      applyControl(s, { type: 'HUMAN_STOP' });
-      executorFor(s).cancelQueued(ErrorCode.STOPPED, 'The human stopped the agent.');
-      s.statusText = 'Stopped';
-      await detachSpaceDebuggers(s);
-      pushOverlay(s);
+      await stopAgent(s);
       return summary(s);
     }
     case 'close': {
-      await closeSpaceWindow(s, ErrorCode.SPACE_CLOSED, `Space ${s.id} was closed by the user.`);
-      return { closed: true };
+      const r = await closeSpace(s, 'human', `Space ${s.id} was closed by the user.`);
+      if (r.gone) return { closed: true };
+      throw new OvertakeError(ErrorCode.TIMEOUT, 'The window is still open: the browser may be asking a question in it. Answer it there, or close the window yourself. The agent was stopped.');
     }
     case 'rename':
       return renameSpace(s, String(extra.name ?? ''));
@@ -1811,33 +1930,69 @@ let previewLoop: ReturnType<typeof setInterval> | null = null;
 const overviewPorts = new Set<chrome.runtime.Port>();
 
 async function capturePreview(s: Space): Promise<void> {
+  if (s.windowId === null) return;
+  // A copy of what the window shows, not CDP's Page.captureScreenshot: while Chrome captures a
+  // page through CDP it changes how the page takes input (with an emulated device, coordinates
+  // are divided by its pixel ratio, so an agent click lands elsewhere) and at the end it puts
+  // back the device emulation it started with, undoing a reset made meanwhile. This copy runs
+  // beside agent commands without touching the page. When Chrome refuses the copy, the card keeps
+  // its last preview.
+  // The first copy of a window can take seconds (seen on a fresh macOS machine): it is kept and
+  // shown whenever it comes, while the loop goes on after 2.5 s.
+  const copy = chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).then((dataUrl) => {
+    if (!dataUrl) return false;
+    previews.set(s.id, { dataUrl, at: Date.now() });
+    postPreviews();
+    return true;
+  }, () => false);
+  const copied = await Promise.race([copy, new Promise<false>((res) => setTimeout(() => res(false), 2500))]);
+  if (copied || previews.has(s.id)) return;
+  // No copy and no preview yet: a window Chrome has never drawn gives no copy at all (seen under
+  // openbox for a Space opened behind another window). Take one CDP capture for its first
+  // preview, between the Space's commands, so it never runs beside an agent action.
   const active = [...s.tabs.keys()].find((id) => tabInfo.get(id)?.active) ?? [...s.tabs.keys()][0];
   if (active === undefined) return;
-  let dataUrl: string | null = null;
-  if (dbg.isAttached(active)) {
-    const r = await Promise.race([
-      dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 }).catch(() => null),
-      new Promise<null>((res) => setTimeout(() => res(null), 2500)),
-    ]);
-    if (r?.data) dataUrl = 'data:image/jpeg;base64,' + r.data;
+  // A tab the agent manages is attached for its commands anyway, so a Space the agent has not
+  // acted in yet is attached here, as its first command would. A user's tab never is.
+  if (!dbg.isAttached(active) && !(s.ctl.owner && s.tabs.get(active)?.managed)) return;
+  const shot = await executorFor(s).exclusive(() => Promise.race([
+    dbg.ensureAttached(active).then(() => dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 })).catch(() => null),
+    new Promise<null>((res) => setTimeout(() => res(null), 2500)),
+  ]));
+  if (shot?.data && !previews.has(s.id)) {
+    previews.set(s.id, { dataUrl: 'data:image/jpeg;base64,' + shot.data, at: Date.now() });
+    postPreviews();
   }
-  if (!dataUrl && s.windowId !== null) {
-    dataUrl = await chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).catch(() => null);
+}
+
+function postPreviews() {
+  const msg = { type: 'overtake:previews', previews: Object.fromEntries([...previews].map(([k, v]) => [k, v])) };
+  for (const p of overviewPorts) {
+    try {
+      p.postMessage(msg);
+    } catch {
+      overviewPorts.delete(p);
+    }
   }
-  if (dataUrl) previews.set(s.id, { dataUrl, at: Date.now() });
 }
 
 function startPreviews() {
   if (previewLoop) return;
+  let ticking = false;
   const tick = async () => {
-    for (const s of spaces.values()) await capturePreview(s);
-    const msg = { type: 'overtake:previews', previews: Object.fromEntries([...previews].map(([k, v]) => [k, v])) };
-    for (const p of overviewPorts) {
-      try {
-        p.postMessage(msg);
-      } catch {
-        overviewPorts.delete(p);
-      }
+    if (ticking) return;
+    ticking = true;
+    try {
+      await capturePreviews();
+    } finally {
+      ticking = false;
+    }
+  };
+  const capturePreviews = async () => {
+    // Chrome allows two window copies a second per extension.
+    for (const s of spaces.values()) {
+      await capturePreview(s);
+      await new Promise((r) => setTimeout(r, 500));
     }
   };
   void tick();

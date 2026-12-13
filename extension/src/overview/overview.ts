@@ -285,7 +285,7 @@ function renameInput(s: SpaceV): HTMLElement {
  *  classes are patched in place (patchCard), so frequent agent updates never rebuild it. */
 function cardKey(s: SpaceV): string {
   const a = actions(s);
-  return [kind(s).key, a.primary.action, a.icons.map((x) => x.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId, !!previews[s.spaceId]].join('|');
+  return [kind(s).key, a.primary.action, a.icons.map((x) => x.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId].join('|');
 }
 
 function setText(root: Element, sel: string, text: string, title = false) {
@@ -598,12 +598,14 @@ port.onMessage.addListener((msg) => {
     if (renaming === null) render();
   } else if (msg.type === 'overtake:previews') {
     Object.assign(previews, msg.previews);
-    // Swap preview images in place: no full re-render, no flicker.
+    // Swap preview images in place, the first one too: no re-render, no flicker.
     for (const [id, p] of Object.entries(msg.previews as Record<string, { dataUrl: string }>)) {
-      const c = grid.querySelector(`.card[data-space="${Number(id)}"]`);
-      const img = c?.querySelector('.view img') as HTMLImageElement | null;
-      if (img) img.src = p.dataUrl;
-      else if (c && renaming === null) render();
+      const view = grid.querySelector(`.card[data-space="${Number(id)}"] .view`);
+      if (!view) continue;
+      const img = view.querySelector('img');
+      if (img) {
+        if (img.src !== p.dataUrl) img.src = p.dataUrl;
+      } else view.replaceChildren(el('img', { src: p.dataUrl, alt: '' }));
     }
   }
 });
