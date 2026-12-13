@@ -111,6 +111,76 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     return true;
   }
 
+  // Cancelling a mouse pointerdown has no default action to stop: it only makes Chrome hold back
+  // every mouse event until the pointer moves with no button down, whoever sends them. A blocked
+  // press of the human would then take the mousedown out of the agent's next press. The
+  // mousedown that follows is cancelled instead, which is what keeps focus where it is.
+  function cancel(e: Event) {
+    if (e.type === 'pointerdown' && (e as PointerEvent).pointerType !== 'touch') return;
+    e.preventDefault();
+  }
+
+  // Chrome makes a click out of the last press and the release after it, whoever sent them. While
+  // a step is dispatched the human's button events get as far as this listener, so one between
+  // the agent's press and release ends the agent's click, although both were let through. Follow
+  // the agent's left button from press to click, to tell the worker what the page saw.
+  // `burst`: the burst whose permit admitted the release; only its revocation reads the outcome.
+  let agentPress: { down: EventTarget; up?: EventTarget; burst?: string; disturbed: boolean; clicked: boolean } | null = null;
+
+  function followClick(e: Event, admitted: boolean) {
+    if (!agentPress && e.type !== 'mousedown') return;
+    if (e.type === 'dragstart') {
+      // The press became a native drag: its release is not a click any more.
+      if (admitted) agentPress = null;
+      return;
+    }
+    if (e.type === 'click') {
+      // Any click the page saw after the agent's release counts, wherever it went.
+      if (admitted && agentPress?.up) agentPress.clicked = true;
+      return;
+    }
+    if ((e.type !== 'mousedown' && e.type !== 'mouseup') || (e as MouseEvent).button !== 0) return;
+    const target = e.composedPath()[0];
+    if (!admitted) {
+      if (agentPress && !agentPress.up && !agentPress.disturbed) {
+        agentPress.disturbed = true;
+        // Told at once: if this document later cannot answer for the click, the worker knows
+        // the human was in the way, and that the click is in doubt.
+        void chrome.runtime.sendMessage({ type: 'overtake:click-disturbed' }).catch(() => {});
+      }
+    } else if (e.type === 'mousedown') agentPress = { down: target, disturbed: false, clicked: false };
+    else if (agentPress) {
+      agentPress.up = target;
+      agentPress.burst = permit?.burstId;
+    }
+  }
+
+  /** Once a human button event got between the agent's press and release, Chrome may make a click
+   *  of the human's press and the agent's release, on whatever element contains both: it is
+   *  nobody's, and the page does not get it, nor the dblclick that may come with it. Only such a
+   *  mouse activation, before the agent's own click: a keyboard click (detail 0) and the click a
+   *  label passes on to its control after the agent's click are the page's own. */
+  function strayClick(e: Event): boolean {
+    if (e.type !== 'click' && e.type !== 'dblclick') return false;
+    if ((e as MouseEvent).detail === 0 || !agentPress?.disturbed || agentPress.clicked) return false;
+    return e.composedPath()[0] !== agentPress.down;
+  }
+
+  /** What the page saw of the agent's click, asked when the worker revokes the step's permit:
+   *  - 'lost': a human button event got between the agent's press and release, both hit the same
+   *    element, and the page saw no click at all after the release.
+   *  - 'unclear': the same, but the press and release hit different elements, so whether the page
+   *    would have had a click is not known.
+   *  - undefined: no agent release yet, a click was seen, or nothing interfered.
+   *  Once the release was answered for, the press is over. */
+  function clickOutcome(burstId: string): 'lost' | 'unclear' | undefined {
+    // Another burst's revocation (a superseded one, say) leaves this press to its own.
+    if (!agentPress?.up || agentPress.burst !== burstId) return undefined;
+    const p = agentPress;
+    agentPress = null;
+    return !p.disturbed || p.clicked ? undefined : p.down === p.up ? 'lost' : 'unclear';
+  }
+
   const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
   // When this document last let a permitted event through, for steps that must see it arrive.
   let permittedAt = 0;
@@ -118,7 +188,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   function onInput(e: Event) {
     if (!alive || !e.isTrusted) return;
-    if (host && e.composedPath().includes(host)) return; // the dock stays usable
+    if (host && e.composedPath().includes(host)) {
+      // The dock stays usable. A press on the shield between two of the agent's steps still
+      // counts: Chrome pairs it with the agent's next release like any other.
+      if (state?.shield) followClick(e, false);
+      return;
+    }
     // Only the top document has a hit-test blocker to lower. A native drop can reach a
     // frame created mid-burst and has its own one-use permit.
     let cleanup = permit?.cleanup && Date.now() <= permit.until ? permit : null;
@@ -138,12 +213,14 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       setTimeout(() => { if (permit === cleanup) permit = null; }, abortedClick ? 0 : 100);
     }
     if (!abortedClick && !state?.shield) return;
-    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e)) {
+    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e) && !strayClick(e)) {
+      followClick(e, true);
       permittedAt = Date.now();
       for (const wake of permittedWaiters) wake();
       return;
     }
-    e.preventDefault();
+    followClick(e, false);
+    cancel(e);
     e.stopImmediatePropagation();
   }
   for (const t of BLOCKED) window.addEventListener(t, onInput, { capture: true, passive: false });
@@ -376,7 +453,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     // Swallow everything that reaches the blocker.
     for (const t of ['pointerdown', 'mousedown', 'click', 'wheel', 'contextmenu', 'dblclick']) {
       el.blocker.addEventListener(t, (e) => {
-        e.preventDefault();
+        cancel(e);
         e.stopPropagation();
       }, { passive: false });
     }
@@ -762,6 +839,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (!next.shield) {
       pass = false;
       passBurst = undefined;
+      agentPress = null;
     }
     if (next.control !== 'AGENT_CONTROL' && !permit?.cleanup) permit = null;
     if (next.shield && !wasShield && isTop) raise();
@@ -858,7 +936,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       case 'overtake:permit':
         if (msg.permit) permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
         else if (permit?.burstId === msg.burstId) permit = null;
-        sendResponse('ack');
+        const outcome = msg.permit ? undefined : clickOutcome(msg.burstId);
+        sendResponse(outcome ? `click-${outcome}` : 'ack');
         return false;
       case 'overtake:hidden':
         hidden = !!msg.hidden;
