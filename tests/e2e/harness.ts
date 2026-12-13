@@ -16,6 +16,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { BrokerClient } from '../../mcp/broker-client.ts';
+import { ErrorCode, OvertakeError } from '../../shared/protocol.ts';
 import { startTestServer } from '../../test-site/server.mjs';
 import { browserInfo, browserPath, userDataDirLaunch } from '../../scripts/platform.mjs';
 
@@ -164,9 +166,26 @@ export class Harness {
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--browser', E2E_BROWSER, '--user-data-dir', this.profile, '--home', this.home, '--test-profile-without-keychain'], { stdio: 'pipe' });
     await this.launchChrome(headful);
     const sock = join(this.home, 'run', 'broker.sock');
-    for (let i = 0; i < 100 && !existsSync(sock); i++) await sleep(100);
+    // The broker can accept clients before the worker is ready. Only the worker answers hello.
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(sock) && Date.now() < deadline) await sleep(100);
     if (!existsSync(sock)) {
       throw new Error(`broker did not start (native messaging; the host for ${BROWSER.displayName} was registered in ${userDataDirLaunch(E2E_BROWSER, this.profile).hostDir})`);
+    }
+    const probe = new BrokerClient({ socketPath: sock, token: readFileSync(join(this.home, 'token'), 'utf8').trim() });
+    try {
+      while (Date.now() < deadline) {
+        try {
+          await probe.request('hello', {}, Math.max(1, deadline - Date.now()));
+          return;
+        } catch (err) {
+          if (!(err instanceof OvertakeError && err.code === ErrorCode.EXTENSION_NOT_CONNECTED)) throw err;
+          await sleep(100);
+        }
+      }
+      throw new Error('Overtake extension did not answer hello during startup');
+    } finally {
+      probe.close();
     }
   }
 
