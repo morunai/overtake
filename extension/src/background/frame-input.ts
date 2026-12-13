@@ -3,6 +3,10 @@ import type { DebuggerManager, OverlayContext } from './debugger.ts';
 import { askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
+/** A document a permit request went to. `late`: a request was not answered in time, so whether
+ *  it installed its permit is not known. */
+interface Armed { target: Target; until: number; late: boolean }
+const targetKey = (target: Target) => ('documentId' in target ? `d:${target.documentId}` : `f:${target.frameId}`);
 export interface FrameRoute {
   target: Target;
   owners: string[];
@@ -16,6 +20,8 @@ const PERMIT_MS = 1500;
  *  over a second (seen in the first seconds after it starts on a busy machine) while the frame
  *  is fine. */
 const ACK_WAIT_MS = 3000;
+/** Time a permit must still have left when the step is dispatched. */
+const DISPATCH_MARGIN_MS = 100;
 
 function unavailable(): OvertakeError {
   return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Could not acknowledge input in the destination document. The frame may be unavailable or changing.');
@@ -28,8 +34,10 @@ export class FrameInput {
   #topFrameId: string | undefined;
   #owners = new Map<string, string>();
   #documents = new Map<string, string>();
-  #pending: { target: Target; until: number } | undefined;
-  #dragStartPending: { target: Target; until: number } | undefined;
+  /** Every document of this step that may hold one of its permits, until clear() revokes them. */
+  #armed = new Map<string, Armed>();
+  /** The step's destination permit, renewed during a long synthetic gesture. */
+  #pending: Armed | undefined;
   /** The top document that holds this burst's pass. */
   #topDocument: string | undefined;
 
@@ -40,24 +48,36 @@ export class FrameInput {
   }
 
   /**
-   * Ask a frame to install a permit, and wait up to ACK_WAIT_MS (and never past the deadline)
-   * for its answer. A request not answered in time is sent again with a fresh lifetime, after
-   * `check` (the step's control check, which throws when the agent may no longer act). Requests
-   * reach a frame in order, so a late one installs its permit before the next replaces it, and
-   * the burst revokes the permit at the end of the step whatever answered. Undefined when the
-   * frame answered nothing, is gone, or never answered within the bound. Nothing is dispatched
-   * meanwhile: the caller sends the step only after an answer.
+   * Ask a frame to install a permit, and wait up to ACK_WAIT_MS for its answer, never past the
+   * deadline nor past `limit`. A request not answered in time is sent again with a fresh
+   * lifetime, after `check` (the step's control check, which throws when the agent may no longer
+   * act). Each wait gets only the time left, so no answer is taken after the bound. Requests
+   * reach a frame in order, so a late one installs its permit before the next replaces it.
+   * Every document asked is remembered for clear() to revoke, unless all its answers say it
+   * installed nothing (a child route, or 'unavailable'). Undefined when the frame answered
+   * nothing, is gone, or never answered within the bound. Nothing is dispatched meanwhile: the
+   * caller sends the step only after an answer.
    */
   async #askRoute<T>(target: Target, message: (until: number) => OverlayMessage, deadline: number | undefined, check: (() => void) | undefined,
-    track: (pending: { target: Target; until: number }) => void): Promise<T | undefined> {
-    const end = Math.min(deadline ?? Infinity, Date.now() + ACK_WAIT_MS);
+    limit = Infinity): Promise<{ reply: T | undefined; armed: Armed }> {
+    const end = Math.min(deadline ?? Infinity, limit, Date.now() + ACK_WAIT_MS);
+    const key = targetKey(target);
+    const armed = this.#armed.get(key) ?? { target, until: 0, late: false };
+    this.#armed.set(key, armed);
     for (let first = true; ; first = false) {
+      const left = end - Date.now();
+      if (left <= 0) return { reply: undefined, armed };
       if (!first) check?.();
       const until = Math.min(deadline ?? Infinity, Date.now() + PERMIT_MS);
-      track({ target, until });
-      const reply = await askFrameOnce<T>(this.#tabId, target, message(until));
-      if (reply !== 'late') return reply;
-      if (Date.now() >= end) return undefined;
+      armed.until = Math.max(armed.until, until);
+      const reply = await askFrameOnce<T>(this.#tabId, target, message(until), left);
+      if (reply === 'late') {
+        armed.late = true;
+        continue;
+      }
+      // This request installed nothing, and no earlier one may have: nothing to revoke there.
+      if (!armed.late && reply !== undefined && (reply === 'unavailable' || typeof reply === 'object')) this.#armed.delete(key);
+      return { reply, armed };
     }
   }
 
@@ -165,9 +185,12 @@ export class FrameInput {
       ? 'documentId' in destination.target && source.target.documentId === destination.target.documentId
       : 'frameId' in destination.target && source.target.frameId === destination.target.frameId;
     if (sameDocument) return; // The move permit already admits dragstart here.
-    const reply = await this.#askRoute(source.target, (until) => ({
+    // The destination's permit is already running: an answer that comes after it expired would
+    // send the move to a document that no longer admits it. Fail before dispatch instead.
+    const destinationUntil = this.#armed.get(targetKey(destination.target))?.until ?? deadline;
+    const { reply } = await this.#askRoute(source.target, (until) => ({
       type: 'overtake:route-input', location: { focus: true }, captured: true, permit: { types: ['dragstart'] }, burstId: this.#burstId, until,
-    }), deadline, check, (pending) => { this.#dragStartPending = pending; });
+    }), deadline, check, destinationUntil - DISPATCH_MARGIN_MS);
     if (reply !== 'ack') throw unavailable();
   }
 
@@ -193,14 +216,15 @@ export class FrameInput {
       }
       if (captured && depth === captured.owners.length && 'documentId' in captured.target &&
           (!('documentId' in target) || target.documentId !== captured.target.documentId)) throw unavailable();
-      const reply = await this.#askRoute<RouteReply>(target, (until) => ({
+      const { reply, armed } = await this.#askRoute<RouteReply>(target, (until) => ({
         type: 'overtake:route-input', location, root: depth === 0, permit, burstId: this.#burstId, until,
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
-      }), deadline, check, (pending) => { this.#pending = pending; });
-      if (reply === 'ack') return { target, owners, dispatch };
+      }), deadline, check);
+      if (reply === 'ack') {
+        this.#pending = armed;
+        return { target, owners, dispatch };
+      }
       if (!reply || reply === 'unavailable') {
-        // No answer may still mean a permit was installed: keep it pending, so clear() revokes it.
-        if (reply === 'unavailable') this.#pending = undefined;
         if (depth === 0 && !context && !rearmed && await this.#rearmTop()) {
           rearmed = true;
           depth--;
@@ -208,7 +232,6 @@ export class FrameInput {
         }
         throw unavailable();
       }
-      this.#pending = undefined;
       owners.push(reply.ownerKey);
       context = await this.#child(reply.ownerKey, context);
       location = reply.location;
@@ -233,15 +256,16 @@ export class FrameInput {
     };
   }
 
+  /** Revokes this step's permits in every document that may hold one. */
   async clear(): Promise<void> {
-    const pending = [this.#pending, this.#dragStartPending];
+    const armed = [...this.#armed.values()];
+    this.#armed.clear();
     this.#pending = undefined;
-    this.#dragStartPending = undefined;
-    await Promise.all(pending.map((p) => this.#clear(p)));
+    await Promise.all(armed.map((p) => this.#clear(p)));
   }
 
-  async #clear(pending: { target: Target; until: number } | undefined): Promise<void> {
-    if (!pending || await askFrame(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId }) === 'ack') return;
+  async #clear(pending: Armed): Promise<void> {
+    if (await askFrame(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId }) === 'ack') return;
     const doc = 'documentId' in pending.target
       ? await chrome.webNavigation.getFrame({ tabId: this.#tabId, documentId: pending.target.documentId }).catch(() => undefined) : undefined;
     if (doc === null || (doc && doc.documentLifecycle !== 'active')) return;

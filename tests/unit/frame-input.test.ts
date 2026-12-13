@@ -250,3 +250,80 @@ test('waiting for a late acknowledgement stops at the deadline and when control 
   assert.match(String(error), /USER_IN_CONTROL/);
   assert.equal(sends.mock.calls.length, 4, 'nothing is sent again once the human has control');
 });
+
+test('a retry that routes into a child frame still revokes the permit the late request installed above it', async (t) => {
+  const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  let topAsks = 0;
+  // The top document installs the first permit but its answer comes too late; meanwhile an
+  // iframe appeared under the point, so the repeated request is routed into it.
+  const sends = t.mock.fn(async (_tabId: number, message: { type: string }, target: { frameId?: number; documentId?: string }) => {
+    if (message.type !== 'overtake:route-input') return 'ack';
+    if (target.documentId === 'leaf-document') return 'ack';
+    return topAsks++ === 0 ? never() : { ownerKey: 'leaf-owner', location: { points: [{ x: 4, y: 6 }] } };
+  });
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: sends } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'chrome', previous);
+    else Reflect.deleteProperty(globalThis, 'chrome');
+  });
+  const contexts = [{ id: 1, frameId: 'top', uniqueId: 'top-context' }, { id: 2, frameId: 'leaf', uniqueId: 'leaf-context' }];
+  const routing = new FrameInput(87, {
+    overlayContexts: () => contexts,
+    childSessions: () => [],
+    send: async <T>(_tabId: number, method: string, params: Record<string, unknown> = {}) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top' } } } as T;
+      if (method === 'DOM.describeNode') return { node: { frameId: 'leaf' } } as T;
+      if (method === 'Runtime.evaluate') {
+        return (String(params.expression).includes('document-id') ? { result: { value: 'leaf-document' } } : { result: { objectId: 'leaf-owner' } }) as T;
+      }
+      return {} as T;
+    },
+  }, 'route-change');
+  const armed = routing.arm({ points: [{ x: 50, y: 60 }] }, { types: ['mousedown'] }, { deadline: Date.now() + 45_000 });
+  await advance(t, 400);
+  const route = await armed;
+  assert.deepEqual(route.target, { documentId: 'leaf-document' });
+  await routing.clear();
+  const revoked = sends.mock.calls.filter((c) => c.arguments[1].type === 'overtake:permit').map((c) => c.arguments[2]);
+  assert.deepEqual(revoked, [{ frameId: 0 }, { documentId: 'leaf-document' }], 'both documents that may hold a permit are revoked');
+});
+
+test('a source document that acknowledges dragstart only after the destination permit ran out fails before dispatch', async (t) => {
+  // The destination answers at once; the drag's source only to its fifth request, 1.6 s later.
+  let sourceAsks = 0;
+  const { routing, sends } = await topRouting(t, (m) => {
+    if (m.type !== 'overtake:route-input' || !(m as { captured?: unknown }).captured) return Promise.resolve('ack');
+    return ++sourceAsks >= 5 ? Promise.resolve('ack') : never();
+  });
+  const destination = await routing.arm({ points: [{ x: 600, y: 150 }] }, { types: ['mousemove'], loose: ['dragstart'] }, { deadline: Date.now() + 45_000 });
+  const started = Date.now();
+  let error: unknown;
+  let done = 0;
+  const armed = routing.armDragStart({ target: { documentId: 'source-document' }, owners: ['owner'] }, destination, Date.now() + 45_000)
+    .then(() => { done = Date.now(); }, (e) => { error = e; done = Date.now(); });
+  for (let i = 0; i < 20 && !done; i++) await advance(t, 100);
+  await armed;
+  assert.match(String(error), /could not acknowledge/i);
+  assert.ok(done - started <= 1400, `gave up after ${done - started} ms, when the destination permit had run out`);
+  assert.equal(sourceAsks, 4, 'no request after the destination permit would have run out');
+  void sends;
+});
+
+test('no acknowledgement is waited for, or taken, past the deadline', async (t) => {
+  // The third request is answered 300 ms after it was sent: past a 1000 ms deadline.
+  const { routing } = await topRouting(t, (m, call) => {
+    if (m.type !== 'overtake:route-input') return Promise.resolve('ack');
+    return call === 2 ? new Promise((resolve) => setTimeout(() => resolve('ack'), 300)) : never();
+  });
+  const started = Date.now();
+  let error: unknown;
+  let done = 0;
+  const armed = routing.arm({ focus: true }, { types: ['keydown'] }, { deadline: Date.now() + 1000 })
+    .then(() => { done = Date.now(); }, (e) => { error = e; done = Date.now(); });
+  for (let i = 0; i < 12 && !done; i++) await advance(t, 100);
+  await armed;
+  assert.match(String(error), /could not acknowledge/i, 'an answer after the deadline is not taken');
+  assert.ok(done - started <= 1000, `waited ${done - started} ms`);
+});

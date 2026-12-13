@@ -132,8 +132,13 @@ Two layers follow from that:
 Top-document steps use the same acknowledgement path without CDP frame lookups. A request the
 destination has not answered within 400 ms is sent again with a fresh permit lifetime, after the
 control check, for up to about 3 s and never past the command's deadline: Chrome can stall for
-over a second while the frame itself is fine. Native input stays ignored while the worker waits,
-and a destination that does not acknowledge within that bound leaves the step undispatched.
+over a second while the frame itself is fine. Each wait gets only the time left, so no answer is
+taken after the bound. Native input stays ignored while the worker waits, and a destination that
+does not acknowledge within that bound leaves the step undispatched. A request that was not
+answered may still have installed its permit, so every document asked during a step is revoked at
+its end, also when a repeated request was routed on into a child frame. For a drag that crosses
+documents, the press document must acknowledge its `dragstart` permit while the destination's
+permit is still live, or the step fails before dispatch.
 
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would

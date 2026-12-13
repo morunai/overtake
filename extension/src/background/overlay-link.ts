@@ -61,11 +61,11 @@ export function askFrame<T>(tabId: number, target: { frameId: number } | { docum
 
 /** Like askFrame, but says whether the frame gave no answer in time (`late`), as against
  *  answering nothing or being gone (undefined). */
-export async function askFrameOnce<T>(tabId: number, target: { frameId: number } | { documentId: string }, msg: OverlayMessage): Promise<T | undefined | 'late'> {
+export async function askFrameOnce<T>(tabId: number, target: { frameId: number } | { documentId: string }, msg: OverlayMessage, timeoutMs = FRAME_TIMEOUT_MS): Promise<T | undefined | 'late'> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     chrome.tabs.sendMessage(tabId, msg, target).catch(() => undefined) as Promise<T | undefined>,
-    new Promise<'late'>((r) => { timer = setTimeout(() => r('late'), FRAME_TIMEOUT_MS); }),
+    new Promise<'late'>((r) => { timer = setTimeout(() => r('late'), Math.min(timeoutMs, FRAME_TIMEOUT_MS)); }),
   ]).finally(() => clearTimeout(timer));
 }
 
