@@ -170,3 +170,92 @@ test('a click whose release ends the debugger session reports the click, not "ex
     for (const s of spaces) await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
   }
 });
+
+/** Hold back the answers to the extension's permit requests (route-input). `hold` is the body of
+ *  a function of the request's number that returns how long to hold its answer, or -1 for never. */
+async function holdPermitAnswers(hold: string) {
+  await h.eval(sw, `(() => {
+    const sendMessage = chrome.tabs.sendMessage;
+    globalThis.permits = { asked: 0, restore: () => { chrome.tabs.sendMessage = sendMessage; } };
+    chrome.tabs.sendMessage = (...args) => {
+      const answer = sendMessage.apply(chrome.tabs, args);
+      if (args[1]?.type !== 'overtake:route-input') return answer;
+      const ms = ((n) => { ${hold} })(permits.asked++);
+      if (ms < 0) return new Promise(() => {});
+      return answer.then((reply) => new Promise((resolve) => setTimeout(() => resolve(reply), ms)));
+    };
+  })()`);
+}
+
+test('a frame that acknowledges a permit late, as when Chrome stalls, still gets the click', async () => {
+  const { tabId } = await A.call('spaces_create', { name: 'late ack', url: `${SITE}/?late-ack=1` });
+  try {
+    await A.call('browser_wait', { tabId, selector: '#btn' });
+    const human = await h.humanSession('late-ack=1');
+    await hookCommands(tabId, 'return send(...args);');
+    // The first answer comes after 900 ms, past the 400 ms a frame has to answer.
+    await holdPermitAnswers('return n === 0 ? 900 : 0;');
+    await A.call('browser_click', { tabId, target: '#btn' });
+    assert.equal(await h.eval(human, `document.getElementById('count').dataset.count`), '1');
+    assert.deepEqual(await h.eval(sw, 'hooked.sent'), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+    assert.ok(await h.eval<number>(sw, 'permits.asked') >= 4, 'the late permit was asked for again');
+  } finally {
+    await h.eval(sw, 'permits?.restore()');
+    await unhook();
+    const { spaces } = await A.call('spaces_list');
+    for (const s of spaces) await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
+test('a frame that never acknowledges fails the action within the bound and nothing is dispatched', async () => {
+  const { tabId } = await A.call('spaces_create', { name: 'no ack', url: `${SITE}/?no-ack=1` });
+  try {
+    await A.call('browser_wait', { tabId, selector: '#btn' });
+    const human = await h.humanSession('no-ack=1');
+    await hookCommands(tabId, 'return send(...args);');
+    await holdPermitAnswers('return -1;');
+    const started = Date.now();
+    await assert.rejects(A.call('browser_click', { tabId, target: '#btn' }), (e: Error) => {
+      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+      assert.match(e.message, /Could not acknowledge input/);
+      assert.doesNotMatch(e.message, /had been dispatched/);
+      return true;
+    });
+    const took = Date.now() - started;
+    assert.ok(took >= 3000 && took < 6000, `gave up after ${took} ms`);
+    assert.deepEqual(await h.eval(sw, 'hooked.sent'), [], 'no input step was dispatched');
+    assert.equal(await h.eval(human, `document.getElementById('count').dataset.count`), '0');
+  } finally {
+    await h.eval(sw, 'permits?.restore()');
+    await unhook();
+    const { spaces } = await A.call('spaces_list');
+    for (const s of spaces) await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
+test('a step is not dispatched when its permit runs out while the gate opens', async () => {
+  const { tabId } = await A.call('spaces_create', { name: 'slow gate', url: `${SITE}/?slow-gate=1` });
+  try {
+    await A.call('browser_wait', { tabId, selector: '#btn' });
+    const human = await h.humanSession('slow-gate=1');
+    // Opening the gate for the press takes 1.6 s, as when Chrome stalls: by then the permit the
+    // page acknowledged has run out, and the press would be blocked by the shield.
+    await hookCommands(tabId, `
+      if (args[1] === 'Input.setIgnoreInputEvents' && !args[2].ignore && hooked.sent.includes('mouseMoved') && !hooked.slowed) {
+        hooked.slowed = true;
+        await new Promise((resolve) => setTimeout(resolve, 1600));
+      }
+      return send(...args);`);
+    await assert.rejects(A.call('browser_click', { tabId, target: '#btn' }), (e: Error) => {
+      assert.match(e.message, /Could not acknowledge input/);
+      return true;
+    });
+    assert.deepEqual(await h.eval(sw, 'hooked.sent'), ['mouseMoved'], 'the press was not sent with an expired permit');
+    assert.equal(await h.eval(human, `document.getElementById('count').dataset.count`), '0');
+  } finally {
+    await unhook();
+    const { spaces } = await A.call('spaces_list');
+    for (const s of spaces) await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
