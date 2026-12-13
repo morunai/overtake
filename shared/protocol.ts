@@ -126,6 +126,18 @@ export interface HelloMessage {
 
 export type ClientMessage = HelloMessage | RequestMessage;
 
+export interface BrowserIdentity {
+  key: string;
+  name: string;
+}
+
+export interface WelcomeMessage {
+  t: 'welcome';
+  agentKey: string;
+  extensionReady: boolean;
+  browser: BrowserIdentity;
+}
+
 export interface RequestMessage {
   t: 'req';
   id: number;
