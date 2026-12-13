@@ -651,6 +651,7 @@ function forgetInputRoutes(tabId: number) {
 }
 
 function detachDebugger(tabId: number) {
+  clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
   return dbg.detach(tabId);
@@ -669,6 +670,10 @@ async function overRemoteFrame(tabId: number, x: number, y: number): Promise<boo
     return false;
   }
 }
+
+/** When a page last saw a human button event get between the agent's press and release, by tab
+ *  (the page says so at once, in case it cannot answer for the click later). */
+const clickDisturbedAt = new Map<number, number>();
 
 /** Native drags the page started during a drag burst (Input.dragIntercepted), by tab. */
 const dragWatch = new Map<number, (data: unknown) => void>();
@@ -697,6 +702,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   // If the command's timer answers first, its answer counts what already went to Chrome.
   deadline.onExpire(() => (ledger.sent ? ledger.cutOff('deadline', deadline.ms) : undefined));
   const burstId = crypto.randomUUID();
+  const burstStartedAt = Date.now();
   activeInputBursts.set(tabId, burstId);
   inputBurstsStarted++;
   // A drag burst intercepts native HTML5 drags only for its own duration: left on, the
@@ -896,6 +902,10 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       }
       // A pointer drag's release needs no click. Otherwise control comes first: a pause or a
       // take-over is reported as such, not as a lost click.
+      // A document that does not answer for the release leaves the click in doubt only when the
+      // human was in the way during this burst: a slow answer alone (a click that starts a
+      // download, say) is not a lost click.
+      if (click === 'unknown' && !((clickDisturbedAt.get(tabId) ?? 0) >= burstStartedAt)) click = undefined;
       if (click && step.drag !== 'pointer' && step.params.type === 'mouseReleased') {
         checkControl(index === steps.length - 1);
         throw clickInterrupted(click, step, ledger.sent, steps.length);
@@ -1696,6 +1706,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       void chrome.storage.local.set({ [key]: p }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
       return true;
     }
+    return false;
+  }
+  if (msg.type === 'overtake:click-disturbed' && sender.id === chrome.runtime.id && tabId !== undefined && !fromExtensionPage) {
+    clickDisturbedAt.set(tabId, Date.now());
     return false;
   }
   if (msg.type === 'overtake:document-id' && sender.id === chrome.runtime.id && tabId !== undefined && !fromExtensionPage && sender.documentLifecycle === 'active') {
