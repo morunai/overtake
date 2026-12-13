@@ -1781,8 +1781,9 @@ async function capturePreview(s: Space): Promise<void> {
   // its last preview.
   // The first copy of a window can take seconds (seen on a fresh macOS machine): it is kept and
   // shown whenever it comes, while the loop goes on after 2.5 s.
+  const askedAt = Date.now();
   const copy = chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).then((dataUrl) => {
-    if (!dataUrl) return false;
+    if (!dataUrl || Date.now() - askedAt > 2500) return false; // mutation: drop a late copy
     previews.set(s.id, { dataUrl, at: Date.now() });
     postPreviews();
     return true;
