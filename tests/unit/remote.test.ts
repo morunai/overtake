@@ -224,6 +224,17 @@ test('viewing emulates the phone, starts the screencast, and frames go only to t
   assert.equal(t.r.onFrame(12, { data: 'BBBB' }), false, 'frames of other tabs are not the relay\'s');
 });
 
+test('the page\'s first messages wait for the session to be armed', async () => {
+  const t = relay();
+  // The tab lookup is slow: view and input arrive before arm has finished.
+  const armed = t.r.arm('s1', 5, HANDOFF_ID);
+  const v = t.r.view('s1', VIEWPORT);
+  const i = t.r.input('s1', { type: 'text', text: 'early' });
+  await Promise.all([armed, v]);
+  assert.equal(await i, true);
+  assert.deepEqual(t.methods(), ['Emulation.setDeviceMetricsOverride', 'Page.enable', 'Page.startScreencast', 'Input.insertText']);
+});
+
 test('a link armed for an older handoff, or for no handoff, is refused', async () => {
   const stale = relay();
   stale.setHandoffId(2);

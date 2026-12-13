@@ -79,6 +79,8 @@ export function inHandoff(c: ControlSnapshot | null, owner: string | null): bool
 
 export class RemoteRelay {
   #sessions = new Map<string, Session>();
+  /** Arms still looking up their tab: the page's first messages wait for them. */
+  #arming = new Map<string, Promise<void>>();
   #quiet = new Map<number, number>(); // tabId -> time until which its frames stay private
   #deps: RemoteDeps;
   #now: () => number;
@@ -89,7 +91,13 @@ export class RemoteRelay {
   }
 
   /** The broker made a session for the handoff `handoffId` of a Space. */
-  async arm(sid: string, spaceId: number, handoffId: number) {
+  arm(sid: string, spaceId: number, handoffId: number): Promise<void> {
+    const p = this.#arm(sid, spaceId, handoffId).finally(() => this.#arming.delete(sid));
+    this.#arming.set(sid, p);
+    return p;
+  }
+
+  async #arm(sid: string, spaceId: number, handoffId: number) {
     const c = this.#deps.control(spaceId);
     const owner = c?.owner ?? null;
     if (!inHandoff(c, owner) || this.#deps.handoffId(spaceId) !== handoffId) {
@@ -129,7 +137,8 @@ export class RemoteRelay {
   }
 
   /** The person's page is open: show the tab at the phone's size. */
-  view(sid: string, viewport: RemoteViewport): Promise<unknown> {
+  async view(sid: string, viewport: RemoteViewport): Promise<unknown> {
+    await this.#arming.get(sid);
     const s = this.#sessions.get(sid);
     if (!s) return Promise.resolve();
     const gen = ++s.gen;
@@ -192,7 +201,8 @@ export class RemoteRelay {
 
   /** The page went away; it may come back with its resume key. Keep the session and its
    *  phone-sized page, stop sending frames. */
-  unview(sid: string): Promise<unknown> {
+  async unview(sid: string): Promise<unknown> {
+    await this.#arming.get(sid);
     const s = this.#sessions.get(sid);
     if (!s) return Promise.resolve();
     s.gen++;
@@ -232,9 +242,10 @@ export class RemoteRelay {
 
   /** The person's input from the page, in order. Refused unless the session may still act;
    *  checked again before every step. */
-  input(sid: string, input: RemoteInput): Promise<boolean> {
+  async input(sid: string, input: RemoteInput): Promise<boolean> {
+    await this.#arming.get(sid);
     const s = this.#sessions.get(sid);
-    if (!s) return Promise.resolve(false);
+    if (!s) return false;
     return this.#enqueue(s, async () => {
       const send = async (method: string, params: Record<string, unknown>) => {
         if (this.#live(sid) !== s || !s.viewing) throw new Error('ended');
@@ -268,7 +279,8 @@ export class RemoteRelay {
   }
 
   /** The page's Give back: the human Give back, after the input sent before it. */
-  giveBack(sid: string): Promise<unknown> {
+  async giveBack(sid: string): Promise<unknown> {
+    await this.#arming.get(sid);
     const s = this.#sessions.get(sid);
     if (!s) return Promise.resolve();
     return this.#enqueue(s, async () => {
@@ -302,6 +314,7 @@ export class RemoteRelay {
   }
 
   async end(sid: string, reason: string, tellBroker: boolean) {
+    await this.#arming.get(sid);
     const s = this.#sessions.get(sid);
     if (!s) return;
     this.#sessions.delete(sid);
