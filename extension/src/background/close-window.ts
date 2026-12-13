@@ -15,8 +15,12 @@ export interface CloseTab { id: number; /** The agent's, or one of Overtake's ow
 export interface CloseHost {
   /** The window's tabs, read live; null when the window is gone. */
   tabs(): Promise<CloseTab[] | null>;
-  /** Resolves once the tab is gone; stays pending while its page asks "Leave site?". */
+  /** Resolves once the tab is gone; stays pending while its page asks "Leave site?", and also
+   *  after the person answers "Stay". */
   removeTab(tabId: number): Promise<unknown>;
+  /** Whether a removal was already requested for this tab, by this close or an earlier one,
+   *  while it stayed open. Another request closes its page without an answer. */
+  wasAsked(tabId: number): boolean;
   /** Whether the close may still go on (the agent was not stopped or taken over meanwhile). */
   mayContinue(): boolean;
   /** Whether to close a page that asks "Leave site?" without the person's answer. */
@@ -44,18 +48,21 @@ const outcome = (tabs: CloseTab[] | null): CloseOutcome => ({
  *  including one that arrives while this runs. */
 export async function closeTabs(h: CloseHost): Promise<CloseOutcome> {
   // A page with a beforeunload handler shows its question on the first request, and closes on
-  // the next one.
+  // the next one, so a second request is sent only when forcing is allowed. That holds across
+  // calls: a retry must not answer for the person.
   for (let pass = 0; pass < 2; pass++) {
-    const asked = new Set<number>();
+    const tried = new Set<number>();
     const removals: Promise<unknown>[] = [];
     for (;;) {
       const tabs = await h.tabs();
-      const next = tabs?.find((t) => t.mine && !asked.has(t.id));
+      const next = tabs?.find((t) => t.mine && !tried.has(t.id));
       if (!tabs || !next) break;
-      if (!h.mayContinue() || pass > 0 && !h.mayForce()) return outcome(tabs);
-      asked.add(next.id);
+      if (!h.mayContinue()) return outcome(tabs);
+      tried.add(next.id);
+      if (h.wasAsked(next.id) && !h.mayForce()) continue;
       removals.push(h.removeTab(next.id).catch(() => {}));
     }
+    if (!removals.length) break;
     // Usually every removal resolves at once. A page that asks keeps one pending: wait a little.
     await Promise.race([Promise.all(removals), h.sleep(CLOSE_WAIT_MS)]);
     // The window can outlive its last tab by a moment.

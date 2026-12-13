@@ -14,10 +14,15 @@ function fake(tabs: FakeTab[], { force = true } = {}) {
     ids: () => open?.map((t) => t.id) ?? null,
     add: (t: FakeTab) => { open?.push(t); },
   };
+  // As in the extension: a removal was requested and the tab is still open. Answering "Stay"
+  // does not settle the request, so nothing clears this but the tab going.
+  const asked = new Set<number>();
   const host: CloseHost = {
     tabs: async () => open && open.map(({ id, mine }) => ({ id, mine })),
+    wasAsked: (id) => asked.has(id) && !!open?.some((t) => t.id === id),
     removeTab: (id) => {
       f.calls.push(id);
+      asked.add(id);
       f.onRemove?.(id);
       const t = open?.find((x) => x.id === id);
       if (!t) return Promise.reject(new Error('No tab'));
@@ -54,6 +59,15 @@ test('"Leave site?" is left to the person when the agent may not force it', asyn
   const { f, host } = fake([{ id: 1, mine: true, dirty: true }, { id: 2, mine: true }], { force: false });
   assert.deepEqual(await closeTabs(host), { gone: false, kept: [], left: [1] });
   assert.deepEqual(f.calls, [1, 2], 'asked once each');
+});
+
+test('a retry does not answer "Leave site?" for the person, and an agent in control may', async () => {
+  const { f, host } = fake([{ id: 1, mine: true, dirty: true }], { force: false });
+  assert.deepEqual(await closeTabs(host), { gone: false, kept: [], left: [1] });
+  assert.deepEqual(await closeTabs(host), { gone: false, kept: [], left: [1] });
+  assert.deepEqual(f.calls, [1], 'the second close sent no request that would close the page');
+  f.force = true; // the person handed control back to the agent
+  assert.deepEqual(await closeTabs(host), { gone: true, kept: [], left: [] });
 });
 
 test('the person\'s tabs stay, including one that arrives while the Space closes', async () => {

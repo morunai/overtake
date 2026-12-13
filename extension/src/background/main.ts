@@ -441,6 +441,13 @@ function addTab(s: Space, entry: Parameters<Space['tabs']['set']>[1]) {
 const closingSpaces = new Map<number, { code: string; message: string }>();
 /** Closes in progress, so a second one (the human's, say) waits for the first. */
 const closesRunning = new Map<number, Promise<unknown>>();
+/** Tabs a close asked to go that are still open: their page may be asking "Leave site?", or
+ *  the person answered "Stay". Either way the request never settles, and another one would
+ *  close the page without an answer. Cleared when the tab goes or loads another document. */
+const askedToClose = new Set<number>();
+/** Tabs a running close removed one by one. Whether they went with their Space or only as
+ *  tabs is known once the close ends, so their reason is recorded then. */
+const closedWhileClosing = new Map<number, number[]>();
 
 /** Overtake's own pages (the overview, for one) hold nothing of the user's. A tab navigating
  *  away still reports the extension URL until the navigation commits, with its destination in
@@ -454,6 +461,9 @@ function isOwnPage(t: chrome.tabs.Tab): boolean {
  *  The Space ends only once the window is gone; otherwise it stays as it is and the outcome
  *  says which tabs are still open. */
 async function closeSpace(s: Space, by: { agent: string } | 'human', message: string): Promise<CloseOutcome> {
+  // The person wants the agent out whether or not the window closes, and before anything
+  // waits: a close the agent is running must not answer "Leave site?" for them either.
+  if (by === 'human' && spaces.get(s.id) === s && s.ctl.owner && s.ctl.control !== 'STOPPED') await stopAgent(s);
   while (closesRunning.has(s.id)) await closesRunning.get(s.id);
   const ended = () => spaces.get(s.id) !== s;
   const gone: CloseOutcome = { gone: true, kept: [], left: [] };
@@ -467,6 +477,7 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
   const startControl = s.ctl.control;
   const mayContinue = () => by === 'human' || !ended() && s.ctl.owner === by.agent && (s.ctl.control === startControl || s.ctl.control === 'AGENT_CONTROL');
   const asked = new Set<number>();
+  let wentAway = false;
   const host: CloseHost = {
     tabs: async () => {
       const w = await chrome.windows.get(windowId, { populate: true }).catch(() => null);
@@ -475,9 +486,11 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
     },
     removeTab: (id) => {
       asked.add(id);
+      askedToClose.add(id);
       agentClosingTabs.add(id);
       return chrome.tabs.remove(id);
     },
+    wasAsked: (id) => askedToClose.has(id),
     mayContinue,
     // Only the agent's own work is dropped without asking. Once a human drives, or closes the
     // Space, the page's "Leave site?" is theirs to answer.
@@ -494,16 +507,14 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
       return closeTabs(host);
     }
     closingSpaces.set(s.id, { code: ErrorCode.SPACE_CLOSED, message });
-    const r = await closeTabs(host);
-    // The human wanted the agent out whether or not the window closes.
-    if (!r.gone && by === 'human' && !ended()) await stopAgent(s);
-    return r;
+    return closeTabs(host);
   };
   const running = close();
   closesRunning.set(s.id, running.catch(() => {}));
   try {
     const r = await running;
     if (r.gone || ended()) {
+      wentAway = true;
       endSpace(s, ErrorCode.SPACE_CLOSED, message);
       return gone;
     }
@@ -511,6 +522,16 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
   } finally {
     closesRunning.delete(s.id);
     closingSpaces.delete(s.id);
+    for (const id of closedWhileClosing.get(s.id) ?? []) {
+      // With the window gone the agent learns it from space-closed; otherwise only the tab went.
+      if (wentAway) rememberGone(id, ErrorCode.SPACE_CLOSED, message);
+      else {
+        rememberGone(id, ErrorCode.TAB_CLOSED, `Tab ${id} was closed while Space ${s.id} was being closed; the Space stayed open.`);
+        const g = goneTabs.get(id)!;
+        if (s.ctl.owner) emit(s.ctl.owner, { type: 'tab-closed', tabId: id, spaceId: s.id, code: g.code, reason: g.message });
+      }
+    }
+    closedWhileClosing.delete(s.id);
     // A tab that stayed open and is closed later was not closed by this.
     for (const id of asked) if (s.tabs.has(id)) agentClosingTabs.delete(id);
   }
@@ -1158,11 +1179,14 @@ chrome.tabs.onDetached.addListener(lifecycle((tabId, info) => {
 const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (tabs.close)
 
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
-  if (frameId === 0) forgetInputRoutes(tabId);
+  if (frameId !== 0) return;
+  forgetInputRoutes(tabId);
+  askedToClose.delete(tabId); // a new document: the question of the old one is over
 });
 
 chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   forgetInputRoutes(tabId);
+  askedToClose.delete(tabId);
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
   const s = spaceOfTab(tabId);
@@ -1175,9 +1199,16 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   const endsSpace = wasManaged && !byAgent && !info.isWindowClosing && ![...s.tabs.values()].some((t) => t.managed);
   // Tabs go before their window does, so a window close is recorded here, per tab, with the
   // reason of a close the extension started itself (closingSpaces).
-  // A close of the Space the extension runs may close its tabs one by one (closeSpace).
   const closing = closingSpaces.get(s.id);
-  if (info.isWindowClosing || byAgent && closing) rememberGone(tabId, closing?.code ?? ErrorCode.SPACE_CLOSED, closing?.message ?? `The user closed the window of Space ${s.id}.`);
+  if (byAgent && closing && !info.isWindowClosing) {
+    // Closed one by one by closeSpace, which records the reason once it knows the outcome.
+    closedWhileClosing.set(s.id, [...closedWhileClosing.get(s.id) ?? [], tabId]);
+    refreshTabs(s);
+    persist();
+    pushUi();
+    return;
+  }
+  if (info.isWindowClosing) rememberGone(tabId, closing?.code ?? ErrorCode.SPACE_CLOSED, closing?.message ?? `The user closed the window of Space ${s.id}.`);
   else if (endsSpace) rememberGone(tabId, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);
   else rememberGone(tabId, ErrorCode.TAB_CLOSED, byAgent ? `Tab ${tabId} was closed by the agent.` : `The user closed tab ${tabId} in Space ${s.id}.`);
   const gone = goneTabs.get(tabId)!;

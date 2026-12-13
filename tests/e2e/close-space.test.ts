@@ -65,16 +65,39 @@ test('a tab the person opens while the Space closes is kept, and the agent is to
   assert.ok((await tabsOf(s.windowId))?.includes(mine), 'the tab of the person is still open');
 });
 
-test('after a take-over, unsaved work in the Space is not thrown away by the agent', async () => {
-  const s = await space('taken over');
-  await makeUnsaved(s.ids[0]);
+test('after a take-over, unsaved work in the Space is not thrown away by the agent, even on retry', async () => {
+  const s = await space('taken over', 2);
+  const [dirty, clean] = s.ids;
+  await makeUnsaved(dirty);
   await h.eval(ext, `chrome.runtime.sendMessage({ type: 'overtake:human', action: 'takeover', spaceId: ${s.spaceId} })`);
   const r = await A.call('spaces_close', { spaceId: s.spaceId });
   assert.equal(r.closed, false, JSON.stringify(r));
-  assert.deepEqual(r.openTabs, s.ids);
+  assert.deepEqual(r.openTabs, [dirty]);
   assert.match(r.note, /still open/);
-  assert.deepEqual(await tabsOf(s.windowId), s.ids);
+  assert.deepEqual(await tabsOf(s.windowId), [dirty]);
   assert.equal(await listed(s.spaceId), true, 'the Space is still listed');
+  // The clean tab went, but the Space did not: its reason says so.
+  await assert.rejects(A.call('browser_snapshot', { tabId: clean }), (e: Error & { code?: string }) => e.code === 'TAB_CLOSED' && /Space stayed open/.test(e.message));
+  // While "Leave site?" is still up, a second close must not answer it for the person.
+  const again = await A.call('spaces_close', { spaceId: s.spaceId });
+  assert.equal(again.closed, false, JSON.stringify(again));
+  await sleep(1500);
+  assert.deepEqual(await tabsOf(s.windowId), [dirty], 'the page with unsaved work is still open');
+});
+
+test('when the person closes a Space while its agent is closing it, the agent does not answer "Leave site?"', async () => {
+  const s = await space('both close');
+  await makeUnsaved(s.ids[0]);
+  const agentClose = A.call('spaces_close', { spaceId: s.spaceId }).then((r: unknown) => r, (e: Error) => e);
+  await sleep(300); // the agent's close is waiting on the page's question
+  const person = await h.eval(ext, `chrome.runtime.sendMessage({ type: 'overtake:human', action: 'close', spaceId: ${s.spaceId} })`);
+  const agent = await agentClose;
+  assert.equal(person.ok, false, JSON.stringify(person));
+  assert.match(person.error.message, /still open/);
+  assert.notDeepEqual(agent, { closed: true }, 'the agent did not close it either');
+  await sleep(1500);
+  assert.deepEqual(await tabsOf(s.windowId), s.ids, 'the page with unsaved work is still open');
+  await assert.rejects(A.call('browser_snapshot', { tabId: s.ids[0] }), (e: Error & { code?: string }) => e.code === 'STOPPED');
 });
 
 test('the person closes a Space with several tabs, theirs included', async () => {
