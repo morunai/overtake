@@ -1740,11 +1740,26 @@ async function capturePreview(s: Space): Promise<void> {
   // The first copy of a window can take seconds (seen on a fresh macOS machine): it is kept and
   // shown whenever it comes, while the loop goes on after 2.5 s.
   const copy = chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).then((dataUrl) => {
-    if (!dataUrl) return;
+    if (!dataUrl) return false;
     previews.set(s.id, { dataUrl, at: Date.now() });
     postPreviews();
-  }, () => {});
-  await Promise.race([copy, new Promise((res) => setTimeout(res, 2500))]);
+    return true;
+  }, () => false);
+  const copied = await Promise.race([copy, new Promise<false>((res) => setTimeout(() => res(false), 2500))]);
+  if (copied || previews.has(s.id)) return;
+  // No copy and no preview yet: a window Chrome has never drawn gives no copy at all (seen under
+  // openbox for a Space opened behind another window). Take one CDP capture for its first
+  // preview, between the Space's commands, so it never runs beside an agent action.
+  const active = [...s.tabs.keys()].find((id) => tabInfo.get(id)?.active) ?? [...s.tabs.keys()][0];
+  if (active === undefined || !dbg.isAttached(active)) return;
+  const shot = await executorFor(s).exclusive(() => Promise.race([
+    dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 }).catch(() => null),
+    new Promise<null>((res) => setTimeout(() => res(null), 2500)),
+  ]));
+  if (shot?.data && !previews.has(s.id)) {
+    previews.set(s.id, { dataUrl: 'data:image/jpeg;base64,' + shot.data, at: Date.now() });
+    postPreviews();
+  }
 }
 
 function postPreviews() {

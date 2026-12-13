@@ -25,25 +25,28 @@ before(async () => {
   // Note each preview capture, by either API, as it starts, and the input and emulation
   // commands sent for the tab while a CDP capture runs.
   await h.eval(sw, `(() => {
-    globalThis.shots = { running: 0, started: 0, beside: [] };
+    globalThis.shots = { running: 0, started: 0, beside: [], tabs: new Set([${tabId}]) };
     const send = chrome.debugger.sendCommand;
     chrome.debugger.sendCommand = async (...args) => {
       const [target, method] = args;
-      if (target.tabId === ${tabId} && method === 'Page.captureScreenshot') {
+      if (shots.tabs.has(target.tabId) && method === 'Page.captureScreenshot') {
         shots.running++; shots.started++;
         try { return await send.apply(chrome.debugger, args); } finally { shots.running--; }
       }
-      if (target.tabId === ${tabId} && shots.running && /^(Input|Emulation)\\./.test(method)) shots.beside.push(method);
+      if (shots.tabs.has(target.tabId) && shots.running && /^(Input|Emulation)\\./.test(method)) shots.beside.push(method);
       return send.apply(chrome.debugger, args);
     };
     const copy = chrome.tabs.captureVisibleTab;
     // shots.slow: windows whose first copy takes 3 s, as on a fresh macOS machine.
     shots.slow = new Set();
+    // shots.never: windows Chrome gives no copy of at all, as one it has never drawn.
+    shots.never = new Set();
     shots.copies = {};
     chrome.tabs.captureVisibleTab = (...args) => {
       shots.started++;
       shots.copies[args[0]] = (shots.copies[args[0]] ?? 0) + 1;
       const copied = copy.apply(chrome.tabs, args);
+      if (shots.never.has(args[0])) return new Promise(() => {});
       if (!shots.slow.delete(args[0])) return copied;
       return copied.then((url) => new Promise((resolve) => setTimeout(() => resolve(url), 3000)));
     };
@@ -133,6 +136,26 @@ test('a new Space\'s first preview shows even when the copy is slow, and its car
     assert.ok(shown > 0, 'the first preview was shown');
     assert.equal(copies, 1, `the slow first copy itself was shown (after ${shown} ms), not dropped for a later one`);
     assert.equal(await h.eval(ext, 'window.__removed'), 0, 'the card was patched in place, not rebuilt');
+  } finally {
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
+test('a Space window that gives no copy at all still gets a first preview, taken between agent commands', async () => {
+  const s = await A.call('spaces_create', { name: 'no copy', url: `${SITE}/?no-copy=1` });
+  try {
+    const windowId = await h.eval<number>(sw, `chrome.tabs.get(${s.tabId}).then((t) => t.windowId)`);
+    await h.eval(sw, `shots.never.add(${windowId}); shots.tabs.add(${s.tabId}); shots.beside.length = 0`);
+    await A.call('browser_wait', { tabId: s.tabId, selector: '#btn' });
+    const card = `document.querySelector('.card[data-space="${s.spaceId}"]')`;
+    // The agent keeps clicking meanwhile: the capture must come between its commands.
+    let shown = false;
+    for (const end = Date.now() + 15_000; Date.now() < end && !shown;) {
+      await A.call('browser_click', { tabId: s.tabId, target: '#btn' });
+      shown = await h.eval<boolean>(ext, `!!${card}?.querySelector('.view img')`);
+    }
+    assert.ok(shown, 'the first preview was shown');
+    assert.deepEqual(await h.eval(sw, 'shots.beside'), [], 'no command ran beside the capture');
   } finally {
     await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
   }
