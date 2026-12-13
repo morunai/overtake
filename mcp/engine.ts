@@ -2258,6 +2258,7 @@ export class Engine {
       let point: { x: number; y: number } | undefined;
       if (opts.target) {
         const r = await this.#resolve(t, opts.target);
+        const field = r.node;
         desc = r.desc;
         const pt = r.point ?? (await this.#pointFor(t, r.node!));
         point = pt;
@@ -2266,7 +2267,15 @@ export class Engine {
         steps.push(...this.#jump(t, pt));
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
-        await this.#input({ tabId, steps: steps.splice(0), label: opts.label || `type into ${desc}`.slice(0, 60) });
+        try {
+          await this.#input({ tabId, steps: steps.splice(0), label: opts.label || `type into ${desc}`.slice(0, 60) });
+        } catch (e) {
+          // A human press at the same moment can cost the click, but the field takes the focus on
+          // the press. When no click reached the page and the target itself has the focus (or
+          // holds it, for an editable container), type on; never into another field.
+          const lost = e instanceof OvertakeError && e.code === ErrorCode.INPUT_INTERRUPTED && (e.data as { clickReached?: unknown } | undefined)?.clickReached === false;
+          if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || (await this.#onFocused(t, 'secret').catch(() => null)) === null) throw e;
+        }
       }
       // Classify the actual input before typing: submit or page scripts may remove it or
       // move focus, and a password's visible label need not say 'password'. Fail closed.
@@ -2286,6 +2295,23 @@ export class Engine {
       this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
       return { typedInto: desc, value, ...receipt };
     });
+  }
+
+  /** Whether a node has the focus, or contains the element that has it. False when the check fails. */
+  async #holdsFocus(tabId: number, node: RefTarget & { objectId?: string }): Promise<boolean> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return false;
+    const r = await this.cdp<{ result: { value?: boolean } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId, returnByValue: true,
+      functionDeclaration: `function () {
+        const e = this.nodeType === 1 ? this : this.parentElement;
+        return !!e && e.isConnected && e.matches(':focus, :focus-within');
+      }`,
+    }, sid).catch(() => null);
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    return r?.result.value === true;
   }
 
   /** Run FOCUSED_OP where focus is: the page (with its same-origin iframes), or the cross-site
