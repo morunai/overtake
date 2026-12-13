@@ -4,7 +4,7 @@
 
 import { reclaimFor, mayReclaim, restorableUrl, reopenableUrl, parseCheckpoint, expired, liveMatch, type Reclaim, type SavedSpace, type SpaceCheckpoint } from './space-recovery.ts';
 import { DebuggerManager } from './debugger.ts';
-import { closeTabs, type CloseHost, type CloseOutcome } from './close-window.ts';
+import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
 import { FrameInput, type FrameRoute } from './frame-input.ts';
@@ -441,10 +441,14 @@ function addTab(s: Space, entry: Parameters<Space['tabs']['set']>[1]) {
 const closingSpaces = new Map<number, { code: string; message: string }>();
 /** Closes in progress, so a second one (the human's, say) waits for the first. */
 const closesRunning = new Map<number, Promise<unknown>>();
-/** Tabs a close asked to go that are still open: their page may be asking "Leave site?", or
- *  the person answered "Stay". Either way the request never settles, and another one would
- *  close the page without an answer. Cleared when the tab goes or loads another document. */
-const askedToClose = new Set<number>();
+/** Every removal of a Space tab (closeSpace, tabs.close) is asked through this, so no path
+ *  sends a second request that would answer "Leave site?" for the person. */
+const removals = new RemovalRequests();
+/** The agent that owned a Space when the person's close stopped it: it still gets the
+ *  tab-closed events of that close, so its reports and recordings end. */
+const formerOwners = new Map<number, string>();
+/** Who hears about a Space's tabs closing. */
+const tabOwner = (s: Space) => s.ctl.owner ?? formerOwners.get(s.id) ?? null;
 /** Tabs a running close removed one by one. Whether they went with their Space or only as
  *  tabs is known once the close ends, so their reason is recorded then. */
 const closedWhileClosing = new Map<number, number[]>();
@@ -463,7 +467,10 @@ function isOwnPage(t: chrome.tabs.Tab): boolean {
 async function closeSpace(s: Space, by: { agent: string } | 'human', message: string): Promise<CloseOutcome> {
   // The person wants the agent out whether or not the window closes, and before anything
   // waits: a close the agent is running must not answer "Leave site?" for them either.
-  if (by === 'human' && spaces.get(s.id) === s && s.ctl.owner && s.ctl.control !== 'STOPPED') await stopAgent(s);
+  if (by === 'human' && spaces.get(s.id) === s && s.ctl.owner && s.ctl.control !== 'STOPPED') {
+    formerOwners.set(s.id, s.ctl.owner);
+    await stopAgent(s);
+  }
   while (closesRunning.has(s.id)) await closesRunning.get(s.id);
   const ended = () => spaces.get(s.id) !== s;
   const gone: CloseOutcome = { gone: true, kept: [], left: [] };
@@ -486,11 +493,10 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
     },
     removeTab: (id) => {
       asked.add(id);
-      askedToClose.add(id);
       agentClosingTabs.add(id);
-      return chrome.tabs.remove(id);
+      return removals.request(id, (tab) => chrome.tabs.remove(tab));
     },
-    wasAsked: (id) => askedToClose.has(id),
+    wasAsked: (id) => removals.asked(id),
     mayContinue,
     // Only the agent's own work is dropped without asking. Once a human drives, or closes the
     // Space, the page's "Leave site?" is theirs to answer.
@@ -528,9 +534,11 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
       if (wentAway) rememberGone(id, ErrorCode.SPACE_CLOSED, message);
       else rememberGone(id, ErrorCode.TAB_CLOSED, `Tab ${id} was closed while Space ${s.id} was being closed; the Space stayed open.`);
       const g = goneTabs.get(id)!;
-      if (s.ctl.owner) emit(s.ctl.owner, { type: 'tab-closed', tabId: id, spaceId: s.id, code: g.code, reason: g.message });
+      const owner = tabOwner(s);
+      if (owner) emit(owner, { type: 'tab-closed', tabId: id, spaceId: s.id, code: g.code, reason: g.message });
     }
     closedWhileClosing.delete(s.id);
+    if (by === 'human') formerOwners.delete(s.id);
     // A tab that stayed open and is closed later was not closed by this.
     for (const id of asked) if (s.tabs.has(id)) agentClosingTabs.delete(id);
   }
@@ -1183,12 +1191,12 @@ const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
   if (frameId !== 0) return;
   forgetInputRoutes(tabId);
-  askedToClose.delete(tabId); // a new document: the question of the old one is over
+  removals.forget(tabId); // a new document: the question of the old one is over
 });
 
 chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   forgetInputRoutes(tabId);
-  askedToClose.delete(tabId);
+  removals.forget(tabId);
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
   const s = spaceOfTab(tabId);
@@ -1214,7 +1222,8 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   else if (endsSpace) rememberGone(tabId, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);
   else rememberGone(tabId, ErrorCode.TAB_CLOSED, byAgent ? `Tab ${tabId} was closed by the agent.` : `The user closed tab ${tabId} in Space ${s.id}.`);
   const gone = goneTabs.get(tabId)!;
-  if (s.ctl.owner) emit(s.ctl.owner, { type: 'tab-closed', tabId, spaceId: s.id, code: gone.code, reason: gone.message });
+  const owner = tabOwner(s);
+  if (owner) emit(owner, { type: 'tab-closed', tabId, spaceId: s.id, code: gone.code, reason: gone.message });
   if (endsSpace) {
     endSpace(s, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);
     return;
@@ -1530,7 +1539,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       return gated(space, agentKey, 'closing a tab', async () => {
         agentClosingTabs.add(tabId);
         await detachDebugger(tabId);
-        await chrome.tabs.remove(tabId);
+        await removals.request(tabId, (tab) => chrome.tabs.remove(tab));
         return { closed: true };
       }, { tabId });
     }

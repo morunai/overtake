@@ -2,11 +2,11 @@
 // creates or touches a profile. No browser is started: every case exits before that.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isolatedProfileRefusal, parseOptions } from '../../scripts/platform.mjs';
+import { claimIsolatedProfile, isolatedProfileRefusal, parseOptions } from '../../scripts/platform.mjs';
 
 const root = join(import.meta.dirname, '..', '..');
 const base = mkdtempSync(join(tmpdir(), 'overtake-isolated-'));
@@ -69,4 +69,34 @@ test('option parsing: both forms, flags, one positional, nothing unknown', () =>
   assert.throws(() => parseOptions(['--browser='], spec), /--browser requires a value/);
   assert.throws(() => parseOptions(['n', 'm'], spec), /Unknown option "m"/);
   assert.equal(readFileSync(join(root, 'scripts', 'install.mjs'), 'utf8').includes('parseOptions('), true);
+});
+
+test('claiming a profile: the first browser wins, also when launchers start at once', async () => {
+  const dir = join(base, 'claim');
+  mkdirSync(dir);
+  assert.equal(claimIsolatedProfile(dir, 'edge'), 'edge');
+  assert.equal(claimIsolatedProfile(dir, 'chromium'), 'edge');
+  assert.equal(readFileSync(join(dir, 'browser'), 'utf8'), 'edge\n');
+  const legacy = join(base, 'legacy');
+  mkdirSync(join(legacy, 'profile'), { recursive: true });
+  assert.equal(claimIsolatedProfile(legacy, 'edge'), 'chrome', 'a profile from before the record is Chrome\'s');
+  // Twelve processes claim one fresh profile for alternating browsers at the same moment.
+  for (let round = 0; round < 5; round++) {
+    const race = join(base, `race-${round}`);
+    mkdirSync(race);
+    const code = `import { claimIsolatedProfile } from ${JSON.stringify(join(root, 'scripts', 'platform.mjs'))};
+      const go = Number(process.argv[1]); while (Date.now() < go) {}
+      process.stdout.write(claimIsolatedProfile(process.argv[2], process.argv[3]));`;
+    const go = String(Date.now() + 400);
+    const owners = await Promise.all(Array.from({ length: 12 }, (_, i) => new Promise<string>((resolve, reject) => {
+      const p = spawn(process.execPath, ['--input-type=module', '-e', code, go, race, i % 2 ? 'edge' : 'chromium']);
+      let out = '';
+      p.stdout.on('data', (d) => { out += d; });
+      p.on('error', reject);
+      p.on('exit', (c) => c === 0 ? resolve(out) : reject(new Error(`exit ${c}`)));
+    })));
+    const winner = readFileSync(join(race, 'browser'), 'utf8').trim();
+    assert.ok(['edge', 'chromium'].includes(winner));
+    assert.deepEqual(new Set(owners), new Set([winner]), `round ${round}: every launcher saw the same owner`);
+  }
 });

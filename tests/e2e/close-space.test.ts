@@ -120,3 +120,33 @@ test('when the person closes a Space and its page asks "Leave site?", the questi
   await assert.rejects(A.call('spaces_close', { spaceId: s.spaceId }), (e: Error & { code?: string }) => e.code === 'STOPPED');
   assert.ok((await tabsOf(s.windowId))?.includes(s.ids[0]), 'the page with unsaved work is still open');
 });
+
+test('after the agent closed a tab that asks "Leave site?", the person closing the Space does not answer it', async () => {
+  const s = await space('tab asked', 2);
+  const [dirty, clean] = s.ids;
+  await makeUnsaved(dirty);
+  // The page now asks "Leave site?" and the agent's call waits on it.
+  const agentClose = A.call('browser_tabs', { action: 'close', tabId: dirty }).then((r: unknown) => r, (e: Error) => e);
+  await sleep(500);
+  const person = await h.eval(ext, `chrome.runtime.sendMessage({ type: 'overtake:human', action: 'close', spaceId: ${s.spaceId} })`);
+  assert.equal(person.ok, false, JSON.stringify(person));
+  await sleep(1500);
+  const open = await tabsOf(s.windowId);
+  assert.ok(open?.includes(dirty), 'the page with unsaved work is still open');
+  assert.ok(!open?.includes(clean), 'the clean tab was closed');
+  void agentClose;
+});
+
+test('the agent of a Space the person closes still learns its tabs closed, so its report ends', async () => {
+  const s = await space('report then close');
+  await A.call('browser_report', { tabId: s.ids[0], action: 'start', title: 'Closed by the person' });
+  await A.call('browser_report', { tabId: s.ids[0], action: 'step', step: 'Look at the page' });
+  const person = await h.eval(ext, `chrome.runtime.sendMessage({ type: 'overtake:human', action: 'close', spaceId: ${s.spaceId} })`);
+  assert.deepEqual(person, { ok: true, result: { closed: true } });
+  let r = await A.callRaw('browser_report', { tabId: s.ids[0], action: 'step', step: 'Too late' });
+  for (let i = 0; i < 20 && !(r.isError && /export still writes it/.test(r.content[0].text)); i++) {
+    await sleep(100);
+    r = await A.callRaw('browser_report', { tabId: s.ids[0], action: 'step', step: 'Too late' });
+  }
+  assert.ok(r.isError && /export still writes it/.test(r.content[0].text), JSON.stringify(r.content));
+});

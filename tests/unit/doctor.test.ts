@@ -226,6 +226,28 @@ test('doctor host-dir accepts a custom manifest without any known browser execut
   assert.match(missing.stdout, /FAIL  broker registered in custom host directory/);
 });
 
+test('doctor reads --host-dir=DIR as --host-dir DIR, and refuses options it does not know', () => {
+  const { home, executable, env, register, ready, probe } = fixture();
+  ready();
+  env.CHROME_PATH = executable;
+  register('chrome'); // a working default registration must not stand in for the requested one
+  const missing = join(home, 'missing hosts');
+  for (const args of [['--host-dir', missing], [`--host-dir=${missing}`]]) {
+    const r = probe({ key: 'chrome', name: 'Google Chrome' }, args);
+    assert.equal(r.status, 1, args.join(' ') + r.stdout);
+    assert.match(r.stdout, /FAIL  broker registered in custom host directory/);
+  }
+  for (const args of [['--hostdir', missing], ['--wait', 'soon'], ['extra']]) {
+    const r = probe({ key: 'chrome', name: 'Google Chrome' }, args);
+    assert.equal(r.status, 1, args.join(' '));
+    assert.match(r.stderr, /Unknown option|--wait takes a number/);
+    assert.doesNotMatch(r.stdout, /probe called/);
+  }
+  // A bare --wait keeps its old meaning, and with the extension connected it returns at once.
+  const waited = probe({ key: 'chrome', name: 'Google Chrome' }, ['--wait']);
+  assert.equal(waited.status, 0, waited.stdout + waited.stderr);
+});
+
 test('doctor rejects host-dir without a value', () => {
   const { doctor, env } = fixture();
   for (const args of [['--host-dir'], ['--host-dir', '--wait', '1']]) {

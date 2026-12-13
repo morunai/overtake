@@ -15,7 +15,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths } from '../bridge/paths.ts';
 import { BrokerClient } from '../mcp/broker-client.ts';
-import { BROWSERS, browserPath, browserVersion, browserRegistrations, registrationWarning, stableNodePath } from './platform.mjs';
+import { BROWSERS, browserPath, browserVersion, browserRegistrations, parseOptions, registrationWarning, stableNodePath } from './platform.mjs';
 import type { BrowserIdentity } from '../shared/protocol.ts';
 // @ts-expect-error plain .mjs helper without type declarations
 import { shellQuote } from './shell-quote.mjs';
@@ -39,14 +39,22 @@ async function probeBroker(): Promise<ProbeResult> {
 
 export async function runDoctor({ args = process.argv.slice(2), probe = probeBroker }:
   { args?: string[]; probe?: () => Promise<ProbeResult> } = {}): Promise<number> {
-  const hostIndex = args.indexOf('--host-dir');
-  if (hostIndex >= 0 && (!args[hostIndex + 1] || args[hostIndex + 1].startsWith('--'))) {
-    console.error('--host-dir requires a value.');
+  // The installer's parser: --host-dir=DIR must check DIR, never the default registration.
+  // A bare --wait (no seconds) means 300.
+  let parsed: ReturnType<typeof parseOptions>;
+  try {
+    const argv = args.map((a, i) => a === '--wait' && (!args[i + 1] || args[i + 1].startsWith('--')) ? '--wait=300' : a);
+    parsed = parseOptions(argv, { values: ['--host-dir', '--wait'] });
+  } catch (e) {
+    console.error((e as Error).message);
     return 1;
   }
-  const hostDir = hostIndex >= 0 ? args[hostIndex + 1] : undefined;
-  const waitArg = args.indexOf('--wait');
-  const waitSeconds = waitArg >= 0 ? Number(args[waitArg + 1] || 300) : 0;
+  const hostDir = parsed.options['--host-dir'];
+  const waitSeconds = parsed.options['--wait'] === undefined ? 0 : Number(parsed.options['--wait']);
+  if (!Number.isFinite(waitSeconds) || waitSeconds < 0) {
+    console.error('--wait takes a number of seconds.');
+    return 1;
+  }
   const HOST = 'dev.overtake.broker';
   const p = paths();
   let failed = false;

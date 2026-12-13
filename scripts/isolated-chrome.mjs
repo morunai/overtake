@@ -14,11 +14,11 @@
 // exits when Chrome exits (Chrome also exits if the launcher is killed).
 
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BROWSERS, browserInfo, browserPath, isolatedProfileRefusal, parseOptions, userDataDirLaunch } from './platform.mjs';
+import { BROWSERS, browserInfo, browserPath, claimIsolatedProfile, isolatedProfileRefusal, parseOptions, userDataDirLaunch } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const usage = 'usage: node scripts/isolated-chrome.mjs <name> [--browser chrome|brave|edge|chromium] [--headless] [--url URL]   (name: letters, digits, - or _)';
@@ -48,20 +48,24 @@ const dir = join(base, name);
 const home = join(dir, 'state');
 const profile = join(dir, 'profile');
 // One profile belongs to one browser: different Chromium browsers and versions need not read
-// each other's profiles. Profiles from before this record are Chrome's.
-const marker = join(dir, 'browser');
-const owner = existsSync(marker) ? readFileSync(marker, 'utf8').trim() : existsSync(profile) ? 'chrome' : null;
-if (owner && owner !== browser) {
+// each other's profiles. A profile someone already has is checked first; a new one is claimed
+// atomically once the browser is known to exist, before anything is installed or started.
+const refuseOwner = (owner) => {
   console.error(`The isolated profile "${name}" belongs to ${BROWSERS[owner]?.displayName ?? owner}. Start it with --browser ${owner}, or pick another name for ${info.displayName}.`);
   process.exit(1);
-}
+};
+const marker = join(dir, 'browser');
+const recorded = existsSync(marker) ? readFileSync(marker, 'utf8').trim() : existsSync(profile) ? 'chrome' : null;
+if (recorded && recorded !== browser) refuseOwner(recorded);
 const CHROME = browserPath(browser);
 if (!CHROME || !existsSync(CHROME)) {
   console.error(`${info.displayName} was not found; set ${browser.toUpperCase()}_PATH.`);
   process.exit(1);
 }
+mkdirSync(dir, { recursive: true, mode: 0o700 });
+const owner = claimIsolatedProfile(dir, browser);
+if (owner !== browser) refuseOwner(owner);
 mkdirSync(profile, { recursive: true, mode: 0o700 });
-if (!owner) writeFileSync(marker, `${browser}\n`, { mode: 0o600 });
 
 execFileSync(process.execPath, [join(root, 'scripts', 'install.mjs'), '--browser', browser, '--user-data-dir', profile, '--home', home], { stdio: 'ignore' });
 

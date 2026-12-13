@@ -2,7 +2,7 @@
 // The fake browser follows what Chrome 159 and Brave 159 were seen to do.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { closeTabs, type CloseHost, type CloseTab } from '../../extension/src/background/close-window.ts';
+import { closeTabs, RemovalRequests, type CloseHost, type CloseTab } from '../../extension/src/background/close-window.ts';
 
 interface FakeTab extends CloseTab { dirty?: boolean; asking?: boolean; stuck?: boolean }
 
@@ -88,4 +88,17 @@ test('a tab that never closes ends the attempt after a bounded wait, reported as
   const { f, host } = fake([{ id: 1, mine: true, stuck: true }]);
   assert.deepEqual(await closeTabs(host), { gone: false, kept: [], left: [1] });
   assert.equal(f.slept, 2000);
+});
+
+test('removal requests: pending ones are remembered, refused ones forgotten', async () => {
+  const r = new RemovalRequests();
+  void r.request(1, () => new Promise(() => {})); // the page asks "Leave site?"
+  assert.equal(r.asked(1), true);
+  await assert.rejects(r.request(2, () => Promise.reject(new Error('Tabs cannot be edited right now'))));
+  assert.equal(r.asked(2), false, 'no question is up after a refusal');
+  await r.request(3, () => Promise.resolve());
+  r.forget(3); // the tab went
+  assert.equal(r.asked(3), false);
+  r.forget(1); // the tab loaded another document
+  assert.equal(r.asked(1), false);
 });

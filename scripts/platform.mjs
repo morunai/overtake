@@ -1,7 +1,7 @@
 // Standard Chromium browser locations on each supported platform (macOS and Linux).
 // Used by the installer, doctor, isolated mode and the e2e harness.
 
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir, platform } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -215,6 +215,26 @@ export function isolatedProfileRefusal(browser, os = platform()) {
     return 'Isolated mode does not support Brave on macOS: Brave reads native hosts from one fixed folder, and pointing it elsewhere would leave the profile without the Keychain protecting its cookies and saved passwords. Use Chrome for an isolated profile on macOS.';
   }
   return '';
+}
+
+/** Claim the isolated profile folder dir for browser, or learn which browser has it. The
+ *  claim is atomic (a complete file linked into place, which fails if one exists), so two
+ *  launchers starting at once cannot both win. A profile from before the claim was recorded
+ *  is Chrome's. Returns the browser that owns the profile. */
+export function claimIsolatedProfile(dir, browser) {
+  const marker = join(dir, 'browser');
+  const claim = existsSync(join(dir, 'profile')) && !existsSync(marker) ? 'chrome' : browser;
+  const tmp = join(dir, `.browser-${process.pid}-${Date.now()}`);
+  writeFileSync(tmp, `${claim}\n`, { mode: 0o600 });
+  try {
+    linkSync(tmp, marker);
+    return claim;
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    return readFileSync(marker, 'utf8').trim();
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
 /** How to start a browser with --user-data-dir=DIR so it finds a native host registered for

@@ -35,6 +35,29 @@ export interface CloseOutcome {
   left: number[];
 }
 
+/** Tab removals asked of the browser that may still be pending. A page that asks "Leave
+ *  site?" keeps its request pending, and still does after the person answers "Stay"; another
+ *  request for it closes the page without an answer. Every path that removes a Space tab goes
+ *  through one of these. A request the browser refuses is forgotten (no question is up). */
+export class RemovalRequests {
+  #pending = new Set<number>();
+  request(tabId: number, remove: (tabId: number) => Promise<unknown>): Promise<unknown> {
+    this.#pending.add(tabId);
+    return remove(tabId).catch((e) => {
+      this.#pending.delete(tabId);
+      throw e;
+    });
+  }
+  /** Whether a request for this tab may still be pending. */
+  asked(tabId: number): boolean {
+    return this.#pending.has(tabId);
+  }
+  /** The tab went, or loaded another document: any question of its page is over. */
+  forget(tabId: number): void {
+    this.#pending.delete(tabId);
+  }
+}
+
 export const CLOSE_WAIT_MS = 1000;
 const POLL_MS = 50;
 

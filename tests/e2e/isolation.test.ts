@@ -23,7 +23,8 @@ const readStore = (a: Agent, tabId: number) => a.call('browser_evaluate', { tabI
 // Isolated mode refuses Brave on macOS (its profile would lose Keychain protection); then
 // only the refusal is checked here.
 const refusal = isolatedProfileRefusal(E2E_BROWSER);
-const needsIsolated = { skip: refusal && `isolated mode refuses ${E2E_BROWSER} on ${process.platform}` };
+// A skip reason, even an empty one, skips: pass false when isolated mode is supported.
+const needsIsolated = { skip: refusal ? `isolated mode refuses ${E2E_BROWSER} on ${process.platform}` : false };
 
 before(async () => {
   await h.start();
@@ -48,7 +49,7 @@ after(async () => {
   rmSync(isoRoot, { recursive: true, force: true });
 });
 
-test('isolated launcher refuses a browser it cannot isolate safely', { skip: !refusal && `isolated mode supports ${E2E_BROWSER} on ${process.platform}` }, () => {
+test('isolated launcher refuses a browser it cannot isolate safely', { skip: refusal ? false : `isolated mode supports ${E2E_BROWSER} on ${process.platform}` }, () => {
   const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'isolated-chrome.mjs'), 'e2e', '--browser', E2E_BROWSER, '--headless'], { env: { ...process.env, OVERTAKE_ISOLATED_ROOT: isoRoot }, encoding: 'utf8', timeout: 15_000 });
   assert.equal(r.status, 1, r.stderr);
   assert.equal(r.stderr.trim(), refusal);
