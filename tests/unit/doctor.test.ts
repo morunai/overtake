@@ -256,3 +256,29 @@ test('doctor rejects host-dir without a value', () => {
     assert.match(result.stderr, /--host-dir requires a value/);
   }
 });
+
+test('doctor goes by the launcher: a development install with a release left behind is a development install', () => {
+  const { env, run } = fixture();
+  const state = env.OVERTAKE_HOME;
+  mkdirSync(join(state, 'versions', '0.2.0'), { recursive: true });
+  symlinkSync(join('versions', '0.2.0'), join(state, 'current'));
+  mkdirSync(join(state, 'bin'), { recursive: true });
+  writeFileSync(join(state, 'bin', 'overtake-broker'), `#!/bin/sh\nexec node '${join(state, 'bin', 'broker.mjs')}' "$@"\n`);
+  const output = run();
+  assert.match(output, /ok    extension built/);
+  assert.doesNotMatch(output, /installed release/);
+});
+
+test('doctor passes on what the updater last reported when an update failed', () => {
+  const { env, run } = fixture();
+  const state = env.OVERTAKE_HOME;
+  mkdirSync(join(state, 'versions', '0.2.0'), { recursive: true });
+  symlinkSync(join('versions', '0.2.0'), join(state, 'current'));
+  mkdirSync(join(state, 'extension'), { recursive: true });
+  writeFileSync(join(state, 'extension', 'manifest.json'), '{}');
+  mkdirSync(join(state, 'bin'), { recursive: true });
+  writeFileSync(join(state, 'bin', 'overtake-broker'), `#!/bin/sh\nexec node '${join(state, 'current', 'broker.mjs')}' "$@"\n`);
+  writeFileSync(join(state, 'update.json'), JSON.stringify({ status: 'failed', message: 'Update failed verification: certificate chain' }));
+  const output = run();
+  assert.match(output, /note  updates: Update failed verification: certificate chain\. If verification keeps failing, update by hand/);
+});

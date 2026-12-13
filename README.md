@@ -122,15 +122,18 @@ npm install
 npm run install:host
 ```
 
-`install:host` builds the extension into `dist/extension`, registers the local broker with
-Chrome and writes `.mcp.json`.
+`install:host` installs this checkout as a release under `~/.overtake`, registers the local
+broker with Chrome and writes `.mcp.json`. From then on Overtake updates itself from verified
+GitHub releases ([docs/auto-update.md](docs/auto-update.md)); `npm run install:host -- --dev`
+keeps everything in this folder instead, for work on Overtake itself.
 
 1. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and select
-   `dist/extension`.
+   `~/.overtake/extension` (in the folder picker, Cmd+Shift+G on macOS or Ctrl+L on Linux lets
+   you paste the path).
 2. Start Claude Code in this folder and approve the **overtake** MCP server. To use it from any
    folder:
    ```bash
-   claude mcp add --scope user overtake -- node "$PWD/mcp/server.ts"
+   claude mcp add --scope user overtake -- node "$HOME/.overtake/current/mcp/server.mjs"
    ```
 3. Click the Overtake toolbar icon to open the Spaces overview. The header shows whether the
    bridge is connected.
@@ -145,7 +148,8 @@ are in [docs/examples.md](docs/examples.md).
 
 ### What the installer changes
 
-- `~/.overtake/`: the access token (mode 0600), the bundled broker, the socket directory and logs.
+- `~/.overtake/`: the access token (mode 0600), the installed versions (`versions/`, `current`),
+  the extension folder Chrome loads, the socket directory and logs. Everything is owner-only.
 - `dev.overtake.broker.json` in Chrome's native messaging folder:
   `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/` on macOS,
   `~/.config/google-chrome/NativeMessagingHosts/` on Linux.
@@ -163,7 +167,7 @@ with Xvfb and openbox and on macOS arm64 in the nightly/full CI tier. Install fo
 npm run install:host -- --browser brave
 ```
 
-Load `dist/extension` in `brave://extensions` with Developer mode and **Load unpacked**.
+Load `~/.overtake/extension` in `brave://extensions` with Developer mode and **Load unpacked**.
 On macOS Brave reads native hosts from Google Chrome's folder, so the Brave and Chrome
 registrations there are one file; on Linux Brave has its own folder.
 **Edge and Chromium should work**, but are not tested in CI: use `--browser edge` or
@@ -410,6 +414,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 ## Development
 
 ```bash
+npm run install:host -- --dev   # run the broker, extension (dist/extension) and MCP server from this checkout
 npm run build          # build the extension into dist/extension
 npm run typecheck
 npm test               # unit tests

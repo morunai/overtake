@@ -13,6 +13,10 @@ import { Reports } from './report.ts';
 import { Recorder } from './recorder.ts';
 import { OvertakeError, toWireError } from '../shared/protocol.ts';
 import { overtakeHome } from '../bridge/paths.ts';
+import { markVersionInUse } from '../bridge/layout.ts';
+import { fileURLToPath } from 'node:url';
+import { OVERTAKE_VERSION } from '../shared/version.ts';
+import { updateNotice } from './update-notice.ts';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -55,7 +59,7 @@ engine.subscribe((e) => {
       .catch(() => {});
   }
 });
-const server = new McpServer({ name: 'overtake', version: '0.1.0' }, { instructions: INSTRUCTIONS });
+const server = new McpServer({ name: 'overtake', version: OVERTAKE_VERSION }, { instructions: INSTRUCTIONS });
 
 function text(v: unknown): ToolResult {
   return { content: [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v, null, 1) }] };
@@ -91,6 +95,8 @@ function wrap<A>(fn: (args: A) => Promise<ToolResult | unknown>) {
   };
 }
 
+const noticeOnce = updateNotice(OVERTAKE_VERSION);
+
 // Time every tool call by name.
 const register = server.registerTool.bind(server);
 (server as unknown as { registerTool: typeof register }).registerTool = ((name: string, config: never, cb: (a: unknown) => Promise<ToolResult>) => {
@@ -98,7 +104,9 @@ const register = server.registerTool.bind(server);
     const t0 = Date.now();
     const r = await cb(a);
     logCall(name, Date.now() - t0, r.isError ? (r.content[0] as { text: string }).text.split(':')[0] : 'ok');
-    return r;
+    // After an update the broker is newer than this process: say so once. Tools keep working.
+    const notice = noticeOnce(client.brokerVersion);
+    return notice ? { ...r, content: [...r.content, { type: 'text', text: notice }] } : r;
   };
   return register(name, config, timed as never);
 }) as typeof register;
@@ -565,6 +573,11 @@ server.registerTool('browser_cdp', {
 
 server.registerTool('browser_capabilities', { description: 'Probe which CDP domains work on this tab through the extension-owned debugger, and whether the browser-level input gate is available.', inputSchema: { tabId } },
   wrap(async ({ tabId }: { tabId: number }) => client.request('capabilities', { tabId }, 60_000)));
+
+// While this server runs, its release folder is kept (browser_run and recording export load
+// files from it). No-op when it runs from the checkout.
+const unmarkVersion = markVersionInUse(overtakeHome(), fileURLToPath(import.meta.url));
+process.on('exit', unmarkVersion);
 
 await server.connect(new StdioServerTransport());
 process.stdin.on('end', () => {

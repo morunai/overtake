@@ -354,6 +354,12 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   Tool results land in the model's context and transcripts, so they are treated as logs.
   `browser_evaluate` is deliberately not filtered: page JavaScript can read whatever the page
   can, and an output filter would only give a false sense of safety.
+* Auto-update ([auto-update.md](auto-update.md)): the broker's only outbound requests go to
+  GitHub (the latest release and its two assets, redirects limited to GitHub's asset hosts). A
+  release is unpacked only after its Sigstore build provenance attestation verifies against a
+  pinned trust root and names this repository's release workflow on the release tag, and it is
+  applied only when no agent holds a Space. A version that does not come up in 60 s is rolled
+  back and never retried. `{"autoUpdate": false}` in `~/.overtake/settings.json` turns it off.
 * Logs: the broker logs connection events with the token redacted. The MCP server logs tool
   name, duration and outcome, never arguments or page data.
 

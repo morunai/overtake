@@ -11,11 +11,11 @@ import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, InputLedger } from './input-deadline.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
-import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
+import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
 import {
   OvertakeError, ErrorCode, NATIVE_HOST_NAME, PROTOCOL_VERSION, toWireError,
-  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab,
+  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab, type UpdateState,
 } from '../../../shared/protocol.ts';
 
 // ---------------------------------------------------------------------------
@@ -168,6 +168,11 @@ async function restore() {
           const space = adopt(s);
           spaces.set(space.id, space);
           await reconcileTabs(space).catch(() => {});
+          // After an extension reload (an update, or a reload by hand) the pages that stayed
+          // open keep only the old content script, cut off from this worker, and Chrome
+          // injects the new one into new documents only. Without it a Space tab has no shield,
+          // no dock and no input acknowledgements until it navigates.
+          if (reloaded) for (const tabId of space.tabs.keys()) await reinjectOverlay(tabId);
           pushOverlay(space);
         } else if (s.dormantSince !== undefined || (checkpoint && !sameRun)) {
           // A previous Chrome run (or a window gone during a reload): keep it for the overview,
@@ -192,6 +197,17 @@ async function restore() {
     persist();
     await saving.catch(() => {});
     pushUi();
+  }
+}
+
+/** Runs the overlay content script in every frame of a tab that was loaded before this worker's
+ *  extension instance existed (the manifest's content scripts reach new documents only). */
+async function reinjectOverlay(tabId: number) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['overlay.js'], injectImmediately: true });
+  } catch (e) {
+    // A protected page (chrome://, the Web Store) takes no script; it takes no agent input either.
+    console.warn(`overlay not restored in tab ${tabId}`, e);
   }
 }
 
@@ -355,6 +371,9 @@ function uiSnapshot() {
     saved: [...dormant.values()].map((d) => ({ spaceId: d.id, name: d.name, tabCount: d.tabs.length, savedAt: d.dormantSince ?? 0 })),
     brokerConnected: brokerPort !== null,
     strictInputGate,
+    version: chrome.runtime.getManifest().version,
+    // The broker's updater (docs/auto-update.md); null until a broker that has one says so.
+    update: updateState,
   };
 }
 
@@ -1771,6 +1790,7 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
     case 'rename':
       return renameSpace(s, String(extra.name ?? ''));
     case 'assign': {
+      if (updateReserved()) throw new OvertakeError(ErrorCode.UNSUPPORTED, 'Overtake is installing an update. Try again in a few seconds.');
       const agentKey = String(extra.agentKey ?? '');
       if (!agents.get(agentKey)?.connected) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'That agent is not connected.');
       const r = applyControl(s, { type: 'HUMAN_ASSIGN', agent: agentKey });
@@ -1991,6 +2011,23 @@ chrome.runtime.onConnect.addListener((port) => {
 
 let brokerPort: chrome.runtime.Port | null = null;
 let brokerBackoff = 1000;
+let updateState: UpdateState | null = null;
+// Set while the broker switches to an update (it asked 'idle?' with reserve): no Space is
+// handed to an agent until the switch ends, so the reload cannot interrupt one.
+let updateReservedUntil = 0;
+const updateReserved = () => Date.now() < updateReservedUntil;
+// Loaded from ~/.overtake/extension, the folder the updater replaces (it holds release.json),
+// or from a development build. Checked once: the folder does not change under a running worker.
+let extensionLayoutCheck: Promise<'release' | 'dev'> | null = null;
+function extensionLayout(): Promise<'release' | 'dev'> {
+  try {
+    extensionLayoutCheck ??= fetch(chrome.runtime.getURL('release.json'))
+      .then((r) => (r.ok ? 'release' as const : 'dev' as const), () => 'dev' as const);
+  } catch {
+    extensionLayoutCheck = Promise.resolve('dev');
+  }
+  return extensionLayoutCheck;
+}
 // GNOME focus guard (see bridge/focus-guard.ts): the broker says whether it applies.
 let focusGuard = false;
 let nextQuietId = 1;
@@ -2038,6 +2075,13 @@ function connectBroker() {
     if (msg.t === 'ping') brokerSend({ t: 'pong', n: msg.n });
     else if (msg.t === 'features') focusGuard = msg.focusGuard === true;
     else if (msg.t === 'quietDone') quietWaiters.get(msg.id)?.();
+    else if (msg.t === 'update') {
+      updateState = msg.state;
+      pushUi();
+    } else if (msg.t === 'idle?') brokerSend({ t: 'idle', id: msg.id, idle: ![...spaces.values()].some((s) => agentHolds(s.ctl)) });
+    else if (msg.t === 'prepare') void prepareForReload().then((r) => brokerSend({ t: 'prepared', id: msg.id, ...r }));
+    else if (msg.t === 'unreserve') updateReservedUntil = 0;
+    else if (msg.t === 'reload') void reloadForBroker(msg.reason);
     else if (msg.t === 'agent') onAgent(msg.agentKey, msg.agentName, msg.connected, msg.reconnectProof);
     else if (msg.t === 'req') {
       void (reopening.get(msg.agentKey) ?? Promise.resolve()).then(() => handleRequest(msg.agentKey, msg.op, msg.args || {})).then(async (result) => {
@@ -2054,8 +2098,47 @@ function connectBroker() {
     pushUi();
     scheduleReconnect();
   });
-  brokerSend({ t: 'ready', extensionVersion: chrome.runtime.getManifest().version, protocol: PROTOCOL_VERSION });
+  void extensionLayout().then((layout) => {
+    if (brokerPort === port) brokerSend({ t: 'ready', extensionVersion: chrome.runtime.getManifest().version, protocol: PROTOCOL_VERSION, layout });
+  });
   pushUi();
+}
+
+/** Before the broker switches files: agree only with no Space held by an agent and a freshly
+ *  saved Space checkpoint, and from then on hand no Space to an agent until the switch ends. */
+async function prepareForReload(): Promise<{ ok: boolean; reason?: string }> {
+  if ([...spaces.values()].some((s) => agentHolds(s.ctl))) return { ok: false, reason: 'an agent holds a Space' };
+  updateReservedUntil = Date.now() + 30_000;
+  lastCheckpoint = ''; // write the checkpoint now, even if it looks unchanged
+  persist();
+  try {
+    await saving;
+  } catch {
+    updateReservedUntil = 0;
+    return { ok: false, reason: 'the Space checkpoint could not be saved' };
+  }
+  // Reserved since before the write: nothing could have been handed over meanwhile.
+  return { ok: true };
+}
+
+/** The broker switched to a new release (or back): load its files. Only with a current Space
+ *  checkpoint (the reloaded worker adopts the windows from it, released) and no Space held by
+ *  an agent; otherwise the broker hears why and puts its version back. */
+async function reloadForBroker(reason: string) {
+  const decline = (why: string) => {
+    updateReservedUntil = 0;
+    brokerSend({ t: 'reloadDeclined', reason: why });
+  };
+  if ([...spaces.values()].some((s) => agentHolds(s.ctl))) return decline('an agent holds a Space');
+  lastCheckpoint = ''; // write the checkpoint now, even if it looks unchanged
+  persist();
+  try {
+    await saving;
+  } catch {
+    return decline('the Space checkpoint could not be saved');
+  }
+  console.info('Overtake: reloading for', reason);
+  chrome.runtime.reload();
 }
 
 function scheduleReconnect() {

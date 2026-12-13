@@ -1,7 +1,7 @@
 // Spaces overview: one bordered card per Space in a stable order (preview, who and what,
 // the actions that fit its state), filters for the Spaces that need the user, a New Space
 // tile, and an empty state that walks through setup.
-import { human, identityOf, el, activeTab, type Snapshot, type SpaceV } from './ui.ts';
+import { human, identityOf, el, activeTab, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
 type Filter = 'all' | 'needs' | 'paused';
@@ -392,6 +392,10 @@ function renderPanel() {
   const dl = el('dl');
   dl.append(el('dt', {}, 'broker'), el('dd', {}, snap.brokerConnected ? 'connected' : 'offline'));
   dl.append(el('dt', {}, 'input gate'), el('dd', {}, snap.strictInputGate === false ? 'page-level only' : 'browser-level'));
+  const brokerVersion = snap.update?.version;
+  dl.append(el('dt', {}, 'version'), el('dd', {}, `${snap.version ?? '?'}${brokerVersion && brokerVersion !== snap.version ? ` (broker ${brokerVersion})` : ''}`));
+  const upd = updateSummary(snap.update, (t) => ago(t));
+  dl.append(el('dt', {}, 'updates'), el('dd', { id: 'updateState' }, upd.release ? el('a', { href: upd.release, target: '_blank', rel: 'noreferrer' }, upd.text) : upd.text));
   panel.append(dl, el('h3', {}, `Agents (${snap.agents.length})`));
   for (const a of snap.agents) panel.append(el('div', { class: 'tab' }, `${a.name}${a.connected ? '' : ' (disconnected)'}\n${a.agentKey}`));
 }
