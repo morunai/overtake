@@ -56,9 +56,24 @@ async function openPhone(token: string) {
   return phone;
 }
 
+// The extension's own warnings (slow steps), printed at the end to diagnose CI runs.
+const workerLog: string[] = [];
+
 before(async () => {
   port = await freePort();
   await h.start({ settings: { remoteHandoff: { enabled: true, port } } });
+  const { targetInfos } = await h.browser.send('Target.getTargets');
+  const worker = targetInfos.find((t: { type: string; url: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
+  if (worker) {
+    const { sessionId } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+    h.browser.listeners.add((m) => {
+      if (m.sessionId === sessionId && m.method === 'Runtime.consoleAPICalled') {
+        const text = (m.params.args ?? []).map((a: { value?: unknown }) => String(a.value ?? '')).join(' ');
+        if (/remote handoff/.test(text)) workerLog.push(`${new Date().toISOString()} ${text}`);
+      }
+    });
+    await h.browser.send('Runtime.enable', {}, sessionId);
+  }
   A = await h.agent('remote handoff');
   const s = await A.call('spaces_create', { name: 'remote handoff', url: `${SITE}/` });
   space = { spaceId: s.spaceId, tabId: s.tabId };
@@ -71,8 +86,12 @@ before(async () => {
 });
 
 after(async () => {
+  if (workerLog.length) console.log(`extension remote handoff log:\n${workerLog.join('\n')}`);
   await h.stop();
 });
+
+/** Mark a step in the test's own log, so a CI failure shows how far it got and when. */
+const mark = (what: string) => workerLog.push(`${new Date().toISOString()} test: ${what}`);
 
 test('the agent\'s own tabs cannot reach the remote page', async () => {
   const r = await A.call('browser_evaluate', {
@@ -219,13 +238,20 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
     await until('the tab scrolled', async () => (await h.eval<number>(human, 'scrollY')) > 0);
 
     // Reload the page: it reconnects with its own key, the token is not needed again.
+    mark('reload');
     await phone.cdp.send('Page.reload', {}, phone.sessionId);
     await until('the page reconnects', async () => /Connected/.test(await phone.status().catch(() => '')), 15_000);
+    mark('reconnected');
+    await until('a frame is shown again', async () => (await phone.ev<number>(`document.getElementById('frame').naturalWidth`)) > 0, 15_000);
+    mark('frame after reload');
 
     // Give back from the phone.
     const waiter = A.call('space_wait_for_control', { spaceId: space.spaceId, timeoutMs: 20_000 });
     await sleep(200);
+    mark('tap Give back');
     await phone.tapOn('#giveback');
+    await until('the page reacts to Give back', async () => /Giving control back|back with the agent/.test(await phone.status()), 5000)
+      .catch(async () => mark(`page status after the tap: ${await phone.status()}`));
     assert.equal((await waiter).inControl, true, 'space_wait_for_control returned on the phone\'s Give back');
     await until('the page says control is back', async () => /back with the agent/.test(await phone.status()));
     await until('the page size is restored', async () => (await width()) === desktopWidth);

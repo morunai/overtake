@@ -76,9 +76,18 @@ const QUIET_MS = 3000;
 const STEP_MS = 4000;
 const TEARDOWN_MS = 1500;
 
-function bounded<T>(p: Promise<T>, ms: number): Promise<T> {
+function bounded<T>(p: Promise<T>, ms: number, what = 'a step'): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([p, new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); })]).finally(() => clearTimeout(timer));
+  const started = Date.now();
+  return Promise.race([p, new Promise<T>((_, reject) => {
+    timer = setTimeout(() => {
+      console.warn(`overtake remote handoff: ${what} took over ${ms} ms`);
+      reject(new Error('timeout'));
+    }, ms);
+  })]).finally(() => {
+    clearTimeout(timer);
+    if (Date.now() - started > 500) console.warn(`overtake remote handoff: ${what} took ${Date.now() - started} ms`);
+  });
 }
 
 /** Whether a Space still waits for the person in the handoff its session was made for. */
@@ -158,19 +167,19 @@ export class RemoteRelay {
       if (this.#deps.recording(s.spaceId)) return this.end(sid, 'recording', true);
       let started = false;
       try {
-        await bounded(this.#deps.activate(s.tabId), STEP_MS);
+        await bounded(this.#deps.activate(s.tabId), STEP_MS, 'activate');
         if (!ok()) return;
-        await bounded(this.#deps.cdp(s.tabId, 'Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: viewport.dpr, mobile: true }), STEP_MS);
+        await bounded(this.#deps.cdp(s.tabId, 'Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: viewport.dpr, mobile: true }), STEP_MS, 'setDeviceMetricsOverride');
         s.emulated = true;
         if (!ok()) return;
-        await bounded(this.#deps.cdp(s.tabId, 'Page.enable'), STEP_MS);
+        await bounded(this.#deps.cdp(s.tabId, 'Page.enable'), STEP_MS, 'Page.enable');
         if (!ok()) return;
         s.viewing = true;
         await bounded(this.#deps.cdp(s.tabId, 'Page.startScreencast', {
           format: 'jpeg', quality: 60, everyNthFrame: 1,
           maxWidth: Math.round(Math.min(viewport.width * viewport.dpr, 1280)),
           maxHeight: Math.round(Math.min(viewport.height * viewport.dpr, 2400)),
-        }), STEP_MS);
+        }), STEP_MS, 'startScreencast');
         started = true;
       } catch {
         return this.end(sid, 'detached', true);
@@ -179,7 +188,7 @@ export class RemoteRelay {
         if (s.gen !== gen || !this.#sessions.has(sid)) {
           if (started || s.viewing) {
             s.viewing = false;
-            await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS).catch(() => {});
+            await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS, 'stopScreencast').catch(() => {});
           }
           if (!this.#sessions.has(sid) && s.emulated) await this.#stop(s);
         }
@@ -258,7 +267,7 @@ export class RemoteRelay {
     return this.#enqueue(s, async () => {
       const send = async (method: string, params: Record<string, unknown>) => {
         if (this.#live(sid) !== s || !s.viewing) throw new Error('ended');
-        await bounded(this.#deps.cdpIfAttached(s.tabId, method, params), STEP_MS);
+        await bounded(this.#deps.cdpIfAttached(s.tabId, method, params), STEP_MS, method);
       };
       switch (input.type) {
         case 'tap': {
@@ -344,7 +353,7 @@ export class RemoteRelay {
   async #stop(s: Session, restore = true) {
     if (s.viewing) {
       s.viewing = false;
-      await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS).catch(() => {});
+      await bounded(this.#deps.cdpIfAttached(s.tabId, 'Page.stopScreencast'), TEARDOWN_MS, 'stopScreencast').catch(() => {});
     }
     if (restore && s.emulated) {
       s.emulated = false;
@@ -353,7 +362,7 @@ export class RemoteRelay {
       // so Give back never hangs on a covered window.
       await bounded(agent
         ? this.#deps.cdpIfAttached(s.tabId, 'Emulation.setDeviceMetricsOverride', agent)
-        : this.#deps.cdpIfAttached(s.tabId, 'Emulation.clearDeviceMetricsOverride'), TEARDOWN_MS).catch(() => {});
+        : this.#deps.cdpIfAttached(s.tabId, 'Emulation.clearDeviceMetricsOverride'), TEARDOWN_MS, 'restore page size').catch(() => {});
     }
   }
 }
