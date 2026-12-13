@@ -91,9 +91,13 @@ test('browser_type clears and reports the focused field inside iframes, with sma
 });
 
 test('snapshots include table rows inside iframes, in the viewport scope too', async () => {
+  // Run our own query so rows from the selector test cannot satisfy the wait.
+  await inFeature(`document.getElementById('search').value = 'snapshot'`);
+  await inFeature(`document.getElementById('run').click()`);
+  await A.call('browser_wait', { tabId, text: 'row 1 for snapshot' });
   for (const scope of ['viewport', 'full_page']) {
     const s = await A.call('browser_snapshot', { tabId, scope });
-    assert.match(s, /row 1 for/, `${scope}:\n${s}`);
+    assert.match(s, /row 1 for snapshot/, `${scope}:\n${s}`);
     assert.match(s, /Run remote query/, `${scope}:\n${s}`);
   }
 });

@@ -7,7 +7,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { E2E_BROWSER, Harness, SITE, type Agent } from './harness.ts';
+import { E2E_BROWSER, Harness, SITE, stopProcess, type Agent } from './harness.ts';
 import { isolatedProfileRefusal } from '../../scripts/platform.mjs';
 
 const ROOT = join(import.meta.dirname, '..', '..');
@@ -44,9 +44,10 @@ before(async () => {
 });
 
 after(async () => {
-  iso?.kill();
+  // The launcher forwards SIGTERM to Chrome and exits when Chrome does.
+  if (iso) await stopProcess(iso);
   await h.stop();
-  rmSync(isoRoot, { recursive: true, force: true });
+  rmSync(isoRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('isolated launcher refuses a browser it cannot isolate safely', { skip: refusal ? false : `isolated mode supports ${E2E_BROWSER} on ${process.platform}` }, () => {
