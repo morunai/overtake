@@ -23,7 +23,7 @@ regressions elsewhere, and CI runs it on every pull request.
    | Overview, dock, the on-page overlay | `overview.test.ts`, `dock-persistence.test.ts`, `agent-field.test.ts` |
    | Space restore after a restart | `restore-spaces.test.ts` |
    | Broker, protocol, native host | `tests/unit/broker.test.ts`, then any end-to-end file above |
-   | Auto-update, install layout, release build | `tests/unit/updater.test.ts`, `update-verify.test.ts`, `tar.test.ts`, `install-release.test.ts`, `install.test.ts` |
+   | Auto-update, install layout, release build | `tests/unit/updater.test.ts`, `update-verify.test.ts`, `update-reload.test.ts`, `tar.test.ts`, `install-release.test.ts`, `install.test.ts`, `broker-bundle.test.ts`, `build.test.ts`, then `restore-spaces.test.ts` |
    | GNOME focus guard | `tests/unit/focus-guard.test.ts`; `focus-guard.test.ts` needs a GNOME Wayland session |
 
 3. A new test must fail without your change: revert the fix once, run the test, and put it

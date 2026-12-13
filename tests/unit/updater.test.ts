@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall } from '../../bridge/updater.ts';
+import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall, markStarted, nodeSupportsUpdater, RELEASE_COOLDOWN_MS } from '../../bridge/updater.ts';
 import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, assertManagedLayout, withUpdateLock, RELEASE_MARKER } from '../../bridge/layout.ts';
 import { tarballName, bundleName } from '../../bridge/release.ts';
 import { FakeSigstore, OVERTAKE_IDENTITY } from './fake-sigstore.ts';
@@ -31,7 +31,7 @@ function fakeGitHub(release: { tarball: Buffer; bundle: unknown }, latest: Recor
     assert.equal(init?.redirect, 'manual');
     if (url === 'https://api.github.com/repos/morunai/overtake/releases/latest') {
       return Response.json({
-        tag_name: `v${NEW}`, draft: false, prerelease: false,
+        tag_name: `v${NEW}`, draft: false, prerelease: false, published_at: '2026-01-01T00:00:00Z',
         assets: [{ name: tarballName(NEW) }, { name: bundleName(NEW) }], ...latest,
       });
     }
@@ -53,11 +53,12 @@ function installedHome() {
 }
 
 function updater(home: string, version: string, o: Partial<ConstructorParameters<typeof Updater>[0]> = {}) {
-  const events = { reloads: [] as string[], states: [] as UpdateState[], watchdogs: [] as (string | null)[], ended: 0 };
+  const events = { reloads: [] as string[], states: [] as UpdateState[], watchdogs: [] as (string | null)[], ended: 0, prepares: 0 };
   let idle = false;
   const u = new Updater({
     home, version, installed: true, log: () => {}, trustedRoot,
     isIdle: async () => idle,
+    prepare: async () => { events.prepares++; return idle ? { ok: true } : { ok: false, reason: 'an agent holds a Space' }; },
     beginSwitch: () => true,
     endSwitch: () => { events.ended++; },
     requestReload: (r) => events.reloads.push(r),
@@ -84,7 +85,7 @@ test('a newer verified release is unpacked, waits while an agent holds a Space, 
     assert.equal(statSync(join(dir, 'mcp')).mode & 0o777, 0o700);
     assert.equal(statSync(join(dir, 'broker.mjs')).mode & 0o777, 0o600);
     assert.equal(readFileSync(join(dir, 'broker.mjs'), 'utf8'), `// broker ${NEW}\n`);
-    assert.equal(existsSync(layout(home).staging), false, 'staging is cleared');
+    assert.equal(existsSync(join(home, 'staging')), false, 'nothing is written before verification');
     assert.equal(currentVersion(home), OLD);
     assert.equal(u.state().status, 'waiting');
     assert.equal(u.state().pending, NEW);
@@ -147,7 +148,7 @@ test('a release that fails verification is never unpacked, and the current versi
     await u.onExtensionReady(OLD, true);
     await u.maybeCheck(true);
     assert.equal(existsSync(layout(home).versionDir(NEW)), false);
-    assert.equal(existsSync(layout(home).staging), false);
+    assert.equal(existsSync(join(home, 'staging')), false);
     assert.equal(u.state().status, 'failed');
     assert.match(u.state().message ?? '', /failed verification.*ci\.yml/);
     setIdle(true);
@@ -159,7 +160,7 @@ test('a release that fails verification is never unpacked, and the current versi
   }
 });
 
-test('the watchdog switches back when the new version does not come up, and that version is never retried', async () => {
+test('the watchdog switches back when the new version does not come up; a version that fails twice is never retried', async () => {
   const home = installedHome();
   try {
     const gh = fakeGitHub(signedRelease(sigstore, NEW));
@@ -175,31 +176,43 @@ test('the watchdog switches back when the new version does not come up, and that
     assert.equal(currentVersion(home), OLD);
     assert.equal(ext(home, 'background.js'), `// background ${OLD}\n`);
     assert.deepEqual(JSON.parse(ext(home, RELEASE_MARKER)), { version: OLD });
-    assert.equal(existsSync(layout(home).versionDir(NEW)), false, 'the bad version is removed');
-    const s = loadState(home);
-    assert.deepEqual(s.bad, [NEW]);
+    assert.equal(existsSync(layout(home).versionDir(NEW)), false, 'the failed version is removed');
+    let s = loadState(home);
+    assert.deepEqual(s.failures, { [NEW]: 1 });
+    assert.deepEqual(s.bad, [], 'one failure is not enough: a slow machine must not lose a good release');
     assert.equal(s.status, 'rolled-back');
-    assert.match(s.message ?? '', /0\.3\.0 did not start/);
+    assert.match(s.message ?? '', /0\.3\.0 did not start.*tried once more/);
 
-    // The restored broker meets the extension still running the new code: one more reload.
+    // The restored broker meets the extension still running the new code: one more reload,
+    // once no agent holds a Space.
     const back = updater(home, OLD, { fetch: gh.fetchFn });
+    await back.u.onExtensionReady(NEW, true);
+    assert.deepEqual(back.events.reloads, [], 'not while an agent holds a Space');
+    back.setIdle(true);
     await back.u.onExtensionReady(NEW, true);
     assert.deepEqual(back.events.reloads, [`rolled back to ${OLD}`]);
     await back.u.onExtensionReady(NEW, true);
-    assert.equal(back.events.reloads.length, 1, 'only once');
+    assert.equal(back.events.reloads.length, 1, 'not again right away');
     await back.u.onExtensionReady(OLD, true);
     assert.equal(back.u.state().status, 'rolled-back');
 
-    // The same release is offered again: not downloaded.
-    gh.requests.length = 0;
+    // Offered again: one more try, which fails too. Then never again.
     await back.u.maybeCheck(true);
-    assert.deepEqual(gh.requests.map((r) => new URL(r.url).hostname), ['api.github.com']);
-    assert.equal(existsSync(layout(home).versionDir(NEW)), false);
+    assert.equal(loadState(home).pending, NEW);
+    assert.equal(await back.u.tryApply(), true);
+    assert.equal(await runWatchdog(home, { timeoutMs: 50, pollMs: 10 }), 'rolled-back');
+    s = loadState(home);
+    assert.deepEqual(s.bad, [NEW]);
+    assert.match(s.message ?? '', /will not be tried again/);
+    const again = updater(home, OLD, { fetch: gh.fetchFn });
+    await again.u.onExtensionReady(OLD, true);
+    gh.requests.length = 0;
+    await again.u.maybeCheck(true);
+    assert.deepEqual(gh.requests.map((r) => new URL(r.url).hostname), ['api.github.com'], 'not downloaded again');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });
-
 test('a late new broker after a rollback has the extension reload into the restored version', async () => {
   const home = installedHome();
   try {
@@ -210,6 +223,7 @@ test('a late new broker after a rollback has the extension reload into the resto
     await u.tryApply();
     await runWatchdog(home, { timeoutMs: 50, pollMs: 10 });
     const late = updater(home, NEW);
+    late.setIdle(true);
     await late.u.onExtensionReady(NEW, true);
     assert.deepEqual(late.events.reloads, [`rolled back to ${OLD}`]);
     assert.equal(loadState(home).switch?.phase, 'rolled-back', 'a late start does not undo the rollback');
@@ -217,7 +231,6 @@ test('a late new broker after a rollback has the extension reload into the resto
     rmSync(home, { recursive: true, force: true });
   }
 });
-
 test('no request at all with autoUpdate off, in a development install, or with a development extension', async () => {
   const home = installedHome();
   try {
@@ -270,8 +283,9 @@ test('requests go only to GitHub over https, redirects included, with a size lim
 });
 
 test('only published, final releases with both assets are offered', () => {
-  const ok = { tag_name: 'v0.3.0', draft: false, prerelease: false, assets: [{ name: tarballName('0.3.0') }, { name: bundleName('0.3.0') }] };
-  assert.deepEqual(parseLatest(ok), { version: '0.3.0', tag: 'v0.3.0' });
+  const ok = { tag_name: 'v0.3.0', draft: false, prerelease: false, published_at: '2026-12-01T10:00:00Z', assets: [{ name: tarballName('0.3.0') }, { name: bundleName('0.3.0') }] };
+  assert.deepEqual(parseLatest(ok), { version: '0.3.0', tag: 'v0.3.0', publishedAt: Date.parse('2026-12-01T10:00:00Z') });
+  assert.equal(parseLatest({ ...ok, published_at: undefined }), null, 'no publication time, no cool-down: not offered');
   assert.equal(parseLatest({ ...ok, prerelease: true }), null);
   assert.equal(parseLatest({ ...ok, draft: true }), null);
   assert.equal(parseLatest({ ...ok, tag_name: 'v0.3.0-rc.1' }), null);
@@ -384,19 +398,40 @@ test('after a manual install the pending update is dropped: no switch from a ver
   }
 });
 
-test('idle is asked again under the update lock: an agent that claimed a Space meanwhile stops the switch', async () => {
-  let asked = 0;
-  const t = await pendingUpdate({ isIdle: async () => ++asked === 1 });
+test('nothing changes until the extension agrees, and declines back off', async () => {
+  let answer: { ok: boolean; reason?: string } = { ok: false, reason: 'an agent holds a Space' };
+  let now = Date.now();
+  const t = await pendingUpdate({ prepare: async () => answer, now: () => now });
   try {
     assert.equal(await t.u.tryApply(), false);
-    assert.equal(asked, 2);
     assert.equal(currentVersion(t.home), OLD);
+    assert.equal(ext(t.home, 'background.js'), `// background ${OLD}\n`, 'the extension folder is untouched');
     assert.deepEqual(t.events.watchdogs, []);
+    assert.equal(t.events.ended, 0, 'nothing was reserved, nothing to lift');
+    let s = loadState(t.home);
+    assert.equal(s.declines, 1);
+    assert.equal(s.retryAt, now + 5 * 60_000);
+    // Within the back-off: not even asked.
+    answer = { ok: true };
+    assert.equal(await t.u.tryApply(), false);
+    // Two more declines: then not before the next daily check.
+    answer = { ok: false, reason: 'the Space checkpoint could not be saved' };
+    now += 5 * 60_000 + 1;
+    assert.equal(await t.u.tryApply(), false);
+    now += 30 * 60_000 + 1;
+    assert.equal(await t.u.tryApply(), false);
+    s = loadState(t.home);
+    assert.equal(s.declines, 3);
+    assert.ok(s.retryAt! >= (s.lastCheck ?? 0) + 24 * 60 * 60_000 - 1);
+    // A later agreement switches.
+    answer = { ok: true };
+    now = s.retryAt! + 1;
+    assert.equal(await t.u.tryApply(), true);
+    assert.equal(currentVersion(t.home), NEW);
   } finally {
     rmSync(t.home, { recursive: true, force: true });
   }
 });
-
 test('a broker that survives a rollback by another process takes the rolled-back state from disk', async () => {
   const t = await pendingUpdate();
   try {
@@ -404,18 +439,15 @@ test('a broker that survives a rollback by another process takes the rolled-back
     // The extension never reloads; the watchdog process rolls back on its own.
     assert.equal(await runWatchdog(t.home, { timeoutMs: 50, pollMs: 10 }), 'rolled-back');
     t.events.states.length = 0;
-    t.gh.requests.length = 0;
     await t.u.maybeCheck(true);
     const s = loadState(t.home);
-    assert.deepEqual(s.bad, [NEW], 'not overwritten with a stale copy');
-    assert.equal(s.switch?.phase, 'rolled-back');
-    assert.deepEqual(t.gh.requests.map((r) => new URL(r.url).hostname), ['api.github.com'], 'the bad version is not downloaded again');
+    assert.deepEqual(s.failures, { [NEW]: 1 }, 'not overwritten with a stale copy');
+    assert.equal(s.switch?.phase === 'rolled-back' || s.pending === NEW, true);
     assert.ok(t.events.states.some((x) => x.status === 'rolled-back'), 'the extension hears of the rollback');
   } finally {
     rmSync(t.home, { recursive: true, force: true });
   }
 });
-
 test('a scheduled round never rejects, whatever fails inside', async () => {
   const logs: string[] = [];
   const t = await pendingUpdate({ isIdle: async () => { throw new Error('port gone'); }, log: (...a) => logs.push(a.join(' ')) });
@@ -561,7 +593,7 @@ test('a rollback keeps the bad version\'s folder while a live MCP server runs fr
     const unmark = markVersionInUse(t.home, join(t.home, 'current', 'mcp', 'server.mjs'));
     assert.equal(await runWatchdog(t.home, { timeoutMs: 50, pollMs: 10 }), 'rolled-back');
     assert.equal(currentVersion(t.home), OLD);
-    assert.deepEqual(loadState(t.home).bad, [NEW]);
+    assert.deepEqual(loadState(t.home).failures, { [NEW]: 1 });
     assert.ok(existsSync(join(layout(t.home).versionDir(NEW), 'mcp', 'server.mjs')), 'kept while in use');
     unmark();
     pruneVersions(t.home, [OLD]);
@@ -571,12 +603,14 @@ test('a rollback keeps the bad version\'s folder while a live MCP server runs fr
   }
 });
 
-test('a broker still connected when the watchdog rolls it back asks for the reload itself', async () => {
+test('a broker still connected when the watchdog rolls it back asks for the reload itself, and again if it was declined', async () => {
   const t = await pendingUpdate();
   try {
     assert.equal(await t.u.tryApply(), true);
     // The NEW broker comes up, but the extension that connects is not NEW: no confirmation.
-    const late = updater(t.home, NEW);
+    let now = Date.now();
+    const late = updater(t.home, NEW, { now: () => now });
+    late.setIdle(true);
     await late.u.onExtensionReady(OLD, true);
     assert.equal(loadState(t.home).switch?.phase, 'switched');
     assert.equal(await runWatchdog(t.home, { timeoutMs: 50, pollMs: 10 }), 'rolled-back');
@@ -584,18 +618,26 @@ test('a broker still connected when the watchdog rolls it back asks for the relo
     await late.u.tick();
     assert.deepEqual(late.events.reloads, [`rolled back to ${OLD}`]);
     await late.u.tick();
-    assert.equal(late.events.reloads.length, 1, 'once');
+    assert.equal(late.events.reloads.length, 1, 'not again right away');
+    // The extension declined that reload: asked again at the next idle round.
+    await late.u.onReloadDeclined('an agent holds a Space');
+    await late.u.tick();
+    assert.equal(late.events.reloads.length, 2);
+    // Without an answer, once more after two minutes; at most three times.
+    now += 121_000;
+    await late.u.tick();
+    now += 121_000;
+    await late.u.tick();
+    assert.equal(late.events.reloads.length, 3);
   } finally {
     rmSync(t.home, { recursive: true, force: true });
   }
 });
-
 test('the extension declining the reload puts this version back at once and keeps the update pending', async () => {
-  const idleCalls: (boolean | undefined)[] = [];
-  const t = await pendingUpdate({ isIdle: async (reserve) => { idleCalls.push(reserve); return true; } });
+  const t = await pendingUpdate();
   try {
     assert.equal(await t.u.tryApply(), true);
-    assert.deepEqual(idleCalls, [undefined, true], 'the last idle answer reserves the extension for the switch');
+    assert.equal(t.events.prepares, 1, 'the extension agreed before anything was switched');
     assert.equal(currentVersion(t.home), NEW);
     await t.u.onReloadDeclined('an agent holds a Space');
     assert.equal(currentVersion(t.home), OLD);
@@ -603,6 +645,7 @@ test('the extension declining the reload puts this version back at once and keep
     const s = loadState(t.home);
     assert.equal(s.switch, null);
     assert.equal(s.pending, NEW);
+    assert.equal(s.declines, 1, 'and it backs off');
     assert.match(s.message ?? '', /waits: an agent holds a Space/);
     assert.equal(t.events.ended, 1, 'requests are taken again and the reservation is lifted');
     assert.equal(await runWatchdog(t.home, { timeoutMs: 50, pollMs: 10 }), 'nothing');
@@ -610,42 +653,212 @@ test('the extension declining the reload puts this version back at once and keep
     rmSync(t.home, { recursive: true, force: true });
   }
 });
-
-test('a request that arrives with the reserved idle answer lifts the reservation again', async () => {
-  const t = await pendingUpdate({ beginSwitch: () => false });
+test('every way out after the extension agreed lifts its reservation', async () => {
+  // A request arrives with the answer.
+  const a = await pendingUpdate({ beginSwitch: () => false });
+  // The watchdog cannot start.
+  const b = await pendingUpdate({ spawnWatchdog: async () => { throw new Error('EAGAIN'); } });
+  // The switch fails (and is undone).
+  let calls = 0;
+  const c = await pendingUpdate({ activate: (home, v) => { if (calls++ === 0) throw new Error('disk full'); activate(home, v); } });
   try {
-    assert.equal(await t.u.tryApply(), false);
-    assert.equal(t.events.ended, 1);
+    for (const t of [a, b, c]) {
+      assert.equal(await t.u.tryApply(), false);
+      assert.equal(t.events.ended, 1);
+      assert.equal(currentVersion(t.home), OLD);
+    }
+    // And a switch that goes through keeps it: the reload follows.
+    const d = await pendingUpdate();
+    assert.equal(await d.u.tryApply(), true);
+    assert.equal(d.events.ended, 0);
+    rmSync(d.home, { recursive: true, force: true });
+  } finally {
+    for (const t of [a, b, c]) rmSync(t.home, { recursive: true, force: true });
+  }
+});
+test('a check that fails in an unexpected place still leaves the updater usable', async () => {
+  const home = installedHome();
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    // Every state report fails for a while: the error escapes check() itself.
+    let failing = false;
+    const t = updater(home, OLD, { fetch: gh.fetchFn, onState: () => { if (failing) throw new Error('port closed'); } });
+    await t.u.onExtensionReady(OLD, true);
+    failing = true;
+    await assert.rejects(t.u.check(), /port closed/);
+    failing = false;
+    const before = gh.requests.length;
+    await t.u.maybeCheck(true);
+    assert.ok(gh.requests.length > before, 'the next check runs');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// Security review.
+
+test('the watchdog retries a failed restore with a growing delay, and reports an error when it cannot', async () => {
+  const a = await pendingUpdate();
+  try {
+    assert.equal(await a.u.tryApply(), true);
+    let fails = 2;
+    const outcome = await runWatchdog(a.home, { timeoutMs: 20, pollMs: 5, retryMs: 10, activate: (h, v) => { if (fails-- > 0) throw new Error('EBUSY'); activate(h, v); } });
+    assert.equal(outcome, 'rolled-back');
+    assert.equal(currentVersion(a.home), OLD);
+  } finally {
+    rmSync(a.home, { recursive: true, force: true });
+  }
+  const b = await pendingUpdate();
+  try {
+    assert.equal(await b.u.tryApply(), true);
+    const outcome = await runWatchdog(b.home, { timeoutMs: 20, pollMs: 5, retries: 3, retryMs: 5, activate: () => { throw new Error('EIO'); } });
+    assert.equal(outcome, 'error', 'not 0: the launcher\'s recovery runs it again');
+    assert.equal(loadState(b.home).switch?.phase, 'switched', 'the record stays for the next try');
+  } finally {
+    rmSync(b.home, { recursive: true, force: true });
+  }
+});
+
+test('a restore whose state write fails is saved again, so the failure is counted', async () => {
+  const t = await pendingUpdate();
+  try {
+    assert.equal(await t.u.tryApply(), true);
+    let fails = 1;
+    const outcome = await runWatchdog(t.home, { timeoutMs: 20, pollMs: 5, retryMs: 5, saveState: (h, st) => { if (fails-- > 0) throw new Error('ENOSPC'); saveState(h, st); } });
+    assert.equal(outcome, 'rolled-back');
+    assert.deepEqual(loadState(t.home).failures, { [NEW]: 1 });
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable state file means keep waiting, never confirmed', async () => {
+  const t = await pendingUpdate();
+  try {
+    assert.equal(await t.u.tryApply(), true);
+    const watchdog = runWatchdog(t.home, { timeoutMs: 300, pollMs: 10 });
+    await new Promise((r) => setTimeout(r, 50));
+    writeFileSync(layout(t.home).state, '{"switch": tru');
+    // At its deadline it rolls back with the record it read at the start.
+    assert.equal(await watchdog, 'rolled-back');
     assert.equal(currentVersion(t.home), OLD);
   } finally {
     rmSync(t.home, { recursive: true, force: true });
   }
 });
 
-test('a check that cannot clear its staging folder still leaves the updater usable', async () => {
+test('the switch record is written durably: the file and its folder are synced', () => {
   const home = installedHome();
-  let locked = '';
   try {
-    const gh = fakeGitHub(signedRelease(sigstore, NEW), { tag_name: 'v0.9.9' });
-    // While the check runs, staging gets a folder it cannot remove.
-    const fetchFn = (async (u: URL | string, init?: RequestInit) => {
-      locked = join(layout(home).staging, 'locked');
-      mkdirSync(locked, { recursive: true });
-      writeFileSync(join(locked, 'f'), 'x');
-      chmodSync(locked, 0o500);
-      return gh.fetchFn(u, init);
-    }) as typeof fetch;
-    const logs: string[] = [];
-    const t = updater(home, OLD, { fetch: fetchFn, log: (...a) => logs.push(a.join(' ')) });
+    const synced: number[] = [];
+    saveState(home, loadState(home), (fd) => synced.push(fd));
+    assert.equal(synced.length, 2, 'the file, then the folder after the rename');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('the confirmation window counts from the new broker\'s start, so a slow start is not a failure', async () => {
+  const t = await pendingUpdate();
+  try {
+    assert.equal(await t.u.tryApply(), true);
+    const at = loadState(t.home).switch!.at;
+    const watchdog = runWatchdog(t.home, { timeoutMs: 300, pollMs: 10 });
+    // The new broker starts late in the window, then the extension confirms after the window
+    // measured from the switch, but within the one measured from that start.
+    await new Promise((r) => setTimeout(r, Math.max(0, at + 200 - Date.now())));
+    markStarted(t.home, NEW);
+    await new Promise((r) => setTimeout(r, Math.max(0, at + 380 - Date.now())));
+    const next = updater(t.home, NEW);
+    await next.u.onExtensionReady(NEW, true);
+    assert.equal(await watchdog, 'confirmed');
+    assert.equal(currentVersion(t.home), NEW);
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('a stale update lock is taken over by one waiter only', async () => {
+  const home = installedHome();
+  try {
+    // A lock left behind by a process that is gone.
+    const lock = layout(home).lock;
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, 'owner'), `999999 ${'ab'.repeat(8)} ${Date.now()}\n`);
+    let inside = 0;
+    let overlap = false;
+    const hold = async () => {
+      inside++;
+      if (inside > 1) overlap = true;
+      await new Promise((r) => setTimeout(r, 50));
+      inside--;
+    };
+    // A judges the lock stale, then pauses before taking it over; B takes it over meanwhile.
+    let releaseA!: () => void;
+    const aPaused = new Promise<void>((r) => { releaseA = r; });
+    let bHolds!: () => void;
+    const bIn = new Promise<void>((r) => { bHolds = r; });
+    const a = withUpdateLock(home, hold, { beforeTakeover: () => aPaused });
+    const b = withUpdateLock(home, async () => { bHolds(); await hold(); });
+    await bIn;
+    releaseA();
+    await Promise.all([a, b]);
+    assert.equal(overlap, false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('updates stay off on a Node that cannot verify releases, and say why', async () => {
+  for (const [v, ok] of [['24.14.9', false], ['24.15.0', true], ['22.22.1', false], ['22.22.2', true], ['23.11.0', false], ['26.0.0', true], ['20.19.0', false]] as const) {
+    assert.equal(nodeSupportsUpdater(v), ok, v);
+  }
+  const home = installedHome();
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    const t = updater(home, OLD, { fetch: gh.fetchFn, nodeVersion: '24.14.0' });
     await t.u.onExtensionReady(OLD, true);
     await t.u.maybeCheck(true);
-    assert.ok(logs.some((l) => l.includes('cannot clear staging')), logs.join('\n'));
-    chmodSync(locked, 0o700);
-    const before = gh.requests.length;
-    await t.u.maybeCheck(true);
-    assert.ok(gh.requests.length > before, 'the next check runs');
+    assert.deepEqual(gh.requests, []);
+    assert.equal(t.u.state().mode, 'off');
+    assert.match(t.u.offReason() ?? '', /Node 24\.14\.0 is too old/);
   } finally {
-    if (locked && existsSync(locked)) chmodSync(locked, 0o700);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a release younger than the cool-down is not installed yet, and is looked at again when it is over', async () => {
+  const home = installedHome();
+  try {
+    let now = Date.parse('2026-12-10T12:00:00Z');
+    const gh = fakeGitHub(signedRelease(sigstore, NEW), { published_at: new Date(now - 60 * 60_000).toISOString() });
+    const t = updater(home, OLD, { fetch: gh.fetchFn, now: () => now });
+    await t.u.onExtensionReady(OLD, true);
+    await t.u.maybeCheck();
+    assert.deepEqual(gh.requests.map((r) => new URL(r.url).hostname), ['api.github.com'], 'not downloaded');
+    assert.equal(loadState(home).pending, null);
+    now += 60 * 60_000;
+    await t.u.maybeCheck();
+    assert.equal(gh.requests.length, 1, 'not checked again before the cool-down ends');
+    now += RELEASE_COOLDOWN_MS - 2 * 60 * 60_000 + 1000;
+    await t.u.maybeCheck();
+    assert.equal(loadState(home).pending, NEW, 'downloaded once it is old enough');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a "latest" older than a release this install has seen is ignored', async () => {
+  const home = installedHome();
+  try {
+    saveState(home, { ...loadState(home), highestSeen: '0.4.0' });
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    const t = updater(home, OLD, { fetch: gh.fetchFn });
+    await t.u.onExtensionReady(OLD, true);
+    await t.u.maybeCheck(true);
+    assert.deepEqual(gh.requests.map((r) => new URL(r.url).hostname), ['api.github.com']);
+    assert.equal(loadState(home).pending, null);
+  } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });

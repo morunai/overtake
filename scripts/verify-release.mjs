@@ -17,7 +17,7 @@ if (!version || !tarballPath || !bundlePath) {
 }
 const tarball = readFileSync(tarballPath);
 try {
-  const { manifest } = verifyRelease(version, tarball, JSON.parse(readFileSync(bundlePath, 'utf8')));
+  const { manifest } = await verifyRelease(version, tarball, JSON.parse(readFileSync(bundlePath, "utf8")));
   console.log(`ok  ${tarballPath}\n    sha256 ${sha256(tarball)}\n    version ${manifest.version}, protocol ${manifest.protocol.min}-${manifest.protocol.max}, ${Object.keys(manifest.files).length} files`);
 } catch (e) {
   console.error(`FAILED  ${e.code ?? ''} ${e.message}`);

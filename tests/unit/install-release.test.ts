@@ -77,7 +77,7 @@ test('the default install builds this checkout as a release under versions/, own
   // Again, while an update switch is waiting for confirmation: the install supersedes it, so
   // its watchdog stands down. The same layout, no migration note, and the off switch is reported.
   const { saveState, loadState } = await import('../../bridge/updater.ts');
-  saveState(home, { lastCheck: null, bad: [], pending: null, status: 'switching', message: null, switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
+  saveState(home, { lastCheck: null, bad: [], failures: {}, highestSeen: null, declines: 0, retryAt: null, pending: null, status: 'switching', message: null, switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
   writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false }));
   const again = run();
   assert.equal(loadState(home).switch?.phase, 'superseded');
@@ -116,7 +116,7 @@ test('the installed broker confirms an update when the new extension connects, a
 
   // The real broker of this release, started by the launcher as Chrome would, right after a
   // switch to it: the extension of the same version connects, so the update is confirmed.
-  saveState(home, { lastCheck: null, bad: [], pending: null, status: 'switching', message: null, switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
+  saveState(home, { lastCheck: null, bad: [], failures: {}, highestSeen: null, declines: 0, retryAt: null, pending: null, status: 'switching', message: null, switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
   const { spawn } = await import('node:child_process');
   const broker = spawn(join(home, 'bin', 'overtake-broker'), ['chrome-extension://test/'], { stdio: ['pipe', 'pipe', 'inherit'] });
   const messages: { t: string; state?: { mode: string; status: string } }[] = [];
@@ -137,14 +137,14 @@ test('the installed broker confirms an update when the new extension connects, a
   writeVersion(home, '99.0.0', releaseFiles('99.0.0'));
   activate(home, '99.0.0');
   assert.equal(readlinkSync(join(home, 'current')), join('versions', '99.0.0'));
-  saveState(home, { lastCheck: null, bad: [], pending: null, status: 'switching', message: null, switch: { from: v, to: '99.0.0', at: Date.now() - 61_000, phase: 'switched' } });
+  saveState(home, { lastCheck: null, bad: [], failures: {}, highestSeen: null, declines: 0, retryAt: null, pending: null, status: 'switching', message: null, switch: { from: v, to: '99.0.0', at: Date.now() - 61_000, phase: 'switched' } });
   // Started the way the updater starts it: detached, and only trusted once it says it runs.
   const { spawnWatchdog } = await import('../../bridge/updater.ts');
   await spawnWatchdog(home, join(home, 'versions', v, 'broker.mjs'));
   for (let i = 0; i < 100 && !/watchdog done/.test(readFileSync(join(home, 'logs', 'broker.log'), 'utf8')); i++) await new Promise((res) => setTimeout(res, 50));
   assert.equal(readlinkSync(join(home, 'current')), join('versions', v));
   assert.equal(JSON.parse(readFileSync(join(home, 'extension', 'manifest.json'), 'utf8')).version, v);
-  assert.deepEqual(loadState(home).bad, ['99.0.0']);
+  assert.deepEqual(loadState(home).failures, { '99.0.0': 1 });
   assert.equal(existsSync(join(home, 'versions', '99.0.0')), false);
   assert.match(readFileSync(join(home, 'logs', 'broker.log'), 'utf8'), /watchdog done: rolled-back/);
 });
@@ -159,4 +159,102 @@ test('an install into a home that holds folders Overtake did not make is refused
   assert.match(r.stderr, /Refusing to replace .*extension: Overtake did not create it/);
   assert.equal(readFileSync(join(home, 'extension', 'manifest.json'), 'utf8'), '{"source": true}');
   assert.equal(existsSync(join(home, 'versions')), false);
+});
+
+test('the launcher undoes a switch that was never confirmed once its window is long over, before it starts a broker', async () => {
+  const { home, run } = checkout();
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false, gnomeFocusGuard: false }));
+  assert.equal(run().status, 0);
+  const v = OVERTAKE_VERSION;
+  const { writeVersion, activate } = await import('../../bridge/layout.ts');
+  const { releaseFiles } = await import('./release-fixture.ts');
+  const { loadState, saveState } = await import('../../bridge/updater.ts');
+  writeVersion(home, '99.0.0', releaseFiles('99.0.0'));
+  activate(home, '99.0.0');
+  const record = (at: number) => saveState(home, { ...loadState(home), status: 'switching', switch: { from: v, to: '99.0.0', at, phase: 'switched' } });
+  // Within the window: left to the watchdog, the launcher changes nothing.
+  record(Date.now() - 30_000);
+  spawnSync(join(home, 'bin', 'overtake-broker'), [], { input: '', encoding: 'utf8', timeout: 20_000 });
+  assert.equal(readlinkSync(join(home, 'current')), join('versions', '99.0.0'));
+  // Long over and no watchdog left (it died, the machine slept): the launcher rolls back first.
+  record(Date.now() - 300_000);
+  const r = spawnSync(join(home, 'bin', 'overtake-broker'), [], { input: '', encoding: 'utf8', timeout: 40_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readlinkSync(join(home, 'current')), join('versions', v));
+  assert.equal(JSON.parse(readFileSync(join(home, 'extension', 'manifest.json'), 'utf8')).version, v);
+  assert.equal(loadState(home).switch?.phase, 'rolled-back');
+  assert.deepEqual(loadState(home).failures, { '99.0.0': 1 });
+});
+
+test('right after a switch the new broker waits for the old one to free the socket, and honours its manifest\'s protocol minimum', async () => {
+  const { home, run } = checkout();
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false, gnomeFocusGuard: false }));
+  assert.equal(run().status, 0);
+  const v = OVERTAKE_VERSION;
+  const { loadState, saveState } = await import('../../bridge/updater.ts');
+  const net = await import('node:net');
+  const { spawn } = await import('node:child_process');
+  // This release drops protocol 1 (as a security release could).
+  const manifestPath = join(home, 'versions', v, 'manifest.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, protocol: { min: 2, max: 2 } }));
+  saveState(home, { ...loadState(home), status: 'switching', switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
+  // The old broker still holds the socket for a moment.
+  mkdirSync(join(home, 'run'), { recursive: true });
+  const sock = join(home, 'run', 'broker.sock');
+  const old = net.createServer((c) => c.destroy());
+  await new Promise<void>((r) => old.listen(sock, () => r()));
+  const broker = spawn(join(home, 'bin', 'overtake-broker'), [], { stdio: ['pipe', 'ignore', 'ignore'] });
+  try {
+    await new Promise((r) => setTimeout(r, 1500));
+    await new Promise<void>((r) => old.close(() => r()));
+    const log = () => { try { return readFileSync(join(home, 'logs', 'broker.log'), 'utf8'); } catch { return ''; } };
+    // Generous: the unit suite runs files in parallel, and a loaded machine starts Node slowly.
+    for (let i = 0; i < 300 && !/listening on|another broker/.test(log()); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.match(log(), /listening on/);
+    assert.doesNotMatch(log(), /another broker already owns/);
+    // A client speaking protocol 1 is refused.
+    const token = readFileSync(join(home, 'token'), 'utf8').trim();
+    const s = net.connect(sock);
+    await new Promise((r) => s.on('connect', r));
+    s.write(JSON.stringify({ t: 'hello', protocol: 1, token, agentKey: 'proto_one_x', agentName: 'p' }) + '\n');
+    const reply = JSON.parse(await new Promise<string>((r) => s.once('data', (d) => r(String(d)))));
+    s.destroy();
+    assert.equal(reply.t, 'bye');
+    assert.match(reply.error.message, /Protocol 1 unsupported/);
+  } finally {
+    broker.stdin!.end();
+    await new Promise((r) => broker.once('exit', r));
+  }
+});
+
+test('a new broker that cannot get the socket still confirms the switch when the new extension connects', async () => {
+  const { home, run } = checkout();
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false, gnomeFocusGuard: false }));
+  assert.equal(run().status, 0);
+  const v = OVERTAKE_VERSION;
+  const { loadState, saveState } = await import('../../bridge/updater.ts');
+  const { encodeNative } = await import('../../bridge/native-io.ts');
+  const net = await import('node:net');
+  const { spawn } = await import('node:child_process');
+  saveState(home, { ...loadState(home), status: 'switching', switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
+  mkdirSync(join(home, 'run'), { recursive: true });
+  const other = net.createServer((c) => c.destroy());
+  await new Promise<void>((r) => other.listen(join(home, 'run', 'broker.sock'), () => r()));
+  const broker = spawn(join(home, 'bin', 'overtake-broker'), [], { stdio: ['pipe', 'ignore', 'ignore'] });
+  try {
+    const log = () => { try { return readFileSync(join(home, 'logs', 'broker.log'), 'utf8'); } catch { return ''; } };
+    for (let i = 0; i < 200 && !/another broker already owns/.test(log()); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.match(log(), /another broker already owns/);
+    broker.stdin!.write(encodeNative({ t: 'ready', extensionVersion: v, protocol: 1, layout: 'release' }));
+    for (let i = 0; i < 100 && loadState(home).switch?.phase !== 'applied'; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(loadState(home).switch?.phase, 'applied');
+  } finally {
+    broker.stdin!.end();
+    await new Promise((r) => broker.once('exit', r));
+    await new Promise<void>((r) => other.close(() => r()));
+  }
 });

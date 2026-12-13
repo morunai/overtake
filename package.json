@@ -6,7 +6,7 @@
   "description": "Agent Spaces for your own Google Chrome: MV3 extension + secure local broker + MCP server",
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": "^24.15.0 || >=26"
   },
   "scripts": {
     "build": "node scripts/build.mjs",

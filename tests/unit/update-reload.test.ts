@@ -1,7 +1,7 @@
 // The extension's part of an update switch (extension/src/background/main.ts), with Chrome
-// faked as in recovery-lifecycle.test.ts: an idle answer with `reserve` keeps Spaces from
-// being handed to an agent until the switch ends, and the reload happens only with no Space
-// held by an agent and a freshly saved checkpoint; otherwise the broker hears why.
+// faked as in recovery-lifecycle.test.ts: 'prepare' agrees only with no Space held by an agent
+// and a freshly saved checkpoint, and then keeps Spaces from being handed to an agent until the
+// switch ends; the reload itself checks the same again; otherwise the broker hears why.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -10,7 +10,7 @@ function event() {
   return { addListener: (fn: (...args: any[]) => any) => listeners.push(fn), fire: (...args: any[]) => listeners.map(fn => fn(...args)) };
 }
 
-test('a reserved switch refuses assignment, and the reload needs an idle extension and a saved checkpoint', async () => {
+test('prepare agrees only when idle with a saved checkpoint, reserves against assignment, and the reload checks again', async () => {
   const tabs = new Map<number, any>([[11, { id: 11, windowId: 1, index: 0, url: 'https://one.test/', active: true }]]);
   let checkpoint: any = {
     version: 1, epoch: 'same-run', nextSpaceId: 2,
@@ -52,9 +52,23 @@ test('a reserved switch refuses assignment, and the reload needs an idle extensi
     await ready;
     port.onMessage.fire({ t: 'agent', agentKey: 'agent-key-1', agentName: 'agent', connected: true, reconnectProof: 'p' });
 
-    // The broker's last idle question before a switch reserves the extension.
-    port.onMessage.fire({ t: 'idle?', id: 7, reserve: true });
-    assert.deepEqual(last('idle'), { t: 'idle', id: 7, idle: true });
+    // A plain idle question reserves nothing.
+    port.onMessage.fire({ t: 'idle?', id: 6 });
+    assert.deepEqual(last('idle'), { t: 'idle', id: 6, idle: true });
+    // Prepare with a checkpoint that cannot be saved: no.
+    storageFails = true;
+    port.onMessage.fire({ t: 'prepare', id: 7 });
+    await tick();
+    assert.deepEqual(last('prepared'), { t: 'prepared', id: 7, ok: false, reason: 'the Space checkpoint could not be saved' });
+    storageFails = false;
+    // A failed prepare leaves no reservation behind.
+    assert.equal((await human('assign', { agentKey: 'agent-key-1' })).ok, true);
+    port.onMessage.fire({ t: 'req', id: 2, agentKey: 'agent-key-1', op: 'space.release', args: { spaceId: 1 } });
+    await tick();
+    // Prepare when idle: yes, and from then on no Space is handed to an agent.
+    port.onMessage.fire({ t: 'prepare', id: 8 });
+    await tick();
+    assert.deepEqual(last('prepared'), { t: 'prepared', id: 8, ok: true });
     const refused = await human('assign', { agentKey: 'agent-key-1' });
     assert.equal(refused.ok, false);
     assert.match(refused.error.message, /installing an update/);
@@ -63,6 +77,10 @@ test('a reserved switch refuses assignment, and the reload needs an idle extensi
     // The switch ended without a reload: Spaces can be handed over again.
     port.onMessage.fire({ t: 'unreserve' });
     assert.equal((await human('assign', { agentKey: 'agent-key-1' })).ok, true);
+    // Held: prepare says so.
+    port.onMessage.fire({ t: 'prepare', id: 9 });
+    await tick();
+    assert.deepEqual(last('prepared'), { t: 'prepared', id: 9, ok: false, reason: 'an agent holds a Space' });
 
     // An agent holds a Space: no reload, and the broker hears why.
     port.onMessage.fire({ t: 'reload', reason: 'update to 9.9.9' });

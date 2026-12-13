@@ -6,8 +6,11 @@ export const PROTOCOL_VERSION = 1;
 /** The broker also accepts the protocol of the release before, so an MCP server started before
  *  an update keeps working with the updated broker until its agent session restarts. */
 export const MIN_PROTOCOL_VERSION = Math.max(1, PROTOCOL_VERSION - 1);
-export function protocolSupported(p: unknown, current = PROTOCOL_VERSION): boolean {
-  return typeof p === 'number' && Number.isInteger(p) && p >= 1 && (p === current || p === current - 1);
+/** `min`: the lowest protocol to accept at all. An installed broker takes it from its release's
+ *  manifest.json (protocol.min), so a release can drop the previous protocol, say for a
+ *  security fix, by raising it. */
+export function protocolSupported(p: unknown, current = PROTOCOL_VERSION, min = MIN_PROTOCOL_VERSION): boolean {
+  return typeof p === 'number' && Number.isInteger(p) && p >= 1 && p >= min && (p === current || p === current - 1);
 }
 export const NATIVE_HOST_NAME = 'dev.overtake.broker';
 
@@ -161,6 +164,8 @@ export interface UpdateState {
   previous: string | null;
   /** A short, human-readable reason when status is failed or rolled-back. */
   message: string | null;
+  /** Why updates are off when that is not the settings switch (an unsupported Node). */
+  offReason?: string;
 }
 
 export interface RequestMessage {
@@ -242,8 +247,10 @@ export type BrokerToExtension =
   // Auto-update (docs/auto-update.md). Older extensions ignore these.
   | { t: 'update'; state: UpdateState }
   // Is any Space held by an agent? Answered with 'idle' at once, from the extension's own state.
-  // reserve: if idle, keep it so (no Space is handed to an agent) until 'unreserve' or 30 s.
-  | { t: 'idle?'; id: number; reserve?: boolean }
+  | { t: 'idle?'; id: number }
+  // Get ready for a reload: confirm no Space is held, save the Space checkpoint, and hand no
+  // Space to an agent until 'unreserve' or 30 s. Answered with 'prepared'.
+  | { t: 'prepare'; id: number }
   | { t: 'unreserve' }
   // The new release is in place: reload the extension (chrome.runtime.reload), which starts the new broker.
   | { t: 'reload'; reason: string };
@@ -259,6 +266,7 @@ export type ExtensionToBroker =
   // `expires` (epoch ms): the extension stops waiting then, so a later start changes nothing.
   | { t: 'quiet'; id: number; ms: number; expires?: number }
   | { t: 'idle'; id: number; idle: boolean }
+  | { t: 'prepared'; id: number; ok: boolean; reason?: string }
   // The extension did not reload: an agent holds a Space, or its checkpoint could not be saved.
   | { t: 'reloadDeclined'; reason: string };
 

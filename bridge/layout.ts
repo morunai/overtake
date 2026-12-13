@@ -9,7 +9,7 @@
 // Used by scripts/install.mjs and by the broker's updater. Everything here is owner-only:
 // directories 0700, files 0600.
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, copyFileSync, statSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, copyFileSync, statSync, realpathSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join, relative, sep } from 'node:path';
 import { parseVersion, compareVersions } from '../shared/version.ts';
@@ -61,7 +61,6 @@ export function layout(home: string) {
     versions: join(home, 'versions'),
     current: join(home, 'current'),
     extension: join(home, 'extension'),
-    staging: join(home, 'staging'),
     state: join(home, 'update.json'),
     lock: join(home, 'run', 'update.lock'),
     versionDir: (v: string) => join(home, 'versions', v),
@@ -76,10 +75,30 @@ function ownerDir(d: string) {
 const tmpName = (path: string) => `${path}.tmp-${randomBytes(6).toString('hex')}`;
 
 /** Writes a file atomically (a temporary file renamed into place), owner-only. */
-export function writeFileAtomic(path: string, data: string | Buffer) {
+export function writeFileAtomic(path: string, data: string | Buffer, opts: { durable?: boolean; fsync?: (fd: number) => void } = {}) {
   const tmp = tmpName(path);
-  writeFileSync(tmp, data, { mode: 0o600 });
+  if (!opts.durable) {
+    writeFileSync(tmp, data, { mode: 0o600 });
+    renameSync(tmp, path);
+    return;
+  }
+  // Durable: the data reaches the disk before the rename, and the rename before returning, so
+  // a crash or power loss cannot leave an empty or missing file behind.
+  const sync = opts.fsync ?? fsyncSync;
+  const fd = openSync(tmp, 'w', 0o600);
+  try {
+    writeSync(fd, typeof data === 'string' ? Buffer.from(data) : data);
+    sync(fd);
+  } finally {
+    closeSync(fd);
+  }
   renameSync(tmp, path);
+  const dir = openSync(dirname(path), 'r');
+  try {
+    sync(dir);
+  } finally {
+    closeSync(dir);
+  }
 }
 
 /** The version `current` points at, or null without a release layout. */
@@ -310,30 +329,92 @@ export function runsFromRelease(home: string, file: string | undefined): boolean
 }
 
 /** A short-lived lock between the updater, the rollback watchdog, a new broker and the
- *  installer. Taken by creating a directory; one older than 30 s is a leftover (its holder
- *  died) and is taken over. Holders do a few file operations and at most wait for the
- *  extension's idle answer (3 s) and the watchdog's start (10 s). */
-export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>): Promise<T> {
+ *  installer: a directory holding an `owner` file (pid, a random nonce, the time). A lock whose
+ *  holder process is gone, or that is older than 30 s, is a leftover and is taken over, by
+ *  renaming it to `<lock>.stale-<its nonce>`. That rename fails when another waiter already
+ *  took the same leftover over (the target exists and is not empty), so two waiters can never
+ *  both hold the lock. Holders do a few file operations and at most wait for the extension's
+ *  answer (a few seconds) and the watchdog's start (10 s). */
+export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, hooks: { beforeTakeover?: () => Promise<void> } = {}): Promise<T> {
   const lock = layout(home).lock;
   ownerDir(dirname(lock));
+  const nonce = randomBytes(8).toString('hex');
   for (let i = 0; ; i++) {
-    try {
-      mkdirSync(lock, { mode: 0o700 });
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    if (tryCreateLock(lock, nonce)) break;
+    const holder = readLockOwner(lock);
+    // A lock without an owner file is being created, or its creator died right away.
+    const orphan = !holder && lockAge(lock) > 30_000;
+    if ((holder && lockIsStale(holder)) || orphan) {
+      await hooks.beforeTakeover?.();
       try {
-        if (Date.now() - statSync(lock).mtimeMs > 30_000) rmSync(lock, { recursive: true, force: true });
+        renameSync(lock, `${lock}.stale-${holder ? holder.nonce : `orphan-${Math.round(statSync(lock).mtimeMs)}`}`);
       } catch {
-        /* gone already */
+        /* someone else took it over, or it was released */
       }
-      if (i > 800) throw new Error('the update lock is held');
-      await new Promise((r) => setTimeout(r, 50));
+      continue;
     }
+    if (i > 800) throw new Error('the update lock is held');
+    await new Promise((r) => setTimeout(r, 50));
   }
   try {
     return await fn();
   } finally {
-    rmSync(lock, { recursive: true, force: true });
+    // Release only our own lock.
+    if (readLockOwner(lock)?.nonce === nonce) rmSync(lock, { recursive: true, force: true });
+    cleanStaleLocks(lock);
+  }
+}
+
+function tryCreateLock(lock: string, nonce: string): boolean {
+  try {
+    mkdirSync(lock, { mode: 0o700 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw e;
+  }
+  writeFileSync(join(lock, 'owner'), `${process.pid} ${nonce} ${Date.now()}\n`, { mode: 0o600 });
+  return true;
+}
+
+function readLockOwner(lock: string): { pid: number; nonce: string; at: number } | null {
+  try {
+    const [pid, nonce, at] = readFileSync(join(lock, 'owner'), 'utf8').trim().split(' ');
+    if (!/^[0-9a-f]{16}$/.test(nonce)) return null;
+    return { pid: Number(pid), nonce, at: Number(at) };
+  } catch {
+    return null; // being created: not stale yet
+  }
+}
+
+function lockAge(lock: string): number {
+  try {
+    return Date.now() - statSync(lock).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function lockIsStale(holder: { pid: number; at: number }): boolean {
+  if (Date.now() - holder.at > 30_000) return true;
+  try {
+    process.kill(holder.pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+/** Leftovers of taken-over locks, kept a while so a late waiter's rename still fails. */
+function cleanStaleLocks(lock: string) {
+  const dir = dirname(lock);
+  const base = `${lock.slice(dir.length + 1)}.stale-`;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(base)) continue;
+      const p = join(dir, name);
+      if (Date.now() - statSync(p).mtimeMs > 10 * 60_000) rmSync(p, { recursive: true, force: true });
+    }
+  } catch {
+    /* best effort */
   }
 }

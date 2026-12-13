@@ -9,7 +9,7 @@ export interface SpaceV {
 }
 export interface AgentV { agentKey: string; name: string; connected: boolean }
 export interface SavedV { spaceId: number; name: string; tabCount: number; savedAt: number }
-export interface UpdateV { version: string; mode: 'auto' | 'off' | 'dev'; status: string; lastCheck: number | null; pending: string | null; previous: string | null; message: string | null }
+export interface UpdateV { version: string; mode: 'auto' | 'off' | 'dev'; status: string; lastCheck: number | null; pending: string | null; previous: string | null; message: string | null; offReason?: string }
 export interface Snapshot { spaces: SpaceV[]; agents: AgentV[]; saved?: SavedV[]; brokerConnected: boolean; strictInputGate: boolean | null; version?: string; update?: UpdateV | null }
 
 const RELEASES = 'https://github.com/morunai/overtake/releases/tag/v';
@@ -18,7 +18,7 @@ const RELEASES = 'https://github.com/morunai/overtake/releases/tag/v';
 export function updateSummary(u: UpdateV | null | undefined, ago: (t: number) => string): { text: string; release: string | null } {
   if (!u) return { text: 'unknown until the bridge connects', release: null };
   if (u.mode === 'dev') return { text: 'off: development install', release: null };
-  if (u.mode === 'off') return { text: 'off (autoUpdate in ~/.overtake/settings.json)', release: null };
+  if (u.mode === 'off') return { text: `off (${u.offReason ?? 'autoUpdate in ~/.overtake/settings.json'})`, release: null };
   const checked = u.lastCheck ? `checked ${ago(u.lastCheck)}` : 'not checked yet';
   switch (u.status) {
     case 'checking': return { text: 'checking for updates', release: null };

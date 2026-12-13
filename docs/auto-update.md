@@ -16,10 +16,12 @@ unverified source, and can be turned off.
   current -> versions/0.2.1     a relative symlink, switched atomically (a new link renamed over it)
   extension/               the folder Chrome loads unpacked: a stable path, contents replaced on
                            update; holds release.json, which tells the extension it runs from here
-  bin/overtake-broker      native host launcher: exec node ~/.overtake/current/broker.mjs
-  update.json              updater state: last check, bad versions, a switch in progress
+  bin/overtake-broker      native host launcher: runs bin/recover.mjs, then
+                           exec node ~/.overtake/current/broker.mjs
+  bin/recover.mjs          undoes a switch whose watchdog is gone (installed, not updated)
+  update.json              updater state: last check, failures, bad versions, a switch in
+                           progress; written with fsync
   settings.json            {"autoUpdate": false} turns updates off (on by default)
-  staging/                 downloads during a check; removed after every check
 ```
 
 - Directories are 0700 and files 0600, like the rest of `~/.overtake`.
@@ -43,17 +45,20 @@ itself. `--user-data-dir` (isolated mode, the e2e harness) always uses the devel
 
 The release workflow, `.github/workflows/release.yml`, runs on a pushed tag `vX.Y.Z` that equals
 the version in `package.json` (and `extension/manifest.json`, `shared/version.ts`; a unit test
-keeps the three equal). It runs typecheck and unit tests, then:
+keeps the three equal). It has two jobs:
 
-1. `node scripts/build-release.mjs --out dist/release` writes `overtake-X.Y.Z.tar.gz`. The build
-   is reproducible on one machine (fixed order and mtime, paths relative to the checkout).
-2. `actions/attest-build-provenance` (pinned by SHA) attests that file: a SLSA build provenance
-   statement, signed keylessly through Sigstore (Fulcio certificate for the workflow run, entry
-   in the Rekor transparency log). No signing key exists anywhere.
-3. The attestation's Sigstore bundle is saved as `overtake-X.Y.Z.tar.gz.sigstore.json`.
-4. `node scripts/verify-release.mjs X.Y.Z <tarball> <bundle>` checks both exactly as the updater
-   will, before anything is published.
-5. `gh release create vX.Y.Z` publishes the release with both files as assets.
+- **build** (permissions: `contents: read` only): `npm ci --ignore-scripts`, typecheck, unit
+  tests, `node scripts/build-release.mjs --out dist/release` (writes `overtake-X.Y.Z.tar.gz`,
+  reproducible on one machine: fixed order and mtime, paths relative to the checkout), and
+  uploads the tarball as a workflow artifact. It cannot sign or publish.
+- **publish** (`contents: write`, `id-token: write`, `attestations: write`): downloads the
+  tarball, attests it with `actions/attest-build-provenance` (pinned by SHA; a SLSA build
+  provenance statement signed keylessly through Sigstore: a Fulcio certificate for the workflow
+  run, an entry in the Rekor transparency log, no signing key anywhere), saves the Sigstore
+  bundle as `overtake-X.Y.Z.tar.gz.sigstore.json`, checks both with
+  `node scripts/verify-release.mjs` exactly as the updater will, and publishes the release with
+  `gh release create`. It runs no tests and no build, and installs only the runtime
+  dependencies the verifier needs, from the lockfile, with `npm ci --omit=dev --ignore-scripts`.
 
 ### Asset names
 
@@ -103,23 +108,30 @@ extension/background.js ... (the built extension, with source maps)
 
 ## Update flow (bridge/updater.ts)
 
-The updater runs in the broker that owns the socket, only when it runs from `versions/` and only
-after the extension reports that it was loaded from `~/.overtake/extension` (it finds
-`release.json` in its own folder). An extension loaded from `dist/extension` would not pick an
-update up, so in that case nothing is checked.
+The updater checks and switches only in the broker that owns the socket, only when it runs from
+`versions/`, only on a Node that sigstore-js supports (22.22.2, 24.15.0, 26 or later; otherwise
+updates are off and the overview and doctor say why), and only after the extension reports that
+it was loaded from `~/.overtake/extension` (it finds `release.json` in its own folder). An
+extension loaded from `dist/extension` would not pick an update up, so in that case nothing is
+checked. Every installed broker, socket or not, confirms a switch to its own version.
 
 1. **Check**, at most once a day: the updater looks 30 s after the broker starts and then every
    minute, and checks when the last check is a day old (or there was none). `GET https://api.github.com/repos/morunai/overtake/releases/latest` with
    `User-Agent: overtake-updater` and `Accept`, nothing else: no token, no cookies, nothing about
-   the user. A release is offered if its tag is `vX.Y.Z`, it is newer than the running version,
-   not a prerelease or draft, not marked bad, and it carries both assets.
+   the user. A release is offered if its tag is `vX.Y.Z`, it is newer than the running version
+   and not older than the highest release this install has seen (so GitHub's "latest" moving
+   back cannot roll installs back), not a prerelease or draft, not marked bad, carries both
+   assets, and was published at least `RELEASE_COOLDOWN_MS` (6 hours) ago, so a bad release can
+   be pulled before it reaches every install. A release still in its cool-down is looked at
+   again when the cool-down ends.
 2. **Download** both assets from `https://github.com/morunai/overtake/releases/download/vX.Y.Z/`
-   into `~/.overtake/staging/` (data only, never unpacked or run from there). Every request,
+   into memory (nothing is written to disk before verification). Every request,
    including each redirect, must be `https` to one of `api.github.com`, `github.com`,
    `objects.githubusercontent.com` or `release-assets.githubusercontent.com`, with no port or
-   credentials in the URL; at most 5 redirects; size limits of 2 MB (API), 1 MB (bundle) and
-   64 MB (tarball); a timeout on each request.
-3. **Verify** in memory, before anything is written outside staging (`bridge/update-verify.ts`):
+   credentials in the URL; at most 5 redirects; size limits of 512 KB (API), 256 KB (bundle) and
+   8 MB (tarball; 0.2.0's is 0.6 MB), and 32 MB unpacked (0.2.0: 2.4 MB); a timeout on each
+   request. The archive is inflated on Node's thread pool, not on the broker's event loop.
+3. **Verify** in memory, before anything is written (`bridge/update-verify.ts`):
    - the bundle is a valid Sigstore bundle whose signature, certificate chain (to the Fulcio CA
      in the pinned trust root), embedded SCT, transparency log entry (inclusion promise and
      proof) and timestamp all verify, with `@sigstore/verify` (sigstore-js);
@@ -133,7 +145,7 @@ update up, so in that case nothing is checked.
      tarball's SHA-256;
    - the archive holds only plain files with safe relative paths, and its manifest matches the
      files and the tag's version.
-   Any failure: the downloads are deleted, the reason is logged and shown in the overview
+   Any failure: the downloads are dropped, the reason is logged and shown in the overview
    ("Update failed verification: ..."), and the current version keeps running. A failure is not
    remembered as bad (it can be a network problem); the next check is a day later.
 4. **Unpack**, under the update lock and only while this broker's version is still the active
@@ -147,27 +159,39 @@ update up, so in that case nothing is checked.
    updater re-reads `update.json` and `current` from disk. If the active install is no longer
    the running broker's version (someone installed by hand meanwhile), the pending update is
    dropped: there is never a switch from a version that is not active, to the same version, or
-   below the active one. It asks the extension about idle again (the lock may have taken a
-   while), this time reserving it: until the switch ends (or 30 s pass) the overview cannot hand
-   a Space to an agent. In the same turn the broker stops taking agent requests (they get "Overtake is
-   installing an update and restarts in a few seconds"). The switch record is written to
-   `update.json` (a failed write stops the switch), the rollback watchdog is started and must
-   report that it runs and has read the record (else the switch stops). Only then is the
-   extension folder replaced (a fresh copy renamed into place) and `current` moved, and the
-   extension asked to reload (`chrome.runtime.reload()`). The extension reloads only if no Space
-   is held by an agent and a fresh Space checkpoint was saved; otherwise it answers why, and the
-   broker puts its own version back at once and keeps the update pending.
-   The reload ends the old broker; the reloaded extension starts the new one through the native
-   host. If the switch fails, the previous version is put back at once; if that fails too, the
-   switch record stays so the watchdog restores it.
+   below the active one. Then it asks the extension to **prepare**: the extension agrees only if
+   no Space is held by an agent and it has just saved its Space checkpoint, and from then on it
+   hands no Space to an agent until the switch ends (or 30 s pass). Nothing on disk changes
+   unless it agrees. A refusal backs off: 5 minutes, then 30 minutes, then until the next daily
+   check. In the same turn as the agreement the broker stops taking agent requests (they get
+   "Overtake is installing an update and restarts in a few seconds"). The switch record is
+   written to `update.json` with fsync (a failed write stops the switch), the rollback watchdog
+   is started and must report that it runs and has read the record (else the switch stops).
+   Only then is the extension folder replaced (a fresh copy renamed into place) and `current`
+   moved, and the extension asked to reload (`chrome.runtime.reload()`). The extension checks
+   again and declines if a Space is held or its checkpoint cannot be saved; the broker then puts
+   its own version back at once and keeps the update pending. Every way out of a switch after
+   the extension agreed lifts its reservation. The reload ends the old broker; the reloaded
+   extension starts the new one through the native host. If the switch fails, the previous
+   version is put back at once; if that fails too, the switch record stays so the watchdog
+   restores it.
 7. **Confirm or roll back**: the new broker marks the update applied when the extension of the
-   same version connects. The watchdog is a detached process running the previous version's
-   `broker.mjs --update-watchdog`; if nothing confirms within 60 s, it switches the extension
-   folder and `current` back, marks the version bad (never offered again) and removes it. The
-   next broker to meet an extension of the other version asks it to reload once more, so both
-   end up on the restored version; a rolled-back broker that is still connected notices at its
-   next scheduled round and asks for that reload itself. A version that a live MCP server runs
-   from is kept on disk until the server exits.
+   same version connects. When it starts it writes `run/started-<version>`, and if the old
+   broker still holds the socket right after a switch it waits up to 5 s for it. The watchdog is
+   a detached process running the previous version's `broker.mjs --update-watchdog`; it counts
+   60 s from the switch, or from the new broker's start if that is later (at most 180 s from the
+   switch). A state file it cannot read means "keep waiting", never "confirmed". If nothing
+   confirms, it switches the extension folder and `current` back and counts a failure; a
+   version that fails twice is marked bad and never offered again, so one slow start does not
+   lose a good release. A failed restore or state write is retried with a growing delay; if it
+   still fails, the watchdog exits with an error and the launcher's `bin/recover.mjs` runs it
+   again at the next broker start. That script also covers a watchdog that died (a crash, the
+   machine asleep): before every start it rolls back a switch whose record is over 200 s old and
+   still unconfirmed. The broker that meets an extension of the other version after a rollback
+   asks it to reload, once no agent holds a Space; a rolled-back broker that is still connected
+   notices at its next scheduled round. A declined reload is asked again; one without effect
+   after two minutes, at most three times. A version that a live MCP server runs from is kept on
+   disk until the server exits.
 8. **After the reload** the worker adopts the open Space windows (released, as after any
    extension reload) and runs the overlay content script again in every frame of their tabs:
    Chrome cuts the old content scripts off and injects the new ones into new documents only, so
@@ -186,6 +210,8 @@ their own. So:
 
 - The broker accepts its own protocol and the one before it (`protocolSupported` in
   `shared/protocol.ts`), so a server from the previous release keeps working after an update.
+  The release's `manifest.json` carries `protocol.min`, which the installed broker honours: a
+  release can drop the previous protocol (say, for a security fix) by raising it.
   A client with any other protocol is refused with a message that asks for an agent restart.
 - The broker's welcome carries its version. When an MCP server sees a broker newer than itself,
   it adds one line to its next tool result: "Overtake was updated to X; restart this agent
@@ -217,24 +243,40 @@ their own. So:
   this repository, or change `release.yml` on such a tag, can ship an update: the same trust as
   `git pull` today. Protect `v*` tags and the default branch, and keep `release.yml` pinned by SHA.
 - The updater, the watchdog, a new broker and the installer take a short lock
-  (`run/update.lock`) so a confirmation and a rollback, or a manual install and a switch, cannot
+  (`run/update.lock`, a folder holding its owner's pid and a random nonce). A leftover lock (its
+  process gone, or older than 30 s) is taken over by renaming it to `update.lock.stale-<nonce>`,
+  which fails for a second waiter that judged the same leftover, so two can never both hold it.
+  The lock exists so a confirmation and a rollback, or a manual install and a switch, cannot
   both happen. A manual install also marks a switch in progress as superseded, so its watchdog
   stands down instead of undoing the install. Each reads the state from disk under the lock; a broker never writes back an
   older copy (for example after a rollback by the watchdog, which it then reports to the
   extension).
 - Scheduled updater work catches and logs its own errors: it cannot take the broker down.
 
+## Trust root
+
+`bridge/sigstore-trusted-root.json` is Sigstore's public-good trust root (Fulcio CAs, Rekor and
+CT log keys, the timestamp authority), as `gh attestation trusted-root` prints it (first line),
+which takes it from Sigstore's TUF repository and checks it there. It ships with each release.
+
+When Sigstore rotates a key (a new Rekor log shard, a new CT log, a Fulcio intermediate),
+releases signed under the new key verify only on installs whose trust root has it. So:
+
+1. Before tagging a release, refresh the file: `gh attestation trusted-root | head -n 1`, pretty
+   printed, and commit it if it changed. `npm test` checks a recorded real attestation against it.
+2. A release that adds a new key is verified by older installs with their old root: it must
+   still be signed under a key they know. If Sigstore has retired the old keys, installs that are
+   more than one rotation behind cannot verify new releases: they keep running, the overview and
+   `npm run doctor` show "Update failed verification", and doctor says to update by hand
+   (`git pull && npm install && npm run install:host`).
+
 ## Known limits
 
-- When Sigstore rotates a key in its trust root (a new Rekor log shard, a new CT log or Fulcio
-  intermediate), releases signed with the new key verify only on installs that already carry a
-  trust root with it. Installs that are more than one rotation behind stop updating (they keep
-  running and report "Update failed verification") until updated by hand. Each release should
-  ship the current trust root: refresh it with `gh attestation trusted-root` (first line) before
-  tagging.
 - An update reloads the extension: Space windows are adopted and released, as after any
   extension reload. Updates wait for no agent to hold a Space, so this does not interrupt work.
-- The 60 s window assumes Chrome reconnects to the native host promptly after a reload.
+- Follow-ups not in 0.2.0: a release smoke test in the workflow that loads the built extension
+  in headless Chrome and checks it reports ready; a notice in MCP tool results when verification
+  keeps failing (doctor and the overview already show it).
 
 ## Migration from 0.1.x
 

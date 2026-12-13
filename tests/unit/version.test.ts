@@ -34,6 +34,8 @@ test('a broker accepts its protocol and the one before it, nothing else', () => 
   // The rule for a later protocol: current and previous.
   assert.ok(protocolSupported(3, 4) && protocolSupported(4, 4));
   assert.ok(!protocolSupported(2, 4) && !protocolSupported(5, 4) && !protocolSupported(3.5, 4));
+  // A release can drop the previous protocol through its manifest's protocol.min.
+  assert.ok(!protocolSupported(3, 4, 4) && protocolSupported(4, 4, 4));
 });
 
 test('an MCP server tells its agent once that a newer broker runs, and never otherwise', () => {
@@ -70,6 +72,7 @@ test('the overview says plainly what the updater does', () => {
   assert.deepEqual(updateSummary(base, ago), { text: 'up to date, checked 2h ago', release: null });
   assert.equal(updateSummary({ ...base, mode: 'off' }, ago).text, 'off (autoUpdate in ~/.overtake/settings.json)');
   assert.equal(updateSummary({ ...base, mode: 'dev' }, ago).text, 'off: development install');
+  assert.equal(updateSummary({ ...base, mode: 'off', offReason: 'Node 24.1.0 is too old for update verification' }, ago).text, 'off (Node 24.1.0 is too old for update verification)');
   assert.deepEqual(updateSummary({ ...base, status: 'waiting', pending: '0.3.0' }, ago),
     { text: '0.3.0 is ready; it installs once no agent holds a Space', release: 'https://github.com/morunai/overtake/releases/tag/v0.3.0' });
   assert.deepEqual(updateSummary({ ...base, version: '0.3.0', status: 'updated', previous: '0.2.0' }, ago),

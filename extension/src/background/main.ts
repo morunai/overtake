@@ -2078,11 +2078,9 @@ function connectBroker() {
     else if (msg.t === 'update') {
       updateState = msg.state;
       pushUi();
-    } else if (msg.t === 'idle?') {
-      const idle = ![...spaces.values()].some((s) => agentHolds(s.ctl));
-      if (idle && msg.reserve) updateReservedUntil = Date.now() + 30_000;
-      brokerSend({ t: 'idle', id: msg.id, idle });
-    } else if (msg.t === 'unreserve') updateReservedUntil = 0;
+    } else if (msg.t === 'idle?') brokerSend({ t: 'idle', id: msg.id, idle: ![...spaces.values()].some((s) => agentHolds(s.ctl)) });
+    else if (msg.t === 'prepare') void prepareForReload().then((r) => brokerSend({ t: 'prepared', id: msg.id, ...r }));
+    else if (msg.t === 'unreserve') updateReservedUntil = 0;
     else if (msg.t === 'reload') void reloadForBroker(msg.reason);
     else if (msg.t === 'agent') onAgent(msg.agentKey, msg.agentName, msg.connected, msg.reconnectProof);
     else if (msg.t === 'req') {
@@ -2104,6 +2102,23 @@ function connectBroker() {
     if (brokerPort === port) brokerSend({ t: 'ready', extensionVersion: chrome.runtime.getManifest().version, protocol: PROTOCOL_VERSION, layout });
   });
   pushUi();
+}
+
+/** Before the broker switches files: agree only with no Space held by an agent and a freshly
+ *  saved Space checkpoint, and from then on hand no Space to an agent until the switch ends. */
+async function prepareForReload(): Promise<{ ok: boolean; reason?: string }> {
+  if ([...spaces.values()].some((s) => agentHolds(s.ctl))) return { ok: false, reason: 'an agent holds a Space' };
+  updateReservedUntil = Date.now() + 30_000;
+  lastCheckpoint = ''; // write the checkpoint now, even if it looks unchanged
+  persist();
+  try {
+    await saving;
+  } catch {
+    updateReservedUntil = 0;
+    return { ok: false, reason: 'the Space checkpoint could not be saved' };
+  }
+  // Reserved since before the write: nothing could have been handed over meanwhile.
+  return { ok: true };
 }
 
 /** The broker switched to a new release (or back): load its files. Only with a current Space

@@ -4,7 +4,8 @@
 // is in flight, it switches ~/.overtake/current and the extension folder to the new version
 // and asks the extension to reload, which starts the new broker. A watchdog process, running
 // the previous version's code, switches back if the new broker and extension have not come
-// up within 60 s, and that version is never tried again.
+// up within 60 s of the switch (or of the new broker's start); a version that fails twice is
+// never tried again.
 //
 // Network: GET https://api.github.com/repos/<repo>/releases/latest and the release's two
 // assets from https://github.com/<repo>/releases/download/..., following redirects only to
@@ -12,7 +13,7 @@
 // user in any request.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, chmodSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { compareVersions, parseVersion } from '../shared/version.ts';
 import type { UpdateState } from '../shared/protocol.ts';
@@ -22,12 +23,32 @@ import { activate, checkVersionFolder, currentVersion, layout, pruneVersions, ve
 
 export const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const ROLLBACK_AFTER_MS = 60_000;
+/** A release is installed only once it has been public this long, so a bad one can be pulled
+ *  before it reaches every install (docs/auto-update.md). */
+export const RELEASE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+/** A version that fails to come up this many times is marked bad for good. */
+export const MAX_FAILURES = 2;
+/** After the extension declines a switch: wait this long before asking again, per decline;
+ *  after the last one, wait for the next daily check. */
+export const DECLINE_BACKOFF_MS = [5 * 60_000, 30 * 60_000];
 const IDLE_RETRY_MS = 60_000;
 const USER_AGENT = 'overtake-updater';
-const MAX_JSON = 2 * 1024 * 1024;
-const MAX_BUNDLE = 1024 * 1024;
-const MAX_TARBALL = 64 * 1024 * 1024;
+// Limits well above a real release (0.2.0: a 0.6 MB tarball unpacking to 2.4 MB, a 12 KB
+// bundle) and far below what would strain the broker.
+const MAX_JSON = 512 * 1024;
+const MAX_BUNDLE = 256 * 1024;
+export const MAX_TARBALL = 8 * 1024 * 1024;
+export const MAX_UNPACKED = 32 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
+
+/** sigstore-js needs Node ^22.22.2, ^24.15.0 or >=26; on another Node the updater stays off. */
+export function nodeSupportsUpdater(version = process.versions.node): boolean {
+  const [maj, min, pat] = version.split('.').map(Number);
+  if (maj >= 26) return true;
+  if (maj === 24) return min > 15 || (min === 15 && pat >= 0);
+  if (maj === 22) return min > 22 || (min === 22 && pat >= 2);
+  return false;
+}
 
 /** Hosts a request may go to. github.com serves release downloads by redirecting to one of
  *  GitHub's asset hosts; nothing else is followed. */
@@ -48,36 +69,65 @@ export function autoUpdateEnabledInSettings(home: string): boolean {
 /** The updater's persistent state, ~/.overtake/update.json. */
 export interface PersistedState {
   lastCheck: number | null;
-  /** Versions that failed to start; never offered again. */
+  /** Versions that failed to start MAX_FAILURES times; never offered again. */
   bad: string[];
+  /** How often each version failed to come up. */
+  failures: Record<string, number>;
+  /** The highest release version this install has seen verified (or run): an older "latest"
+   *  is never accepted, so GitHub's latest moving back cannot roll an install back. */
+  highestSeen: string | null;
+  /** Declined switches in a row, and when to ask the extension again. */
+  declines: number;
+  retryAt: number | null;
   /** Downloaded, verified and unpacked, waiting for idle. */
   pending: string | null;
   /** A switch in progress or just finished. */
-  switch: { from: string; to: string; at: number; phase: 'switched' | 'applied' | 'rolled-back' | 'superseded'; reloaded?: boolean } | null;
+  switch: { from: string; to: string; at: number; phase: 'switched' | 'applied' | 'rolled-back' | 'superseded'; reloadAskedAt?: number; reloadAttempts?: number } | null;
   status: UpdateState['status'];
   message: string | null;
 }
 
-const EMPTY: PersistedState = { lastCheck: null, bad: [], pending: null, switch: null, status: 'idle', message: null };
+const EMPTY: PersistedState = { lastCheck: null, bad: [], failures: {}, highestSeen: null, declines: 0, retryAt: null, pending: null, switch: null, status: 'idle', message: null };
+const empty = (): PersistedState => ({ ...EMPTY, bad: [], failures: {} });
 
 export function loadState(home: string): PersistedState {
+  return loadStateStrict(home) ?? empty();
+}
+
+/** The state on disk; an absent file is the empty state, an unreadable or corrupt one is null
+ *  (the watchdog then keeps waiting instead of taking it for a confirmation). */
+export function loadStateStrict(home: string): PersistedState | null {
+  let raw: string;
   try {
-    const s = JSON.parse(readFileSync(layout(home).state, 'utf8'));
+    raw = readFileSync(layout(home).state, 'utf8');
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? empty() : null;
+  }
+  try {
+    const s = JSON.parse(raw);
+    if (!s || typeof s !== 'object') return null;
+    const failures: Record<string, number> = {};
+    for (const [v, n] of Object.entries(s.failures && typeof s.failures === 'object' ? s.failures : {})) if (parseVersion(v) && typeof n === 'number') failures[v] = n;
     return {
       lastCheck: typeof s.lastCheck === 'number' ? s.lastCheck : null,
       bad: Array.isArray(s.bad) ? s.bad.filter((v: unknown) => typeof v === 'string') : [],
+      failures,
+      highestSeen: typeof s.highestSeen === 'string' && parseVersion(s.highestSeen) ? s.highestSeen : null,
+      declines: typeof s.declines === 'number' ? s.declines : 0,
+      retryAt: typeof s.retryAt === 'number' ? s.retryAt : null,
       pending: typeof s.pending === 'string' && parseVersion(s.pending) ? s.pending : null,
       switch: s.switch && typeof s.switch === 'object' && parseVersion(s.switch.from) && parseVersion(s.switch.to) ? s.switch : null,
       status: typeof s.status === 'string' ? s.status : 'idle',
       message: typeof s.message === 'string' ? s.message : null,
     };
   } catch {
-    return { ...EMPTY, bad: [] };
+    return null;
   }
 }
 
-export function saveState(home: string, s: PersistedState) {
-  writeFileAtomic(layout(home).state, JSON.stringify(s, null, 1) + '\n');
+/** Durable (fsync of the file and its folder): a switch record must survive a crash. */
+export function saveState(home: string, s: PersistedState, fsync?: (fd: number) => void) {
+  writeFileAtomic(layout(home).state, JSON.stringify(s, null, 1) + '\n', { durable: true, fsync });
 }
 
 export class FetchRefused extends Error {}
@@ -124,18 +174,22 @@ export async function fetchChecked(fetchFn: typeof fetch, url: string, accept: s
 export interface LatestRelease {
   version: string;
   tag: string;
+  /** Epoch ms the release was published. */
+  publishedAt: number;
 }
 
 /** Reads the releases/latest answer: a published, non-prerelease release tagged vX.Y.Z that
  *  carries the tarball and its attestation bundle. */
 export function parseLatest(json: unknown): LatestRelease | null {
-  const r = json as { tag_name?: unknown; draft?: unknown; prerelease?: unknown; assets?: { name?: unknown }[] } | null;
+  const r = json as { tag_name?: unknown; draft?: unknown; prerelease?: unknown; published_at?: unknown; assets?: { name?: unknown }[] } | null;
   if (!r || typeof r.tag_name !== 'string' || r.draft !== false || r.prerelease !== false) return null;
+  const publishedAt = typeof r.published_at === 'string' ? Date.parse(r.published_at) : NaN;
+  if (!Number.isFinite(publishedAt)) return null;
   const m = /^v(\d+\.\d+\.\d+)$/.exec(r.tag_name);
   if (!m || !parseVersion(m[1])) return null;
   const names = new Set((Array.isArray(r.assets) ? r.assets : []).map((a) => a?.name));
   if (!names.has(tarballName(m[1])) || !names.has(bundleName(m[1]))) return null;
-  return { version: m[1], tag: r.tag_name };
+  return { version: m[1], tag: r.tag_name, publishedAt };
 }
 
 export interface UpdaterOptions {
@@ -145,9 +199,12 @@ export interface UpdaterOptions {
   /** False when the broker does not run from an installed release (development layout). */
   installed: boolean;
   log: (...a: unknown[]) => void;
-  /** No Space is held by an agent and no command is in flight. With `reserve`, an idle
-   *  extension also refuses to hand a Space to an agent until the switch ends or 30 s pass. */
-  isIdle: (reserve?: boolean) => Promise<boolean>;
+  /** No Space is held by an agent and no command is in flight (a quick look, nothing held). */
+  isIdle: () => Promise<boolean>;
+  /** Asks the extension to get ready for a reload: it confirms no Space is held, saves its
+   *  Space checkpoint and stops handing Spaces to agents until the switch ends (or 30 s).
+   *  Nothing is switched unless it agrees. */
+  prepare: () => Promise<{ ok: boolean; reason?: string }>;
   /** Called right before the switch: stop taking agent requests. False if one arrived. */
   beginSwitch: () => boolean;
   /** The switch failed before the reload: take agent requests again. */
@@ -164,6 +221,8 @@ export interface UpdaterOptions {
   trustedRoot?: unknown;
   /** Tests: replaces layout.activate to make a switch fail. */
   activate?: typeof activate;
+  /** Tests: the Node version to judge (process.versions.node). */
+  nodeVersion?: string;
 }
 
 export class Updater {
@@ -180,7 +239,7 @@ export class Updater {
 
   constructor(o: UpdaterOptions) {
     this.#o = o;
-    this.#state = o.installed ? loadState(o.home) : { ...EMPTY, bad: [] };
+    this.#state = o.installed ? loadState(o.home) : empty();
     this.#status = this.#state.status === 'switching' || this.#state.status === 'downloading' || this.#state.status === 'checking' ? 'idle' : this.#state.status;
     this.#message = this.#state.message;
   }
@@ -191,7 +250,15 @@ export class Updater {
 
   mode(): UpdateState['mode'] {
     if (!this.#o.installed) return 'dev';
+    if (!nodeSupportsUpdater(this.#o.nodeVersion)) return 'off';
     return autoUpdateEnabledInSettings(this.#o.home) ? 'auto' : 'off';
+  }
+
+  /** Why updates are off, for the overview and doctor; null when they are on. */
+  offReason(): string | null {
+    if (!this.#o.installed) return 'development install';
+    if (!nodeSupportsUpdater(this.#o.nodeVersion)) return `Node ${this.#o.nodeVersion ?? process.versions.node} is too old for update verification; use Node 22.22.2, 24.15.0, 26 or later`;
+    return autoUpdateEnabledInSettings(this.#o.home) ? null : 'autoUpdate is false in settings.json';
   }
 
   state(): UpdateState {
@@ -199,6 +266,7 @@ export class Updater {
       version: this.#o.version, mode: this.mode(), status: this.#status, lastCheck: this.#state.lastCheck,
       pending: this.#state.pending, previous: this.#state.switch?.phase === 'applied' && this.#state.switch.to === this.#o.version ? this.#state.switch.from : null,
       message: this.#message,
+      ...(this.#o.installed && !nodeSupportsUpdater(this.#o.nodeVersion) ? { offReason: this.offReason()! } : {}),
     };
   }
 
@@ -259,13 +327,12 @@ export class Updater {
     this.#timers = [];
   }
 
-  /** The extension (re)connected. Confirms a switch to this version, or, after a rollback to
-   *  this version, has the extension reload once more so it runs the restored files. */
+  /** The extension (re)connected. Confirms a switch to this version, or, after a rollback,
+   *  has the extension reload once more so it runs the restored files. */
   async onExtensionReady(extensionVersion: string, fromRelease: boolean) {
     this.#extensionFromRelease = fromRelease;
     this.#extensionVersion = extensionVersion;
     if (!this.#o.installed) return;
-    let reload = false;
     await withUpdateLock(this.#o.home, () => {
       const s = loadState(this.#o.home);
       const sw = s.switch;
@@ -274,6 +341,8 @@ export class Updater {
         s.status = 'updated';
         s.message = null;
         s.pending = null;
+        s.declines = 0;
+        s.retryAt = null;
         saveState(this.#o.home, s);
         this.#o.log('update: now running', this.#o.version, 'after', sw.from);
         try {
@@ -281,58 +350,63 @@ export class Updater {
         } catch (e) {
           this.#o.log('update: prune failed', String(e));
         }
-      } else if (this.#needsRollbackReload(s)) {
-        s.switch!.reloaded = true;
-        saveState(this.#o.home, s);
-        reload = true;
       }
       this.#state = s;
       this.#status = s.status;
       this.#message = s.message;
     });
     this.#o.onState(this.state());
+    await this.reconcile();
+  }
+
+  /** After a rollback, either this is the rolled-back broker (come up late, or still connected
+   *  when the watchdog acted), or the extension still runs the rolled-back code: a reload brings
+   *  both back to the restored version. The mismatch itself says whether one is still needed;
+   *  a request is repeated after two minutes without effect, at most three times. */
+  #needsRollbackReload(s: PersistedState): boolean {
+    const sw = s.switch;
+    if (!sw || sw.phase !== 'rolled-back') return false;
+    const mismatch = sw.to === this.#o.version || (sw.from === this.#o.version && this.#extensionVersion !== null && this.#extensionVersion !== this.#o.version);
+    if (!mismatch || (sw.reloadAttempts ?? 0) >= 3) return false;
+    return !sw.reloadAskedAt || this.#now - sw.reloadAskedAt > 120_000;
+  }
+
+  /** Takes in what other processes did (a rollback by the watchdog) while the extension stays
+   *  connected: a rolled-back broker asks for the reload itself, without waiting for a reconnect,
+   *  once no agent holds a Space. */
+  async reconcile() {
+    if (!this.#o.installed || this.#extensionVersion === null) return;
+    this.#refresh();
+    if (!this.#needsRollbackReload(this.#state) || !(await this.#o.isIdle())) return;
+    let reload = false;
+    await withUpdateLock(this.#o.home, () => {
+      this.#refresh();
+      if (!this.#needsRollbackReload(this.#state)) return;
+      const sw = this.#state.switch!;
+      sw.reloadAskedAt = this.#now;
+      sw.reloadAttempts = (sw.reloadAttempts ?? 0) + 1;
+      saveState(this.#o.home, this.#state);
+      reload = true;
+    });
     if (reload) {
       this.#o.log('update: reloading the extension after the rollback to', this.#state.switch?.from);
       this.#o.requestReload(`rolled back to ${this.#state.switch?.from}`);
     }
   }
 
-  /** After a rollback, either this is the rolled-back broker (come up late, or still connected
-   *  when the watchdog acted), or the extension still runs the rolled-back code: one more
-   *  reload brings both back to the restored version. Once. */
-  #needsRollbackReload(s: PersistedState): boolean {
-    const sw = s.switch;
-    if (!sw || sw.phase !== 'rolled-back' || sw.reloaded) return false;
-    if (sw.to === this.#o.version) return true;
-    return sw.from === this.#o.version && this.#extensionVersion !== null && this.#extensionVersion !== this.#o.version;
-  }
-
-  /** Takes in what other processes did (a rollback by the watchdog) while the extension stays
-   *  connected: a rolled-back broker asks for the reload itself, without waiting for a reconnect. */
-  async reconcile() {
-    if (!this.#o.installed || this.#extensionVersion === null) return;
-    let reload = false;
-    await withUpdateLock(this.#o.home, () => {
-      this.#refresh();
-      if (this.#needsRollbackReload(this.#state)) {
-        this.#state.switch!.reloaded = true;
-        saveState(this.#o.home, this.#state);
-        reload = true;
-      }
-    });
-    if (reload) {
-      this.#o.log('update: the watchdog rolled back to', this.#state.switch?.from, '; reloading the extension');
-      this.#o.requestReload(`rolled back to ${this.#state.switch?.from}`);
-    }
-  }
-
   /** The extension did not reload (an agent took a Space, or its checkpoint could not be
-   *  saved). Put this version back at once and keep the update pending. */
+   *  saved). Put this version back at once, keep the update pending and back off. After a
+   *  rollback reload that was declined, allow another try. */
   async onReloadDeclined(reason: string) {
     if (!this.#o.installed) return;
     await withUpdateLock(this.#o.home, () => {
       this.#refresh();
       const sw = this.#state.switch;
+      if (sw && sw.phase === 'rolled-back') {
+        delete sw.reloadAskedAt;
+        saveState(this.#o.home, this.#state);
+        return;
+      }
       if (!sw || sw.phase !== 'switched' || sw.from !== this.#o.version) return;
       try {
         (this.#o.activate ?? activate)(this.#o.home, sw.from);
@@ -344,9 +418,18 @@ export class Updater {
       this.#state.switch = null;
       this.#state.pending = sw.to;
       this.#o.log('update: the extension declined the reload (', reason, '); back on', sw.from);
-      this.#set('waiting', `The update to ${sw.to} waits: ${reason}`);
+      this.#declined(`The update to ${sw.to} waits: ${reason}`);
     });
     this.#o.endSwitch();
+  }
+
+  /** One more decline: wait longer before the next try; after the last step, until the next
+   *  daily check. */
+  #declined(message: string) {
+    const n = this.#state.declines = (this.#state.declines ?? 0) + 1;
+    const wait = DECLINE_BACKOFF_MS[n - 1];
+    this.#state.retryAt = wait === undefined ? (this.#state.lastCheck ?? this.#now) + CHECK_INTERVAL_MS : this.#now + wait;
+    this.#set('waiting', message);
   }
 
   async maybeCheck(force = false) {
@@ -364,7 +447,6 @@ export class Updater {
     this.#busy = true;
     const f = this.#o.fetch ?? fetch;
     const { home } = this.#o;
-    const staging = layout(home).staging;
     try {
       this.#set('checking');
       this.#state.lastCheck = this.#now;
@@ -375,7 +457,20 @@ export class Updater {
       } catch {
         latest = null;
       }
-      if (!latest || compareVersions(latest.version, this.#o.version) <= 0 || this.#state.bad.includes(latest.version) || latest.version === this.#state.pending) {
+      // Never back: not to the running version or below, and not below a release this install
+      // has already seen (GitHub's "latest" moving back must not roll installs back).
+      const seen = this.#state.highestSeen;
+      const older = !!latest && !!seen && compareVersions(latest.version, seen) < 0;
+      if (!latest || older || compareVersions(latest.version, this.#o.version) <= 0 || this.#state.bad.includes(latest.version) || latest.version === this.#state.pending) {
+        if (older) this.#o.log('update: ignoring', latest!.version, '; this install has seen', seen);
+        this.#set(this.#state.pending ? 'waiting' : 'idle');
+        return;
+      }
+      const age = this.#now - latest.publishedAt;
+      if (age < RELEASE_COOLDOWN_MS) {
+        // Too fresh: look again once the cool-down is over.
+        this.#state.lastCheck = this.#now - CHECK_INTERVAL_MS + (RELEASE_COOLDOWN_MS - age);
+        this.#o.log('update:', latest.version, 'was published', Math.round(age / 60_000), 'min ago; waiting for the cool-down');
         this.#set(this.#state.pending ? 'waiting' : 'idle');
         return;
       }
@@ -384,19 +479,15 @@ export class Updater {
       const base = `https://github.com/${RELEASE_SOURCE.repo}/releases/download/${tagOf(latest.version)}/`;
       const bundle = await fetchChecked(f, base + bundleName(latest.version), 'application/octet-stream', MAX_BUNDLE);
       const tarball = await fetchChecked(f, base + tarballName(latest.version), 'application/octet-stream', MAX_TARBALL);
-      // Staging holds the downloads as data only; nothing in it is unpacked or run.
-      mkdirSync(staging, { recursive: true, mode: 0o700 });
-      chmodSync(staging, 0o700);
-      writeFileSync(join(staging, bundleName(latest.version)), bundle, { mode: 0o600 });
-      writeFileSync(join(staging, tarballName(latest.version)), tarball, { mode: 0o600 });
       let bundleJson: unknown;
       try {
         bundleJson = JSON.parse(bundle.toString('utf8'));
       } catch {
         bundleJson = null;
       }
-      // Verify everything in memory first; only then write the files out.
-      const { files } = verifyRelease(latest.version, tarball, bundleJson, { trustedRoot: this.#o.trustedRoot });
+      // Verify everything in memory first (the archive is inflated off the event loop); only
+      // then write the files out.
+      const { files } = await verifyRelease(latest.version, tarball, bundleJson, { trustedRoot: this.#o.trustedRoot, maxUnpacked: MAX_UNPACKED });
       const version = latest.version;
       // Into versions/ only under the lock, and only while this broker's version is the active
       // one: an install by hand meanwhile wins, and the active version's folder is never replaced.
@@ -409,6 +500,9 @@ export class Updater {
         }
         writeVersion(home, version, files);
         this.#state.pending = version;
+        this.#state.highestSeen = version;
+        this.#state.declines = 0;
+        this.#state.retryAt = null;
         return true;
       });
       if (!committed) {
@@ -423,13 +517,7 @@ export class Updater {
       this.#o.log('update: check failed', err.code ?? '', err.message);
       this.#set(verification ? 'failed' : (this.#state.pending ? 'waiting' : 'idle'), verification ? `Update failed verification: ${err.message}` : `Last check failed: ${err.message}`);
     } finally {
-      try {
-        rmSync(staging, { recursive: true, force: true });
-      } catch (e) {
-        this.#o.log('update: cannot clear staging', String(e));
-      } finally {
-        this.#busy = false;
-      }
+      this.#busy = false;
     }
   }
 
@@ -444,13 +532,18 @@ export class Updater {
       this.#set('idle');
       return false;
     }
+    if (this.#state.retryAt && this.#now < this.#state.retryAt) return false;
     if (!(await this.#o.isIdle())) {
       if (this.#status !== 'waiting') this.#set('waiting');
       return false;
     }
     this.#busy = true;
+    // Set once the extension agreed to a reload: every way out that does not end in the reload
+    // must lift its reservation again.
+    let prepared = false;
+    let switched = false;
     try {
-      const switched = await withUpdateLock(this.#o.home, async () => {
+      switched = await withUpdateLock(this.#o.home, async () => {
         // Under the lock, from disk: a watchdog or an install may have acted meanwhile.
         this.#refresh();
         if (this.#state.pending !== to || this.#state.bad.includes(to)) return false;
@@ -471,13 +564,17 @@ export class Updater {
           this.#set('failed', `The downloaded ${to} is incomplete: ${(e as Error).message}`);
           return false;
         }
-        // Waiting for the lock takes time, in which an agent may have claimed a Space: ask
-        // again, and stop taking requests in the same turn as the answer.
-        if (!(await this.#o.isIdle(true))) return false;
-        if (!this.#o.beginSwitch()) {
-          this.#o.endSwitch();
+        // Nothing changes on disk until the extension agrees: no Space held (asked again, the
+        // lock may have taken a while), its checkpoint saved, Spaces reserved.
+        const ready = await this.#o.prepare();
+        if (!ready.ok) {
+          this.#o.log('update: the extension is not ready to reload:', ready.reason ?? '');
+          this.#declined(`The update to ${to} waits: ${ready.reason ?? 'the extension is busy'}`);
           return false;
         }
+        prepared = true;
+        // Stop taking agent requests in the same turn as the answer.
+        if (!this.#o.beginSwitch()) return false;
         // The rollback must exist before anything changes: the switch record on disk, then a
         // running watchdog that has read it.
         this.#state.switch = { from, to, at: this.#now, phase: 'switched' };
@@ -490,7 +587,6 @@ export class Updater {
           this.#state.switch = null;
           this.#state.pending = to;
           this.#set('failed', `Could not prepare the switch to ${to}: ${(e as Error).message}`);
-          this.#o.endSwitch();
           return false;
         }
         const act = this.#o.activate ?? activate;
@@ -507,7 +603,6 @@ export class Updater {
             this.#o.log('update: restoring', from, 'failed too; the watchdog will retry', String(e2));
             this.#set('failed', `Could not switch to ${to}, and ${from} is not restored yet: ${(e as Error).message}`);
           }
-          this.#o.endSwitch();
           return false;
         }
         this.#o.log('update: switched', from, '->', to, '; reloading the extension');
@@ -517,43 +612,95 @@ export class Updater {
       if (switched) this.#o.requestReload(`update to ${to}`);
       return switched;
     } finally {
+      if (prepared && !switched) this.#o.endSwitch();
       this.#busy = false;
     }
   }
 }
 
-/** The rollback watchdog: waits for the new version to confirm it came up; if it does not
- *  within `timeoutMs`, switches back, marks the version bad and removes it. Runs in its own
- *  process (the previous version's broker.mjs --update-watchdog), outlives the old broker. */
-export async function runWatchdog(home: string, opts: { timeoutMs?: number; pollMs?: number; log?: (...a: unknown[]) => void; onReady?: () => void } = {}) {
+/** Written by a broker when it starts (run/started-<version>): the watchdog counts its time
+ *  from the new broker's start, so a slow start is not taken for a failure. */
+export function markStarted(home: string, version: string, now = Date.now()) {
+  try {
+    mkdirSync(layout(home).home + '/run', { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, 'run', `started-${version}`), String(now), { mode: 0o600 });
+  } catch {
+    /* best effort: the watchdog then counts from the switch */
+  }
+}
+
+function startedAt(home: string, version: string): number | null {
+  try {
+    const n = Number(readFileSync(join(home, 'run', `started-${version}`), 'utf8'));
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The rollback watchdog: waits for the new version to confirm it came up, counting from the
+ *  switch or from the new broker's start, whichever is later (at most three windows from the
+ *  switch). If nothing confirms, it switches back, counts the failure (a version that fails
+ *  MAX_FAILURES times is marked bad) and removes the version unless a live MCP server uses it.
+ *  A state file it cannot read means "keep waiting", never "confirmed". A failed restore or
+ *  state write is retried with a growing delay; if all tries fail it returns 'error' and the
+ *  launcher's recovery check (bin/recover.mjs) runs it again at the next broker start. Runs
+ *  in its own process (the previous version's broker.mjs --update-watchdog). */
+export async function runWatchdog(home: string, opts: { timeoutMs?: number; pollMs?: number; retries?: number; retryMs?: number; log?: (...a: unknown[]) => void; onReady?: () => void; activate?: typeof activate; saveState?: typeof saveState } = {}) {
   const timeoutMs = opts.timeoutMs ?? ROLLBACK_AFTER_MS;
   const pollMs = opts.pollMs ?? 1000;
   const log = opts.log ?? (() => {});
-  const start = loadState(home).switch;
+  const act = opts.activate ?? activate;
+  const save = opts.saveState ?? saveState;
+  const initial = loadStateStrict(home);
+  const start = initial?.switch;
   if (!start || start.phase !== 'switched') return 'nothing';
   opts.onReady?.();
-  const deadline = start.at + timeoutMs;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
-    const s = loadState(home).switch;
-    if (!s || s.to !== start.to || s.phase !== 'switched') return 'confirmed';
-  }
-  return withUpdateLock(home, () => {
-    const s = loadState(home);
+  const deadline = () => {
+    const started = startedAt(home, start.to);
+    const from = started !== null && started >= start.at ? started : start.at;
+    return Math.min(from + timeoutMs, start.at + 3 * timeoutMs);
+  };
+  while (Date.now() < deadline()) {
+    await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(0, deadline() - Date.now()))));
+    const s = loadStateStrict(home);
+    if (s === null) continue; // unreadable: keep waiting
     if (!s.switch || s.switch.to !== start.to || s.switch.phase !== 'switched') return 'confirmed';
-    log('update: rolling back', s.switch.to, '->', s.switch.from);
-    activate(home, s.switch.from);
-    if (!s.bad.includes(s.switch.to)) s.bad.push(s.switch.to);
-    s.switch.phase = 'rolled-back';
-    s.status = 'rolled-back';
-    s.message = `${s.switch.to} did not start within ${Math.round(timeoutMs / 1000)} s; back on ${s.switch.from}. It will not be tried again.`;
-    s.pending = null;
-    saveState(home, s);
-    // A live MCP server started from the bad version (through current, during the window)
-    // still loads files from it: leave it then; a later prune removes it once unused.
-    if (!versionsInUse(home).has(s.switch.to)) rmSync(layout(home).versionDir(s.switch.to), { recursive: true, force: true });
-    return 'rolled-back';
-  });
+  }
+  const tries = opts.retries ?? 5;
+  let delay = opts.retryMs ?? 1000;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await withUpdateLock(home, () => {
+        const s = loadStateStrict(home);
+        if (s && (!s.switch || s.switch.to !== start.to || s.switch.phase !== 'switched')) return 'confirmed';
+        // Unreadable state: the record read at the start says what to undo.
+        const st = s ?? { ...empty(), switch: { ...start } };
+        const sw = st.switch!;
+        log('update: rolling back', sw.to, '->', sw.from);
+        act(home, sw.from);
+        const failures = (st.failures[sw.to] ?? 0) + 1;
+        st.failures[sw.to] = failures;
+        const bad = failures >= MAX_FAILURES;
+        if (bad && !st.bad.includes(sw.to)) st.bad.push(sw.to);
+        sw.phase = 'rolled-back';
+        st.status = 'rolled-back';
+        st.message = `${sw.to} did not start within ${Math.round(timeoutMs / 1000)} s; back on ${sw.from}. ` +
+          (bad ? 'It will not be tried again.' : 'It will be tried once more at a later check.');
+        st.pending = null;
+        save(home, st);
+        // A live MCP server started from the failed version (through current, during the
+        // window) still loads files from it: leave it then; a later prune removes it.
+        if (!versionsInUse(home).has(sw.to)) rmSync(layout(home).versionDir(sw.to), { recursive: true, force: true });
+        return 'rolled-back';
+      });
+    } catch (e) {
+      log('update: rollback attempt', attempt, 'failed:', String(e));
+      if (attempt >= tries) return 'error';
+      await new Promise((r) => setTimeout(r, delay));
+      delay *= 2;
+    }
+  }
 }
 
 /** Starts the watchdog as a detached process (its own process group: Chrome ends the native

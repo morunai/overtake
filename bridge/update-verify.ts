@@ -15,7 +15,7 @@ import type { ObjectIdentifierValuePair } from '@sigstore/protobuf-specs';
 import publicGoodRoot from './sigstore-trusted-root.json' with { type: 'json' };
 import { RELEASE_SOURCE, ManifestError, checkRelease, sha256, tagOf, tarballName } from './release.ts';
 import type { ReleaseManifest } from './release.ts';
-import { readTarGz } from './tar.ts';
+import { readTarGzAsync } from './tar.ts';
 import { parseVersion } from '../shared/version.ts';
 
 export const GITHUB_ACTIONS_ISSUER = 'https://token.actions.githubusercontent.com';
@@ -141,7 +141,7 @@ export interface VerifiedRelease {
 /** The whole check of a downloaded release, in memory, before anything is written: the
  *  attestation of the tarball (this repository, its release workflow, the tag of `version`),
  *  then the archive's contents against its manifest, whose version must be `version`. */
-export function verifyRelease(version: string, tarball: Buffer, bundleJson: unknown, opts: { trustedRoot?: unknown; source?: typeof RELEASE_SOURCE } = {}): VerifiedRelease {
+export async function verifyRelease(version: string, tarball: Buffer, bundleJson: unknown, opts: { trustedRoot?: unknown; source?: typeof RELEASE_SOURCE; maxUnpacked?: number } = {}): Promise<VerifiedRelease> {
   if (!parseVersion(version)) throw new AttestationError('BAD_VERSION', `not a release version: ${JSON.stringify(version)}`);
   const source = opts.source ?? RELEASE_SOURCE;
   verifyAttestation(bundleJson, {
@@ -150,7 +150,7 @@ export function verifyRelease(version: string, tarball: Buffer, bundleJson: unkn
   }, opts.trustedRoot);
   let files: Map<string, Buffer>;
   try {
-    files = readTarGz(tarball);
+    files = await readTarGzAsync(tarball, opts.maxUnpacked);
   } catch (e) {
     throw new AttestationError('BAD_ARCHIVE', (e as Error).message);
   }

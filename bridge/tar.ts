@@ -4,7 +4,10 @@
 // directories with short, relative, ASCII paths, so even a bad archive cannot write outside the
 // folder it is unpacked into.
 
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { gunzip, gunzipSync, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+
+const gunzipAsync = promisify(gunzip);
 
 const BLOCK = 512;
 const MAX_ENTRIES = 4000;
@@ -96,6 +99,22 @@ export function readTarGz(gz: Buffer, maxTotal = MAX_TOTAL): Map<string, Buffer>
   } catch (e) {
     throw new TarError(`not a gzip archive or too large: ${(e as Error).message}`);
   }
+  return parseTar(tar, maxTotal);
+}
+
+/** readTarGz with the inflating done on the thread pool, so the broker's event loop (and its
+ *  agents) never waits on it. */
+export async function readTarGzAsync(gz: Buffer, maxTotal = MAX_TOTAL): Promise<Map<string, Buffer>> {
+  let tar: Buffer;
+  try {
+    tar = await gunzipAsync(gz, { maxOutputLength: maxTotal + 1024 * 1024 });
+  } catch (e) {
+    throw new TarError(`not a gzip archive or too large: ${(e as Error).message}`);
+  }
+  return parseTar(tar, maxTotal);
+}
+
+function parseTar(tar: Buffer, maxTotal: number): Map<string, Buffer> {
   const files = new Map<string, Buffer>();
   let off = 0;
   let total = 0;

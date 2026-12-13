@@ -21,7 +21,7 @@ import { MANIFEST_NAME, makeManifest } from '../bridge/release.ts';
  *  real require() for Node's built-in modules. */
 export function nodeBundle(root, entry, outfile, label) {
   return {
-    absWorkingDir: root, entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node22', outfile, logLevel: 'warning',
+    absWorkingDir: root, entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node24', outfile, logLevel: 'warning',
     legalComments: 'none',
     banner: { js: `// ${label}\nimport { createRequire as __overtakeRequire } from 'node:module';\nconst require = __overtakeRequire(import.meta.url);` },
   };
