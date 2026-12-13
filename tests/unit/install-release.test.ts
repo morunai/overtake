@@ -33,7 +33,7 @@ function checkout() {
 
 const mode = (p: string) => statSync(p).mode & 0o777;
 
-test('the default install builds this checkout as a release under versions/, owner-only, and switches to it', () => {
+test('the default install builds this checkout as a release under versions/, owner-only, and switches to it', async () => {
   const { fixture, home, run } = checkout();
   // An install from before 0.2.0 left the broker in bin/.
   mkdirSync(join(home, 'bin'), { recursive: true });
@@ -74,9 +74,13 @@ test('the default install builds this checkout as a release under versions/, own
   const server = spawnSync(process.execPath, [join(home, 'current', 'mcp', 'server.mjs')], { input: '', encoding: 'utf8', timeout: 15_000, env: { ...process.env, OVERTAKE_HOME: home } });
   assert.equal(server.status, 0, server.stderr);
 
-  // Again: the same layout, no migration note, and the off switch is reported.
+  // Again, while an update switch is waiting for confirmation: the install supersedes it, so
+  // its watchdog stands down. The same layout, no migration note, and the off switch is reported.
+  const { saveState, loadState } = await import('../../bridge/updater.ts');
+  saveState(home, { lastCheck: null, bad: [], pending: null, status: 'switching', message: null, switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
   writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false }));
   const again = run();
+  assert.equal(loadState(home).switch?.phase, 'superseded');
   assert.equal(again.status, 0, again.stderr);
   assert.doesNotMatch(again.stdout, /One-time step/);
   assert.match(again.stdout, /auto-update  : off/);
@@ -143,4 +147,16 @@ test('the installed broker confirms an update when the new extension connects, a
   assert.deepEqual(loadState(home).bad, ['99.0.0']);
   assert.equal(existsSync(join(home, 'versions', '99.0.0')), false);
   assert.match(readFileSync(join(home, 'logs', 'broker.log'), 'utf8'), /watchdog done: rolled-back/);
+});
+
+test('an install into a home that holds folders Overtake did not make is refused, and they stay', () => {
+  const { home, run } = checkout();
+  // Say --home "$PWD" from a checkout: its extension/ source folder must survive.
+  mkdirSync(join(home, 'extension'), { recursive: true });
+  writeFileSync(join(home, 'extension', 'manifest.json'), '{"source": true}');
+  const r = run();
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /Refusing to replace .*extension: Overtake did not create it/);
+  assert.equal(readFileSync(join(home, 'extension', 'manifest.json'), 'utf8'), '{"source": true}');
+  assert.equal(existsSync(join(home, 'versions')), false);
 });

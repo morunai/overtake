@@ -20,6 +20,40 @@ import type { ReleaseManifest } from './release.ts';
 /** In the extension folder of an installed release: tells the extension it was loaded from
  *  ~/.overtake/extension (the updater replaces that folder) and not from a development build. */
 export const RELEASE_MARKER = 'release.json';
+/** In versions/ and in each versions/<v>: written by this code. Only folders that carry it (or
+ *  release.json, for the extension folder) are ever replaced or removed, so --home pointed at
+ *  a folder with other things in it (a checkout, say) cannot lose them. */
+export const MANAGED_MARKER = '.overtake-managed';
+
+export class UnmanagedPathError extends Error {}
+
+function refuse(path: string): never {
+  throw new UnmanagedPathError(`Refusing to replace ${path}: Overtake did not create it. Choose another --home, or move it away first.`);
+}
+
+function isDir(p: string): boolean {
+  try {
+    return lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Throws UnmanagedPathError if the home holds extension/, versions/ or current that Overtake
+ *  did not make. Absent entries are fine. */
+export function assertManagedLayout(home: string) {
+  const L = layout(home);
+  if (existsSync(L.extension) && !(isDir(L.extension) && existsSync(join(L.extension, RELEASE_MARKER)))) refuse(L.extension);
+  if (existsSync(L.versions)) {
+    if (!isDir(L.versions)) refuse(L.versions);
+    if (!existsSync(join(L.versions, MANAGED_MARKER)) && readdirSync(L.versions).length) refuse(L.versions);
+  }
+  try {
+    if (!lstatSync(L.current).isSymbolicLink()) refuse(L.current);
+  } catch (e) {
+    if (e instanceof UnmanagedPathError) throw e;
+  }
+}
 
 export function layout(home: string) {
   return {
@@ -74,12 +108,16 @@ export function installedVersions(home: string): string[] {
 export function writeVersion(home: string, version: string, files: Map<string, Buffer>) {
   if (!parseVersion(version)) throw new Error(`not a release version: ${version}`);
   const L = layout(home);
+  assertManagedLayout(home);
   ownerDir(home);
   ownerDir(L.versions);
+  writeFileSync(join(L.versions, MANAGED_MARKER), '', { mode: 0o600 });
   const dest = L.versionDir(version);
+  if (existsSync(dest) && !existsSync(join(dest, MANAGED_MARKER))) refuse(dest);
   const tmp = tmpName(dest);
   ownerDir(tmp);
   try {
+    writeFileSync(join(tmp, MANAGED_MARKER), '', { mode: 0o600 });
     for (const [path, data] of files) {
       if (!safeRelativePath(path)) throw new Error(`unsafe path: ${path}`);
       const out = join(tmp, path);
@@ -134,6 +172,7 @@ function copyTree(from: string, to: string) {
  *  a reader sees the old or the new state, never a mix within one folder. */
 export function activate(home: string, version: string) {
   const L = layout(home);
+  assertManagedLayout(home);
   const dir = L.versionDir(version);
   if (!existsSync(join(dir, MANIFEST_NAME))) throw new Error(`versions/${version} is not installed`);
   // 1. Extension folder: a fresh copy, swapped in by two renames.
@@ -231,8 +270,12 @@ export function pruneVersions(home: string, keep: string[]) {
   }
   const cur = currentVersion(home);
   const used = versionsInUse(home);
+  if (!existsSync(join(L.versions, MANAGED_MARKER))) return;
   for (const name of names) {
     if (keep.includes(name) || name === cur || used.has(name)) continue;
+    // Only what this code wrote: version folders with the marker, and its own temporary folders.
+    const ours = /\.tmp-[0-9a-f]{12}$/.test(name) || existsSync(join(L.versions, name, MANAGED_MARKER));
+    if (!ours) continue;
     rmSync(join(L.versions, name), { recursive: true, force: true });
   }
   for (const name of readdirSync(home)) {

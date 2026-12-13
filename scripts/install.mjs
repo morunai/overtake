@@ -98,7 +98,15 @@ if (dev) {
 } else {
   // The release layout: this checkout, built as a release, becomes versions/<version>.
   const { releaseFiles } = await import('./release-files.mjs');
-  const { writeVersion, activate, currentVersion, pruneVersions, layout, withUpdateLock } = await import('../bridge/layout.ts');
+  const { writeVersion, activate, currentVersion, pruneVersions, layout, withUpdateLock, assertManagedLayout } = await import('../bridge/layout.ts');
+  const { supersedeForInstall } = await import('../bridge/updater.ts');
+  // Before anything is built or written: never take over folders Overtake did not make.
+  try {
+    assertManagedLayout(home);
+  } catch (e) {
+    console.error(e.message);
+    process.exit(1);
+  }
   const { version, files } = await releaseFiles(root);
   // Under the update lock, so a running broker's updater does not switch at the same moment
   // (it re-reads `current` under the lock and drops its pending update when it moved).
@@ -106,6 +114,8 @@ if (dev) {
     const was = currentVersion(home);
     writeVersion(home, version, files);
     activate(home, version);
+    // A switch the updater left in progress is over: its watchdog must not undo this install.
+    supersedeForInstall(home, version);
     pruneVersions(home, [version, ...(was ? [was] : [])]);
     return was;
   });

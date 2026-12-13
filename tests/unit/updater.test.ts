@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog } from '../../bridge/updater.ts';
-import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, RELEASE_MARKER } from '../../bridge/layout.ts';
+import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall } from '../../bridge/updater.ts';
+import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, assertManagedLayout, withUpdateLock, RELEASE_MARKER } from '../../bridge/layout.ts';
 import { tarballName, bundleName } from '../../bridge/release.ts';
 import { FakeSigstore, OVERTAKE_IDENTITY } from './fake-sigstore.ts';
 import { releaseFiles, signedRelease } from './release-fixture.ts';
@@ -130,7 +130,7 @@ test('a newer verified release is unpacked, waits while an agent holds a Space, 
     assert.equal(s.switch?.phase, 'applied');
     assert.equal(next.u.state().status, 'updated');
     assert.equal(next.u.state().previous, OLD);
-    assert.deepEqual(readdirSync(layout(home).versions).sort(), [OLD, NEW], 'the previous version stays for rollback');
+    assert.deepEqual(readdirSync(layout(home).versions).filter((n) => !n.startsWith('.')).sort(), [OLD, NEW], 'the previous version stays for rollback');
     assert.equal(await runWatchdog(home, { timeoutMs: 50, pollMs: 10 }), 'nothing');
     assert.equal(currentVersion(home), NEW, 'a confirmed update is not rolled back');
   } finally {
@@ -479,5 +479,173 @@ test('state changed by another process while the lock was awaited is honoured', 
     assert.deepEqual(t.events.watchdogs, []);
   } finally {
     rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+// Review round 2.
+
+test('folders Overtake did not make are never replaced or pruned', () => {
+  const home = mkdtempSync(join(tmpdir(), 'overtake-foreign-'));
+  try {
+    // Say --home pointed at a checkout: its source extension/ folder is not ours.
+    mkdirSync(join(home, 'extension'));
+    writeFileSync(join(home, 'extension', 'main.ts'), 'source');
+    assert.throws(() => assertManagedLayout(home), /Refusing to replace .*extension/);
+    assert.throws(() => writeVersion(home, OLD, releaseFiles(OLD)), /Refusing/);
+    assert.equal(existsSync(layout(home).versions), false, 'nothing written');
+    rmSync(join(home, 'extension'), { recursive: true });
+    // A versions/ folder with other things in it.
+    mkdirSync(join(home, 'versions', 'notes'), { recursive: true });
+    assert.throws(() => writeVersion(home, OLD, releaseFiles(OLD)), /Refusing to replace .*versions/);
+    rmSync(join(home, 'versions'), { recursive: true });
+    // Ours: written with markers; a foreign entry added later inside versions/ is left alone.
+    writeVersion(home, OLD, releaseFiles(OLD));
+    activate(home, OLD);
+    writeVersion(home, NEW, releaseFiles(NEW));
+    mkdirSync(join(home, 'versions', '0.0.1'));
+    writeFileSync(join(home, 'versions', '0.0.1', 'keep.txt'), 'not ours');
+    pruneVersions(home, [OLD]);
+    assert.equal(existsSync(layout(home).versionDir(NEW)), false, 'our unused version is pruned');
+    assert.ok(existsSync(join(home, 'versions', '0.0.1', 'keep.txt')), 'a folder without the marker stays');
+    // A version folder without the marker is not replaced either.
+    assert.throws(() => writeVersion(home, '0.0.1', releaseFiles('0.0.1')), /Refusing/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a download never replaces a version installed by hand meanwhile', async () => {
+  const home = installedHome();
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    const t = updater(home, OLD, { fetch: gh.fetchFn });
+    await t.u.onExtensionReady(OLD, true);
+    // The person installs NEW from a checkout while the OLD broker still runs.
+    writeVersion(home, NEW, releaseFiles(NEW));
+    activate(home, NEW);
+    writeFileSync(join(layout(home).versionDir(NEW), 'from-checkout.txt'), 'manual');
+    await t.u.maybeCheck(true);
+    assert.ok(existsSync(join(layout(home).versionDir(NEW), 'from-checkout.txt')), 'the active folder was not replaced');
+    assert.equal(loadState(home).pending, null);
+    assert.equal(currentVersion(home), NEW);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an install by hand during the watchdog window supersedes the switch: the watchdog stands down', async () => {
+  const t = await pendingUpdate();
+  try {
+    assert.equal(await t.u.tryApply(), true);
+    const watchdog = runWatchdog(t.home, { timeoutMs: 3000, pollMs: 10 });
+    // The installer, under the update lock, activates a version and supersedes the switch.
+    writeVersion(t.home, '0.4.0', releaseFiles('0.4.0'));
+    await withUpdateLock(t.home, () => {
+      activate(t.home, '0.4.0');
+      supersedeForInstall(t.home, '0.4.0');
+    });
+    assert.equal(await watchdog, 'confirmed');
+    assert.equal(currentVersion(t.home), '0.4.0', 'not undone');
+    assert.deepEqual(loadState(t.home).bad, []);
+    assert.equal(loadState(t.home).switch?.phase, 'superseded');
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('a rollback keeps the bad version\'s folder while a live MCP server runs from it', async () => {
+  const t = await pendingUpdate();
+  try {
+    assert.equal(await t.u.tryApply(), true);
+    // An MCP server started through current during the window: it runs from NEW.
+    const unmark = markVersionInUse(t.home, join(t.home, 'current', 'mcp', 'server.mjs'));
+    assert.equal(await runWatchdog(t.home, { timeoutMs: 50, pollMs: 10 }), 'rolled-back');
+    assert.equal(currentVersion(t.home), OLD);
+    assert.deepEqual(loadState(t.home).bad, [NEW]);
+    assert.ok(existsSync(join(layout(t.home).versionDir(NEW), 'mcp', 'server.mjs')), 'kept while in use');
+    unmark();
+    pruneVersions(t.home, [OLD]);
+    assert.equal(existsSync(layout(t.home).versionDir(NEW)), false, 'removed once unused');
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('a broker still connected when the watchdog rolls it back asks for the reload itself', async () => {
+  const t = await pendingUpdate();
+  try {
+    assert.equal(await t.u.tryApply(), true);
+    // The NEW broker comes up, but the extension that connects is not NEW: no confirmation.
+    const late = updater(t.home, NEW);
+    await late.u.onExtensionReady(OLD, true);
+    assert.equal(loadState(t.home).switch?.phase, 'switched');
+    assert.equal(await runWatchdog(t.home, { timeoutMs: 50, pollMs: 10 }), 'rolled-back');
+    // No reconnect: the next scheduled round notices.
+    await late.u.tick();
+    assert.deepEqual(late.events.reloads, [`rolled back to ${OLD}`]);
+    await late.u.tick();
+    assert.equal(late.events.reloads.length, 1, 'once');
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('the extension declining the reload puts this version back at once and keeps the update pending', async () => {
+  const idleCalls: (boolean | undefined)[] = [];
+  const t = await pendingUpdate({ isIdle: async (reserve) => { idleCalls.push(reserve); return true; } });
+  try {
+    assert.equal(await t.u.tryApply(), true);
+    assert.deepEqual(idleCalls, [undefined, true], 'the last idle answer reserves the extension for the switch');
+    assert.equal(currentVersion(t.home), NEW);
+    await t.u.onReloadDeclined('an agent holds a Space');
+    assert.equal(currentVersion(t.home), OLD);
+    assert.equal(ext(t.home, 'background.js'), `// background ${OLD}\n`);
+    const s = loadState(t.home);
+    assert.equal(s.switch, null);
+    assert.equal(s.pending, NEW);
+    assert.match(s.message ?? '', /waits: an agent holds a Space/);
+    assert.equal(t.events.ended, 1, 'requests are taken again and the reservation is lifted');
+    assert.equal(await runWatchdog(t.home, { timeoutMs: 50, pollMs: 10 }), 'nothing');
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('a request that arrives with the reserved idle answer lifts the reservation again', async () => {
+  const t = await pendingUpdate({ beginSwitch: () => false });
+  try {
+    assert.equal(await t.u.tryApply(), false);
+    assert.equal(t.events.ended, 1);
+    assert.equal(currentVersion(t.home), OLD);
+  } finally {
+    rmSync(t.home, { recursive: true, force: true });
+  }
+});
+
+test('a check that cannot clear its staging folder still leaves the updater usable', async () => {
+  const home = installedHome();
+  let locked = '';
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW), { tag_name: 'v0.9.9' });
+    // While the check runs, staging gets a folder it cannot remove.
+    const fetchFn = (async (u: URL | string, init?: RequestInit) => {
+      locked = join(layout(home).staging, 'locked');
+      mkdirSync(locked, { recursive: true });
+      writeFileSync(join(locked, 'f'), 'x');
+      chmodSync(locked, 0o500);
+      return gh.fetchFn(u, init);
+    }) as typeof fetch;
+    const logs: string[] = [];
+    const t = updater(home, OLD, { fetch: fetchFn, log: (...a) => logs.push(a.join(' ')) });
+    await t.u.onExtensionReady(OLD, true);
+    await t.u.maybeCheck(true);
+    assert.ok(logs.some((l) => l.includes('cannot clear staging')), logs.join('\n'));
+    chmodSync(locked, 0o700);
+    const before = gh.requests.length;
+    await t.u.maybeCheck(true);
+    assert.ok(gh.requests.length > before, 'the next check runs');
+  } finally {
+    if (locked && existsSync(locked)) chmodSync(locked, 0o700);
+    rmSync(home, { recursive: true, force: true });
   }
 });

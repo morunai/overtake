@@ -212,13 +212,17 @@ function onExtensionMessage(msg: ExtensionToBroker) {
     case 'idle':
       idleWaiters.get(msg.id)?.(msg.idle === true);
       return;
+    case 'reloadDeclined':
+      log('update: the extension declined the reload:', String(msg.reason).slice(0, 200));
+      void updater?.onReloadDeclined(String(msg.reason).slice(0, 200)).catch((e) => log('update:', String(e)));
+      return;
     case 'pong':
       return;
   }
 }
 
 /** No command in flight and, by the extension's own account, no Space held by an agent. */
-function extensionIdle(): Promise<boolean> {
+function extensionIdle(reserve = false): Promise<boolean> {
   if (!extensionReady || pending.size) return Promise.resolve(false);
   const id = nextIdleId++;
   return new Promise((resolve) => {
@@ -229,7 +233,7 @@ function extensionIdle(): Promise<boolean> {
     };
     const timer = setTimeout(() => done(false), 3000);
     idleWaiters.set(id, done);
-    sendToExtension({ t: 'idle?', id });
+    sendToExtension({ t: 'idle?', id, reserve });
   });
 }
 
@@ -328,6 +332,7 @@ const updater: Updater | null = server ? new Updater({
   },
   endSwitch: () => {
     switching = false;
+    sendToExtension({ t: 'unreserve' });
   },
   requestReload: (reason) => {
     sendToExtension({ t: 'reload', reason });

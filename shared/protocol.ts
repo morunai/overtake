@@ -242,7 +242,9 @@ export type BrokerToExtension =
   // Auto-update (docs/auto-update.md). Older extensions ignore these.
   | { t: 'update'; state: UpdateState }
   // Is any Space held by an agent? Answered with 'idle' at once, from the extension's own state.
-  | { t: 'idle?'; id: number }
+  // reserve: if idle, keep it so (no Space is handed to an agent) until 'unreserve' or 30 s.
+  | { t: 'idle?'; id: number; reserve?: boolean }
+  | { t: 'unreserve' }
   // The new release is in place: reload the extension (chrome.runtime.reload), which starts the new broker.
   | { t: 'reload'; reason: string };
 
@@ -256,7 +258,9 @@ export type ExtensionToBroker =
   // Keep new windows from taking the focus for `ms` (GNOME focus guard), before opening a Space.
   // `expires` (epoch ms): the extension stops waiting then, so a later start changes nothing.
   | { t: 'quiet'; id: number; ms: number; expires?: number }
-  | { t: 'idle'; id: number; idle: boolean };
+  | { t: 'idle'; id: number; idle: boolean }
+  // The extension did not reload: an agent holds a Space, or its checkpoint could not be saved.
+  | { t: 'reloadDeclined'; reason: string };
 
 const inputMethods = [
   'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText', 'Input.dispatchDragEvent',

@@ -18,7 +18,7 @@ import { compareVersions, parseVersion } from '../shared/version.ts';
 import type { UpdateState } from '../shared/protocol.ts';
 import { RELEASE_SOURCE, bundleName, tagOf, tarballName } from './release.ts';
 import { verifyRelease } from './update-verify.ts';
-import { activate, checkVersionFolder, currentVersion, layout, pruneVersions, withUpdateLock, writeFileAtomic, writeVersion } from './layout.ts';
+import { activate, checkVersionFolder, currentVersion, layout, pruneVersions, versionsInUse, withUpdateLock, writeFileAtomic, writeVersion } from './layout.ts';
 
 export const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const ROLLBACK_AFTER_MS = 60_000;
@@ -53,7 +53,7 @@ export interface PersistedState {
   /** Downloaded, verified and unpacked, waiting for idle. */
   pending: string | null;
   /** A switch in progress or just finished. */
-  switch: { from: string; to: string; at: number; phase: 'switched' | 'applied' | 'rolled-back'; reloaded?: boolean } | null;
+  switch: { from: string; to: string; at: number; phase: 'switched' | 'applied' | 'rolled-back' | 'superseded'; reloaded?: boolean } | null;
   status: UpdateState['status'];
   message: string | null;
 }
@@ -145,8 +145,9 @@ export interface UpdaterOptions {
   /** False when the broker does not run from an installed release (development layout). */
   installed: boolean;
   log: (...a: unknown[]) => void;
-  /** No Space is held by an agent and no command is in flight. */
-  isIdle: () => Promise<boolean>;
+  /** No Space is held by an agent and no command is in flight. With `reserve`, an idle
+   *  extension also refuses to hand a Space to an agent until the switch ends or 30 s pass. */
+  isIdle: (reserve?: boolean) => Promise<boolean>;
   /** Called right before the switch: stop taking agent requests. False if one arrived. */
   beginSwitch: () => boolean;
   /** The switch failed before the reload: take agent requests again. */
@@ -174,6 +175,8 @@ export class Updater {
   #timers: ReturnType<typeof setInterval>[] = [];
   /** The extension was loaded from ~/.overtake/extension (it reported the release marker). */
   #extensionFromRelease = false;
+  /** Version the connected extension reported, if any. */
+  #extensionVersion: string | null = null;
 
   constructor(o: UpdaterOptions) {
     this.#o = o;
@@ -232,6 +235,7 @@ export class Updater {
    *  error must not take the broker (and its agents) down. */
   async tick() {
     try {
+      await this.reconcile();
       await this.maybeCheck();
       await this.tryApply();
     } catch (e) {
@@ -259,6 +263,7 @@ export class Updater {
    *  this version, has the extension reload once more so it runs the restored files. */
   async onExtensionReady(extensionVersion: string, fromRelease: boolean) {
     this.#extensionFromRelease = fromRelease;
+    this.#extensionVersion = extensionVersion;
     if (!this.#o.installed) return;
     let reload = false;
     await withUpdateLock(this.#o.home, () => {
@@ -276,10 +281,8 @@ export class Updater {
         } catch (e) {
           this.#o.log('update: prune failed', String(e));
         }
-      } else if (sw && sw.phase === 'rolled-back' && !sw.reloaded && (sw.to === this.#o.version || (sw.from === this.#o.version && extensionVersion !== this.#o.version))) {
-        // Either this is the rolled-back broker, come up late, or the extension still runs the
-        // rolled-back code: one more reload brings both back to the restored version.
-        sw.reloaded = true;
+      } else if (this.#needsRollbackReload(s)) {
+        s.switch!.reloaded = true;
         saveState(this.#o.home, s);
         reload = true;
       }
@@ -292,6 +295,58 @@ export class Updater {
       this.#o.log('update: reloading the extension after the rollback to', this.#state.switch?.from);
       this.#o.requestReload(`rolled back to ${this.#state.switch?.from}`);
     }
+  }
+
+  /** After a rollback, either this is the rolled-back broker (come up late, or still connected
+   *  when the watchdog acted), or the extension still runs the rolled-back code: one more
+   *  reload brings both back to the restored version. Once. */
+  #needsRollbackReload(s: PersistedState): boolean {
+    const sw = s.switch;
+    if (!sw || sw.phase !== 'rolled-back' || sw.reloaded) return false;
+    if (sw.to === this.#o.version) return true;
+    return sw.from === this.#o.version && this.#extensionVersion !== null && this.#extensionVersion !== this.#o.version;
+  }
+
+  /** Takes in what other processes did (a rollback by the watchdog) while the extension stays
+   *  connected: a rolled-back broker asks for the reload itself, without waiting for a reconnect. */
+  async reconcile() {
+    if (!this.#o.installed || this.#extensionVersion === null) return;
+    let reload = false;
+    await withUpdateLock(this.#o.home, () => {
+      this.#refresh();
+      if (this.#needsRollbackReload(this.#state)) {
+        this.#state.switch!.reloaded = true;
+        saveState(this.#o.home, this.#state);
+        reload = true;
+      }
+    });
+    if (reload) {
+      this.#o.log('update: the watchdog rolled back to', this.#state.switch?.from, '; reloading the extension');
+      this.#o.requestReload(`rolled back to ${this.#state.switch?.from}`);
+    }
+  }
+
+  /** The extension did not reload (an agent took a Space, or its checkpoint could not be
+   *  saved). Put this version back at once and keep the update pending. */
+  async onReloadDeclined(reason: string) {
+    if (!this.#o.installed) return;
+    await withUpdateLock(this.#o.home, () => {
+      this.#refresh();
+      const sw = this.#state.switch;
+      if (!sw || sw.phase !== 'switched' || sw.from !== this.#o.version) return;
+      try {
+        (this.#o.activate ?? activate)(this.#o.home, sw.from);
+      } catch (e) {
+        // Keep the record: the watchdog restores when its time is up.
+        this.#o.log('update: restore after a declined reload failed', String(e));
+        return;
+      }
+      this.#state.switch = null;
+      this.#state.pending = sw.to;
+      this.#o.log('update: the extension declined the reload (', reason, '); back on', sw.from);
+      this.#set('waiting', `The update to ${sw.to} waits: ${reason}`);
+    });
+    this.#o.endSwitch();
   }
 
   async maybeCheck(force = false) {
@@ -342,9 +397,25 @@ export class Updater {
       }
       // Verify everything in memory first; only then write the files out.
       const { files } = verifyRelease(latest.version, tarball, bundleJson, { trustedRoot: this.#o.trustedRoot });
-      writeVersion(home, latest.version, files);
-      this.#state.pending = latest.version;
-      this.#o.log('update:', latest.version, 'verified and unpacked; waiting until no agent holds a Space');
+      const version = latest.version;
+      // Into versions/ only under the lock, and only while this broker's version is the active
+      // one: an install by hand meanwhile wins, and the active version's folder is never replaced.
+      const committed = await withUpdateLock(home, () => {
+        this.#refresh();
+        const active = currentVersion(home);
+        if (active !== this.#o.version || active === version || this.#state.bad.includes(version)) {
+          this.#o.log('update: not unpacking', version, '; the active install is', active);
+          return false;
+        }
+        writeVersion(home, version, files);
+        this.#state.pending = version;
+        return true;
+      });
+      if (!committed) {
+        this.#set(this.#state.pending ? 'waiting' : 'idle');
+        return;
+      }
+      this.#o.log('update:', version, 'verified and unpacked; waiting until no agent holds a Space');
       this.#set('waiting');
     } catch (e) {
       const err = e as Error & { code?: string };
@@ -352,8 +423,13 @@ export class Updater {
       this.#o.log('update: check failed', err.code ?? '', err.message);
       this.#set(verification ? 'failed' : (this.#state.pending ? 'waiting' : 'idle'), verification ? `Update failed verification: ${err.message}` : `Last check failed: ${err.message}`);
     } finally {
-      rmSync(staging, { recursive: true, force: true });
-      this.#busy = false;
+      try {
+        rmSync(staging, { recursive: true, force: true });
+      } catch (e) {
+        this.#o.log('update: cannot clear staging', String(e));
+      } finally {
+        this.#busy = false;
+      }
     }
   }
 
@@ -397,8 +473,11 @@ export class Updater {
         }
         // Waiting for the lock takes time, in which an agent may have claimed a Space: ask
         // again, and stop taking requests in the same turn as the answer.
-        if (!(await this.#o.isIdle())) return false;
-        if (!this.#o.beginSwitch()) return false;
+        if (!(await this.#o.isIdle(true))) return false;
+        if (!this.#o.beginSwitch()) {
+          this.#o.endSwitch();
+          return false;
+        }
         // The rollback must exist before anything changes: the switch record on disk, then a
         // running watchdog that has read it.
         this.#state.switch = { from, to, at: this.#now, phase: 'switched' };
@@ -470,7 +549,9 @@ export async function runWatchdog(home: string, opts: { timeoutMs?: number; poll
     s.message = `${s.switch.to} did not start within ${Math.round(timeoutMs / 1000)} s; back on ${s.switch.from}. It will not be tried again.`;
     s.pending = null;
     saveState(home, s);
-    rmSync(layout(home).versionDir(s.switch.to), { recursive: true, force: true });
+    // A live MCP server started from the bad version (through current, during the window)
+    // still loads files from it: leave it then; a later prune removes it once unused.
+    if (!versionsInUse(home).has(s.switch.to)) rmSync(layout(home).versionDir(s.switch.to), { recursive: true, force: true });
     return 'rolled-back';
   });
 }
@@ -519,3 +600,23 @@ export function spawnWatchdog(home: string, brokerFile: string | undefined, time
 
 /** What the watchdog prints on stdout once it watches a switch. */
 export const WATCHDOG_READY = 'overtake-watchdog-ready';
+
+/** A manual install (scripts/install.mjs, under the update lock) supersedes any switch in
+ *  progress: its watchdog stands down instead of undoing the install, and a pending update
+ *  that is not newer than the installed version is dropped. */
+export function supersedeForInstall(home: string, installed: string) {
+  const s = loadState(home);
+  let changed = false;
+  if (s.switch && s.switch.phase === 'switched') {
+    s.switch.phase = 'superseded';
+    changed = true;
+  }
+  if (s.pending && compareVersions(s.pending, installed) <= 0) {
+    s.pending = null;
+    changed = true;
+  }
+  if (!changed) return;
+  s.status = 'idle';
+  s.message = null;
+  saveState(home, s);
+}
