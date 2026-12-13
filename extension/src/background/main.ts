@@ -4,7 +4,7 @@
 
 import { reclaimFor, mayReclaim, restorableUrl, reopenableUrl, parseCheckpoint, expired, liveMatch, type Reclaim, type SavedSpace, type SpaceCheckpoint } from './space-recovery.ts';
 import { DebuggerManager } from './debugger.ts';
-import { closeTabs, closeWindow, type CloseHost, type CloseOutcome } from './close-window.ts';
+import { closeTabs, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
 import { FrameInput, type FrameRoute } from './frame-input.ts';
@@ -441,10 +441,6 @@ function addTab(s: Space, entry: Parameters<Space['tabs']['set']>[1]) {
 const closingSpaces = new Map<number, { code: string; message: string }>();
 /** Closes in progress, so a second one (the human's, say) waits for the first. */
 const closesRunning = new Map<number, Promise<unknown>>();
-/** Windows that were asked to close and did not: the browser's question may still be open. */
-const refusedWindows = new Set<number>();
-// Brave asks before closing a window with several tabs; see close-window.ts.
-const isBrave = !!(navigator as { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.some((b) => b.brand === 'Brave');
 
 /** Overtake's own pages (the overview, for one) hold nothing of the user's. A tab navigating
  *  away still reports the extension URL until the navigation commits, with its destination in
@@ -454,8 +450,9 @@ function isOwnPage(t: chrome.tabs.Tab): boolean {
   return (t.url ?? '').startsWith(own) && (!t.pendingUrl || t.pendingUrl.startsWith(own));
 }
 
-/** Close a Space's window for its agent or for the human. The Space ends only once the window
- *  is gone; otherwise it stays as it is and the outcome says which tabs are still open. */
+/** Close a Space's window for its agent or for the human, tab by tab (see close-window.ts).
+ *  The Space ends only once the window is gone; otherwise it stays as it is and the outcome
+ *  says which tabs are still open. */
 async function closeSpace(s: Space, by: { agent: string } | 'human', message: string): Promise<CloseOutcome> {
   while (closesRunning.has(s.id)) await closesRunning.get(s.id);
   const ended = () => spaces.get(s.id) !== s;
@@ -476,7 +473,6 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
       // The person closing their Space closes all of it, as a window close would.
       return w && (w.tabs ?? []).flatMap((t) => t.id === undefined ? [] : [{ id: t.id, mine: by === 'human' || s.tabs.get(t.id)?.openedBy === 'agent' || isOwnPage(t) }]);
     },
-    removeWindow: () => chrome.windows.remove(windowId),
     removeTab: (id) => {
       asked.add(id);
       agentClosingTabs.add(id);
@@ -492,28 +488,16 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
     const now = await host.tabs();
     if (!now) return gone;
     const before: CloseOutcome = { gone: false, kept: now.filter((t) => !t.mine).map((t) => t.id), left: now.filter((t) => t.mine).map((t) => t.id) };
-    if (by !== 'human') {
-      const refused = refusedWindows.has(windowId);
-      // Brave's question may still be open, and closing the last tab under it crashes Brave.
-      if (refused && isBrave) return before;
-      if (before.kept.length) {
-        // Human tabs are protected: close only the agent's tabs (and Overtake pages).
-        executorFor(s).cancelQueued(ErrorCode.SPACE_CLOSED, 'The space is being closed.');
-        return closeTabs(host, { windowRefused: refused });
-      }
+    if (by !== 'human' && before.kept.length) {
+      // Human tabs are protected: close only the agent's tabs (and Overtake pages).
+      executorFor(s).cancelQueued(ErrorCode.SPACE_CLOSED, 'The space is being closed.');
+      return closeTabs(host);
     }
     closingSpaces.set(s.id, { code: ErrorCode.SPACE_CLOSED, message });
-    if (isBrave) {
-      const r = await closeTabs(host);
-      if (!r.gone && by === 'human' && !ended()) await stopAgent(s);
-      return r;
-    }
-    // The human wants the agent out whether or not the window closes. Under Brave's question,
-    // an agent still at work could also crash the browser by closing its last tab.
-    const r = await closeWindow(host, by === 'human' ? () => ended() ? Promise.resolve() : stopAgent(s) : undefined);
-    if (r.gone) return r;
-    refusedWindows.add(windowId);
-    return by === 'human' ? r : closeTabs(host, { windowRefused: true });
+    const r = await closeTabs(host);
+    // The human wanted the agent out whether or not the window closes.
+    if (!r.gone && by === 'human' && !ended()) await stopAgent(s);
+    return r;
   };
   const running = close();
   closesRunning.set(s.id, running.catch(() => {}));
@@ -1236,7 +1220,6 @@ chrome.tabs.onActivated.addListener(lifecycle(({ tabId, windowId }) => {
 }));
 
 chrome.windows.onRemoved.addListener(lifecycle((windowId) => {
-  refusedWindows.delete(windowId);
   const s = spaceOfWindow(windowId);
   if (!s) return;
   const closing = closingSpaces.get(s.id);
