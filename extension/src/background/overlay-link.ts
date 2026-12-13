@@ -17,6 +17,8 @@ export interface OverlayState {
   /** The agent is recording this page: the dock and effects hide (the human's mouse peeks the
    *  dock), clean also hides the agent cursor. The shield keeps blocking input. */
   recording: 'live' | 'clean' | null;
+  /** The handed-off tab is shown on the person's phone (remote handoff): the dock offers Take over. */
+  remote?: boolean;
 }
 
 export type PointerKind = 'mouse' | 'pen';

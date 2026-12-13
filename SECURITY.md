@@ -33,7 +33,12 @@ Problems in Overtake's own protections, for example:
   being unable to take back control;
 - bypassing the CDP policy (for example profile-wide cookie access or browser shutdown);
 - web page content being able to send commands to the extension, broker or MCP server;
-- the token or other secrets appearing in logs, screenshots or tool results.
+- the token or other secrets appearing in logs, screenshots or tool results;
+- the remote handoff page (when turned on): reaching it from anywhere but 127.0.0.1, using a
+  link twice or after it ended, acting on another Space or outside the handoff, or the person's
+  input reaching the agent. An agent that runs code on the computer (a shell, or `browser_run`,
+  which is not a sandbox) opening its own link is a known limit
+  ([docs/remote-handoff.md](docs/remote-handoff.md)), not a vulnerability.
 
 ## Out of scope
 

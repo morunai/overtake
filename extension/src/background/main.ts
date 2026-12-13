@@ -10,6 +10,7 @@ import { PanelHub } from './panel-hub.ts';
 import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, InputLedger } from './input-deadline.ts';
+import { RemoteRelay, remoteLog } from './remote.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
@@ -42,6 +43,8 @@ interface Space {
   ownerProof?: string;
   /** Every recovered Space requires its original private proof or a human assignment. */
   reclaim?: Reclaim;
+  /** Bumped by every agent handoff: a remote session belongs to one handoff. Not saved. */
+  handoffSeq?: number;
 }
 
 interface PersistedSpace extends Omit<Space, 'tabs'> {
@@ -296,6 +299,7 @@ function overlayStateFor(s: Space | undefined): OverlayState {
     error: s.error,
     suppressForeignFrames: s.ctl.owner !== null,
     recording: s.recording ?? null,
+    remote: remoteActive(s.id),
   };
 }
 
@@ -392,6 +396,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
     if (prevOwner && prevOwner !== s.ctl.owner) emit(prevOwner, { type: 'control', space: sum });
     pushUi();
     updateBadge();
+    remoteRelay.controlChanged(s.id, REMOTE_END[ev.type] ?? 'left');
   }
   return { ok: true };
 }
@@ -757,6 +762,7 @@ function forgetInputRoutes(tabId: number) {
 }
 
 function detachDebugger(tabId: number) {
+  remoteRelay.tabGone(tabId);
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
@@ -1144,6 +1150,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
 
 function endSpace(s: Space, code: string, message: string) {
   if (spaces.get(s.id) !== s) return; // already ended (window close events race with closeSpace)
+  remoteRelay.endSpace(s.id, 'closed');
   closingSpaces.delete(s.id);
   rememberSpaceGone(s, code, message);
   executors.get(s.id)?.cancelQueued(code, message);
@@ -1162,6 +1169,8 @@ function endSpace(s: Space, code: string, message: string) {
 }
 
 async function stopAgent(s: Space) {
+  // A Stop ends a remote session first, so the page gets its own size back.
+  await remoteRelay.endSpace(s.id, 'stopped');
   applyControl(s, { type: 'HUMAN_STOP' });
   executorFor(s).cancelQueued(ErrorCode.STOPPED, 'The human stopped the agent.');
   s.statusText = 'Stopped';
@@ -1220,6 +1229,7 @@ chrome.tabs.onDetached.addListener(lifecycle((tabId, info) => {
   const s = spaceOfWindow(info.oldWindowId);
   if (!s || !s.tabs.has(tabId)) return;
   s.tabs.delete(tabId);
+  remoteRelay.tabGone(tabId);
   void detachDebugger(tabId);
   broadcastState(tabId, overlayStateFor(undefined));
   refreshTabs(s);
@@ -1247,6 +1257,7 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   if (!s) return;
   const wasManaged = s.tabs.get(tabId)?.managed;
   s.tabs.delete(tabId);
+  remoteRelay.tabGone(tabId);
   const byAgent = agentClosingTabs.delete(tabId);
   // The human closed the Space's last agent tab (tab ✕, "Close group", ...): that is a
   // close of the Space. Leave any remaining window/tabs to the user as a normal window.
@@ -1301,6 +1312,7 @@ chrome.tabs.onActivated.addListener(lifecycle(({ tabId, windowId }) => {
     const info = tabInfo.get(id) || {};
     tabInfo.set(id, { ...info, active: id === tabId });
   }
+  if (remoteActive(s.id)) void chrome.tabs.get(tabId).then((t) => remoteRelay.tabActivated(s.id, tabId, t.openerTabId), () => {});
   persist();
   pushUi();
 }));
@@ -1321,6 +1333,19 @@ function onCdpEvent(tabId: number, sessionId: string | undefined, method: string
   // at once, so a recording never waits on the agent's queue or the broker round trip.
   if (method !== 'Page.screencastFrame' && spaceOfTab(tabId)) panelHub.onCdp(tabId, sessionId, method, params as Record<string, any>);
   if (method === 'Page.screencastFrame') void dbg.send(tabId, 'Page.screencastFrameAck', { sessionId: (params as { sessionId?: number })?.sessionId }, sessionId).catch(() => {});
+  // A tab shown on the person's phone: its frames go only to the broker, never to the agent,
+  // and request bodies (a password the person submits) are left out of what the agent sees.
+  if (!sessionId && method === 'Page.screencastFrame' && remoteRelay.onFrame(tabId, params as never)) return;
+  // While the person uses the tab remotely (and shortly after), its network traffic is theirs:
+  // none of it reaches the agent, and the bodies of those requests cannot be fetched later.
+  if (remoteRelay.showing(tabId)) {
+    if (method.startsWith('Page.screencast')) return;
+    if (method.startsWith('Network.') || method.startsWith('Fetch.')) {
+      const id = (params as { requestId?: unknown } | null)?.requestId;
+      if (typeof id === 'string') protectRequest(tabId, id);
+      return;
+    }
+  }
   const s = spaceOfTab(tabId);
   if (!s?.ctl.owner || !s.ctl.ownerConnected || s.reclaim && !mayReclaim(s.reclaim, s.ctl.owner, agents.get(s.ctl.owner)?.reconnectProof)) return;
   emit(s.ctl.owner, { type: 'cdp', tabId, sessionId, method, params });
@@ -1329,6 +1354,8 @@ function onCdpEvent(tabId: number, sessionId: string | undefined, method: string
 const healing = new Map<number, number>(); // tabId -> recent auto re-attach count
 
 function onDebuggerDetach(tabId: number, reason: string) {
+  remoteRelay.tabGone(tabId);
+  agentMetrics.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
   const s = spaceOfTab(tabId);
@@ -1504,13 +1531,16 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const s = getSpace(args.spaceId);
       const r = applyControl(s, { type: 'AGENT_HANDOFF', agent: agentKey, reason: typeof args.reason === 'string' ? args.reason.slice(0, 200) : undefined });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
+      const handoffId = s.handoffSeq = (s.handoffSeq ?? 0) + 1;
       executorFor(s).cancelQueued(ErrorCode.USER_IN_CONTROL, 'Control was handed to the user.');
       await releaseInterception(s);
-      return summary(s);
+      // The broker binds a remote session to this handoff (and drops the id from the result).
+      return { ...summary(s), handoffId };
     }
 
     case 'space.resume': {
       const s = getSpace(args.spaceId);
+      if (transition(s.ctl, { type: 'AGENT_RESUME', agent: agentKey }).ok && s.ctl.control !== 'AGENT_CONTROL') await remoteRelay.endSpace(s.id, 'resumed');
       const r = applyControl(s, { type: 'AGENT_RESUME', agent: agentKey });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       return summary(s);
@@ -1626,6 +1656,9 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const { space, tabId } = managedTab(agentKey, args.tabId);
       const method = args.method as string;
       const params = (args.params as Record<string, unknown> | undefined) || {};
+      if (BODY_METHODS.has(method) && typeof params.requestId === 'string' && protectedRequests.get(tabId)?.has(params.requestId)) {
+        throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method}: this request was made while the person used the tab remotely; its data is theirs.`);
+      }
       const sessionId = typeof args.sessionId === 'string' ? args.sessionId : undefined;
       const policy = checkCdpMethod(method, params);
       const deadlineMs = typeof args.deadlineMs === 'number' ? Math.min(Math.max(args.deadlineMs, 1000), 300_000) : undefined;
@@ -1645,7 +1678,10 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           return {};
         }
         await dbg.ensureAttached(tabId);
-        return dbg.send(tabId, method, sent, sessionId);
+        const result = await dbg.send(tabId, method, sent, sessionId);
+        if (!sessionId && method === 'Emulation.setDeviceMetricsOverride') agentMetrics.set(tabId, sent);
+        if (!sessionId && method === 'Emulation.clearDeviceMetricsOverride') agentMetrics.delete(tabId);
+        return result;
       }, {
         tabId,
         pausedTimeoutMs: typeof args.pausedTimeoutMs === 'number' ? args.pausedTimeoutMs : undefined,
@@ -1737,6 +1773,8 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
   const s = getSpace(spaceId);
   switch (action) {
     case 'takeover': {
+      // During a handoff a Take over changes no state, but it ends a remote session.
+      await remoteRelay.endSpace(s.id, 'takeover');
       const r = applyControl(s, { type: 'HUMAN_TAKEOVER' });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       executorFor(s).cancelQueued(ErrorCode.USER_IN_CONTROL, 'The human took over this space.');
@@ -1745,6 +1783,8 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
       return summary(s);
     }
     case 'giveback': {
+      // Put the page back to its own size before the agent can see it again.
+      if (transition(s.ctl, { type: 'HUMAN_GIVE_BACK' }).ok) await remoteRelay.endSpace(s.id, 'given-back');
       const r = applyControl(s, { type: 'HUMAN_GIVE_BACK' });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       return summary(s);
@@ -1991,6 +2031,113 @@ chrome.runtime.onConnect.addListener((port) => {
 
 let brokerPort: chrome.runtime.Port | null = null;
 let brokerBackoff = 1000;
+
+// ---------------------------------------------------------------------------
+// Remote handoff (see remote.ts and bridge/remote.ts)
+
+/** The page size an agent set on a tab, to put back after a remote session. */
+const agentMetrics = new Map<number, Record<string, unknown>>();
+const REMOTE_END: Partial<Record<ControlEvent['type'], string>> = {
+  HUMAN_GIVE_BACK: 'given-back', AGENT_RESUME: 'resumed', AGENT_CLAIM: 'resumed', HUMAN_ASSIGN: 'resumed',
+  HUMAN_STOP: 'stopped', HUMAN_TAKEOVER: 'takeover', AGENT_RELEASE: 'left', AGENT_DISCONNECTED: 'left',
+};
+const remoteRelay = new RemoteRelay({
+  control: (spaceId) => spaces.get(spaceId)?.ctl ?? null,
+  handoffId: (spaceId) => spaces.get(spaceId)?.handoffSeq ?? null,
+  handoffTab: async (spaceId) => {
+    const s = spaces.get(spaceId);
+    if (!s || s.windowId === null) return null;
+    const [tab] = await chrome.tabs.query({ windowId: s.windowId, active: true }).catch(() => [] as chrome.tabs.Tab[]);
+    return tab?.id !== undefined && s.tabs.get(tab.id)?.managed ? tab.id : null;
+  },
+  tabInSpace: (spaceId, tabId) => {
+    const t = spaces.get(spaceId)?.tabs.get(tabId);
+    return t ? { managed: t.managed } : null;
+  },
+  activate: async (tabId) => {
+    await chrome.tabs.update(tabId, { active: true });
+  },
+  recording: (spaceId) => !!spaces.get(spaceId)?.recording,
+  cdp: async (tabId, method, params = {}) => {
+    await dbg.ensureAttached(tabId);
+    return dbg.send(tabId, method, params);
+  },
+  cdpIfAttached: (tabId, method, params = {}) => dbg.send(tabId, method, params),
+  giveBack: async (spaceId) => {
+    await handleHuman('giveback', spaceId);
+  },
+  agentMetrics: (tabId) => agentMetrics.get(tabId) ?? null,
+  changed: (spaceId) => {
+    const s = spaces.get(spaceId);
+    if (s) pushOverlay(s);
+  },
+  toBroker: (msg) => brokerSend(msg),
+});
+
+// The relay's recent steps and end reasons (no input, no frames), for tests and bug reports.
+(globalThis as Record<string, unknown>).overtakeRemoteLog = remoteLog;
+
+function remoteActive(spaceId: number): boolean {
+  try {
+    return remoteRelay.active(spaceId);
+  } catch {
+    return false; // before the relay exists (module start)
+  }
+}
+
+/** Requests a tab made while shown remotely: their bodies stay the person's. */
+const protectedRequests = new Map<number, Set<string>>();
+const BODY_METHODS = new Set(['Network.getRequestPostData', 'Network.getResponseBody', 'Network.getResponseBodyForInterception', 'Network.takeResponseBodyForInterceptionAsStream', 'Fetch.getResponseBody', 'Fetch.takeResponseBodyAsStream']);
+function protectRequest(tabId: number, requestId: string) {
+  let set = protectedRequests.get(tabId);
+  if (!set) protectedRequests.set(tabId, (set = new Set()));
+  set.add(requestId);
+  if (set.size > 2000) set.delete(set.values().next().value!);
+}
+
+function onRemote(msg: Extract<BrokerToExtension, { t: 'remote' }>) {
+  if (typeof msg.sid !== 'string') return;
+  void ready.then(async () => {
+    switch (msg.op) {
+      case 'arm': return remoteRelay.arm(msg.sid, Number(msg.spaceId), Number(msg.handoffId));
+      case 'view': return msg.viewport && remoteRelay.view(msg.sid, msg.viewport);
+      case 'unview': return remoteRelay.unview(msg.sid);
+      case 'input': return void (await remoteRelay.input(msg.sid, msg.input));
+      case 'giveback': return remoteRelay.giveBack(msg.sid);
+      case 'end': return remoteRelay.end(msg.sid, msg.reason ?? 'left', false);
+    }
+  }).catch(() => {});
+}
+
+/** Space tabs (agents) must not open the remote page: an agent could otherwise use a link it
+ *  was given to control its own handoff. The broker names the listener's origins. */
+const REMOTE_RULE_BASE = 9100;
+async function blockRemoteOrigins(origins: string[]) {
+  const dnr = chrome.declarativeNetRequest;
+  if (!dnr?.updateSessionRules) {
+    if (origins.length) brokerSend({ t: 'remoteReady', ok: false });
+    return;
+  }
+  const current = await dnr.getSessionRules().catch(() => [] as chrome.declarativeNetRequest.Rule[]);
+  const removeRuleIds = current.map((r) => r.id).filter((id) => id >= REMOTE_RULE_BASE && id < REMOTE_RULE_BASE + 100);
+  const filters = origins.slice(0, 10).flatMap((o) => {
+    const u = new URL(o);
+    const ws = u.protocol === 'https:' ? 'wss:' : 'ws:';
+    return [`|${u.protocol}//${u.host}/`, `|${ws}//${u.host}/`];
+  });
+  const resourceTypes = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object', 'xmlhttprequest', 'ping', 'media', 'websocket', 'other'] as chrome.declarativeNetRequest.ResourceType[];
+  const addRules = filters.map((urlFilter, i) => ({
+    id: REMOTE_RULE_BASE + i, priority: 1,
+    action: { type: 'block' as chrome.declarativeNetRequest.RuleActionType },
+    condition: { urlFilter, resourceTypes },
+  }));
+  const ok = await dnr.updateSessionRules({ removeRuleIds, addRules }).then(() => true, (e) => {
+    console.warn('remote handoff: could not block the remote page in tabs', e);
+    return false;
+  });
+  // The broker gives out links only once agent tabs cannot open them.
+  if (origins.length) brokerSend({ t: 'remoteReady', ok });
+}
 // GNOME focus guard (see bridge/focus-guard.ts): the broker says whether it applies.
 let focusGuard = false;
 let nextQuietId = 1;
@@ -2036,7 +2183,10 @@ function connectBroker() {
   port.onMessage.addListener((msg: BrokerToExtension) => {
     brokerBackoff = 1000;
     if (msg.t === 'ping') brokerSend({ t: 'pong', n: msg.n });
-    else if (msg.t === 'features') focusGuard = msg.focusGuard === true;
+    else if (msg.t === 'features') {
+      focusGuard = msg.focusGuard === true;
+      void blockRemoteOrigins(msg.remote?.origins ?? []);
+    } else if (msg.t === 'remote') onRemote(msg);
     else if (msg.t === 'quietDone') quietWaiters.get(msg.id)?.();
     else if (msg.t === 'agent') onAgent(msg.agentKey, msg.agentName, msg.connected, msg.reconnectProof);
     else if (msg.t === 'req') {
@@ -2049,6 +2199,8 @@ function connectBroker() {
     void chrome.runtime.lastError;
     brokerPort = null;
     focusGuard = false;
+    // The broker's pages and timers are gone with it.
+    void remoteRelay.endAll('broker');
     for (const done of [...quietWaiters.values()]) done();
     for (const [key, a] of agents) if (a.connected) onAgent(key, a.name, false);
     pushUi();

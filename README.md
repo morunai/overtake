@@ -330,6 +330,11 @@ needed.
 | Take over or give back | `Alt+Shift+E` |
 | New Space | `N` on the Spaces overview, or the **New Space** card |
 
+Away from the computer when the agent needs you? With remote handoff turned on, the agent can
+send you a one-time link that shows only the handed-off tab on your phone, through your own
+private network (Tailscale or an SSH tunnel). It is off by default and a prototype; see
+[docs/remote-handoff.md](docs/remote-handoff.md).
+
 ## How it works
 
 <p align="center">
@@ -364,7 +369,10 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
 
 ## Security
 
-- **No network listener.** The broker listens on a unix socket in an owner-only directory.
+- **No network listener by default.** The broker listens on a unix socket in an owner-only
+  directory. The one exception is remote handoff, which you turn on yourself: it binds
+  `127.0.0.1` only and serves a one-time page for one handed-off Space
+  ([docs/remote-handoff.md](docs/remote-handoff.md)).
 - **Token authentication.** Every connection must present a 256-bit token stored with mode 0600.
   It is compared in constant time and redacted from logs.
 - **Origin restriction.** Chrome starts the broker only for the extension's fixed origin.

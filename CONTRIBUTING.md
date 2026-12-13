@@ -23,6 +23,7 @@ regressions elsewhere, and CI runs it on every pull request.
    | Overview, dock, the on-page overlay | `overview.test.ts`, `dock-persistence.test.ts`, `agent-field.test.ts` |
    | Space restore after a restart | `restore-spaces.test.ts` |
    | Broker, protocol, native host | `tests/unit/broker.test.ts`, then any end-to-end file above |
+   | Remote handoff | `tests/unit/remote.test.ts`, `tests/unit/remote-broker.test.ts`, `remote-handoff.test.ts` |
    | GNOME focus guard | `tests/unit/focus-guard.test.ts`; `focus-guard.test.ts` needs a GNOME Wayland session |
 
 3. A new test must fail without your change: revert the fix once, run the test, and put it
@@ -45,7 +46,8 @@ Running the full suite locally (`npm run test:e2e`) takes a few minutes and is r
 
 ## Rules a change must keep
 
-- The security model: no TCP listener, the unix socket and its directory owner-only (0600 and
+- The security model: no TCP listener (except the opt-in remote handoff page, bound to
+  127.0.0.1 only), the unix socket and its directory owner-only (0600 and
   0700), token authentication, the CDP deny-list and site scope, the input gate, and the control
   state machine. If a test fails because of one of these, fix the cause, not the policy.
 - Tests are not skipped, deleted or loosened to get green. A test that cannot run on a platform

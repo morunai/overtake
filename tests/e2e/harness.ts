@@ -10,7 +10,7 @@
 //    connection: they behave like a person clicking the page or the dock.
 
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -149,7 +149,8 @@ export class Harness {
     this.softwareWebGL = softwareWebGL;
   }
 
-  async start({ headful = process.env.E2E_HEADFUL === '1' } = {}) {
+  /** settings: written to the test home's settings.json before Chrome starts the broker. */
+  async start({ headful = process.env.E2E_HEADFUL === '1', settings }: { headful?: boolean; settings?: Record<string, unknown> } = {}) {
     requireBrowser();
     // Reuse a test site that is already running (e.g. `npm run test-site`), if it serves these
     // pages with their cross-site frames on this port (an older copy leaves the placeholder).
@@ -164,6 +165,7 @@ export class Harness {
     this.profile = mkdtempSync(join(tmpdir(), 'overtake-chrome-'));
     this.home = mkdtempSync(join(tmpdir(), 'overtake-home-'));
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--browser', E2E_BROWSER, '--user-data-dir', this.profile, '--home', this.home, '--test-profile-without-keychain'], { stdio: 'pipe' });
+    if (settings) writeFileSync(join(this.home, 'settings.json'), JSON.stringify(settings));
     await this.launchChrome(headful);
     const sock = join(this.home, 'run', 'broker.sock');
     // The broker can accept clients before the worker is ready. Only the worker answers hello.
