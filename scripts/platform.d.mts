@@ -19,6 +19,8 @@ export declare function browserRegistrations(os?: string, home?: string, env?: R
 export declare function registrationWarning(registrations: BrowserRegistration[]): string;
 export declare function nativeHostsDir(os?: string, home?: string, env?: Record<string, string | undefined>, browser?: string): string;
 export declare function sharesHostsWith(browser: string, os?: string, home?: string, env?: Record<string, string | undefined>): string[];
+export declare function parseOptions(argv: string[], spec?: { values?: string[]; flags?: string[]; positionals?: number }): { options: Record<string, string>; flags: Set<string>; positionals: string[] };
+export declare function isolatedProfileRefusal(browser: string, os?: string): string;
 export interface UserDataDirLaunch { hostDir: string; env: Record<string, string>; args: string[] }
 export declare function userDataDirLaunch(browser: string, userDataDir: string, os?: string): UserDataDirLaunch;
 export declare function stableNodePath(execPath?: string, real?: (path: string) => string): string;

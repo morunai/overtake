@@ -184,14 +184,48 @@ export function sharesHostsWith(browser, os = platform(), home = homedir(), env 
   return Object.entries(BROWSERS).filter(([key]) => key !== browser && nativeHostsDir(os, home, env, key) === dir).map(([, info]) => info.displayName);
 }
 
+/** Parse --name value, --name=value and bare flags strictly: an option the script does not
+ *  know is an error, so a typo cannot fall back to a default (and uninstall Chrome's host). */
+export function parseOptions(argv, { values = [], flags = [], positionals = 0 } = {}) {
+  const options = {};
+  const set = new Set();
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
+    const name = eq > 0 ? arg.slice(0, eq) : arg;
+    if (values.includes(name)) {
+      const value = eq > 0 ? arg.slice(eq + 1) : argv[++i];
+      if (!value || eq < 0 && value.startsWith('--')) throw new Error(`${name} requires a value.`);
+      options[name] = value;
+    } else if (flags.includes(arg)) set.add(arg);
+    else if (!arg.startsWith('-') && rest.length < positionals) rest.push(arg);
+    else throw new Error(`Unknown option ${JSON.stringify(arg)}. Known: ${[...values, ...flags].join(', ')}.`);
+  }
+  return { options, flags: set, positionals: rest };
+}
+
+/** Why a long-lived isolated profile (isolated-chrome.mjs) cannot use this browser here, or ''.
+ *  On macOS Brave can only be pointed at a private native host by moving the home folder it
+ *  sees, which leaves it without the login Keychain; the mock keychain that works around that
+ *  would keep the profile's cookies and saved passwords outside the Keychain. Fine for the
+ *  throwaway test profiles, not for one meant for real sign-ins. */
+export function isolatedProfileRefusal(browser, os = platform()) {
+  if (browser === 'brave' && os === 'darwin') {
+    return 'Isolated mode does not support Brave on macOS: Brave reads native hosts from one fixed folder, and pointing it elsewhere would leave the profile without the Keychain protecting its cookies and saved passwords. Use Chrome for an isolated profile on macOS.';
+  }
+  return '';
+}
+
 /** How to start a browser with --user-data-dir=DIR so it finds a native host registered for
  *  that launch only: the host directory to install into, plus environment and switches.
  *  Chrome reads DIR/NativeMessagingHosts; Chromium and Edge are assumed to do the same. Brave
  *  does not (see BROWSERS), so it is started with its per-user folder moved inside DIR:
  *  XDG_CONFIG_HOME on Linux, and on macOS CFFIXED_USER_HOME, which overrides the home directory
  *  Apple's frameworks report, with a mock keychain because that home has no login keychain.
- *  Other per-user files (for example Downloads on macOS) move with it. The macOS variant has
- *  not been tried by hand; the Brave macOS job in the full CI tier is its check. */
+ *  Other per-user files (for example Downloads on macOS) move with it. The mock keychain keeps
+ *  cookies and passwords out of the Keychain, so the macOS variant is for disposable test
+ *  profiles only (see isolatedProfileRefusal). */
 export function userDataDirLaunch(browser, userDataDir, os = platform()) {
   const info = browserInfo(browser);
   if (!info.ignoresUserDataDirHosts) return { hostDir: join(userDataDir, 'NativeMessagingHosts'), env: {}, args: [] };

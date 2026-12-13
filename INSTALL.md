@@ -104,9 +104,11 @@ where Brave reads it:
   instead of `~/.config` when set; the browser must use the same value).
 
 Brave reads this per-user folder even when started with `--user-data-dir`. Isolated mode and the
-e2e tests therefore start Brave with that folder moved inside their profile (`XDG_CONFIG_HOME` on
-Linux, `CFFIXED_USER_HOME` and `--use-mock-keychain` on macOS); see `userDataDirLaunch` in
-`scripts/platform.mjs`. The macOS variant is checked only by the Brave macOS job in CI.
+e2e tests therefore start Brave with that folder moved inside their profile; see
+`userDataDirLaunch` in `scripts/platform.mjs`. On Linux this sets `XDG_CONFIG_HOME`. On macOS it
+needs `CFFIXED_USER_HOME` and `--use-mock-keychain`, which keeps cookies and saved passwords out
+of the Keychain. That is fine for the throwaway e2e profiles but not for a profile with real
+sign-ins, so isolated mode refuses Brave on macOS; use Chrome for an isolated profile there.
 
 In step 5, tell the person to open `brave://extensions` in Brave, then follow the same Developer
 mode and **Load unpacked** steps. Keep Brave running while doctor waits for the extension.

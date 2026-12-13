@@ -200,9 +200,10 @@ node scripts/isolated-chrome.mjs research
 
 It prints the `claude mcp add` command for that instance.
 Pass `--browser brave`, `--browser edge` or `--browser chromium` to select another browser.
-Brave ignores `--user-data-dir` when it looks for native hosts, so the launcher starts it with its
-per-user folders moved inside the isolated profile. On macOS that moves the home folder Brave sees,
-so downloads may land there too.
+A named profile stays with the browser that created it; use another name for another browser.
+Brave ignores `--user-data-dir` when it looks for native hosts, so on Linux the launcher starts it
+with its per-user folders moved inside the isolated profile. On macOS that would also take the
+profile's cookies and saved passwords out of the Keychain, so isolated mode refuses Brave there.
 
 ## Tools
 

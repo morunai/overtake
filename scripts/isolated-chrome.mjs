@@ -14,33 +14,54 @@
 // exits when Chrome exits (Chrome also exits if the launcher is killed).
 
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { browserInfo, browserPath, userDataDirLaunch } from './platform.mjs';
+import { BROWSERS, browserInfo, browserPath, isolatedProfileRefusal, parseOptions, userDataDirLaunch } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const args = process.argv.slice(2);
-const name = args.find((a, i) => !a.startsWith('--') && !['--url', '--browser'].includes(args[i - 1]));
-if (!name || !/^[\w-]{1,40}$/.test(name)) {
-  console.error('usage: node scripts/isolated-chrome.mjs <name> [--browser chrome|brave|edge|chromium] [--headless] [--url URL]   (name: letters, digits, - or _)');
+const usage = 'usage: node scripts/isolated-chrome.mjs <name> [--browser chrome|brave|edge|chromium] [--headless] [--url URL]   (name: letters, digits, - or _)';
+let parsed;
+try {
+  parsed = parseOptions(process.argv.slice(2), { values: ['--browser', '--url'], flags: ['--headless'], positionals: 1 });
+} catch (e) {
+  console.error(`${e.message}\n${usage}`);
   process.exit(2);
 }
-const headless = args.includes('--headless');
-const browser = args.includes('--browser') ? args[args.indexOf('--browser') + 1] : 'chrome';
-if (!browser || browser.startsWith('--')) throw new Error('--browser requires a value.');
+const name = parsed.positionals[0];
+if (!name || !/^[\w-]{1,40}$/.test(name)) {
+  console.error(usage);
+  process.exit(2);
+}
+const headless = parsed.flags.has('--headless');
+const browser = parsed.options['--browser'] || 'chrome';
 const info = browserInfo(browser);
+const refusal = isolatedProfileRefusal(browser);
+if (refusal) {
+  console.error(refusal);
+  process.exit(1);
+}
+const url = parsed.options['--url'] || 'about:blank';
+const base = process.env.OVERTAKE_ISOLATED_ROOT || join(homedir(), '.overtake', 'isolated');
+const dir = join(base, name);
+const home = join(dir, 'state');
+const profile = join(dir, 'profile');
+// One profile belongs to one browser: different Chromium browsers and versions need not read
+// each other's profiles. Profiles from before this record are Chrome's.
+const marker = join(dir, 'browser');
+const owner = existsSync(marker) ? readFileSync(marker, 'utf8').trim() : existsSync(profile) ? 'chrome' : null;
+if (owner && owner !== browser) {
+  console.error(`The isolated profile "${name}" belongs to ${BROWSERS[owner]?.displayName ?? owner}. Start it with --browser ${owner}, or pick another name for ${info.displayName}.`);
+  process.exit(1);
+}
 const CHROME = browserPath(browser);
 if (!CHROME || !existsSync(CHROME)) {
   console.error(`${info.displayName} was not found; set ${browser.toUpperCase()}_PATH.`);
   process.exit(1);
 }
-const url = args.includes('--url') ? args[args.indexOf('--url') + 1] : 'about:blank';
-const base = process.env.OVERTAKE_ISOLATED_ROOT || join(homedir(), '.overtake', 'isolated');
-const home = join(base, name, 'state');
-const profile = join(base, name, 'profile');
 mkdirSync(profile, { recursive: true, mode: 0o700 });
+if (!owner) writeFileSync(marker, `${browser}\n`, { mode: 0o600 });
 
 execFileSync(process.execPath, [join(root, 'scripts', 'install.mjs'), '--browser', browser, '--user-data-dir', profile, '--home', home], { stdio: 'ignore' });
 

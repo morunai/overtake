@@ -57,7 +57,12 @@ function installFixture() {
   for (const dir of ['bridge', 'node_modules']) symlinkSync(join(root, dir), join(fixture, dir), 'dir');
   const userHome = join(fixture, 'user');
   const state = join(fixture, 'state');
-  const env = { ...process.env, HOME: userHome, XDG_CONFIG_HOME: '', CHROME_CONFIG_HOME: '' };
+  // No real browser of this machine counts: which are installed changes how a shared
+  // manifest is named.
+  const env = {
+    ...process.env, HOME: userHome, XDG_CONFIG_HOME: '', CHROME_CONFIG_HOME: '',
+    CHROME_PATH: join(fixture, 'no-chrome'), BRAVE_PATH: join(fixture, 'no-brave'), EDGE_PATH: join(fixture, 'no-edge'), CHROMIUM_PATH: join(fixture, 'no-chromium'),
+  };
   const run = (...args: string[]) => spawnSync(process.execPath, [join(fixture, 'scripts', 'install.mjs'), '--home', state, '--skip-build', ...args], { env, encoding: 'utf8' });
   return { fixture, userHome, state, run };
 }
@@ -164,6 +169,24 @@ test('installer keeps user-data-dir and home independent of browser selection', 
   const removed = run('--browser', 'brave', '--user-data-dir', profile, '--uninstall');
   assert.equal(removed.status, 0, removed.stderr);
   assert.equal(existsSync(join(launch.hostDir, 'dev.overtake.broker.json')), false);
+});
+
+test('installer accepts --option=value, and refuses an unknown option before removing anything', () => {
+  const { userHome, run } = installFixture();
+  const manifest = (browser: string) => join(nativeHostsDir(platform(), userHome, {}, browser), 'dev.overtake.broker.json');
+  assert.equal(run().status, 0);
+  assert.equal(run('--browser=edge').status, 0);
+  assert.ok(existsSync(manifest('edge')));
+  // The = form used to be ignored, and the uninstall then removed Chrome's registration.
+  assert.equal(run('--uninstall', '--browser=edge').status, 0);
+  assert.equal(existsSync(manifest('edge')), false);
+  assert.ok(existsSync(manifest('chrome')), "Chrome's registration stays");
+  for (const args of [['--uninstall', '--browsers', 'edge'], ['--uninstall', 'edge'], ['--uninstall', '-b', 'edge']]) {
+    const r = run(...args);
+    assert.notEqual(r.status, 0, args.join(' '));
+    assert.match(r.stderr, /Unknown option/);
+    assert.ok(existsSync(manifest('chrome')), `${args.join(' ')} removed nothing`);
+  }
 });
 
 test('installer refuses invalid browser options before writing state', () => {

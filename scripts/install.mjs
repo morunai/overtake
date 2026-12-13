@@ -18,15 +18,13 @@ import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { shellQuote } from './shell-quote.mjs';
-import { browserInfo, browserRegistrations, registrationWarning, nativeHostsDir, sharesHostsWith, stableNodePath, userDataDirLaunch } from './platform.mjs';
+import { browserInfo, browserRegistrations, registrationWarning, nativeHostsDir, parseOptions, sharesHostsWith, stableNodePath, userDataDirLaunch } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const args = process.argv.slice(2);
-const opt = (n) => {
-  const i = args.indexOf(n);
-  if (i >= 0 && (!args[i + 1] || args[i + 1].startsWith('--'))) throw new Error(`${n} requires a value.`);
-  return i >= 0 ? args[i + 1] : undefined;
-};
+// Strict: an unknown option or form must not fall back to Chrome (and uninstall its host).
+const parsed = parseOptions(process.argv.slice(2), { values: ['--browser', '--host-dir', '--user-data-dir', '--home'], flags: ['--uninstall', '--skip-build'] });
+const opt = (n) => parsed.options[n];
+const args = [...parsed.flags];
 const HOST = 'dev.overtake.broker';
 const extId = readFileSync(join(root, 'keys', 'extension-id.txt'), 'utf8').trim();
 const home = opt('--home') || process.env.OVERTAKE_HOME || join(homedir(), '.overtake');
