@@ -10,12 +10,13 @@ import { join } from 'node:path';
 import { OVERTAKE_VERSION } from '../../shared/version.ts';
 
 const root = join(import.meta.dirname, '..', '..');
-const base = mkdtempSync(join(tmpdir(), 'ot release '));
+// Short names: the broker's socket path must fit macOS's 104-byte limit under the runner's tmpdir.
+const base = mkdtempSync(join(tmpdir(), 'o r-'));
 after(() => rmSync(base, { recursive: true, force: true }));
 
 function checkout() {
   // The installer names the checkout by its real path (macOS: /private/var/...).
-  const fixture = realpathSync(mkdtempSync(join(base, 'checkout-')));
+  const fixture = realpathSync(mkdtempSync(join(base, 'c-')));
   for (const dir of ['scripts', 'keys']) mkdirSync(join(fixture, dir));
   for (const file of ['install.mjs', 'platform.mjs', 'shell-quote.mjs', 'release-files.mjs', 'build.mjs']) copyFileSync(join(root, 'scripts', file), join(fixture, 'scripts', file));
   copyFileSync(join(root, 'keys', 'extension-id.txt'), join(fixture, 'keys', 'extension-id.txt'));
@@ -25,7 +26,7 @@ function checkout() {
     ...process.env, HOME: join(fixture, 'user'), XDG_CONFIG_HOME: '', CHROME_CONFIG_HOME: '',
     CHROME_PATH: join(fixture, 'no-chrome'), BRAVE_PATH: join(fixture, 'no-brave'), EDGE_PATH: join(fixture, 'no-edge'), CHROMIUM_PATH: join(fixture, 'no-chromium'),
   };
-  const home = join(fixture, 'state');
+  const home = join(fixture, 's');
   const run = (...args: string[]) => spawnSync(process.execPath, [join(fixture, 'scripts', 'install.mjs'), '--home', home, ...args], { env, encoding: 'utf8', timeout: 120_000 });
   return { fixture, home, run };
 }
