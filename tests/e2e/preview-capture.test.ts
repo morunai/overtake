@@ -37,7 +37,16 @@ before(async () => {
       return send.apply(chrome.debugger, args);
     };
     const copy = chrome.tabs.captureVisibleTab;
-    chrome.tabs.captureVisibleTab = (...args) => { shots.started++; return copy.apply(chrome.tabs, args); };
+    // shots.slow: windows whose first copy takes 3 s, as on a fresh macOS machine.
+    shots.slow = new Set();
+    shots.copies = {};
+    chrome.tabs.captureVisibleTab = (...args) => {
+      shots.started++;
+      shots.copies[args[0]] = (shots.copies[args[0]] ?? 0) + 1;
+      const copied = copy.apply(chrome.tabs, args);
+      if (!shots.slow.delete(args[0])) return copied;
+      return copied.then((url) => new Promise((resolve) => setTimeout(() => resolve(url), 3000)));
+    };
   })()`);
   ext = await h.extensionPage('overview.html', { background: true });
 });
@@ -99,3 +108,33 @@ test('browser_type says so when the field it clicked did not take the focus', as
   assert.equal((await A.call('browser_type', { tabId, target: '#title', text: 'ab', slowly: true })).value, null);
   assert.equal(await evaluate('keys'), 'ab');
 });
+
+test('a new Space\'s first preview shows even when the copy is slow, and its card is not rebuilt', async () => {
+  // Record card replacements in the overview, then open a Space whose first copy takes 3 s.
+  await h.eval(ext, `(() => {
+    window.__removed = 0;
+    new MutationObserver((ms) => { for (const m of ms) for (const n of m.removedNodes) if (n.classList?.contains('card')) window.__removed++; })
+      .observe(document.getElementById('grid'), { childList: true });
+  })()`);
+  const s = await A.call('spaces_create', { name: 'slow copy', url: `${SITE}/?slow-copy=1` });
+  try {
+    const windowId = await h.eval<number>(sw, `chrome.tabs.get(${s.tabId}).then((t) => t.windowId)`);
+    await h.eval(sw, `shots.slow.add(${windowId})`);
+    const start = Date.now();
+    const card = `document.querySelector('.card[data-space="${s.spaceId}"]')`;
+    for (let i = 0; i < 100 && !(await h.eval(ext, `!!${card}`)); i++) await sleep(50);
+    let shown = 0;
+    let copies = 0;
+    for (let i = 0; i < 200 && !shown; i++) {
+      copies = await h.eval<number>(sw, `shots.copies[${windowId}] ?? 0`);
+      if (await h.eval(ext, `!!${card}?.querySelector('.view img')`)) shown = Date.now() - start;
+      else await sleep(50);
+    }
+    assert.ok(shown > 0, 'the first preview was shown');
+    assert.equal(copies, 1, `the slow first copy itself was shown (after ${shown} ms), not dropped for a later one`);
+    assert.equal(await h.eval(ext, 'window.__removed'), 0, 'the card was patched in place, not rebuilt');
+  } finally {
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+

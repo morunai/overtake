@@ -1735,13 +1735,27 @@ async function capturePreview(s: Space): Promise<void> {
   // page through CDP it changes how the page takes input (with an emulated device, coordinates
   // are divided by its pixel ratio, so an agent click lands elsewhere) and at the end it puts
   // back the device emulation it started with, undoing a reset made meanwhile. This copy runs
-  // beside agent commands without touching the page. When Chrome refuses the copy (a minimized
-  // window) or it does not come, the card keeps its last preview.
-  const dataUrl = await Promise.race([
-    chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).catch(() => null),
-    new Promise<null>((res) => setTimeout(() => res(null), 2500)),
-  ]);
-  if (dataUrl) previews.set(s.id, { dataUrl, at: Date.now() });
+  // beside agent commands without touching the page. When Chrome refuses the copy, the card keeps
+  // its last preview.
+  // The first copy of a window can take seconds (seen on a fresh macOS machine): it is kept and
+  // shown whenever it comes, while the loop goes on after 2.5 s.
+  const copy = chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).then((dataUrl) => {
+    if (!dataUrl) return;
+    previews.set(s.id, { dataUrl, at: Date.now() });
+    postPreviews();
+  }, () => {});
+  await Promise.race([copy, new Promise((res) => setTimeout(res, 2500))]);
+}
+
+function postPreviews() {
+  const msg = { type: 'overtake:previews', previews: Object.fromEntries([...previews].map(([k, v]) => [k, v])) };
+  for (const p of overviewPorts) {
+    try {
+      p.postMessage(msg);
+    } catch {
+      overviewPorts.delete(p);
+    }
+  }
 }
 
 function startPreviews() {
@@ -1761,14 +1775,6 @@ function startPreviews() {
     for (const s of spaces.values()) {
       await capturePreview(s);
       await new Promise((r) => setTimeout(r, 500));
-    }
-    const msg = { type: 'overtake:previews', previews: Object.fromEntries([...previews].map(([k, v]) => [k, v])) };
-    for (const p of overviewPorts) {
-      try {
-        p.postMessage(msg);
-      } catch {
-        overviewPorts.delete(p);
-      }
     }
   };
   void tick();
