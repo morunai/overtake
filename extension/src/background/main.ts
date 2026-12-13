@@ -1730,26 +1730,38 @@ let previewLoop: ReturnType<typeof setInterval> | null = null;
 const overviewPorts = new Set<chrome.runtime.Port>();
 
 async function capturePreview(s: Space): Promise<void> {
-  const active = [...s.tabs.keys()].find((id) => tabInfo.get(id)?.active) ?? [...s.tabs.keys()][0];
-  if (active === undefined) return;
-  let dataUrl: string | null = null;
-  if (dbg.isAttached(active)) {
-    const r = await Promise.race([
-      dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 }).catch(() => null),
-      new Promise<null>((res) => setTimeout(() => res(null), 2500)),
-    ]);
-    if (r?.data) dataUrl = 'data:image/jpeg;base64,' + r.data;
-  }
-  if (!dataUrl && s.windowId !== null) {
-    dataUrl = await chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).catch(() => null);
-  }
+  if (s.windowId === null) return;
+  // A copy of what the window shows, not CDP's Page.captureScreenshot: while Chrome captures a
+  // page through CDP it changes how the page takes input (with an emulated device, coordinates
+  // are divided by its pixel ratio, so an agent click lands elsewhere) and at the end it puts
+  // back the device emulation it started with, undoing a reset made meanwhile. This copy runs
+  // beside agent commands without touching the page. When Chrome refuses the copy (a minimized
+  // window) or it does not come, the card keeps its last preview.
+  const dataUrl = await Promise.race([
+    chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).catch(() => null),
+    new Promise<null>((res) => setTimeout(() => res(null), 2500)),
+  ]);
   if (dataUrl) previews.set(s.id, { dataUrl, at: Date.now() });
 }
 
 function startPreviews() {
   if (previewLoop) return;
+  let ticking = false;
   const tick = async () => {
-    for (const s of spaces.values()) await capturePreview(s);
+    if (ticking) return;
+    ticking = true;
+    try {
+      await capturePreviews();
+    } finally {
+      ticking = false;
+    }
+  };
+  const capturePreviews = async () => {
+    // Chrome allows two window copies a second per extension.
+    for (const s of spaces.values()) {
+      await capturePreview(s);
+      await new Promise((r) => setTimeout(r, 500));
+    }
     const msg = { type: 'overtake:previews', previews: Object.fromEntries([...previews].map(([k, v]) => [k, v])) };
     for (const p of overviewPorts) {
       try {

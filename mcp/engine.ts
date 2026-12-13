@@ -2256,9 +2256,11 @@ export class Engine {
       let named = 'the focused field';
       const at = Date.now();
       let point: { x: number; y: number } | undefined;
+      let field: (RefTarget & { objectId?: string }) | undefined;
       if (opts.target) {
         const r = await this.#resolve(t, opts.target);
         desc = r.desc;
+        field = r.node;
         const pt = r.point ?? (await this.#pointFor(t, r.node!));
         point = pt;
         named = await this.#named(t, r);
@@ -2271,6 +2273,11 @@ export class Engine {
       // Classify the actual input before typing: submit or page scripts may remove it or
       // move focus, and a password's visible label need not say 'password'. Fail closed.
       const sensitive = await this.#onFocused(t, 'secret').catch(() => null);
+      // Null: focus is on no text field. Keys sent now go to the page body and Chrome still
+      // reports them as dispatched, so check that the click focused the field it was meant for.
+      if (sensitive === null && field && (await this.#unfocusedField(tabId, field))) {
+        throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked but did not take the focus, so nothing was typed. Check the page (it may have moved the focus or replaced the field) before you retry.`);
+      }
       const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
       if (opts.clear && (await this.#onFocused(t, 'clear'))) steps.push(...chordSteps('Backspace'));
@@ -2286,6 +2293,25 @@ export class Engine {
       this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
       return { typedInto: desc, value, ...receipt };
     });
+  }
+
+  /** Whether a node is a text field, or inside one, that does not have the focus. False when it
+   *  is not a text field (a custom control may put the focus elsewhere) or the check fails. */
+  async #unfocusedField(tabId: number, node: RefTarget & { objectId?: string }): Promise<boolean> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return false;
+    const r = await this.cdp<{ result: { value?: boolean } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId, returnByValue: true,
+      functionDeclaration: `function () {
+        const e = this.nodeType === 1 ? this : this.parentElement;
+        const text = e && (e.isContentEditable || e.localName === 'textarea'
+          || e.localName === 'input' && !/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(e.type));
+        return !!text && !e.matches(':focus, :focus-within') && !e.closest(':focus');
+      }`,
+    }, sid).catch(() => null);
+    return r?.result.value === true;
   }
 
   /** Run FOCUSED_OP where focus is: the page (with its same-origin iframes), or the cross-site
