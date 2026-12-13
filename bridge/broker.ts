@@ -7,7 +7,10 @@
 // Security model
 //  * Chrome only launches this host for the extension id listed in the host
 //    manifest's `allowed_origins` (origin restriction).
-//  * No TCP listener. The unix socket lives in a 0700 directory and is chmod 0600.
+//  * No TCP listener by default. The unix socket lives in a 0700 directory and is chmod 0600.
+//    The one exception is the opt-in remote handoff page (bridge/remote.ts): off unless the
+//    person turns it on in settings.json, bound to 127.0.0.1 only, and reachable only with a
+//    one-time token for one handed-off Space.
 //  * Every client must present the 256-bit token from ~/.overtake/token (0600)
 //    in its first message (constant-time compare) or it is disconnected.
 //  * The broker stamps each forwarded request with the connection's agentKey;
@@ -20,6 +23,7 @@ import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 import { ensureHome, readOrCreateToken, paths } from './paths.ts';
 import { NativeReader, writeNative } from './native-io.ts';
 import { FocusGuard, gnomeWayland, guardEnabledInSettings } from './focus-guard.ts';
+import { RemoteServer, remoteSettings } from './remote.ts';
 import { PROTOCOL_VERSION, ErrorCode, OPERATIONS } from '../shared/protocol.ts';
 import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation } from '../shared/protocol.ts';
 
@@ -49,7 +53,7 @@ interface Client {
 
 const clients = new Set<Client>();
 const byAgent = new Map<string, Client>();
-const pending = new Map<number, { client: Client; id: number }>();
+const pending = new Map<number, { client: Client; id: number; remote?: boolean }>();
 let nextId = 1;
 let extensionReady = false;
 const focusGuard = new FocusGuard({ stateFile: join(p.run, 'focus-guard.json'), log });
@@ -122,7 +126,8 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
     return;
   }
   const id = nextId++;
-  pending.set(id, { client: c, id: msg.id });
+  // A handoff the agent asks to be remote gets its one-time link once the extension agrees.
+  pending.set(id, { client: c, id: msg.id, remote: msg.op === 'space.handoff' && msg.args?.remote === true });
   sendToExtension({ t: 'req', id, agentKey: c.agentKey, op: msg.op, args: msg.args && typeof msg.args === 'object' ? msg.args : {} });
 }
 
@@ -143,7 +148,7 @@ function onExtensionMessage(msg: ExtensionToBroker) {
       // Features first: an agent announcement can reopen Spaces, and their windows need to
       // know about the focus guard.
       void focusGuardReady.then((on) => {
-        sendToExtension({ t: 'features', focusGuard: on });
+        sendToExtension({ t: 'features', focusGuard: on, ...(remote ? { remote: { origins: remote.origins() } } : {}) });
         extensionReady = true;
         log('extension ready', msg.extensionVersion);
         // Announce agents that connected before the extension finished starting.
@@ -155,7 +160,25 @@ function onExtensionMessage(msg: ExtensionToBroker) {
       const entry = pending.get(msg.id);
       if (!entry) return;
       pending.delete(msg.id);
-      sendToClient(entry.client, { t: 'res', id: entry.id, ok: msg.ok, result: msg.result, error: msg.error });
+      const result = entry.remote && msg.ok ? withRemoteLink(msg.result) : msg.result;
+      sendToClient(entry.client, { t: 'res', id: entry.id, ok: msg.ok, result, error: msg.error });
+      return;
+    }
+    case 'remoteFrame': {
+      if (remote && typeof msg.sid === 'string' && typeof msg.data === 'string') {
+        remote.frame(msg.sid, Buffer.from(msg.data, 'base64'), { width: Number(msg.width) || 0, height: Number(msg.height) || 0 });
+      }
+      return;
+    }
+    case 'remoteEnded': {
+      if (remote && typeof msg.sid === 'string') {
+        endingFromExtension = msg.sid;
+        try {
+          remote.sessions.end(msg.sid, String(msg.reason || 'left').slice(0, 40));
+        } finally {
+          endingFromExtension = null;
+        }
+      }
       return;
     }
     case 'evt': {
@@ -249,7 +272,45 @@ async function listen() {
   return server;
 }
 
+/** Add the one-time link to a remote handoff's result. The link goes to the agent, which
+ *  passes it to the person (through chat, for example); the token in it works once. */
+function withRemoteLink(result: unknown): unknown {
+  const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
+  if (!remote) {
+    return { ...r, remote: { enabled: false, message: 'Remote handoff is off. The person can turn it on with {"remoteHandoff": {"enabled": true}} in ~/.overtake/settings.json, then restart Chrome.' } };
+  }
+  const spaceId = Number(r.spaceId);
+  if (!Number.isInteger(spaceId)) return r;
+  const { sid, token, expiresAt } = remote.sessions.create(spaceId);
+  sendToExtension({ t: 'remote', sid, spaceId, op: 'arm' });
+  log('remote session ready, Space', spaceId);
+  return { ...r, remote: { enabled: true, url: remote.link(token), expiresAt: new Date(expiresAt).toISOString(), note: 'Send this link to the person. It works once, only for this Space, and ends on Give back, Take over, Stop, or expiry.' } };
+}
+
 const server = await listen();
+let remote: RemoteServer | null = null;
+let endingFromExtension: string | null = null;
+const remoteCfg = remoteSettings(p.home);
+if (server && remoteCfg.enabled) {
+  const r = new RemoteServer(remoteCfg, {
+    view: (s, viewport) => sendToExtension({ t: 'remote', sid: s.sid, spaceId: s.spaceId, op: 'view', viewport }),
+    unview: (s) => sendToExtension({ t: 'remote', sid: s.sid, spaceId: s.spaceId, op: 'unview' }),
+    input: (s, input) => sendToExtension({ t: 'remote', sid: s.sid, spaceId: s.spaceId, op: 'input', input }),
+    giveBack: (s) => sendToExtension({ t: 'remote', sid: s.sid, spaceId: s.spaceId, op: 'giveback' }),
+    // The extension is told about ends it did not start itself (expiry, a replaced link).
+    ended: (s, reason) => {
+      if (endingFromExtension !== s.sid) sendToExtension({ t: 'remote', sid: s.sid, spaceId: s.spaceId, op: 'end', reason });
+    },
+    log,
+  });
+  try {
+    const a = await r.listen();
+    remote = r;
+    log('remote handoff listening on', `${a.host}:${a.port}`);
+  } catch (e) {
+    log('remote handoff could not listen:', e instanceof Error ? e.message : String(e));
+  }
+}
 if (server) focusGuardReady = focusGuard.init(gnomeWayland() && guardEnabledInSettings(p.home)).catch(() => false);
 
 const reader = new NativeReader((msg) => onExtensionMessage(msg as ExtensionToBroker));
@@ -264,6 +325,7 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   log('shutting down');
+  remote?.close();
   for (const c of clients) {
     sendToClient(c, { t: 'evt', event: { type: 'extension', connected: false } });
     c.sock.end();

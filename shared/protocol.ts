@@ -200,8 +200,13 @@ export type BrokerToExtension =
   | { t: 'agent'; agentKey: string; agentName: string; connected: boolean; reconnectProof?: string }
   | { t: 'ping'; n: number }
   // Sent after 'ready': what the host can do for the extension (older brokers send nothing).
-  | { t: 'features'; focusGuard: boolean }
-  | { t: 'quietDone'; id: number; ok: boolean };
+  // remote: set when remote handoff is on; its origins must not be reachable from Space tabs.
+  | { t: 'features'; focusGuard: boolean; remote?: { origins: string[] } }
+  | { t: 'quietDone'; id: number; ok: boolean }
+  // Remote handoff (bridge/remote.ts). 'arm' follows a handoff the agent asked to be remote;
+  // 'view' and 'unview' follow the person's page; 'end' comes from the broker (expiry).
+  | { t: 'remote'; sid: string; spaceId: number; op: 'arm' | 'view' | 'unview' | 'giveback' | 'end'; viewport?: RemoteViewport; reason?: string }
+  | { t: 'remote'; sid: string; spaceId: number; op: 'input'; input: RemoteInput };
 
 export type ExtensionToBroker =
   | { t: 'res'; id: number; ok: boolean; result?: unknown; error?: WireError }
@@ -210,7 +215,20 @@ export type ExtensionToBroker =
   | { t: 'ready'; extensionVersion: string; protocol: number }
   // Keep new windows from taking the focus for `ms` (GNOME focus guard), before opening a Space.
   // `expires` (epoch ms): the extension stops waiting then, so a later start changes nothing.
-  | { t: 'quiet'; id: number; ms: number; expires?: number };
+  | { t: 'quiet'; id: number; ms: number; expires?: number }
+  // Remote handoff: a screencast frame (base64 JPEG, CSS-pixel size of the page) for the
+  // person's page, and the end of a session with its reason.
+  | { t: 'remoteFrame'; sid: string; data: string; width: number; height: number }
+  | { t: 'remoteEnded'; sid: string; reason: string };
+
+/** Remote handoff: what the person's page may send (validated in bridge/remote.ts). */
+export type RemoteKey = 'Enter' | 'Backspace' | 'Tab' | 'Escape' | 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight';
+export type RemoteInput =
+  | { type: 'tap'; x: number; y: number }
+  | { type: 'scroll'; x: number; y: number; dx: number; dy: number }
+  | { type: 'text'; text: string }
+  | { type: 'key'; key: RemoteKey };
+export interface RemoteViewport { width: number; height: number; dpr: number }
 
 const inputMethods = [
   'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText', 'Input.dispatchDragEvent',
