@@ -195,7 +195,7 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
   // A tall, changing page (a screencast sends frames only when the page changes).
   await A.call('browser_evaluate', {
     tabId: space.tabId,
-    expression: `document.body.style.minHeight = '4000px'; document.getElementById('name').value = ''; scrollTo(0, 0);
+    expression: `document.body.style.minHeight = '4000px'; document.getElementById('name').value = ''; document.activeElement?.blur(); scrollTo(0, 0);
       const tick = document.createElement('div'); tick.id = 'tick'; document.body.prepend(tick);
       window.__tick = setInterval(() => { tick.textContent = String(Date.now()); }, 100); true`,
   });
@@ -227,11 +227,11 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
     // Type Vietnamese text in the phone's text box (as a keyboard or IME commits it) and Send.
     await phone.ev(`document.getElementById('text').focus()`);
     await phone.cdp.send('Input.insertText', { text: 'Nguyễn Ánh' }, phone.sessionId);
-    mark(`typed on the phone: box ${JSON.stringify(await phone.ev<string>(`document.getElementById('text').value`))}, tab focus ${await h.eval<string>(human, 'document.activeElement?.id || document.activeElement?.tagName')}`);
+    mark(`typed on the phone, tab focus ${await h.eval<string>(human, 'document.activeElement?.id || document.activeElement?.tagName')}`);
     await phone.tapOn('#send button');
     await until('the text arrived', async () => (await h.eval<string>(human, `document.getElementById('name').value`)) === 'Nguyễn Ánh')
       .catch(async (e) => {
-        mark(`text not arrived: field ${JSON.stringify(await h.eval<string>(human, `document.getElementById('name').value`))}, focus ${await h.eval<string>(human, 'document.activeElement?.id || document.activeElement?.tagName')}, phone box ${JSON.stringify(await phone.ev<string>(`document.getElementById('text').value`))}, phone status ${await phone.status()}`);
+        mark(`text not arrived, tab focus ${await h.eval<string>(human, 'document.activeElement?.id || document.activeElement?.tagName')}, phone status ${await phone.status()}`);
         throw e;
       });
 
@@ -292,7 +292,6 @@ test('a desktop Take over ends the remote session', async () => {
 });
 
 test('Stop ends the remote session', async () => {
-  mark(`before Stop: ${JSON.stringify(await A.call('space_status', { spaceId: space.spaceId }).catch((e) => String(e)))}`);
   const { token } = await handoff('Check this too');
   const phone = await openPhone(token);
   await until('the page has the phone\'s width', async () => (await width()) === 390);

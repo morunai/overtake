@@ -237,6 +237,25 @@ test('viewing emulates the phone, starts the screencast, and frames go only to t
   assert.equal(t.r.onFrame(12, { data: 'BBBB' }), false, 'frames of other tabs are not the relay\'s');
 });
 
+test('the phone gets only frames at the requested viewport for mapping taps', async () => {
+  const t = await viewing({ paints: false });
+  const frame = (deviceWidth: number, deviceHeight: number, data: string) => {
+    assert.equal(t.r.onFrame(11, { data, metadata: { deviceWidth, deviceHeight } }), true, 'even discarded frames stay private');
+  };
+  // The screencast starts before emulation. A desktop frame can arrive after the resize.
+  frame(1280, 800, 'desktop');
+  frame(390, 700, 'phone');
+  frame(1280, 700, 'late');
+  // The phone turns: frames of the old orientation are dropped too.
+  await t.r.view('s1', { width: 700, height: 390, dpr: 2 });
+  frame(390, 700, 'old orientation');
+  frame(700, 390, 'turned');
+  assert.deepEqual(t.toBroker, [
+    { t: 'remoteFrame', sid: 's1', data: 'phone', width: 390, height: 700 },
+    { t: 'remoteFrame', sid: 's1', data: 'turned', width: 700, height: 390 },
+  ]);
+});
+
 test('the page\'s first messages wait for the session to be armed', async () => {
   const t = relay();
   // The tab lookup is slow: view and input arrive before arm has finished.
@@ -447,6 +466,28 @@ test('the screencast stops only after the tab painted at its restored size', asy
   await u.r.end('s1', 'given-back', true);
   assert.ok(Date.now() - started < 1500);
   assert.equal(u.methods().at(-1), 'Page.stopScreencast');
+});
+
+test('Give back cannot overtake desktop Take over while the restored frame is pending', async () => {
+  const t = await viewing({ paints: false });
+  const actions: string[] = [];
+  const finish = async (reason: string) => {
+    await t.r.endSpace(5, reason);
+    actions.push(reason); // handleHuman applies the transition here
+  };
+  const takeover = finish('takeover');
+  await flush();
+  assert.deepEqual(t.toBroker, [{ t: 'remoteEnded', sid: 's1', reason: 'takeover' }]);
+  assert.equal(t.r.active(5), false);
+  assert.equal(await t.r.input('s1', { type: 'text', text: 'late' }), false);
+  const giveback = finish('given-back');
+  await flush();
+  assert.deepEqual(actions, [], 'neither action has returned control before the repaint');
+  t.r.onFrame(11, { metadata: { deviceWidth: 1280 } });
+  await Promise.all([takeover, giveback]);
+  assert.deepEqual(actions, ['takeover', 'given-back']);
+  assert.equal(t.methods().at(-1), 'Page.stopScreencast');
+  assert.equal(t.toBroker.length, 1, 'only Take over closed the session');
 });
 
 test('teardown never attaches the debugger again', async () => {

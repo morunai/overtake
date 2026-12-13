@@ -117,6 +117,7 @@ export class RemoteRelay {
   #sessions = new Map<string, Session>();
   /** Arms still looking up their tab: the page's first messages wait for them. */
   #arming = new Map<string, Promise<void>>();
+  #ending = new Map<number, Promise<unknown>>(); // spaceId -> teardown awaited by control actions
   #quiet = new Map<number, number>(); // tabId -> time until which its frames stay private
   /** Teardowns waiting for the tab to paint once more before its screencast stops. */
   #painted = new Map<number, Set<(width: number | undefined) => void>>();
@@ -283,9 +284,14 @@ export class RemoteRelay {
     for (const s of this.#sessions.values()) {
       if (s.tabId !== tabId) continue;
       mine = true;
-      if (s.viewing && typeof params.data === 'string') {
-        this.#deps.toBroker({ t: 'remoteFrame', sid: s.sid, data: params.data, width: params.metadata?.deviceWidth ?? 0, height: params.metadata?.deviceHeight ?? 0 });
-      }
+      // The screencast starts before the resize. A desktop frame (or one from the
+      // previous orientation) would map a tap to the wrong point on the resized tab.
+      // Consume it here so it reaches neither the phone nor the agent. Only the width is
+      // compared: it is what changes with the page size or a turned phone.
+      if (!s.viewing || !s.viewport || typeof params.data !== 'string') continue;
+      const { deviceWidth: width = 0, deviceHeight: height = 0 } = params.metadata ?? {};
+      if (Math.round(width) !== s.viewport.width) continue;
+      this.#deps.toBroker({ t: 'remoteFrame', sid: s.sid, data: params.data, width, height });
     }
     return mine || this.showing(tabId);
   }
@@ -373,7 +379,16 @@ export class RemoteRelay {
 
   /** End every session of a Space (Take over, Stop, close). */
   endSpace(spaceId: number, reason: string): Promise<unknown> {
-    return Promise.all([...this.#sessions.values()].filter((s) => s.spaceId === spaceId).map((s) => this.end(s.sid, reason, true)));
+    // end() revokes input and closes the phone before waiting for a restored
+    // frame. A Give back during that wait must still finish after Take over.
+    const pending = this.#ending.get(spaceId);
+    const sessions = [...this.#sessions.values()].filter((s) => s.spaceId === spaceId);
+    if (!sessions.length) return pending ?? Promise.resolve();
+    const done = Promise.all([pending, ...sessions.map((s) => this.end(s.sid, reason, true))]).finally(() => {
+      if (this.#ending.get(spaceId) === done) this.#ending.delete(spaceId);
+    });
+    this.#ending.set(spaceId, done);
+    return done;
   }
 
   /** The tab left its Space, closed, or lost its debugger. */
