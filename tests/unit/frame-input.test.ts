@@ -175,7 +175,7 @@ test('a cross-document drag arms only dragstart in the press document and clears
 });
 
 /** FrameInput on the top document only, with a mocked chrome.tabs.sendMessage and clock. */
-async function topRouting(t: import('node:test').TestContext, answer: (message: { type: string; until?: number }, call: number) => Promise<unknown>) {
+async function topRouting(t: import('node:test').TestContext, answer: (message: { type: string; until?: number }, call: number) => Promise<unknown>, owns?: () => boolean) {
   const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   let call = 0;
@@ -190,7 +190,7 @@ async function topRouting(t: import('node:test').TestContext, answer: (message: 
     childSessions: () => [],
     overlayContexts: () => [],
     send: async () => { assert.fail('top-only routing requires no CDP frame lookups'); },
-  }, 'late-ack');
+  }, 'late-ack', owns);
   return { routing, sends };
 }
 
@@ -286,8 +286,13 @@ test('a retry that routes into a child frame still revokes the permit the late r
   const route = await armed;
   assert.deepEqual(route.target, { documentId: 'leaf-document' });
   await routing.clear();
-  const revoked = sends.mock.calls.filter((c) => c.arguments[1].type === 'overtake:permit').map((c) => c.arguments[2]);
-  assert.deepEqual(revoked, [{ frameId: 0 }, { documentId: 'leaf-document' }], 'both documents that may hold a permit are revoked');
+  const calls = sends.mock.calls.map((c) => `${c.arguments[1].type.slice(9)} ${JSON.stringify(c.arguments[2])}`);
+  // The top document's possible permit is revoked before the step goes into the child, while
+  // native input is still ignored, and the child's at the end of the step.
+  assert.deepEqual(calls, [
+    'route-input {"frameId":0}', 'route-input {"frameId":0}', 'permit {"frameId":0}',
+    'route-input {"documentId":"leaf-document"}', 'permit {"documentId":"leaf-document"}',
+  ]);
 });
 
 test('a source document that acknowledges dragstart only after the destination permit ran out fails before dispatch', async (t) => {
@@ -327,3 +332,49 @@ test('no acknowledgement is waited for, or taken, past the deadline', async (t) 
   assert.match(String(error), /could not acknowledge/i, 'an answer after the deadline is not taken');
   assert.ok(done - started <= 1000, `waited ${done - started} ms`);
 });
+
+test('an answer that wins the race only after the worker stalled past the bound counts as none', async (t) => {
+  // The frame answers in time, but the worker runs again only after the deadline has passed.
+  let answer: (v: unknown) => void = () => {};
+  const { routing } = await topRouting(t, (m) => (m.type === 'overtake:route-input' ? new Promise((r) => { answer = r; }) : Promise.resolve('ack')));
+  const started = Date.now();
+  let error: unknown;
+  let done = false;
+  const armed = routing.arm({ focus: true }, { types: ['keydown'] }, { deadline: started + 1000 })
+    .then(() => { done = true; }, (e) => { error = e; done = true; });
+  await advance(t, 100);
+  t.mock.timers.setTime(started + 5000);
+  answer('ack');
+  await advance(t, 0);
+  await armed;
+  assert.ok(done);
+  assert.match(String(error), /could not acknowledge/i, 'an answer handled after the deadline is not taken');
+});
+
+test('a step whose permit runs short while the gate opens is not dispatched', async (t) => {
+  const { routing } = await topRouting(t, () => Promise.resolve('ack'));
+  await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['mousedown'] }, { deadline: Date.now() + 45_000 });
+  await advance(t, 1300);
+  assert.doesNotThrow(() => routing.assertLive());
+  await advance(t, 150);
+  assert.throws(() => routing.assertLive(), /could not acknowledge/i);
+});
+
+test('a burst that no longer owns the gate stops asking, even without a control check', async (t) => {
+  // An interrupted press's release is cleaned up after a take-over, with no control check: once
+  // another burst owns the tab, its late requests must not replace that burst's permits.
+  let owns = true;
+  const { routing, sends } = await topRouting(t, (m) => (m.type === 'overtake:route-input' ? never() : Promise.resolve('ack')), () => owns);
+  let error: unknown;
+  let done = false;
+  const armed = routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['pointerup', 'mouseup'], cleanup: true })
+    .then(() => { done = true; }, (e) => { error = e; done = true; });
+  await advance(t, 400);
+  await advance(t, 300);
+  owns = false;
+  for (let i = 0; i < 10 && !done; i++) await advance(t, 400);
+  await armed;
+  assert.match(String(error), /could not acknowledge/i);
+  assert.equal(sends.mock.calls.filter((c) => c.arguments[1].type === 'overtake:route-input').length, 2, 'no request after the burst lost the gate');
+});
+

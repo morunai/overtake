@@ -734,7 +734,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       checkControl();
     }
     if (shield) {
-      routing = new FrameInput(tabId, dbg, burstId);
+      routing = new FrameInput(tabId, dbg, burstId, () => !!ownsGate());
       await routing.begin(dbg.childSessions(tabId).some((c) => c.type === 'iframe'));
     }
     for (let index = 0; index < steps.length; index++) {
@@ -828,6 +828,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         checkControl();
         await setNativeIgnore(tabId, false);
         checkControl();
+        // Opening the gate can stall too: the permits must still be live as the step goes out.
+        routing?.assertLive();
         if (synthetic) stopRenewing = routing?.renewUntil(deadline.at, () => !!ownsGate() && !deadline.passed() && gate(s.ctl, agentKey).run);
         const mouseDispatch = step.method === 'Input.dispatchMouseEvent' ? route?.dispatch : undefined;
         const sentAt = Date.now();
@@ -893,6 +895,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         });
         if (!ownsGate()) return;
         await setNativeIgnore(tabId, false);
+        routing?.assertLive();
         const dispatch = route?.dispatch;
         await dbg.send(tabId, release.method, dispatch ? { ...release.params, ...dispatch.point } : release.params,
           dispatch?.sessionId ?? release.sessionId);

@@ -38,13 +38,33 @@ export class FrameInput {
   #armed = new Map<string, Armed>();
   /** The step's destination permit, renewed during a long synthetic gesture. */
   #pending: Armed | undefined;
+  /** The press document's dragstart permit, when a held-button move leaves it. */
+  #dragStart: Armed | undefined;
+  /** Whether the burst still owns the tab's input gate: a superseded burst asks nothing more. */
+  #owns: () => boolean;
   /** The top document that holds this burst's pass. */
   #topDocument: string | undefined;
 
-  constructor(tabId: number, dbg: FrameDebugger, burstId: string) {
+  constructor(tabId: number, dbg: FrameDebugger, burstId: string, owns: () => boolean = () => true) {
     this.#tabId = tabId;
     this.#burstId = burstId;
     this.#debugger = dbg;
+    this.#owns = owns;
+  }
+
+  /** Called right before the step is dispatched, with the gate already open: throws when a permit
+   *  the step needs has less than DISPATCH_MARGIN_MS left, so input is never sent to a document
+   *  that would no longer admit it. */
+  assertLive(): void {
+    for (const p of [this.#pending, this.#dragStart]) {
+      if (p && p.until - Date.now() < DISPATCH_MARGIN_MS) throw unavailable();
+    }
+  }
+
+  /** Revoke a permit a late request may have installed, now, before the step goes elsewhere. */
+  async #revokeNow(armed: Armed): Promise<void> {
+    const reply = await askFrame(this.#tabId, armed.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId });
+    if (reply === 'ack') this.#armed.delete(targetKey(armed.target));
   }
 
   /**
@@ -67,11 +87,17 @@ export class FrameInput {
     for (let first = true; ; first = false) {
       const left = end - Date.now();
       if (left <= 0) return { reply: undefined, armed };
-      if (!first) check?.();
+      if (!first) {
+        if (!this.#owns()) return { reply: undefined, armed };
+        check?.();
+      }
       const until = Math.min(deadline ?? Infinity, Date.now() + PERMIT_MS);
       armed.until = Math.max(armed.until, until);
       const reply = await askFrameOnce<T>(this.#tabId, target, message(until), left);
-      if (reply === 'late') {
+      // The worker itself can stall, and then an answer wins the race after the bound, or after
+      // the permit it acknowledges ran out. Such an answer counts as none.
+      const now = Date.now();
+      if (reply === 'late' || now > end || (reply === 'ack' && until - now < DISPATCH_MARGIN_MS)) {
         armed.late = true;
         continue;
       }
@@ -188,10 +214,11 @@ export class FrameInput {
     // The destination's permit is already running: an answer that comes after it expired would
     // send the move to a document that no longer admits it. Fail before dispatch instead.
     const destinationUntil = this.#armed.get(targetKey(destination.target))?.until ?? deadline;
-    const { reply } = await this.#askRoute(source.target, (until) => ({
+    const { reply, armed } = await this.#askRoute(source.target, (until) => ({
       type: 'overtake:route-input', location: { focus: true }, captured: true, permit: { types: ['dragstart'] }, burstId: this.#burstId, until,
     }), deadline, check, destinationUntil - DISPATCH_MARGIN_MS);
     if (reply !== 'ack') throw unavailable();
+    this.#dragStart = armed;
   }
 
   /** Each ancestor only hit-tests. The final document installs and acknowledges the permit. */
@@ -232,6 +259,9 @@ export class FrameInput {
         }
         throw unavailable();
       }
+      // A late request may have installed a permit here before this one routed on: revoke it now,
+      // while native input is still ignored, not only when the step ends.
+      if (armed.late) await this.#revokeNow(armed);
       owners.push(reply.ownerKey);
       context = await this.#child(reply.ownerKey, context);
       location = reply.location;
@@ -261,6 +291,7 @@ export class FrameInput {
     const armed = [...this.#armed.values()];
     this.#armed.clear();
     this.#pending = undefined;
+    this.#dragStart = undefined;
     await Promise.all(armed.map((p) => this.#clear(p)));
   }
 

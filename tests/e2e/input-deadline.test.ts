@@ -232,3 +232,30 @@ test('a frame that never acknowledges fails the action within the bound and noth
     for (const s of spaces) await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
   }
 });
+
+test('a step is not dispatched when its permit runs out while the gate opens', async () => {
+  const { tabId } = await A.call('spaces_create', { name: 'slow gate', url: `${SITE}/?slow-gate=1` });
+  try {
+    await A.call('browser_wait', { tabId, selector: '#btn' });
+    const human = await h.humanSession('slow-gate=1');
+    // Opening the gate for the press takes 1.6 s, as when Chrome stalls: by then the permit the
+    // page acknowledged has run out, and the press would be blocked by the shield.
+    await hookCommands(tabId, `
+      if (args[1] === 'Input.setIgnoreInputEvents' && !args[2].ignore && hooked.sent.includes('mouseMoved') && !hooked.slowed) {
+        hooked.slowed = true;
+        await new Promise((resolve) => setTimeout(resolve, 1600));
+      }
+      return send(...args);`);
+    await assert.rejects(A.call('browser_click', { tabId, target: '#btn' }), (e: Error) => {
+      assert.match(e.message, /Could not acknowledge input/);
+      return true;
+    });
+    assert.deepEqual(await h.eval(sw, 'hooked.sent'), ['mouseMoved'], 'the press was not sent with an expired permit');
+    assert.equal(await h.eval(human, `document.getElementById('count').dataset.count`), '0');
+  } finally {
+    await unhook();
+    const { spaces } = await A.call('spaces_list');
+    for (const s of spaces) await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
