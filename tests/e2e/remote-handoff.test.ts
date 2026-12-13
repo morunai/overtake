@@ -222,8 +222,14 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
     // Tap the name field.
     const box = await h.eval<{ x: number; y: number }>(human, `(() => { const r = document.getElementById('name').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     const at = await toPhone(box.x, box.y);
+    await h.eval(human, `addEventListener('mousedown', (e) => { window.__down = { x: Math.round(e.clientX), y: Math.round(e.clientY), on: e.target.id || e.target.tagName }; }, { capture: true, once: true }); true`);
     await phone.tap(at.x, at.y);
-    await until('the field has the focus', async () => (await h.eval<string>(human, 'document.activeElement?.id ?? ""')) === 'name');
+    await until('the field has the focus', async () => (await h.eval<string>(human, 'document.activeElement?.id ?? ""')) === 'name')
+      .catch(async (e) => {
+        const img = await phone.rect('#frame');
+        mark(`tap missed: field at ${JSON.stringify(box)}, page ${await width()}x${await h.eval<number>(human, 'innerHeight')}, phone tap ${JSON.stringify(at)}, frame ${JSON.stringify(img)} natural ${await phone.ev<string>(`(() => { const i = document.getElementById('frame'); return i.naturalWidth + 'x' + i.naturalHeight; })()`)}, landed ${JSON.stringify(await h.eval(human, 'window.__down ?? null'))}`);
+        throw e;
+      });
 
     // Type Vietnamese text in the phone's text box (as a keyboard or IME commits it) and Send.
     await phone.ev(`document.getElementById('text').focus()`);
