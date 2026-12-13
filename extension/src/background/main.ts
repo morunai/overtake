@@ -523,13 +523,12 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
     closesRunning.delete(s.id);
     closingSpaces.delete(s.id);
     for (const id of closedWhileClosing.get(s.id) ?? []) {
-      // With the window gone the agent learns it from space-closed; otherwise only the tab went.
+      // Each tab is reported as closed either way (reports and recordings end on that); the
+      // reason says whether its Space went with it.
       if (wentAway) rememberGone(id, ErrorCode.SPACE_CLOSED, message);
-      else {
-        rememberGone(id, ErrorCode.TAB_CLOSED, `Tab ${id} was closed while Space ${s.id} was being closed; the Space stayed open.`);
-        const g = goneTabs.get(id)!;
-        if (s.ctl.owner) emit(s.ctl.owner, { type: 'tab-closed', tabId: id, spaceId: s.id, code: g.code, reason: g.message });
-      }
+      else rememberGone(id, ErrorCode.TAB_CLOSED, `Tab ${id} was closed while Space ${s.id} was being closed; the Space stayed open.`);
+      const g = goneTabs.get(id)!;
+      if (s.ctl.owner) emit(s.ctl.owner, { type: 'tab-closed', tabId: id, spaceId: s.id, code: g.code, reason: g.message });
     }
     closedWhileClosing.delete(s.id);
     // A tab that stayed open and is closed later was not closed by this.
