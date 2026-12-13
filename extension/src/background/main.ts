@@ -1890,33 +1890,69 @@ let previewLoop: ReturnType<typeof setInterval> | null = null;
 const overviewPorts = new Set<chrome.runtime.Port>();
 
 async function capturePreview(s: Space): Promise<void> {
+  if (s.windowId === null) return;
+  // A copy of what the window shows, not CDP's Page.captureScreenshot: while Chrome captures a
+  // page through CDP it changes how the page takes input (with an emulated device, coordinates
+  // are divided by its pixel ratio, so an agent click lands elsewhere) and at the end it puts
+  // back the device emulation it started with, undoing a reset made meanwhile. This copy runs
+  // beside agent commands without touching the page. When Chrome refuses the copy, the card keeps
+  // its last preview.
+  // The first copy of a window can take seconds (seen on a fresh macOS machine): it is kept and
+  // shown whenever it comes, while the loop goes on after 2.5 s.
+  const copy = chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).then((dataUrl) => {
+    if (!dataUrl) return false;
+    previews.set(s.id, { dataUrl, at: Date.now() });
+    postPreviews();
+    return true;
+  }, () => false);
+  const copied = await Promise.race([copy, new Promise<false>((res) => setTimeout(() => res(false), 2500))]);
+  if (copied || previews.has(s.id)) return;
+  // No copy and no preview yet: a window Chrome has never drawn gives no copy at all (seen under
+  // openbox for a Space opened behind another window). Take one CDP capture for its first
+  // preview, between the Space's commands, so it never runs beside an agent action.
   const active = [...s.tabs.keys()].find((id) => tabInfo.get(id)?.active) ?? [...s.tabs.keys()][0];
   if (active === undefined) return;
-  let dataUrl: string | null = null;
-  if (dbg.isAttached(active)) {
-    const r = await Promise.race([
-      dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 }).catch(() => null),
-      new Promise<null>((res) => setTimeout(() => res(null), 2500)),
-    ]);
-    if (r?.data) dataUrl = 'data:image/jpeg;base64,' + r.data;
+  // A tab the agent manages is attached for its commands anyway, so a Space the agent has not
+  // acted in yet is attached here, as its first command would. A user's tab never is.
+  if (!dbg.isAttached(active) && !(s.ctl.owner && s.tabs.get(active)?.managed)) return;
+  const shot = await executorFor(s).exclusive(() => Promise.race([
+    dbg.ensureAttached(active).then(() => dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 })).catch(() => null),
+    new Promise<null>((res) => setTimeout(() => res(null), 2500)),
+  ]));
+  if (shot?.data && !previews.has(s.id)) {
+    previews.set(s.id, { dataUrl: 'data:image/jpeg;base64,' + shot.data, at: Date.now() });
+    postPreviews();
   }
-  if (!dataUrl && s.windowId !== null) {
-    dataUrl = await chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).catch(() => null);
+}
+
+function postPreviews() {
+  const msg = { type: 'overtake:previews', previews: Object.fromEntries([...previews].map(([k, v]) => [k, v])) };
+  for (const p of overviewPorts) {
+    try {
+      p.postMessage(msg);
+    } catch {
+      overviewPorts.delete(p);
+    }
   }
-  if (dataUrl) previews.set(s.id, { dataUrl, at: Date.now() });
 }
 
 function startPreviews() {
   if (previewLoop) return;
+  let ticking = false;
   const tick = async () => {
-    for (const s of spaces.values()) await capturePreview(s);
-    const msg = { type: 'overtake:previews', previews: Object.fromEntries([...previews].map(([k, v]) => [k, v])) };
-    for (const p of overviewPorts) {
-      try {
-        p.postMessage(msg);
-      } catch {
-        overviewPorts.delete(p);
-      }
+    if (ticking) return;
+    ticking = true;
+    try {
+      await capturePreviews();
+    } finally {
+      ticking = false;
+    }
+  };
+  const capturePreviews = async () => {
+    // Chrome allows two window copies a second per extension.
+    for (const s of spaces.values()) {
+      await capturePreview(s);
+      await new Promise((r) => setTimeout(r, 500));
     }
   };
   void tick();

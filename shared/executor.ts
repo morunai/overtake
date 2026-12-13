@@ -6,6 +6,7 @@
 //   - wait       -> (AGENT_PAUSED) hold the queue head until the state changes
 //   - refuse     -> reject with the gate's code; nothing is dispatched
 // * cancelQueued() rejects everything not yet started (Take Over / Stop / close).
+// * exclusive() runs the extension's own work between commands, without the control gate.
 // Spaces have independent executors, so different spaces run in parallel.
 
 import { OvertakeError, ErrorCode } from './protocol.ts';
@@ -29,6 +30,7 @@ export interface ExecutorOptions {
 
 export class SpaceExecutor {
   #queue: Job<unknown>[] = [];
+  #exclusive: (() => Promise<unknown>)[] = [];
   #running = false;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #opts: Required<ExecutorOptions>;
@@ -58,6 +60,16 @@ export class SpaceExecutor {
     });
   }
 
+  /** Run the extension's own work (not an agent command) with no command in flight: next, ahead
+   *  of the queue, also while the agent is paused or has no control. `run` must be short and
+   *  must not act on the page for anyone: no gate is asked. */
+  exclusive<T>(run: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      this.#exclusive.push(() => Promise.resolve().then(run).then(resolve, reject));
+      this.#pump();
+    });
+  }
+
   /** Re-evaluate the queue head after a control-state change. */
   notify(): void {
     this.#pump();
@@ -79,6 +91,15 @@ export class SpaceExecutor {
   #pump(): void {
     if (this.#running) return;
     this.#clearTimer();
+    const own = this.#exclusive.shift();
+    if (own) {
+      this.#running = true;
+      void own().finally(() => {
+        this.#running = false;
+        this.#pump();
+      });
+      return;
+    }
     const job = this.#queue[0];
     if (!job) return;
     const d = this.#opts.gate(job.agent);
