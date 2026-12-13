@@ -210,6 +210,13 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
     await until('a frame is shown', async () => (await phone.ev<number>(`document.getElementById('frame').naturalWidth`)) > 0, 15_000);
     const shown = await phone.rect('#screen');
     await until('the tab takes the page\'s width', async () => (await width()) === Math.round(shown.width));
+    // Frames from before the resize can still be on screen: map taps only once the picture has
+    // the tab's new shape, as the person would tap what they see.
+    await until('the picture has the tab\'s shape', async () => {
+      const img = await phone.rect('#frame');
+      const ratio = (await h.eval<number>(human, 'innerHeight')) / (await width());
+      return img.width > 0 && Math.abs(img.height / img.width - ratio) < 0.02;
+    });
 
     // Map a point of the Space page to the phone's screen, as the person would see it.
     const toPhone = async (x: number, y: number) => {
