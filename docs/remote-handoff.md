@@ -96,8 +96,12 @@ What it does not protect against:
   not.
 - The computer must stay awake and online.
 - You need Tailscale or another tunnel on both ends.
-- Frames may stop while the Space window is minimized or covered on some systems; headless or
-  isolated profiles should not have this problem. Not measured yet.
+- Frames nearly stop while the Space window is covered: measured on CI, a covered window sent 1
+  to 6 frames in 2 s against 9 to 26 when visible. Keep the Space window visible, or use a
+  headless or isolated profile.
+- The Overtake dock is part of the page, so the phone shows it too. At a phone's width it can
+  cover the top of the page, and tapping its Take over ends the remote session. Scroll the page
+  to reach what is under it.
 - A Space the agent is recording cannot be shown remotely.
 - A sign-in popup in a separate window is not followed; only tabs in the Space window are.
 - Text is sent with `Input.insertText`, which fires no key events: a code field split into one

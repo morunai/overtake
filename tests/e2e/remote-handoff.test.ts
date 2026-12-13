@@ -195,7 +195,8 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
   // A tall, changing page (a screencast sends frames only when the page changes).
   await A.call('browser_evaluate', {
     tabId: space.tabId,
-    expression: `document.body.style.minHeight = '4000px'; document.getElementById('name').value = ''; document.activeElement?.blur(); scrollTo(0, 0);
+    // The dock sits at the top left and, at a phone's width, can cover the field: move the field below it.
+    expression: `document.body.style.minHeight = '4000px'; document.body.style.paddingTop = '240px'; document.getElementById('name').value = ''; document.activeElement?.blur(); scrollTo(0, 0);
       const tick = document.createElement('div'); tick.id = 'tick'; document.body.prepend(tick);
       window.__tick = setInterval(() => { tick.textContent = String(Date.now()); }, 100); true`,
   });
@@ -268,7 +269,7 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
     await until('a used link is refused', async () => /already used|expired|not valid/.test(await phone.status().catch(() => '')), 15_000);
   } finally {
     await phone.close();
-    await A.call('browser_evaluate', { tabId: space.tabId, expression: 'clearInterval(window.__tick); true' }).catch(() => {});
+    await A.call('browser_evaluate', { tabId: space.tabId, expression: `clearInterval(window.__tick); document.body.style.paddingTop = ''; true` }).catch(() => {});
   }
 });
 
