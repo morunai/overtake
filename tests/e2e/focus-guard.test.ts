@@ -5,7 +5,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Harness, SITE, sleep } from './harness.ts';
@@ -44,7 +44,7 @@ async function focusedWindows(sw: string): Promise<number[]> {
   return JSON.parse(String(await h!.eval(sw, `(async () => JSON.stringify((await chrome.windows.getAll()).filter((w) => w.focused).map((w) => w.id)))()`)));
 }
 
-test('a new agent Space opens without taking the focus, and focus-new-windows is put back', { skip }, async () => {
+test('a new agent Space opens without taking the focus, and focus-new-windows is put back', { skip }, async (t) => {
   original = gs('get', ...KEY);
   gs('set', ...KEY, 'smart');
   h = new Harness();
@@ -61,10 +61,15 @@ test('a new agent Space opens without taking the focus, and focus-new-windows is
   for (let i = 0; i < 100 && (await focusedWindows(sw)).length; i++) await sleep(100);
   assert.deepEqual(await focusedWindows(sw), [], 'the other application has the focus');
 
+  const lease = join(h.home, 'run', 'focus-guard.json');
   for (const n of [1, 2]) {
     const s = await A.call('spaces_create', { name: `quiet ${n}`, url: `${SITE}/?quiet=${n}` });
     await A.call('browser_wait', { tabId: s.tabId, load: true });
-    await sleep(1500); // past the lease
+    // The broker removes its record after verifying the restore. Allow one 1 s lease
+    // plus get/reset/get and the fallback set/get, each capped at 2 s.
+    await t.waitFor(() => {
+      assert.ok(!existsSync(lease), `Space ${n} still has a pending focus restore`);
+    }, { timeout: 1000 + 5 * 2000 });
     assert.deepEqual(await focusedWindows(sw), [], `Space ${n} opened behind the other application`);
     assert.equal(gs('get', ...KEY), "'smart'", 'the user value is back after the lease');
     // The agent works in it without bringing it forward.
@@ -79,6 +84,6 @@ test('a user who chose strict keeps it', { skip }, async () => {
   gs('set', ...KEY, 'strict');
   const s = await A.call('spaces_create', { name: 'quiet strict', url: `${SITE}/?quiet=strict` });
   await A.call('browser_wait', { tabId: s.tabId, load: true });
-  await sleep(1500);
+  await sleep(1500); // No lease for a user's own 'strict'. Check it stays set past a lease.
   assert.equal(gs('get', ...KEY), "'strict'");
 });
