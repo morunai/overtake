@@ -7,7 +7,7 @@ import { DebuggerManager } from './debugger.ts';
 import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
-import { FrameInput, type FrameRoute } from './frame-input.ts';
+import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, InputLedger } from './input-deadline.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
@@ -757,6 +757,7 @@ function forgetInputRoutes(tabId: number) {
 }
 
 function detachDebugger(tabId: number) {
+  clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
   return dbg.detach(tabId);
@@ -776,8 +777,30 @@ async function overRemoteFrame(tabId: number, x: number, y: number): Promise<boo
   }
 }
 
+/** When a page last saw a human button event get between the agent's press and release, by tab
+ *  (the page says so at once, in case it cannot answer for the click later). */
+const clickDisturbedAt = new Map<number, number>();
+
 /** Native drags the page started during a drag burst (Input.dragIntercepted), by tab. */
 const dragWatch = new Map<number, (data: unknown) => void>();
+
+/** What the agent is told when its press and release went to the page but the document cannot
+ *  vouch for the click: a human button event between them cost it ('lost'), they ended on
+ *  different elements ('unclear'), or the document did not answer ('unknown'). The page got the
+ *  press and the release either way, and its handlers may have reacted to them. */
+function clickInterrupted(outcome: 'lost' | 'unclear' | 'unknown', step: InputStep, dispatched: number, steps: number): OvertakeError {
+  const count = typeof step.params.clickCount === 'number' ? step.params.clickCount : 1;
+  const which = count > 1 ? `click ${count} of this ${count === 2 ? 'double' : 'multiple'} click` : 'this click';
+  const earlier = count > 1 ? ` The earlier ${count === 2 ? 'click' : 'clicks'} of it went through.` : '';
+  const what = outcome === 'lost'
+    ? `No click event reached the page for ${which}: the user pressed the mouse in the page at the same moment, so Chrome made no click of the agent's press and release.`
+    : outcome === 'unclear'
+      ? `The user pressed the mouse in the page at the same moment as ${which}, and the agent's press and release ended on different elements, so whether the page got a click is not known.`
+      : `Whether ${which} reached the page could not be confirmed: the page did not answer in time.`;
+  return new OvertakeError(ErrorCode.INPUT_INTERRUPTED,
+    `${what}${earlier} The page did get the press and the release and may have reacted to them. Check the page before you retry. ${dispatched} of ${steps} input steps had been dispatched.`,
+    { dispatched, steps, clickReached: outcome === 'lost' ? false : 'unknown' });
+}
 
 async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: CommandDeadline, label?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean }> {
   const ledger = new InputLedger(steps.length);
@@ -785,6 +808,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   // If the command's timer answers first, its answer counts what already went to Chrome.
   deadline.onExpire(() => (ledger.sent ? ledger.cutOff('deadline', deadline.ms) : undefined));
   const burstId = crypto.randomUUID();
+  const burstStartedAt = Date.now();
   activeInputBursts.set(tabId, burstId);
   inputBurstsStarted++;
   // A drag burst intercepts native HTML5 drags only for its own duration: left on, the
@@ -892,6 +916,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       const activeTouch = touch?.sessionId === step.sessionId ? touch : undefined;
       let route: FrameRoute | undefined;
       let stopRenewing: (() => void) | undefined;
+      let click: ClickOutcome;
       const synthetic = isSyntheticGesture(step);
       try {
         if (shield && step.method === 'Input.dispatchDragEvent') {
@@ -978,8 +1003,18 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       } finally {
         stopRenewing?.();
         if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
-        if (ownsGate()) await routing?.clear();
+        if (ownsGate()) click = await routing?.clear();
         if (ownsGate() && shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null, burstId }).catch(() => 0);
+      }
+      // A pointer drag's release needs no click. Otherwise control comes first: a pause or a
+      // take-over is reported as such, not as a lost click.
+      // A document that does not answer for the release leaves the click in doubt only when the
+      // human was in the way during this burst: a slow answer alone (a click that starts a
+      // download, say) is not a lost click.
+      if (click === 'unknown' && !((clickDisturbedAt.get(tabId) ?? 0) >= burstStartedAt)) click = undefined;
+      if (click && step.drag !== 'pointer' && step.params.type === 'mouseReleased') {
+        checkControl(index === steps.length - 1);
+        throw clickInterrupted(click, step, ledger.sent, steps.length);
       }
       if (isDrop) dropped = true;
       checkControl(index === steps.length - 1);
@@ -1789,6 +1824,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       void chrome.storage.local.set({ [key]: p }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
       return true;
     }
+    return false;
+  }
+  if (msg.type === 'overtake:click-disturbed' && sender.id === chrome.runtime.id && tabId !== undefined && !fromExtensionPage) {
+    clickDisturbedAt.set(tabId, Date.now());
     return false;
   }
   if (msg.type === 'overtake:document-id' && sender.id === chrome.runtime.id && tabId !== undefined && !fromExtensionPage && sender.documentLifecycle === 'active') {

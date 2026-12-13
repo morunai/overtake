@@ -147,6 +147,30 @@ covers the destination's permit while the press document answers its `dragstart`
 that no longer owns the tab's gate asks for no permit, its first one included, and does not re-arm
 the top document, also when it releases an interrupted press.
 
+While the native gate is open for a step, human input gets as far as the shield's listeners. They
+keep it from the page, but Chrome has one mouse per page and pairs button events whoever sent
+them, so two more rules keep it from changing the agent's click:
+
+* The shield cancels a human `mousedown` but not its `pointerdown` (it only stops that one from
+  reaching the page). A cancelled `pointerdown` makes Chrome hold back the mouse events that
+  follow, the agent's `mousedown` included.
+* A human press or release between the agent's press and release leaves Chrome without a click,
+  or with one (and a `dblclick`) on whatever element contains both points. The shield blocks such
+  a mouse activation; a keyboard click (detail 0), and a click a label passes on to its control
+  after the agent's own click, are left alone. When the worker revokes the permit after the
+  release, the document reports what the page saw, and nothing is repeated: when the press and
+  release hit the same element and the page saw no click at all, the agent gets
+  `INPUT_INTERRUPTED` saying no click event reached the page; when they hit different elements,
+  or a live document does not answer after the page reported a human button event during the
+  burst, it says the click could not be confirmed (a slow answer alone does not fail a click). Each time it adds
+  that the page did get the press and release and may have reacted, to check the page before
+  retrying, and the dispatched step count; for a double click it says the earlier click went
+  through. A pointer drag's release is not reported (it needs no click), and a pause or a
+  take-over at the same moment is reported as such.
+  The document forgets the agent's press once it has reported on it, and when the press becomes
+  a native drag. `browser_type` clicks a field only to focus it, and the focus moves on the press:
+  when no click event reached the page but the target field itself has the focus, it types on.
+
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would
 swallow the human's drags). If the page starts a native drag during the pointer moves, Chrome
