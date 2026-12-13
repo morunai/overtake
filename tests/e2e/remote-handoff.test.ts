@@ -227,8 +227,13 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
     // Type Vietnamese text in the phone's text box (as a keyboard or IME commits it) and Send.
     await phone.ev(`document.getElementById('text').focus()`);
     await phone.cdp.send('Input.insertText', { text: 'Nguyễn Ánh' }, phone.sessionId);
+    mark('type on the phone');
     await phone.tapOn('#send button');
-    await until('the text arrived', async () => (await h.eval<string>(human, `document.getElementById('name').value`)) === 'Nguyễn Ánh');
+    await until('the text arrived', async () => (await h.eval<string>(human, `document.getElementById('name').value`)) === 'Nguyễn Ánh')
+      .catch(async (e) => {
+        mark(`text not arrived: field ${JSON.stringify(await h.eval<string>(human, `document.getElementById('name').value`))}, focus ${await h.eval<string>(human, 'document.activeElement?.id || document.activeElement?.tagName')}, phone box ${JSON.stringify(await phone.ev<string>(`document.getElementById('text').value`))}, phone status ${await phone.status()}`);
+        throw e;
+      });
 
     // Swipe up on the picture: the tab scrolls.
     const img = await phone.rect('#frame');

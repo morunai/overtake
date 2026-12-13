@@ -80,6 +80,8 @@ const QUIET_MS = 3000;
  *  until it paints again. No step waits longer than this, so a session never wedges. */
 const STEP_MS = 4000;
 const TEARDOWN_MS = 1500;
+/** How long a teardown waits for the tab to paint at its restored size. */
+const PAINT_MS = 500;
 
 /** What the relay did lately, for diagnosis: step names, timings, end reasons and Chrome's
  *  error messages. Never input, text or frames. The service worker keeps the last 100. */
@@ -116,6 +118,8 @@ export class RemoteRelay {
   /** Arms still looking up their tab: the page's first messages wait for them. */
   #arming = new Map<string, Promise<void>>();
   #quiet = new Map<number, number>(); // tabId -> time until which its frames stay private
+  /** Teardowns waiting for the tab to paint once more before its screencast stops. */
+  #painted = new Map<number, Set<() => void>>();
   #deps: RemoteDeps;
   #now: () => number;
 
@@ -273,6 +277,11 @@ export class RemoteRelay {
 
   /** A screencast frame from a tab: true when the caller must not pass it to the agent. */
   onFrame(tabId: number, params: { data?: string; metadata?: { deviceWidth?: number; deviceHeight?: number } }): boolean {
+    const waiting = this.#painted.get(tabId);
+    if (waiting) {
+      this.#painted.delete(tabId);
+      for (const done of waiting) done();
+    }
     let mine = false;
     for (const s of this.#sessions.values()) {
       if (s.tabId !== tabId) continue;
@@ -311,7 +320,10 @@ export class RemoteRelay {
     return this.#enqueueInput(s, async () => {
       await shown;
       const send = async (method: string, params: Record<string, unknown>) => {
-        if (this.#live(sid) !== s || !s.viewing) throw new Error('ended');
+        if (this.#live(sid) !== s || !s.viewing) {
+          note(`input refused (${input.type}): ${this.#sessions.get(sid) === s ? 'the tab is not shown yet' : 'the session ended'}`);
+          throw new Error('ended');
+        }
         await bounded(this.#deps.cdpIfAttached(s.tabId, method, params), STEP_MS, method);
       };
       switch (input.type) {
@@ -390,6 +402,23 @@ export class RemoteRelay {
     this.#quiet.set(s.tabId, this.#now() + QUIET_MS);
   }
 
+  #nextPaint(tabId: number, ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let set = this.#painted.get(tabId);
+      if (!set) this.#painted.set(tabId, (set = new Set()));
+      const done = () => {
+        clearTimeout(timer);
+        set!.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        note('no frame came after the page size was put back');
+        done();
+      }, ms);
+      set.add(done);
+    });
+  }
+
   get size() {
     return this.#sessions.size;
   }
@@ -403,9 +432,12 @@ export class RemoteRelay {
       s.emulated = false;
       s.emulatedAs = null;
       const agent = this.#deps.agentMetrics(s.tabId);
-      await bounded(agent
+      const restored = await bounded(agent
         ? this.#deps.cdpIfAttached(s.tabId, 'Emulation.setDeviceMetricsOverride', agent)
-        : this.#deps.cdpIfAttached(s.tabId, 'Emulation.clearDeviceMetricsOverride'), TEARDOWN_MS, 'restore page size').catch(() => {});
+        : this.#deps.cdpIfAttached(s.tabId, 'Emulation.clearDeviceMetricsOverride'), TEARDOWN_MS, 'restore page size').then(() => true, () => false);
+      // Chrome hands a tab it does not show (a covered window) its new size only when it paints
+      // it. The screencast still makes it paint: let one frame come at the new size first.
+      if (restored && s.viewing) await this.#nextPaint(s.tabId, PAINT_MS);
     }
     if (s.viewing) {
       s.viewing = false;

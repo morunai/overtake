@@ -148,7 +148,7 @@ const OWNER = 'agentA_123';
 const handoff: ControlSnapshot = { control: 'USER_CONTROL', owner: OWNER, ownerConnected: true, userReason: 'handoff', actionRequired: 'Sign in' };
 const HANDOFF_ID = 1;
 
-function relay(start: ControlSnapshot = handoff, { recording = false, slow = false } = {}) {
+function relay(start: ControlSnapshot = handoff, { recording = false, slow = false, paints = true } = {}) {
   let ctl: ControlSnapshot | null = start;
   let handoffId = HANDOFF_ID;
   let time = 1_000_000;
@@ -169,6 +169,8 @@ function relay(start: ControlSnapshot = handoff, { recording = false, slow = fal
     }
     if (method === 'Page.stopScreencast') casting.delete(tabId);
     cdp.push({ tabId, method, params });
+    // A new page size makes the tab paint, and a running screencast sends the frame.
+    if (paints && method.startsWith('Emulation.') && casting.has(tabId)) setTimeout(() => r.onFrame(tabId, {}), 1);
     return {};
   };
   const deps: RemoteDeps = {
@@ -418,6 +420,24 @@ test('a page that comes back at the same size does not set the size again', asyn
   assert.deepEqual(t.methods(), ['Page.enable', 'Page.startScreencast']);
   await t.r.view('s1', { ...VIEWPORT, width: 844, height: 390 });
   assert.equal(t.methods().at(-1), 'Emulation.setDeviceMetricsOverride', 'a turned phone does');
+});
+
+test('the screencast stops only after the tab painted at its restored size', async () => {
+  // A covered window gets its new size only when Chrome paints it; the screencast makes it paint.
+  const t = await viewing({ paints: false });
+  t.cdp.length = 0;
+  const ending = t.r.end('s1', 'given-back', true);
+  await flush();
+  assert.deepEqual(t.methods(), ['Emulation.clearDeviceMetricsOverride'], 'not stopped before a frame');
+  t.r.onFrame(11, {});
+  await ending;
+  assert.deepEqual(t.methods(), ['Emulation.clearDeviceMetricsOverride', 'Page.stopScreencast']);
+  // Without a frame it stops anyway, soon.
+  const u = await viewing({ paints: false });
+  const started = Date.now();
+  await u.r.end('s1', 'given-back', true);
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(u.methods().at(-1), 'Page.stopScreencast');
 });
 
 test('teardown never attaches the debugger again', async () => {
