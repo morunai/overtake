@@ -170,7 +170,10 @@ function relay(start: ControlSnapshot = handoff, { recording = false, slow = fal
     if (method === 'Page.stopScreencast') casting.delete(tabId);
     cdp.push({ tabId, method, params });
     // A new page size makes the tab paint, and a running screencast sends the frame.
-    if (paints && method.startsWith('Emulation.') && casting.has(tabId)) setTimeout(() => r.onFrame(tabId, {}), 1);
+    if (paints && method.startsWith('Emulation.') && casting.has(tabId)) {
+      const width = method === 'Emulation.clearDeviceMetricsOverride' ? 1280 : Number(params.width);
+      setTimeout(() => r.onFrame(tabId, { metadata: { deviceWidth: width } }), 1);
+    }
     return {};
   };
   const deps: RemoteDeps = {
@@ -385,7 +388,10 @@ test('a slow start of the screencast neither ends the session nor holds Give bac
     control: () => handoff, handoffId: () => HANDOFF_ID, handoffTab: async () => 11,
     tabInSpace: () => ({ managed: true }), activate: async () => {}, recording: () => false,
     cdp: (_t, method) => (method === 'Emulation.setDeviceMetricsOverride' ? new Promise(() => {}) : Promise.resolve({})),
-    cdpIfAttached: async () => ({}),
+    cdpIfAttached: async (tabId, method) => {
+      if (method === 'Emulation.clearDeviceMetricsOverride') setTimeout(() => slow.onFrame(tabId, { metadata: { deviceWidth: 1280 } }), 1);
+      return {};
+    },
     giveBack: async (spaceId) => { await slow.endSpace(spaceId, 'given-back'); gave = true; },
     agentMetrics: () => null, changed: () => {},
     toBroker: (m) => { if (m.t === 'remoteEnded') ended.push(m.reason); },
@@ -429,14 +435,17 @@ test('the screencast stops only after the tab painted at its restored size', asy
   const ending = t.r.end('s1', 'given-back', true);
   await flush();
   assert.deepEqual(t.methods(), ['Emulation.clearDeviceMetricsOverride'], 'not stopped before a frame');
-  t.r.onFrame(11, {});
+  t.r.onFrame(11, { metadata: { deviceWidth: 390 } }); // already on its way, at the phone's size
+  await flush();
+  assert.deepEqual(t.methods(), ['Emulation.clearDeviceMetricsOverride'], 'nor on a frame at the phone\'s size');
+  t.r.onFrame(11, { metadata: { deviceWidth: 1280 } });
   await ending;
   assert.deepEqual(t.methods(), ['Emulation.clearDeviceMetricsOverride', 'Page.stopScreencast']);
   // Without a frame it stops anyway, soon.
   const u = await viewing({ paints: false });
   const started = Date.now();
   await u.r.end('s1', 'given-back', true);
-  assert.ok(Date.now() - started < 1000);
+  assert.ok(Date.now() - started < 1500);
   assert.equal(u.methods().at(-1), 'Page.stopScreencast');
 });
 

@@ -227,7 +227,7 @@ test('the real handoff page in a phone browser: tap, swipe, type, reload, Give b
     // Type Vietnamese text in the phone's text box (as a keyboard or IME commits it) and Send.
     await phone.ev(`document.getElementById('text').focus()`);
     await phone.cdp.send('Input.insertText', { text: 'Nguyễn Ánh' }, phone.sessionId);
-    mark('type on the phone');
+    mark(`typed on the phone: box ${JSON.stringify(await phone.ev<string>(`document.getElementById('text').value`))}, tab focus ${await h.eval<string>(human, 'document.activeElement?.id || document.activeElement?.tagName')}`);
     await phone.tapOn('#send button');
     await until('the text arrived', async () => (await h.eval<string>(human, `document.getElementById('name').value`)) === 'Nguyễn Ánh')
       .catch(async (e) => {
@@ -292,6 +292,7 @@ test('a desktop Take over ends the remote session', async () => {
 });
 
 test('Stop ends the remote session', async () => {
+  mark(`before Stop: ${JSON.stringify(await A.call('space_status', { spaceId: space.spaceId }).catch((e) => String(e)))}`);
   const { token } = await handoff('Check this too');
   const phone = await openPhone(token);
   await until('the page has the phone\'s width', async () => (await width()) === 390);
