@@ -131,10 +131,23 @@ test('a new Space\'s first preview shows even when the copy is slow, and its car
     new MutationObserver((ms) => { for (const m of ms) for (const n of m.removedNodes) if (n.classList?.contains('card')) window.__removed++; })
       .observe(document.getElementById('grid'), { childList: true });
   })()`);
-  const s = await A.call('spaces_create', { name: 'slow copy', url: `${SITE}/?slow-copy=1` });
+  // Mark the window before createSpace can publish it to the preview loop.
+  await h.eval(sw, `(() => {
+    shots.beside.length = 0;
+    shots.createWindow = chrome.windows.create;
+    chrome.windows.create = async (opts) => {
+      const win = await shots.createWindow.call(chrome.windows, opts);
+      if (opts.url?.includes('slow-copy=1')) {
+        shots.slow.add(win.id);
+        shots.tabs.add(win.tabs[0].id);
+      }
+      return win;
+    };
+  })()`);
+  const s = await A.call('spaces_create', { name: 'slow copy', url: `${SITE}/?slow-copy=1` })
+    .finally(() => h.eval(sw, 'chrome.windows.create = shots.createWindow; delete shots.createWindow'));
   try {
     const windowId = await h.eval<number>(sw, `chrome.tabs.get(${s.tabId}).then((t) => t.windowId)`);
-    await h.eval(sw, `shots.slow.add(${windowId}); shots.tabs.add(${s.tabId}); shots.beside.length = 0`);
     const start = Date.now();
     const card = `document.querySelector('.card[data-space="${s.spaceId}"]')`;
     for (let i = 0; i < 100 && !(await h.eval(ext, `!!${card}`)); i++) await sleep(50);
