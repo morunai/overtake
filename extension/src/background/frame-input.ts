@@ -22,6 +22,8 @@ const PERMIT_MS = 1500;
 const ACK_WAIT_MS = 3000;
 /** Time a permit must still have left when the step is dispatched. */
 const DISPATCH_MARGIN_MS = 100;
+/** The lifetime the overlay gives a cleanup permit (see overlay.ts, 'overtake:route-input'). */
+const CLEANUP_PERMIT_MS = 500;
 
 function unavailable(): OvertakeError {
   return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Could not acknowledge input in the destination document. The frame may be unavailable or changing.');
@@ -61,10 +63,13 @@ export class FrameInput {
     }
   }
 
-  /** Revoke a permit a late request may have installed, now, before the step goes elsewhere. */
+  /** Revoke a permit a late request may have installed, now, before the step goes elsewhere. If
+   *  the document does not confirm, the step fails before the gate opens (and the permit is still
+   *  revoked, or waited out, with the others when the step ends). */
   async #revokeNow(armed: Armed): Promise<void> {
     const reply = await askFrame(this.#tabId, armed.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId });
-    if (reply === 'ack') this.#armed.delete(targetKey(armed.target));
+    if (reply !== 'ack') throw unavailable();
+    this.#armed.delete(targetKey(armed.target));
   }
 
   /**
@@ -79,19 +84,17 @@ export class FrameInput {
    * caller sends the step only after an answer.
    */
   async #askRoute<T>(target: Target, message: (until: number) => OverlayMessage, deadline: number | undefined, check: (() => void) | undefined,
-    limit = Infinity): Promise<{ reply: T | undefined; armed: Armed }> {
+    limit = Infinity, lifetime = PERMIT_MS): Promise<{ reply: T | undefined; armed: Armed }> {
     const end = Math.min(deadline ?? Infinity, limit, Date.now() + ACK_WAIT_MS);
     const key = targetKey(target);
     const armed = this.#armed.get(key) ?? { target, until: 0, late: false };
     this.#armed.set(key, armed);
     for (let first = true; ; first = false) {
       const left = end - Date.now();
-      if (left <= 0) return { reply: undefined, armed };
-      if (!first) {
-        if (!this.#owns()) return { reply: undefined, armed };
-        check?.();
-      }
-      const until = Math.min(deadline ?? Infinity, Date.now() + PERMIT_MS);
+      // Too late for any permit to outlive the dispatch, or another burst owns the gate now.
+      if (left <= 0 || (deadline ?? Infinity) - Date.now() < DISPATCH_MARGIN_MS || !this.#owns()) return { reply: undefined, armed };
+      if (!first) check?.();
+      const until = Math.min(deadline ?? Infinity, Date.now() + lifetime);
       armed.until = Math.max(armed.until, until);
       const reply = await askFrameOnce<T>(this.#tabId, target, message(until), left);
       // The worker itself can stall, and then an answer wins the race after the bound, or after
@@ -125,7 +128,7 @@ export class FrameInput {
    * the pass only lets the document consult the permits this burst installs.
    */
   async #rearmTop(): Promise<boolean> {
-    if (!this.#topDocument) return false;
+    if (!this.#topDocument || !this.#owns()) return false;
     const current = await this.#currentTop();
     if (!current || current === this.#topDocument) return false;
     this.#topDocument = current;
@@ -246,7 +249,7 @@ export class FrameInput {
       const { reply, armed } = await this.#askRoute<RouteReply>(target, (until) => ({
         type: 'overtake:route-input', location, root: depth === 0, permit, burstId: this.#burstId, until,
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
-      }), deadline, check);
+      }), deadline, check, Infinity, permit.cleanup ? CLEANUP_PERMIT_MS : PERMIT_MS);
       if (reply === 'ack') {
         this.#pending = armed;
         return { target, owners, dispatch };

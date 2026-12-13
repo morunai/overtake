@@ -137,12 +137,15 @@ taken after the bound. Native input stays ignored while the worker waits, and a 
 does not acknowledge within that bound leaves the step undispatched. A request that was not
 answered may still have installed its permit, so every document asked during a step is revoked at
 its end. When a repeated request is routed on into a child frame, the permit the late one may
-have installed above it is revoked right away, while native input is still ignored. An answer the
+have installed above it is revoked right away, while native input is still ignored; if that
+document does not confirm, the step fails before the gate opens. An answer the
 worker handles only after the bound, or for a permit about to run out, counts as none. Right
 before each step is sent, with the gate open, the worker checks that the permits the step needs
-still have 100 ms left, or the step fails undispatched; for a drag that crosses documents this
+still have 100 ms left (a cleanup permit lives 500 ms, the others 1.5 s), or the step fails
+undispatched, and no permit is asked for once the command's deadline is less than that away; for a drag that crosses documents this
 covers the destination's permit while the press document answers its `dragstart` request. A burst
-that no longer owns the tab's gate asks nothing more, also when it releases an interrupted press.
+that no longer owns the tab's gate asks for no permit, its first one included, and does not re-arm
+the top document, also when it releases an interrupted press.
 
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would
