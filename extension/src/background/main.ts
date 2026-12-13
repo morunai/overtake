@@ -1751,9 +1751,12 @@ async function capturePreview(s: Space): Promise<void> {
   // openbox for a Space opened behind another window). Take one CDP capture for its first
   // preview, between the Space's commands, so it never runs beside an agent action.
   const active = [...s.tabs.keys()].find((id) => tabInfo.get(id)?.active) ?? [...s.tabs.keys()][0];
-  if (active === undefined || !dbg.isAttached(active)) return;
+  if (active === undefined) return;
+  // A tab the agent manages is attached for its commands anyway, so a Space the agent has not
+  // acted in yet is attached here, as its first command would. A user's tab never is.
+  if (!dbg.isAttached(active) && !(s.ctl.owner && s.tabs.get(active)?.managed)) return;
   const shot = await executorFor(s).exclusive(() => Promise.race([
-    dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 }).catch(() => null),
+    dbg.ensureAttached(active).then(() => dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 })).catch(() => null),
     new Promise<null>((res) => setTimeout(() => res(null), 2500)),
   ]));
   if (shot?.data && !previews.has(s.id)) {
