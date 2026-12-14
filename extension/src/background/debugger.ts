@@ -6,6 +6,12 @@ import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
 export type CdpEventListener = (tabId: number, sessionId: string | undefined, method: string, params: unknown) => void;
 export type DetachListener = (tabId: number, reason: string) => void;
 export type AttachListener = (tabId: number) => void;
+export interface ChildTarget { targetId: string; type: string; url: string }
+/** Runs on a new child session (a cross-site iframe or a worker) while it waits to start. */
+export type ChildSetup = (tabId: number, sessionId: string, target: ChildTarget) => Promise<void>;
+
+/** How long a new child may wait on its setup before it is started anyway. */
+const CHILD_SETUP_MS = 2000;
 export interface OverlayContext { id: number; uniqueId: string; frameId: string; sessionId?: string }
 
 const PROTECTED_RE = /^(chrome|chrome-extension|devtools|edge|about:(?!blank)|view-source|chrome-search|chrome-untrusted):/i;
@@ -21,11 +27,13 @@ export class DebuggerManager {
   #onDetach: DetachListener;
 
   #onAttach: AttachListener;
+  #setupChild: ChildSetup;
 
-  constructor(onEvent: CdpEventListener, onDetach: DetachListener, onAttach: AttachListener) {
+  constructor(onEvent: CdpEventListener, onDetach: DetachListener, onAttach: AttachListener, setupChild: ChildSetup = async () => {}) {
     this.#onEvent = onEvent;
     this.#onDetach = onDetach;
     this.#onAttach = onAttach;
+    this.#setupChild = setupChild;
     chrome.debugger.onEvent.addListener((source, method, params) => {
       const tabId = source.tabId;
       if (tabId === undefined || !this.#attached.has(tabId)) return;
@@ -45,12 +53,17 @@ export class DebuggerManager {
         if (p.executionContextUniqueId) this.#overlayContexts.get(tabId)?.delete(p.executionContextUniqueId);
         else this.#clearContexts(tabId, sessionId, p.executionContextId);
       } else if (method === 'Target.attachedToTarget') {
-        const p = params as { sessionId: string; targetInfo: { targetId: string; type: string; url: string } };
+        const p = params as { sessionId: string; targetInfo: ChildTarget; waitingForDebugger?: boolean };
         let m = this.#childSessions.get(tabId);
         if (!m) this.#childSessions.set(tabId, (m = new Map()));
-        m.set(p.sessionId, { targetId: p.targetInfo.targetId, type: p.targetInfo.type, url: p.targetInfo.url });
-        // Child sessions need their own auto-attach for nested OOPIFs.
-        void this.send(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, p.sessionId).catch(() => {});
+        const child = { targetId: p.targetInfo.targetId, type: p.targetInfo.type, url: p.targetInfo.url };
+        m.set(p.sessionId, child);
+        void this.#startChild(tabId, p.sessionId, child, p.waitingForDebugger === true);
+      } else if (method === 'Page.frameNavigated' && sessionId) {
+        // A child attaches before it commits, so its URL is known only once it does.
+        const { frame } = params as { frame: { id: string; url: string } };
+        const child = this.#childSessions.get(tabId)?.get(sessionId);
+        if (child && child.targetId === frame.id) child.url = frame.url;
       } else if (method === 'Target.detachedFromTarget') {
         const p = params as { sessionId: string };
         this.#childSessions.get(tabId)?.delete(p.sessionId);
@@ -66,6 +79,25 @@ export class DebuggerManager {
       this.#overlayContexts.delete(tabId);
       if (was) this.#onDetach(tabId, reason);
     });
+  }
+
+  /** A new child waits to start (waitForDebuggerOnStart), so that what must be on it before
+   *  its first request (request interception) is: set it up, give it its own auto-attach for
+   *  nested children, then let it run. It always runs, setup or not. A frame has not committed
+   *  yet (its URL is empty): Page events tell when it does. */
+  async #startChild(tabId: number, sessionId: string, child: ChildTarget, waiting: boolean) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<void>((r) => { timer = setTimeout(r, CHILD_SETUP_MS); });
+    try {
+      await Promise.race([Promise.all([
+        this.#setupChild(tabId, sessionId, child).catch(() => {}),
+        this.send(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId).catch(() => {}),
+        child.type === 'iframe' ? this.send(tabId, 'Page.enable', {}, sessionId).catch(() => {}) : undefined,
+      ]), late]);
+    } finally {
+      clearTimeout(timer);
+      if (waiting) await this.send(tabId, 'Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => {});
+    }
   }
 
   #clearContexts(tabId: number, sessionId: string | undefined, id?: number) {
@@ -139,7 +171,8 @@ export class DebuggerManager {
     this.#attached.add(tabId);
     // Announce before auto-attach so child-session events arrive after the reset.
     this.#onAttach(tabId);
-    await this.send(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
+    // New children wait to start until #startChild has set them up.
+    await this.send(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }).catch(() => {});
     // Agent windows open without focus, usually behind the user's window. macOS occlusion
     // then marks the page hidden: rAF and input acks crawl (clicks took 1-12 s in the
     // benchmark) and focus-aware sites pause ("paused while you were away"). Focus emulation

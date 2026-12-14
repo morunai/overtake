@@ -2,6 +2,8 @@
 // and the extension service worker. Kept free of runtime dependencies so it can
 // be bundled into the extension and imported directly by Node (type stripping).
 
+import type { HeldFocusState } from './focus.ts';
+
 export const PROTOCOL_VERSION = 1;
 /** The broker also accepts the protocol of the release before, so an MCP server started before
  *  an update keeps working with the updated broker until its agent session restarts. */
@@ -288,4 +290,11 @@ export interface InputStep {
    *  one, 'pointer' steps are skipped and 'native' steps (Input.dispatchDragEvent, without
    *  data) run with the intercepted drag data. Without a native drag, 'native' steps are skipped. */
   drag?: 'pointer' | 'native';
+  /** Typing (browser_type): right before this step goes out, the target element (in the given
+   *  frame session) must still hold the focus the way the engine saw after its click: `state`
+   *  as FOCUS_STATE_FN (shared/focus.ts) gives it, with the focus still on the element
+   *  `focusedNodeId` (in the same session; FOCUSED_FROM_FN gave it, IS_FOCUSED_FN checks it), so
+   *  not on another field inside the target. Otherwise the burst ends there with
+   *  ELEMENT_NOT_ACTIONABLE and data.focusMoved, and this step and the rest are not sent. */
+  focus?: { backendNodeId: number; sessionId?: string; state: HeldFocusState; focusedNodeId: number };
 }

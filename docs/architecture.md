@@ -74,8 +74,14 @@ Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue
 - anything else: refuse (`USER_IN_CONTROL`, `NOT_OWNER`, `STOPPED`)
 
 Take over, hand-off, stop and disconnect also reject every queued command and lift
-agent request interception (`Fetch.disable`), so no request hangs while the human
-drives. Take over, hand-off and disconnect also lift device emulation (size, touch,
+agent request interception (`Fetch.disable` on the tab and on each of its cross-site iframe
+sessions), so no request hangs while the human drives. Each cross-site iframe or worker
+attaches waiting to start (`waitForDebuggerOnStart`). The extension first puts the tab's
+interception patterns on an iframe (only while the agent drives) and enables auto-attach for
+its children, then always lets it run (after 2 s at most), so a frame's first requests are
+intercepted too. A `Fetch.disable` on the tab lifts them from the frames that got them this way
+first: the MCP server may not know of a frame that started while it cleared its rules.
+Take over, hand-off and disconnect also lift device emulation (size, touch,
 user agent, media, network conditions), so the human gets the real page. The lift waits for
 a capture in flight (any `Page.captureScreenshot` on the tab's own session, up to 5 s), and a
 capture that ends with the human in control is followed by another lift: Chrome puts back the
@@ -90,10 +96,10 @@ that waited checks before each command that the human still has the page: when c
 meanwhile, the engine's re-apply must not be undone. An emulation command checks again once the
 debugger is attached: the human may have got the page meanwhile, with nothing yet to lift. A debugger detach waits for a capture in flight (up to 5 s): Chrome
 resizes the page's view for a capture and only puts it back if the session is still there.
-Commands that resolve work the queue head is waiting on bypass the FIFO but are
-still ownership-gated. These are `Fetch.continue*/fulfill/fail`,
-`Debugger.resume/step*/evaluateOnCallFrame`, `Page.handleJavaScriptDialog`,
-`Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
+Commands that resolve work the
+queue head is waiting on bypass the FIFO but are still ownership-gated. These are
+`Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
+`Page.handleJavaScriptDialog`, `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
 or a paused request would deadlock the queue. Every queued command has a 45 s deadline
 (callers can raise it to 300 s), so a hung CDP call fails with `TIMEOUT` instead of wedging
 a Space. A real Claude Code session hit exactly this before it was fixed.
@@ -185,6 +191,13 @@ them, so two more rules keep it from changing the agent's click:
   The document forgets the agent's press once it has reported on it, and when the press becomes
   a native drag. `browser_type` clicks a field only to focus it, and the focus moves on the press:
   when no click event reached the page but the target field itself has the focus, it types on.
+  After the click the engine checks that a text field target holds the focus, and the burst that
+  types checks it again right before the clearing key and the first text go out
+  (`InputStep.focus`, the same page-side check, `shared/focus.ts`), and that the focus is still
+  on the element that had it after the click, not on another field inside the target. A page
+  that moved the focus in between (on a timer, after a re-render, in a select handler) gets nothing typed:
+  `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
+  cleared. Later steps follow the focus, as a code field that moves to the next box expects.
 
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would

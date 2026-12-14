@@ -13,6 +13,7 @@ import { CommandDeadline, InputLedger } from './input-deadline.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
+import { FOCUS_STATE_FN, HELD_FOCUS_STATES, IS_FOCUSED_FN } from '../../../shared/focus.ts';
 import {
   OvertakeError, ErrorCode, NATIVE_HOST_NAME, PROTOCOL_VERSION, toWireError,
   type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab, type UpdateState,
@@ -62,9 +63,45 @@ const lastAgentAt = new Map<number, number>(); // spaceId -> last gated agent co
 const spaceDownloads = new Map<number, number[]>(); // spaceId -> chrome.downloads ids
 
 const dbg = new DebuggerManager(onCdpEvent, onDebuggerDetach, (tabId) => {
+  // A new attachment intercepts nothing yet.
+  framePatterns.delete(tabId);
+  patternFrames.delete(tabId);
   const s = spaceOfTab(tabId);
   if (s?.ctl.owner) emit(s.ctl.owner, { type: 'debugger-attached', tabId });
-});
+}, interceptInFrame);
+
+/** Request interception the agent has on each tab's own session (Fetch.enable patterns). A
+ *  cross-site iframe has its own session, and its requests pause only there: a new one gets
+ *  the same patterns before it starts, so it cannot make a request before they are on. The
+ *  agent's MCP server enables them on it too, but only after a round trip. */
+const framePatterns = new Map<number, unknown>();
+/** The frame sessions of each tab that got framePatterns here. The MCP server may not know
+ *  of a frame yet when it lifts the tab's interception (it started meanwhile): lifting the
+ *  tab's lifts theirs too, or their requests would still pause. */
+const patternFrames = new Map<number, Set<string>>();
+
+async function interceptInFrame(tabId: number, sessionId: string, target: { type: string }) {
+  const patterns = framePatterns.get(tabId);
+  const s = spaceOfTab(tabId);
+  // Only while the agent drives: interception is lifted while the human does.
+  if (target.type !== 'iframe' || patterns === undefined || !s || !s.ctl.ownerConnected || !shieldActive(s.ctl)) return;
+  // Recorded before the command goes out, so a lift that starts meanwhile covers this frame.
+  const live = new Set(dbg.childSessions(tabId).map((c) => c.sessionId));
+  const frames = patternFrames.get(tabId) ?? new Set<string>();
+  for (const sid of frames) if (!live.has(sid)) frames.delete(sid);
+  patternFrames.set(tabId, frames.add(sessionId));
+  await dbg.send(tabId, 'Fetch.enable', { patterns }, sessionId);
+}
+
+/** The tab's own interception is lifted: new frames get none, and the frames that got the
+ *  patterns here lose them (a session's commands run in order, so a Fetch.enable still on its
+ *  way is undone too). */
+async function liftFrameInterception(tabId: number) {
+  framePatterns.delete(tabId);
+  const frames = patternFrames.get(tabId);
+  patternFrames.delete(tabId);
+  if (frames && dbg.isAttached(tabId)) await Promise.all([...frames].map((sid) => dbg.send(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
+}
 
 // ---------------------------------------------------------------------------
 // Persistence: local holds minimal durable metadata; session binds Chrome ids to
@@ -826,6 +863,23 @@ function clickInterrupted(outcome: 'lost' | 'unclear' | 'unknown', step: InputSt
     { dispatched, steps, clickReached: outcome === 'lost' ? false : 'unknown' });
 }
 
+/** Whether a browser_type target still holds the focus the way the engine saw it, with the
+ *  focus on the same element (not another field inside the target). False when the check fails
+ *  (the frame went away, say): the caller then sends nothing. */
+async function focusStillOn(tabId: number, f: NonNullable<InputStep['focus']>): Promise<boolean> {
+  const call = async (backendNodeId: number, functionDeclaration: string) => {
+    const node = await dbg.send<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId }, f.sessionId).catch(() => null);
+    if (!node) return null;
+    const r = await dbg.send<{ result: { value?: unknown } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId: node.object.objectId, returnByValue: true, functionDeclaration,
+    }, f.sessionId).catch(() => null);
+    void dbg.send(tabId, 'Runtime.releaseObject', { objectId: node.object.objectId }, f.sessionId).catch(() => {});
+    return r?.result.value;
+  };
+  const [where, focused] = await Promise.all([call(f.backendNodeId, FOCUS_STATE_FN), call(f.focusedNodeId, IS_FOCUSED_FN)]);
+  return (where as { state?: string } | null | undefined)?.state === f.state && focused === true;
+}
+
 async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: CommandDeadline, label?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean }> {
   const ledger = new InputLedger(steps.length);
   if (deadline.passed()) throw ledger.cutOff('deadline');
@@ -979,6 +1033,11 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             crossFrame = true;
             step = { ...step, params: { ...step.params, type: 'dragCancel', x: pressed?.params.x ?? p.x, y: pressed?.params.y ?? p.y } };
           }
+        }
+        // Typing: the page may have moved the focus since the engine checked it. Checked last,
+        // so that as little as possible runs between this and the step.
+        if (step.focus && !(await focusStillOn(tabId, step.focus))) {
+          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page moved the focus off the target before the input went out.', { focusMoved: true });
         }
         checkControl();
         await setNativeIgnore(tabId, false);
@@ -1443,7 +1502,12 @@ const IMMEDIATE = new Set([
 /** Stop agent-installed request interception so no request hangs while the human drives. */
 async function releaseInterception(s: Space) {
   for (const tabId of s.tabs.keys()) {
-    if (dbg.isAttached(tabId)) await dbg.send(tabId, 'Fetch.disable', {}).catch(() => {});
+    framePatterns.delete(tabId);
+    patternFrames.delete(tabId);
+    if (!dbg.isAttached(tabId)) continue;
+    // Cross-site iframes and workers have their own sessions, each with its own interception.
+    const sessions = [undefined, ...dbg.childSessions(tabId).map((c) => c.sessionId)];
+    await Promise.all(sessions.map((sid) => dbg.send(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
   }
 }
 
@@ -1760,7 +1824,11 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           emulatedTabs.add(tabId);
         }
         if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent);
-        return dbg.send(tabId, method, sent, sessionId);
+        // Before the tab's own: a frame that starts meanwhile gets no patterns.
+        if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
+        const result = await dbg.send(tabId, method, sent, sessionId);
+        if (!sessionId && method === 'Fetch.enable') framePatterns.set(tabId, (sent as { patterns?: unknown }).patterns ?? [{ urlPattern: '*' }]);
+        return result;
       }, {
         tabId,
         pausedTimeoutMs: typeof args.pausedTimeoutMs === 'number' ? args.pausedTimeoutMs : undefined,
@@ -1775,6 +1843,12 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       for (const st of steps) {
         const pol = checkCdpMethod(st?.method, st?.params ?? {});
         if (!pol.input) throw new OvertakeError(ErrorCode.BAD_REQUEST, `${st.method} is not an input method.`);
+        if (st.focus !== undefined) {
+          const f = st.focus;
+          const ok = !!f && typeof f === 'object' && Number.isSafeInteger(f.backendNodeId) && Number.isSafeInteger(f.focusedNodeId) && (f.sessionId === undefined || typeof f.sessionId === 'string')
+            && (HELD_FOCUS_STATES as readonly string[]).includes(f.state) && (st.method === 'Input.insertText' || st.method === 'Input.dispatchKeyEvent');
+          if (!ok) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'focus checks go on key or text steps, with a backendNodeId, a focus state and a focusedNodeId.');
+        }
         if (st.drag !== undefined) {
           const ok = (st.drag === 'pointer' && st.method === 'Input.dispatchMouseEvent') || (st.drag === 'native' && st.method === 'Input.dispatchDragEvent');
           if (!ok || st.sessionId) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'drag steps are mouse events (pointer) or drag events (native) in the top frame.');
