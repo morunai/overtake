@@ -1204,6 +1204,7 @@ chrome.tabs.onCreated.addListener(lifecycle((tab) => {
   const byAgent = pendingAgentTabs.has(tab.id) || agentPopup;
   addTab(s, { tabId: tab.id, openedBy: byAgent ? 'agent' : 'user', managed: byAgent });
   tabInfo.set(tab.id, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
+  freshTabs.add(tab.id);
   void ensureGroup(s, [tab.id]);
   refreshTabs(s);
   persist();
@@ -1212,6 +1213,10 @@ chrome.tabs.onCreated.addListener(lifecycle((tab) => {
 }));
 
 let recentDownloads: RecentDownload[] = [];
+// Tabs that have not committed a document since they opened. Chrome closes a tab by itself only
+// when its first navigation became a download, so only these can have closed that way: a tab
+// that showed a page (the same file's URL, say) and closed was closed by someone.
+const freshTabs = new Set<number>();
 const recentCloses = new Map<number, { url: string; spaceId: number; at: number; owner?: string }>();
 const userClosed = (tabId: number, spaceId: number) => `The user closed tab ${tabId} in Space ${spaceId}.`;
 
@@ -1268,6 +1273,7 @@ const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (
 
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
   if (frameId !== 0) return;
+  freshTabs.delete(tabId);
   forgetInputRoutes(tabId);
   removals.forget(tabId); // a new document: the question of the old one is over
   removalRecipients.delete(tabId);
@@ -1279,6 +1285,7 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   const recipient = removalRecipients.get(tabId);
   removalRecipients.delete(tabId);
   const url = tabInfo.get(tabId)?.url;
+  const fresh = freshTabs.delete(tabId);
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
   const s = spaceOfTab(tabId);
@@ -1306,9 +1313,9 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   else if (byAgent) rememberGone(tabId, ErrorCode.TAB_CLOSED, `Tab ${tabId} was closed by the agent.`);
   else {
     const at = Date.now();
-    const download = url && recentDownloads.some((d) => matchesDownload(url, at, d));
+    const download = fresh && url && recentDownloads.some((d) => matchesDownload(url, at, d));
     rememberGone(tabId, ErrorCode.TAB_CLOSED, download ? downloadCloseMessage(tabId) : userClosed(tabId, s.id));
-    if (url && !download) {
+    if (fresh && url && !download) {
       recentCloses.set(tabId, { url, spaceId: s.id, at, owner });
       if (recentCloses.size > 20) recentCloses.delete(recentCloses.keys().next().value!);
     }

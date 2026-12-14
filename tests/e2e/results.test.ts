@@ -206,13 +206,14 @@ test('Enter submits a form, and Space presses a focused button (the click Chrome
 const resultsPage = (waitFor?: string) => A.call('browser_navigate', { tabId, url: `${SITE}/results.html`, waitFor });
 const click = (target: string, options = {}) => A.call('browser_click', { tabId, target, ...options });
 
-test('loose text picks one whole label and ambiguity suggests quoting', async () => {
+test('loose text picks one whole label or name, and ambiguity does not suggest a form that fails', async () => {
   await resultsPage();
-  for (const [target, id] of [['text=New', 'new'], ['text=new folder', 'folder']]) {
+  for (const [target, id] of [['text=New', 'new'], ['text=new folder', 'folder'], ['text=Export', 'export']]) {
     await click(target);
-    assert.equal((await A.call('browser_evaluate', { tabId, expression: 'document.body.dataset.choice' })).value, id);
+    assert.equal((await A.call('browser_evaluate', { tabId, expression: 'document.body.dataset.choice' })).value, id, target);
   }
-  await assert.rejects(click('text=Save'), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS' && e.message.includes('text="Save"'));
+  // Two "Save" buttons: text="Save" would match both again, so the hint does not offer it.
+  await assert.rejects(click('text=Save'), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS' && !e.message.includes('text="Save"') && /@ref/.test(e.message));
 });
 
 test('wait, navigate and reload report the visible text they matched', async () => {
@@ -229,6 +230,8 @@ test('wait, navigate and reload report the visible text they matched', async () 
   const exact = await A.call('browser_wait', { tabId, selector: 'text="File"' });
   assert.equal(exact.matched, 'File');
   assert.equal((await A.call('browser_wait', { tabId, selector: 'text=File', state: 'attached' })).matched, 'File');
+  // A submit input matched by its value.
+  assert.equal((await A.call('browser_wait', { tabId, selector: 'text="Upload"' })).matched, 'Upload');
 });
 
 test('a click reports only the HTML modal it opened', async () => {
@@ -248,10 +251,12 @@ test('a modal that opens after a fetch or a timer is reported with or without re
   assert.equal((await click('#later')).modal?.name, 'Delete 3 items?');
 });
 
-test('a modal that fades in, or opens in an iframe, is reported', async () => {
+test('a modal that fades in, or opens in an iframe or a shadow root, is reported', async () => {
   await resultsPage();
   assert.deepEqual((await click('#fadein')).modal, { name: 'Share with', buttons: ['Copy link'] });
   assert.deepEqual((await click('#framed-open')).modal, { name: 'Framed dialog', buttons: ['OK'] });
+  await resultsPage();
+  assert.deepEqual((await click('#shadow-open')).modal, { name: 'Pick a color', buttons: ['Apply'] });
 });
 
 test('action requests count telemetry and can be left out', async () => {
@@ -272,4 +277,20 @@ test('a route change reports same-document and still reads control state', async
   const r = await click('#route');
   assert.equal(r.navigated, 'same-document');
   assert.equal(r.state.pressed, true);
+});
+
+test('select, typing and drag report a route change too', async () => {
+  await resultsPage();
+  const s = await A.call('browser_select', { tabId, target: '#layout', values: 'Grid' });
+  assert.equal(s.navigated, 'same-document', JSON.stringify(s));
+  assert.match(s.url, /\?layout=Grid$/);
+  const t = await A.call('browser_type', { tabId, target: '#search', text: 'cats' });
+  assert.equal(t.navigated, 'same-document', JSON.stringify(t));
+  assert.match(t.url, /\?q=cats$/);
+  const d = await A.call('browser_drag', { tabId, from: '#handle', to: '#dropzone' });
+  assert.equal(d.navigated, 'same-document', JSON.stringify(d));
+  assert.match(d.url, /\?moved=1$/);
+  // Nothing changed: no navigation fields at all.
+  const quiet = await A.call('browser_select', { tabId, target: '#layout', values: 'Grid' });
+  assert.equal(quiet.navigated, undefined, JSON.stringify(quiet));
 });

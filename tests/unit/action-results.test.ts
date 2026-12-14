@@ -33,7 +33,7 @@ test('telemetry recognizes collectors on shared hosts and first-party endpoints'
 });
 
 function button(innerText: string, aria = '', visible = true) {
-  return { innerText, getAttribute: () => aria, contains: () => false, checkVisibility: () => visible };
+  return { innerText, getAttribute: () => aria, contains: (_o: unknown) => false, checkVisibility: () => visible };
 }
 
 function finder(...pages: ReturnType<typeof button>[][]) {
@@ -63,6 +63,27 @@ test('loose text prefers one whole label at the current visibility tier', () => 
   assert.equal(finder([button('New item details'), icon])('new item'), icon);
 });
 
+test('loose text takes an ancestor named exactly that, unless it holds other matches too', () => {
+  const nest = (outer: ReturnType<typeof button>, ...inner: ReturnType<typeof button>[]) => {
+    for (const e of inner) Object.assign(e, { parentElement: outer });
+    outer.contains = (o: unknown) => o === outer || inner.includes(o as ReturnType<typeof button>);
+    return [outer, ...inner];
+  };
+  const named = button('New document', 'New');
+  assert.equal(finder([...nest(named, button('New document')), button('New folder')])('new'), named);
+  const section = button('New folder New file', 'New');
+  assert.equal(finder(nest(section, button('New folder'), button('New file')))('new').count, 2);
+});
+
+test('a field matched by its value is named by it; a numeric value is no name', () => {
+  const submit = Object.assign(button(''), { value: 'File' });
+  assert.equal(finder([submit])('"File"'), submit);
+  assert.equal(finder([submit])('"File"', true).m, 'File');
+  const item = Object.assign(button('Step one'), { value: 3 });
+  assert.equal(finder([item])('step'), item);
+  assert.equal(finder([item])('3').count, 0);
+});
+
 test('waits count all matches and describe the one an action would pick', () => {
   const find = finder([button('New folder'), button(' New \n item ')], [button('New')]);
   assert.equal(find('new', true).m, 'New folder');
@@ -84,7 +105,7 @@ test('modal checks report the last newly visible dialog once and ignore a new do
   const box = { ownerDocument: doc, getBoundingClientRect: () => ({ width: 10, height: 10 }) };
   const buttons = ['Hidden', 'Cancel', 'Move', 'A', 'B', 'C'.repeat(41), 'D'].map((s) => ({ ...box, ...button(s, '', s !== 'Hidden') }));
   const dialog = {
-    ...box, checkVisibility: () => true, getAttribute: (key: string) => key === 'aria-labelledby' ? 'title' : null,
+    ...box, getRootNode: () => doc, checkVisibility: () => true, getAttribute: (key: string) => key === 'aria-labelledby' ? 'title' : null,
     querySelectorAll: () => buttons,
   };
   let open = false;
@@ -118,6 +139,31 @@ test('modal checks report the last newly visible dialog once and ignore a new do
   assert.equal(await engine.openedModal(1, late!), undefined, 'no settle time: checked once');
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(await engine.openedModal(1, late!), undefined, 'and the mark is gone');
+});
+
+test('a modal in an open shadow root is found and named from its own tree', async () => {
+  let open = false;
+  const shadow: { querySelectorAll: (css: string) => unknown[]; getElementById: (id: string) => unknown } = {
+    querySelectorAll: (css) => css === '*' ? [] : [dialog],
+    getElementById: (id) => id === 'title' ? { textContent: 'Pick a color' } : null,
+  };
+  const doc = { querySelectorAll: (css: string) => css === '*' ? [{ shadowRoot: shadow }] : [], getElementById: () => null, defaultView: null };
+  const box = { ownerDocument: doc, getBoundingClientRect: () => ({ width: 10, height: 10 }) };
+  const dialog = {
+    ...box, getRootNode: () => shadow, checkVisibility: () => open,
+    getAttribute: (key: string) => key === 'aria-labelledby' ? 'title' : null,
+    querySelectorAll: () => [{ ...box, ...button('Apply') }],
+  };
+  const page = { window: {}, document: doc };
+  const client = Object.assign(new EventEmitter(), {
+    async request(_op: string, args: { params: { expression: string } }) {
+      return { result: { value: structuredClone(runInNewContext(args.params.expression, page)) } };
+    },
+  });
+  const engine = new Engine(client as unknown as BrokerClient);
+  const token = await engine.markModals(1);
+  open = true;
+  assert.deepEqual(await engine.openedModal(1, token!), { name: 'Pick a color', buttons: ['Apply'] });
 });
 
 test('the ten request limit applies after filtering and report ids survive', async () => {

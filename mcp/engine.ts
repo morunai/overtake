@@ -244,11 +244,22 @@ export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boo
       const norm = (s: string) => exact ? s.trim() : s.replace(/\s+/g, ' ').trim().toLowerCase();
       const want = exact ? sel.slice(1, -1) : kind === 'text' ? norm(sel) : '';
       const text = (e: Element) => (e as HTMLElement).innerText ?? e.textContent ?? '';
+      // Its aria-label, or a field's value (an <li> or <progress> has a numeric one: not a name).
+      const name = (e: Element) => { const v = (e as HTMLInputElement).value; return e.getAttribute('aria-label') || (typeof v === 'string' ? v : ''); };
       const pick = (matches: Element[]) => {
         if (matches.length === 1) return matches[0];
         if (kind === 'text' && !exact) {
-          const whole = matches.filter((e) => norm(text(e)) === want || norm(e.getAttribute('aria-label') || '') === want);
-          if (whole.length === 1) return whole[0];
+          // A match whose whole text or name is the query; or, for a match inside it, the
+          // nearest ancestor named exactly that (<button aria-label="New"><span>New
+          // document</span></button>), unless that ancestor holds other matches too.
+          const named = (e: Element) => {
+            for (let x = e.parentElement; x; x = x.parentElement) {
+              if (norm(x.getAttribute('aria-label') || '') === want) return matches.filter((o) => x!.contains(o)).length === 1 ? x : null;
+            }
+            return null;
+          };
+          const whole = new Set(matches.map((e) => norm(text(e)) === want || norm(name(e)) === want ? e : named(e)).filter((e) => e));
+          if (whole.size === 1) return [...whole][0];
         }
         return null;
       };
@@ -267,7 +278,7 @@ export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boo
           const cands = [...doc.querySelectorAll('body *')].filter((e) => e.localName !== 'overtake-overlay' && e.localName !== 'script' && e.localName !== 'style');
           const hit = cands.filter((e) => {
             const txt = norm(text(e));
-            const aria = norm(e.getAttribute('aria-label') || (e as HTMLInputElement).value || '');
+            const aria = norm(name(e));
             return exact ? txt === want || aria === want : txt.includes(want) || aria.includes(want);
           });
           m = hit.filter((e) => !hit.some((o) => o !== e && e.contains(o)));
@@ -297,7 +308,7 @@ export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boo
         const frameVis = inFrames.filter(shown);
         const matches = topVis.length ? topVis : frameVis.length ? frameVis : [...top, ...inFrames];
         const e = matches.length ? pick(matches) ?? matches[0] : null;
-        const label = e ? (text(e).trim() || e.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim() : '';
+        const label = e ? (text(e).trim() || name(e)).replace(/\s+/g, ' ').trim() : '';
         return { n: top.length + inFrames.length, vis: topVis.length + frameVis.length, m: label.length > 80 ? label.slice(0, 79) + '…' : label || null };
       }
       if (topVis.length) return pick(topVis) ?? { count: topVis.length };
@@ -525,7 +536,14 @@ const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last',
     const box = e.getBoundingClientRect();
     return box.width > 0 && box.height > 0;
   };
-  const dialogs = frameDocs().flatMap((d) => [...d.querySelectorAll('[role=dialog], [role=alertdialog], dialog[open], [aria-modal=true]')]);
+  // In the documents and their open shadow roots (a web component's own <dialog>).
+  const css = '[role=dialog], [role=alertdialog], dialog[open], [aria-modal=true]';
+  const deep = (root: Document | ShadowRoot): Element[] => {
+    const out = [...root.querySelectorAll(css)];
+    for (const e of root.querySelectorAll('*')) if (e.shadowRoot) out.push(...deep(e.shadowRoot));
+    return out;
+  };
+  const dialogs = frameDocs().flatMap(deep);
   if (phase === 'mark') {
     w.__overtakeModals = { token, open: new WeakSet(dialogs.filter(visible)) };
     return token;
@@ -540,7 +558,9 @@ const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last',
     const name = clean(e.getAttribute('aria-label'));
     const ids = clean(e.getAttribute('aria-labelledby'));
     if (name || !ids) return name;
-    return ids.split(' ').map((id) => clean(e.ownerDocument.getElementById(id)?.textContent)).filter(Boolean).join(' ');
+    // Ids resolve in the element's own tree: its shadow root, or else its document.
+    const root = e.getRootNode() as Document | ShadowRoot;
+    return ids.split(' ').map((id) => clean(root.getElementById(id)?.textContent)).filter(Boolean).join(' ');
   };
   const cap = (s: string, n: number) => s.length > n ? s.slice(0, n - 1) + '…' : s;
   const name = label(modal) || clean(modal.querySelector('h1,h2,h3,h4,h5,h6,[role=heading]')?.textContent);
@@ -1718,8 +1738,10 @@ export class Engine {
     const { kind, sel } = parseSelector(target);
     type Found = { result: { type: string; subtype?: string; objectId?: string; value?: string }; exceptionDetails?: Json };
     const countOf = (r: Found) => Number(/^count:(\d+)$/.exec(r.result.value ?? '')?.[1] ?? 0);
-    const hint = kind === 'text' && !/^".*"$/.test(sel) ? `(for the exact text, use text="${sel}"), or use a snapshot @ref.` : '(or use a snapshot @ref).';
-    const tooMany = (count: number) => new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique ${hint}`);
+    // No quoted-form hint: a loose text= is ambiguous here only when none of its matches has
+    // exactly that text, or several do, and text="..." would then find none or the same several.
+    const hint = kind === 'text' && !/^".*"$/.test(sel) ? '(use more of its text, a CSS selector, or a snapshot @ref)' : '(or use a snapshot @ref)';
+    const tooMany = (count: number) => new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique ${hint}.`);
     // Visible matches first, everywhere: the page and the frames it reaches, then each document
     // it cannot reach (whose enclosing iframes must be visible too). Hidden matches count only
     // when nothing visible matches, so a hidden copy of a widget does not get in the way.
@@ -2179,6 +2201,14 @@ export class Engine {
     return { navigated, ...this.#changedPage(t, info) };
   }
 
+  /** For actions that rarely navigate (select, type without submit, drag): the receipt only
+   *  when the page navigated or changed its route since navBefore, so the others pay nothing. */
+  async #navReceiptIf(t: TabState, navBefore: number) {
+    await sleep(0);
+    if (t.lastNavAt <= navBefore && t.navRequestedAt <= navBefore && t.sameDocAt <= navBefore) return {};
+    return this.#receiptAfter(t, navBefore);
+  }
+
   /** The url (capped) and title, if they differ from what the agent last saw on this tab. */
   #changedPage(t: TabState, info: { url: string; title: string }): { url?: string; title?: string } {
     if (!info.url || (info.url === t.shown.url && info.title === t.shown.title)) return {};
@@ -2330,6 +2360,7 @@ export class Engine {
         objectId = res.object.objectId;
       }
       const want = (Array.isArray(values) ? values : [values]).map(String);
+      const navBefore = Date.now();
       type Out = { error?: string; tag?: string; missing?: string[]; available?: string[]; changed?: boolean; selected?: { value: string; label: string }[] };
       const res = await this.cdp<{ result: { value: Out } }>(tabId, 'Runtime.callFunctionOn', {
         objectId,
@@ -2368,8 +2399,10 @@ export class Engine {
       if (v.error === 'disabled') throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${r.desc} is disabled.`);
       if (v.error === 'single') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${r.desc} takes one value (it is not a multiple select).`);
       if (v.error === 'missing') throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, `No enabled option matches ${v.missing!.map((m) => JSON.stringify(m)).join(', ')} in ${r.desc}. Options: ${v.available!.join(', ')}.`);
+      // A change handler can navigate or change the route (a "jump to" dropdown).
+      const receipt = v.changed ? await this.#navReceiptIf(t, navBefore) : {};
       this.#acted({ tabId, kind: 'select', at, desc: named, point: pt, values: (v.selected ?? []).map((o) => o.label || o.value) });
-      return { selectedIn: r.desc, selected: v.selected, changed: v.changed, at: pt };
+      return { selectedIn: r.desc, selected: v.selected, changed: v.changed, at: pt, ...receipt };
     });
   }
 
@@ -2433,7 +2466,7 @@ export class Engine {
       // The field's value, to check what was typed. Null when focus is not on an editable
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
-      const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : {};
+      const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : await this.#navReceiptIf(t, navBefore);
       this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
       return { typedInto: desc, value, ...receipt };
     });
@@ -2564,6 +2597,7 @@ export class Engine {
       steps.push({ method: 'Input.dispatchDragEvent', params: { type: 'drop', x: pb.x, y: pb.y }, delayMs: 40, drag: 'native' });
       t.cursor = pb;
       const began = Date.now();
+      const navBefore = began;
       // Native drag events go to the top page's process and cannot reach a cross-site
       // (out-of-process) iframe. The extension hit-tests the press origin and, right before
       // the drop, the drop point; if either is such an iframe it cancels the drag (the source
@@ -2572,8 +2606,9 @@ export class Engine {
       if (r.nativeDrag && r.crossFrame) {
         throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page started a native HTML5 drag, and native drags into or out of a cross-site iframe cannot be completed from here; the drag was cancelled. Try the page\'s own alternative (a menu, buttons or keyboard reordering), or browser_evaluate.');
       }
+      const receipt = await this.#navReceiptIf(t, navBefore);
       this.#acted({ tabId, kind: 'drag', at: began, desc: namedA, to: namedB, point: pb });
-      return { dragged: { from: pa, to: pb }, kind: r.nativeDrag ? 'html5' : 'pointer' };
+      return { dragged: { from: pa, to: pb }, kind: r.nativeDrag ? 'html5' : 'pointer', ...receipt };
     });
   }
 

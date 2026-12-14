@@ -92,6 +92,34 @@ test('a tab opened only for a download says it closed itself, not that the user 
   });
 });
 
+test('a tab that showed a page and was closed by the user is not blamed on a download of the same URL', async () => {
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    for (const id of ['show-tab', 'save-shown']) document.getElementById(id)?.remove();
+    const show = Object.assign(document.createElement('a'), { id: 'show-tab', href: '/files.html?shown=1', target: '_blank', textContent: 'Show' });
+    const save = Object.assign(document.createElement('a'), { id: 'save-shown', href: '/files.html?shown=1', download: 'shown.html', textContent: 'Save' });
+    document.body.prepend(show, ' ', save);
+    return 1;
+  })()` });
+  const shown = (await A.call('browser_click', { tabId, target: '#show-tab' })).popups[0].tabId;
+  await A.call('browser_wait', { tabId: shown, selector: '#choose', timeoutMs: 10000 });
+  const sinceMs = Date.now();
+  await A.call('browser_click', { tabId, target: '#save-shown' });
+  const w = await A.call('browser_downloads', { spaceId, action: 'wait', sinceMs, timeoutMs: 15000 });
+  assert.match(w.download.url, /files\.html\?shown=1$/);
+  // The user closes the tab that shows that same URL, right after the download.
+  const { targetInfos } = await h.browser.send<{ targetInfos: { targetId: string; url: string }[] }>('Target.getTargets');
+  await h.browser.send('Target.closeTarget', { targetId: targetInfos.find((x) => x.url.endsWith('files.html?shown=1'))!.targetId });
+  const deadline = Date.now() + 5000;
+  const open = async () => (await A.call('browser_tabs', { action: 'list', spaceId })).tabs.some((t: { tabId: number }) => t.tabId === shown);
+  while ((await open()) && Date.now() < deadline) await sleep(50);
+  await assert.rejects(A.call('browser_wait', { tabId: shown, load: true, timeoutMs: 1000 }), (e: Error & { code?: string }) => {
+    assert.equal(e.code, 'TAB_CLOSED', e.message);
+    assert.match(e.message, /user closed tab/);
+    assert.doesNotMatch(e.message, /closed itself/);
+    return true;
+  });
+});
+
 test('a target=_blank click reports the popup and the new tab belongs to the agent', async () => {
   const r = await A.call('browser_click', { tabId, target: '#popup' });
   assert.equal(r.popups?.length, 1, JSON.stringify(r));

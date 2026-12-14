@@ -23,6 +23,14 @@
   <button id="later">Delete items</button>
   <button id="timer">Rename</button>
   <button id="fadein">Share</button>
+  <button id="export" aria-label="Export"><span>Export as CSV</span></button>
+  <button id="export-settings">Export settings</button>
+  <input type="submit" id="upload" value="Upload">
+  <select id="layout"><option>List</option><option>Grid</option></select>
+  <input id="search" placeholder="Search">
+  <div id="handle" style="display:inline-block; padding:8px; border:1px solid">Drag me</div>
+  <div id="dropzone" style="display:inline-block; padding:8px 40px; border:1px dashed">Drop here</div>
+  <color-picker></color-picker>
   <iframe id="framed" srcdoc="<button id=framed-open onclick=&quot;document.querySelector('dialog').showModal()&quot;>Open framed</button><dialog><h2>Framed dialog</h2><form method=dialog><button>OK</button></form></dialog>"></iframe>
   <div id="confirm" role="dialog" aria-modal="true" aria-labelledby="dlg-title" hidden>
     <h2 id="dlg-title">Move to trash?</h2>
@@ -34,7 +42,7 @@
   <div id="fade" role="dialog" aria-label="Share with"><button>Copy link</button></div>
   <script>
     const byId = (id) => document.getElementById(id);
-    for (const id of ['new', 'folder']) byId(id).onclick = () => document.body.dataset.choice = id;
+    for (const id of ['new', 'folder', 'export', 'export-settings']) byId(id).onclick = () => document.body.dataset.choice = id;
     byId('load').onclick = () => {
       byId('status').textContent = 'Opening the file in Google Sheets...';
       setTimeout(() => byId('menu').hidden = false, 600);
@@ -50,6 +58,20 @@
     byId('later').onclick = () => fetch('/api/data?delay=300').then(() => byId('after-fetch').hidden = false);
     byId('timer').onclick = () => setTimeout(() => byId('after-timer').hidden = false, 50);
     byId('fadein').onclick = () => byId('fade').style.opacity = 1;
+    // Route changes from a select, typing and a drag.
+    byId('layout').onchange = (e) => history.pushState({}, '', '?layout=' + e.target.value);
+    byId('search').oninput = (e) => history.replaceState({}, '', '?q=' + encodeURIComponent(e.target.value));
+    let dragging = false;
+    byId('handle').onmousedown = () => dragging = true;
+    document.addEventListener('mouseup', () => { if (dragging) history.pushState({}, '', '?moved=1'); dragging = false; });
+    // A web component with its own dialog, labelled inside its shadow root.
+    customElements.define('color-picker', class extends HTMLElement {
+      connectedCallback() {
+        const root = this.attachShadow({ mode: 'open' });
+        root.innerHTML = '<button id="shadow-open">Pick color</button><dialog aria-labelledby="pc-title"><h2 id="pc-title">Pick a color</h2><button>Apply</button></dialog>';
+        root.getElementById('shadow-open').onclick = () => root.querySelector('dialog').showModal();
+      }
+    });
     byId('route').onclick = () => {
       history.pushState({}, '', '?view=2');
       byId('route').setAttribute('aria-pressed', 'true');
