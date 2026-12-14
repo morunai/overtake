@@ -63,6 +63,12 @@ export function startTestServer(p = port, { sitePort = p } = {}) {
       res.end(JSON.stringify({ message: 'hello from api', query: Object.fromEntries(url.searchParams) }));
       return;
     }
+    if (url.pathname === '/api/auth-required') {
+      // HTTP authentication: Chrome answers with its sign-in dialog over the tab.
+      res.writeHead(401, { 'content-type': 'text/plain', 'www-authenticate': 'Basic realm="Overtake test"' });
+      res.end('sign in');
+      return;
+    }
     if (url.pathname === '/late') {
       // Loads, then replaces itself with the main page a moment later, like an app
       // that redirects after its own load (auth checks, client routing).

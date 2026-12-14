@@ -8,7 +8,7 @@ type Target = { frameId: number } | { documentId: string };
 interface Armed { target: Target; until: number; late: boolean }
 const targetKey = (target: Target) => ('documentId' in target ? `d:${target.documentId}` : `f:${target.frameId}`);
 /** See FrameInput.clear. */
-export type ClickOutcome = 'lost' | 'unclear' | 'unknown' | undefined;
+export type ClickOutcome = 'blocked' | 'lost' | 'unclear' | 'unknown' | undefined;
 export interface FrameRoute {
   target: Target;
   owners: string[];
@@ -295,19 +295,23 @@ export class FrameInput {
   /** Revokes this step's permits in every document that may hold one. After a release, the
    *  document also says when a human button event got between the agent's press and release and
    *  the page saw no click: 'lost' when both hit the same element, 'unclear' when they did not;
-   *  'unknown' when a document that is still live did not answer. */
-  async clear(): Promise<ClickOutcome> {
+   *  'unknown' when a document that is still live did not answer. `expect`: the step was
+   *  dispatched and must have produced an event in its destination (a press, a key down); the
+   *  destination says 'blocked' when it saw none, because Chrome held the input back. */
+  async clear(expect = false): Promise<ClickOutcome> {
     const armed = [...this.#armed.values()];
+    const destination = this.#pending;
     this.#armed.clear();
     this.#pending = undefined;
     this.#dragStart = undefined;
-    const outcomes = await Promise.all(armed.map((p) => this.#clear(p)));
-    for (const o of ['unclear', 'lost', 'unknown'] as const) if (outcomes.includes(o)) return o;
+    const outcomes = await Promise.all(armed.map((p) => this.#clear(p, expect && p === destination)));
+    for (const o of ['blocked', 'unclear', 'lost', 'unknown'] as const) if (outcomes.includes(o)) return o;
     return undefined;
   }
 
-  async #clear(pending: Armed): Promise<ClickOutcome> {
-    const reply = await askFrame<string>(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId });
+  async #clear(pending: Armed, expect: boolean): Promise<ClickOutcome> {
+    const reply = await askFrame<string>(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId, ...(expect ? { expect } : {}) });
+    if (reply === 'blocked') return 'blocked';
     if (reply === 'click-lost') return 'lost';
     if (reply === 'click-unclear') return 'unclear';
     if (reply === 'ack') return undefined;

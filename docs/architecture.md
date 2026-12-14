@@ -183,6 +183,18 @@ them, so two more rules keep it from changing the agent's click:
   `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
   cleared. Later steps follow the focus, as a code field that moves to the next box expects.
 
+Chrome drops all input to a tab while one of its tab-modal dialogs covers it (the HTTP sign-in
+prompt, the warning that a submitted password appeared in a data breach), and still answers
+`Input.dispatchMouseEvent` and `Input.dispatchKeyEvent` as if the event went through. Such a
+dialog stays open across same-site navigations. A press and a key down always produce an event in
+their destination (`pointerdown`, `keydown`), and Chrome answers them only once the page has
+handled them, so when the worker revokes the permit of such a step it asks the destination whether
+that permit let anything through. A document whose shield is up and whose permit admitted nothing
+answers `blocked` (anything that came later would be blocked anyway, the permit being gone), and the
+agent gets `INPUT_BLOCKED` instead of a click or key that silently did nothing; a press is
+released as after any interrupted burst. A point or focus on an `<iframe>`, `<embed>` or `<object>`
+of that document is not judged there: its input goes past it, into the embedded document.
+
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would
 swallow the human's drags). If the page starts a native drag during the pointer moves, Chrome

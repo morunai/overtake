@@ -28,7 +28,7 @@ function shadowRoot(element: Element): ShadowRoot | null {
   return element instanceof HTMLElement ? chrome.dom.openOrClosedShadowRoot(element) : element.shadowRoot;
 }
 
-function targetAt(point?: Point): Element | null {
+export function targetAt(point?: Point): Element | null {
   if (!point) {
     let el = document.activeElement;
     while (el) {

@@ -41,7 +41,9 @@ export interface Permit {
 export type OverlayMessage =
   | { type: 'overtake:state'; state: OverlayState }
   | { type: 'overtake:pass'; pass: boolean; burstId: string; paint?: boolean } // agent burst in progress
-  | { type: 'overtake:permit'; permit: Permit | null; burstId: string } // native drop or revocation
+  // A native drop, or a revocation. `expect`: the step went out and must have produced a page
+  // event (a press, a key down); the answer is 'blocked' when this permit admitted none.
+  | { type: 'overtake:permit'; permit: Permit | null; burstId: string; expect?: boolean }
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
   | { type: 'overtake:paint'; since?: number }

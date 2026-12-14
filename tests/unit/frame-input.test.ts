@@ -216,6 +216,17 @@ test('a permit acknowledged after the 400 ms frame timeout is asked again and th
   assert.equal(checks, 1, 'control is checked before the request is sent again');
 });
 
+test('a dispatched press or key its destination never saw is reported as blocked; other steps ask nothing', async (t) => {
+  // The destination answers 'blocked' only when asked whether its permit let anything through.
+  const { routing, sends } = await topRouting(t, (m) => Promise.resolve(m.type === 'overtake:permit' && (m as { expect?: boolean }).expect ? 'blocked' : 'ack'));
+  await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['pointerdown', 'mousedown'] }, { deadline: Date.now() + 45_000 });
+  assert.equal(await routing.clear(true), 'blocked');
+  await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['pointerup', 'mouseup'] }, { deadline: Date.now() + 45_000 });
+  assert.equal(await routing.clear(), undefined);
+  const revokes = sends.mock.calls.map((c) => c.arguments[1] as { type: string; expect?: boolean }).filter((m) => m.type === 'overtake:permit');
+  assert.deepEqual(revokes.map((m) => m.expect), [true, undefined]);
+});
+
 test('a permit never acknowledged fails the step after about 3 s, and is still revoked', async (t) => {
   const { routing, sends } = await topRouting(t, (m) => (m.type === 'overtake:route-input' ? never() : Promise.resolve('ack')));
   let checks = 0;

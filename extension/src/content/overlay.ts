@@ -28,7 +28,7 @@ interface OverlayState {
   recording?: 'live' | 'clean' | null;
 }
 
-import { childAt, installFrameOwnerLookup, nearPath } from './frame-input.ts';
+import { childAt, installFrameOwnerLookup, nearPath, targetAt } from './frame-input.ts';
 import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
@@ -58,6 +58,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   // Every document filters trusted input against its own current step.
   let permit: (Permit & { until: number; burstId: string }) | null = null;
+  // The permit that last let an event through: tells a press or key that reached this document
+  // from one Chrome held back (see 'overtake:permit').
+  let admittedBy: object | null = null;
   const capturedPointers = new Set<PointerKind>();
 
   const onMouseCapture = (event: PointerEvent) => {
@@ -213,6 +216,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     }
     if (!abortedClick && !state?.shield) return;
     if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e) && !strayClick(e)) {
+      admittedBy = permit;
       followClick(e, true);
       permittedAt = Date.now();
       for (const wake of permittedWaiters) wake();
@@ -840,6 +844,11 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     render();
   }
 
+  function intoEmbedded(p: Permit): boolean {
+    const el = targetAt(p.points?.[0]);
+    return el instanceof HTMLIFrameElement || el instanceof HTMLFrameElement || el instanceof HTMLEmbedElement || el instanceof HTMLObjectElement;
+  }
+
   function ackAfterPermitted(sendResponse: (response: string) => void, since: number, timeout: number): true {
     let done = false;
     const finish = () => {
@@ -927,12 +936,22 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       }
-      case 'overtake:permit':
+      case 'overtake:permit': {
+        let blocked = false;
         if (msg.permit) permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
-        else if (permit?.burstId === msg.burstId) permit = null;
+        else if (permit?.burstId === msg.burstId) {
+          // Chrome answers a dispatched press or key only once the page has handled it, so by now
+          // this document has seen its events, unless Chrome held them back (a browser dialog
+          // over the tab drops all input for it, and still answers). Anything later is blocked
+          // anyway, the permit being gone. Input meant for an embedded document (a plugin, an
+          // <object>) goes there, past this document, so it is not judged here.
+          blocked = !!msg.expect && !!state?.shield && admittedBy !== permit && !intoEmbedded(permit);
+          permit = null;
+        }
         const outcome = msg.permit ? undefined : clickOutcome(msg.burstId);
-        sendResponse(outcome ? `click-${outcome}` : 'ack');
+        sendResponse(blocked ? 'blocked' : outcome ? `click-${outcome}` : 'ack');
         return false;
+      }
       case 'overtake:hidden':
         hidden = !!msg.hidden;
         if (host) host.style.setProperty('visibility', hidden ? 'hidden' : 'visible', 'important');

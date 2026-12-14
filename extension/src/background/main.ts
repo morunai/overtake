@@ -859,6 +859,26 @@ function clickInterrupted(outcome: 'lost' | 'unclear' | 'unknown', step: InputSt
     { dispatched, steps, clickReached: outcome === 'lost' ? false : 'unknown' });
 }
 
+/** Steps that always produce an event in their destination document when the page gets them: a
+ *  mouse press (pointerdown) and a key down (keydown). */
+function mustReachPage(step: InputStep): boolean {
+  const type = step.params.type;
+  return (step.method === 'Input.dispatchMouseEvent' && type === 'mousePressed')
+    || (step.method === 'Input.dispatchKeyEvent' && (type === 'keyDown' || type === 'rawKeyDown'));
+}
+
+/** What the agent is told when Chrome took a press or key down but the page never got it. Chrome
+ *  drops all input to a tab while a browser dialog covers it (an HTTP sign-in prompt, a password
+ *  breach warning), and still answers the command as if it went through. */
+function inputBlocked(step: InputStep, dispatched: number, steps: number): OvertakeError {
+  const what = step.method === 'Input.dispatchKeyEvent'
+    ? `The key press${typeof step.params.key === 'string' ? ` (${JSON.stringify(step.params.key)})` : ''}`
+    : typeof step.params.clickCount === 'number' && step.params.clickCount > 1 ? `Click ${step.params.clickCount} of this multiple click` : 'The mouse press';
+  return new OvertakeError(ErrorCode.INPUT_BLOCKED,
+    `${what} did not reach the page: Chrome held the input back. Most likely a browser dialog is open over the tab (a sign-in prompt or a password warning, say), which a screenshot of the page does not show. Hand off to the user (space_handoff) to close it, then retry.`,
+    { dispatched, steps, reached: false });
+}
+
 /** Whether a browser_type target still holds the focus the way the engine saw it, with the
  *  focus on the same element (not another field inside the target). False when the check fails
  *  (the frame went away, say): the caller then sends nothing. */
@@ -991,6 +1011,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       let route: FrameRoute | undefined;
       let stopRenewing: (() => void) | undefined;
       let click: ClickOutcome;
+      // The step went out and Chrome answered for it.
+      let answered = false;
       const synthetic = isSyntheticGesture(step);
       try {
         if (shield && step.method === 'Input.dispatchDragEvent') {
@@ -1054,6 +1076,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           if (e instanceof OvertakeError && e.code === ErrorCode.CDP_ERROR) ledger.sent--;
           throw e;
         }
+        answered = true;
         // The legacy CDP method returns before its compositor callback forwards the event, and
         // Chrome drops it if native input is ignored again by then: wait until it arrived.
         if (step.method === 'Input.emulateTouchFromMouseEvent' && route) {
@@ -1082,7 +1105,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       } finally {
         stopRenewing?.();
         if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
-        if (ownsGate()) click = await routing?.clear();
+        if (ownsGate()) click = await routing?.clear(answered && mustReachPage(step));
         if (ownsGate() && shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null, burstId }).catch(() => 0);
       }
       // A pointer drag's release needs no click. Otherwise control comes first: a pause or a
@@ -1091,6 +1114,10 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       // human was in the way during this burst: a slow answer alone (a click that starts a
       // download, say) is not a lost click.
       if (click === 'unknown' && !((clickDisturbedAt.get(tabId) ?? 0) >= burstStartedAt)) click = undefined;
+      if (click === 'blocked') {
+        checkControl(index === steps.length - 1);
+        throw inputBlocked(step, ledger.sent, steps.length);
+      }
       if (click && step.drag !== 'pointer' && step.params.type === 'mouseReleased') {
         checkControl(index === steps.length - 1);
         throw clickInterrupted(click, step, ledger.sent, steps.length);
