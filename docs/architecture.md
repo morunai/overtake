@@ -83,9 +83,12 @@ view size and the emulation a capture started with, and a clear made in between 
 at the device's size in its window. Pause lifts neither:
 the human's input stays blocked, and the agent's action in flight goes on at Resume on the
 page it started on. The engine remembers what `browser_emulate` (or `browser_cdp`, for the same
-commands, a clear included) set and applies it again when the agent gets control back. A lift
+commands, a clear and `Network.setUserAgentOverride` included) set and applies it again when the
+agent gets control back, and after a new debugger session (when that session starts during a
+pause or a hand-off, once the agent has control again). A lift
 that waited checks before each command that the human still has the page: when control came back
-meanwhile, the engine's re-apply must not be undone. A debugger detach waits for a capture in flight (up to 5 s): Chrome
+meanwhile, the engine's re-apply must not be undone. An emulation command checks again once the
+debugger is attached: the human may have got the page meanwhile, with nothing yet to lift. A debugger detach waits for a capture in flight (up to 5 s): Chrome
 resizes the page's view for a capture and only puts it back if the session is still there.
 Commands that resolve work the queue head is waiting on bypass the FIFO but are
 still ownership-gated. These are `Fetch.continue*/fulfill/fail`,

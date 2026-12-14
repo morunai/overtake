@@ -1448,7 +1448,7 @@ async function releaseInterception(s: Space) {
 }
 
 function emulates(method: string) {
-  return method.startsWith('Emulation.') || method === 'Network.emulateNetworkConditions';
+  return method.startsWith('Emulation.') || method === 'Network.emulateNetworkConditions' || method === 'Network.setUserAgentOverride';
 }
 
 /** Whether the human has the page now (hand-off, take over, stop), or is about to. A pause leaves
@@ -1750,7 +1750,15 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           return {};
         }
         await dbg.ensureAttached(tabId);
-        if (!sessionId && emulates(method)) emulatedTabs.add(tabId);
+        if (!sessionId && emulates(method)) {
+          // The human may have got the page while the debugger attached: the lift found nothing
+          // to lift then, and this emulation would stay on the human's page.
+          if (humanHasPage(space)) {
+            const d = gate(space.ctl, agentKey);
+            throw d.run || d.wait ? new OvertakeError(ErrorCode.USER_IN_CONTROL, 'The human has control of this space.') : new OvertakeError(d.code, d.message);
+          }
+          emulatedTabs.add(tabId);
+        }
         if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent);
         return dbg.send(tabId, method, sent, sessionId);
       }, {
@@ -1797,7 +1805,8 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const { space, tabId } = managedTab(agentKey, args.tabId);
       const params = (args.params as Record<string, unknown> | undefined) || {};
       const includeOverlay = args.includeOverlay === true;
-      const downscale = typeof args.downscale === 'number' && args.downscale > 0 && args.downscale < 1 ? args.downscale : undefined;
+      // Above 1 at a browser zoom below 100%, where the page's pixels are smaller than CSS pixels.
+      const rescale = typeof args.rescale === 'number' && args.rescale > 0 && args.rescale <= 4 && Math.abs(args.rescale - 1) > 0.001 ? args.rescale : undefined;
       return gated(space, agentKey, 'screenshot', async () => {
         await dbg.ensureAttached(tabId);
         const hide = !includeOverlay && shieldActive(space.ctl);
@@ -1808,10 +1817,10 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         } finally {
           if (hide) sendTop(tabId, { type: 'overtake:hidden', hidden: false });
         }
-        if (!downscale) return shot;
+        if (!rescale) return shot;
         const format = typeof params.format === 'string' ? params.format : 'png';
-        const data = await scaleImage(shot.data, downscale, format, typeof params.quality === 'number' ? params.quality : undefined).catch(() => null);
-        return data ? { data, downscaled: true } : shot;
+        const data = await scaleImage(shot.data, rescale, format, typeof params.quality === 'number' ? params.quality : undefined).catch(() => null);
+        return data ? { data, rescaled: true } : shot;
       }, { tabId });
     }
   }

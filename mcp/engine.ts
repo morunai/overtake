@@ -125,12 +125,17 @@ interface TabState {
   screenDpr: number | null;
   /** A re-application of the emulation is queued (one is enough). */
   reapplying: boolean;
+  /** A new debugger session started (without the emulation) while the agent did not have
+   *  control, a pause included: apply the emulation again when it has. */
+  reapplyOnControl: boolean;
 }
 
 /** The commands of an emulation the extension lifts while the human has control, in the order
  *  they are applied again. */
 const METRICS = 'Emulation.setDeviceMetricsOverride';
 const EMULATION_METHODS = [METRICS, 'Emulation.setUserAgentOverride', 'Emulation.setTouchEmulationEnabled', 'Emulation.setEmulatedMedia', 'Network.emulateNetworkConditions'];
+/** Other names Chrome has for the same settings. */
+const EMULATION_ALIASES: Record<string, string> = { 'Network.setUserAgentOverride': 'Emulation.setUserAgentOverride' };
 
 const MAX_NET = 400;
 const MAX_CONSOLE = 400;
@@ -512,7 +517,7 @@ export class Engine {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
         contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
-        emulation: null, screenDpr: null, reapplying: false,
+        emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false,
       };
       this.#tabs.set(tabId, t);
     }
@@ -669,7 +674,7 @@ export class Engine {
           for (const tab of e.space.tabs) {
             const t = this.#tabs.get(tab.tabId);
             if (t?.intercepts.length) void this.#applyFetch(t).catch(() => {});
-            if (t?.emulation && back) this.#reapplyEmulation(t, e.space.spaceId);
+            if (t?.emulation && (back || t.reapplyOnControl)) this.#reapplyEmulation(t, e.space.spaceId);
           }
         }
         for (const w of this.#controlWaiters) w();
@@ -706,6 +711,7 @@ export class Engine {
           const spaceId = this.#tabSpace.get(e.tabId);
           const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
           if (spaceId !== undefined && s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) this.#reapplyEmulation(t, spaceId);
+          else t.reapplyOnControl = true;
         }
         if (e.type === 'debugger-attached' && this.#screencasts.has(e.tabId)) {
           // A fresh debugger session has no screencast: start it again for the recording.
@@ -2535,19 +2541,20 @@ export class Engine {
       // (deviceScaleFactor 1 on a HiDPI screen too), Chrome resizes the page's view in its window
       // to the size of the image it makes (in screen pixels) and back afterwards: the page flashes
       // in a corner of the window. A viewport shot therefore keeps the view's size and the
-      // extension scales the image down to CSS pixels: without a clip when not emulated, and with
-      // a clip at the screen's pixel ratio when emulated (image = clip x scale x the page's ratio).
-      let downscale: number | undefined;
+      // extension scales the image to CSS pixels (up, at a browser zoom below 100%): without a clip
+      // when not emulated, and with a clip at the screen's pixel ratio when emulated (image = clip
+      // x scale x the page's ratio).
+      let rescale: number | undefined;
       if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
         const viewport = { x: m.cssVisualViewport.pageX, y: m.cssVisualViewport.pageY, width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight };
         if (emulated) params.clip = { ...viewport, scale: screen / dpr };
-        if (Math.abs(screen - 1) > 0.01) downscale = 1 / screen;
+        if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
         clip = viewport;
       } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
       const from = Date.now();
-      let r: { data: string; downscaled?: boolean };
+      let r: { data: string; rescaled?: boolean };
       try {
-        r = await this.client.request<{ data: string; downscaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(downscale ? { downscale } : {}) }, 60_000);
+        r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale } : {}) }, 60_000);
       } finally {
         if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
       }
@@ -2568,8 +2575,8 @@ export class Engine {
         contentSize: m.cssContentSize,
         clip,
         fullPage: !!opts.fullPage,
-        // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it down).
-        scale: downscale && !r.downscaled ? Math.round(1000 / downscale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
+        // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it).
+        scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
       };
     });
   }
@@ -2819,6 +2826,7 @@ export class Engine {
     t.reapplying = true;
     void this.#mutex.run(spaceId, async () => {
       t.reapplying = false;
+      t.reapplyOnControl = false;
       const e = t.emulation;
       if (!e || this.#tabs.get(t.tabId) !== t) return;
       for (const method of EMULATION_METHODS) {
@@ -2830,6 +2838,7 @@ export class Engine {
 
   /** Chrome took `params` for an emulation command on the tab's own session. */
   #rememberEmulation(t: TabState, method: string, params: Json) {
+    method = EMULATION_ALIASES[method] ?? method;
     if (method === 'Emulation.clearDeviceMetricsOverride') t.emulation?.delete(METRICS);
     else if (EMULATION_METHODS.includes(method)) (t.emulation ??= new Map()).set(method, params);
     if (!t.emulation?.size) t.emulation = null;
@@ -2843,7 +2852,7 @@ export class Engine {
   /** A raw CDP command (browser_cdp). Emulation sent this way is remembered like browser_emulate's:
    *  it is applied again after the human had control, and a raw clear is not undone then. */
   async rawCdp(tabId: number, method: string, params: Json, sessionId?: string): Promise<unknown> {
-    const own = !sessionId && (method === 'Emulation.clearDeviceMetricsOverride' || EMULATION_METHODS.includes(method));
+    const own = !sessionId && (method === 'Emulation.clearDeviceMetricsOverride' || EMULATION_METHODS.includes(EMULATION_ALIASES[method] ?? method));
     const t = own ? this.#tab(tabId) : undefined;
     if (t && method === METRICS) await this.#measureScreen(t);
     const r = await this.client.request('cdp', { tabId, method, params, ...(sessionId ? { sessionId } : {}) });

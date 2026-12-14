@@ -3,7 +3,7 @@
 // that is cut short must not leave the page at the size Chrome gave it for the capture.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { Harness, SITE, sleep, type Agent } from './harness.ts';
+import { Harness, SITE, pngSize, sleep, type Agent } from './harness.ts';
 
 const h = new Harness();
 let A: Agent;
@@ -81,11 +81,14 @@ test('an emulated device is lifted while the human has control and is back when 
   assert.deepEqual((await held).value, [393, 3, 5], 'a command held by the pause');
   await agent('Resume');
 
-  // A reset made while the human had control is not undone when the agent comes back.
+  // A reset is not undone when the agent comes back. The re-apply a resume queues runs before the
+  // agent's next command, so that command sees it; the page takes a few frames to show it.
   await A.call('browser_emulate', { tabId: s.tabId, reset: true });
   await A.call('space_handoff', { spaceId: s.spaceId, reason: 'Check the page' });
   await A.call('space_resume', { spaceId: s.spaceId });
-  assert.equal((await s.seen()).w, s.real.w);
+  assert.equal((await A.call('browser_evaluate', { tabId: s.tabId, expression: 'innerWidth' })).value, s.real.w, 'the reset stays (agent)');
+  await sleep(500);
+  assert.equal((await s.seen()).w, s.real.w, 'the reset stays (page)');
   await A.call('spaces_close', { spaceId: s.spaceId });
 });
 
@@ -305,4 +308,102 @@ test('device metrics cleared or set through browser_cdp stay so across a hand-of
   await A.call('space_resume', { spaceId: s.spaceId });
   assert.deepEqual(await agent(), [500, 2], 'the raw metrics are back');
   await A.call('spaces_close', { spaceId: s.spaceId });
+});
+
+/** Ends the extension's debugger session on the tab, as Chrome does when the page goes to one it
+ *  may not debug, and brings the page back to `url`. */
+async function dropDebugger(tabId: number, url: string) {
+  await h.eval(sw, `(async () => {
+    const detached = new Promise((resolve) => chrome.debugger.onDetach.addListener(function seen(source) {
+      if (source.tabId === ${tabId}) { chrome.debugger.onDetach.removeListener(seen); resolve(); }
+    }));
+    await chrome.tabs.update(${tabId}, { url: 'chrome://version/' });
+    await detached;
+    const loaded = new Promise((resolve) => chrome.tabs.onUpdated.addListener(function seen(id, info, tab) {
+      if (id === ${tabId} && info.status === 'complete' && tab.url === ${JSON.stringify(url)}) { chrome.tabs.onUpdated.removeListener(seen); resolve(); }
+    }));
+    await chrome.tabs.update(${tabId}, { url: ${JSON.stringify(url)} });
+    await loaded;
+  })()`);
+}
+
+// The extension lifts only the tabs it saw emulation commands for. An emulation command that
+// waits for the debugger to attach when the human takes over must not go on to apply it then.
+test('an emulation command still attaching when the human takes over is not applied', async () => {
+  const s = await open('attach');
+  await h.eval(sw, `(() => {
+    const attach = chrome.debugger.attach;
+    globalThis.slowAttach = { restore: () => { chrome.debugger.attach = attach; } };
+    chrome.debugger.attach = (...args) => args[0].tabId === ${s.tabId}
+      ? new Promise((resolve) => { slowAttach.release = resolve; }).then(() => attach.apply(chrome.debugger, args))
+      : attach.apply(chrome.debugger, args);
+  })()`);
+  try {
+    await dropDebugger(s.tabId, `${SITE}/?emu=attach`);
+    const touch = A.call('browser_cdp', { tabId: s.tabId, method: 'Emulation.setTouchEmulationEnabled', params: { enabled: true, maxTouchPoints: 5 } })
+      .then(() => 'applied', (e: Error & { code: string }) => e.code);
+    for (let i = 0; i < 100 && !await h.eval(sw, '!!slowAttach.release'); i++) await sleep(20);
+    assert.ok(await h.eval(sw, '!!slowAttach.release'), 'the debugger was attaching');
+    await sleep(300);
+    await h.humanAction(ext, 'takeover', s.spaceId);
+    await h.eval(sw, 'slowAttach.release()');
+    const outcome = await touch;
+    await sleep(500);
+    const human = await h.humanSession('emu=attach');
+    assert.equal(await h.eval(human, 'navigator.maxTouchPoints'), s.real.touchPoints, `the human page has no touch screen (the command: ${outcome})`);
+    assert.equal(outcome, 'USER_IN_CONTROL', 'the command was refused');
+  } finally {
+    await h.eval(sw, 'slowAttach.restore(); slowAttach.release?.(); delete globalThis.slowAttach');
+    await h.humanAction(ext, 'close', s.spaceId).catch(() => {});
+  }
+});
+
+// A new debugger session starts without the emulation. When it starts during a pause (Chrome
+// dropped the old one and the extension attached again), the device comes back at Resume.
+test('a debugger session that starts during a pause gets the emulation at Resume', async () => {
+  const s = await open('pause-attach');
+  await A.call('browser_emulate', { tabId: s.tabId, device: 'iPhone 15' });
+  await h.humanAction(ext, 'pause', s.spaceId);
+  await dropDebugger(s.tabId, `${SITE}/?emu=pause-attach`);
+  // Commands that unblock the queue head run during a pause: this one attaches the debugger again.
+  await A.call('browser_cdp', { tabId: s.tabId, method: 'Debugger.resume', params: {} }).catch(() => {});
+  await h.humanAction(ext, 'resume', s.spaceId);
+  await sleep(300);
+  const w = await A.call('browser_evaluate', { tabId: s.tabId, expression: '[innerWidth, devicePixelRatio, navigator.maxTouchPoints]' });
+  assert.deepEqual(w.value, [393, 3, 5], 'the iPhone is back after Resume');
+  await A.call('spaces_close', { spaceId: s.spaceId });
+});
+
+// Network.setUserAgentOverride sets the same user agent as Emulation.setUserAgentOverride: the
+// one the agent set last is the one that comes back after a hand-off.
+test('a user agent set through Network.setUserAgentOverride is the one applied again', async () => {
+  const s = await open('netua');
+  await A.call('browser_emulate', { tabId: s.tabId, device: 'iPhone 15' });
+  await A.call('browser_cdp', { tabId: s.tabId, method: 'Network.setUserAgentOverride', params: { userAgent: 'OvertakeTest/1' } });
+  await A.call('space_handoff', { spaceId: s.spaceId, reason: 'Check the page' });
+  await sleep(500);
+  assert.doesNotMatch(await h.eval(s.human, 'navigator.userAgent'), /OvertakeTest|iPhone/, 'the human gets the browser\'s user agent');
+  await A.call('space_resume', { spaceId: s.spaceId });
+  const ua = await A.call('browser_evaluate', { tabId: s.tabId, expression: 'navigator.userAgent' });
+  assert.equal(ua.value, 'OvertakeTest/1');
+  await A.call('spaces_close', { spaceId: s.spaceId });
+});
+
+// At a browser zoom below 100% the page's pixels are smaller than CSS pixels: the image is
+// scaled up to CSS pixels, the units clicks take.
+test('a viewport screenshot at 80% browser zoom is in CSS pixels', async () => {
+  const s = await open('zoom');
+  await h.eval(sw, `chrome.tabs.setZoomSettings(${s.tabId}, { scope: 'per-tab' }).then(() => chrome.tabs.setZoom(${s.tabId}, 0.8))`);
+  try {
+    await sleep(500);
+    const [w, ht, dpr] = (await A.call('browser_evaluate', { tabId: s.tabId, expression: '[innerWidth, innerHeight, devicePixelRatio]' })).value;
+    assert.ok(Math.abs(dpr - 0.8) < 0.001, `devicePixelRatio ${dpr}`);
+    const r = await A.callRaw('browser_screenshot', { tabId: s.tabId });
+    const size = pngSize(r.content.find((c: { type: string }) => c.type === 'image').data);
+    const meta = JSON.parse(r.content.find((c: { type: string }) => c.type === 'text').text);
+    assert.deepEqual([size.width, size.height, meta.scale], [w, ht, 1]);
+  } finally {
+    await h.eval(sw, `chrome.tabs.setZoom(${s.tabId}, 0)`).catch(() => {});
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
 });
