@@ -746,6 +746,18 @@ test('browser_intercept rules apply inside a cross-site iframe, and are lifted t
     assert.equal(await fetchIn(fid), mocked);
     const listed = await A.call('browser_intercept', { tabId: s.tabId, action: 'list' });
     assert.ok(listed.rules[0].hits >= 2, JSON.stringify(listed));
+    // A new frame that makes its request as soon as it starts (a widget loading its config):
+    // the rule must be on it before then.
+    await A.call('browser_evaluate', { tabId: s.tabId, expression: `(() => { window.earlies = {}; addEventListener('message', (e) => { if (e.data && 'early' in e.data) earlies[e.data.n] = e.data.early; }); })()` });
+    for (let i = 0; i < 3; i++) {
+      await A.call('browser_evaluate', { tabId: s.tabId, expression: `(() => { const f = document.createElement('iframe'); f.src = '${REMOTE_SITE}/iframe-app-inner.html?remote=1&earlyfetch=1&n=${i}'; document.body.append(f); })()` });
+      let early: unknown = null;
+      for (let j = 0; j < 50 && early === null; j++) {
+        early = (await A.call('browser_evaluate', { tabId: s.tabId, expression: `window.earlies[${i}] ?? null` })).value;
+        if (early === null) await sleep(100);
+      }
+      assert.equal(early, mocked, `frame ${i}`);
+    }
 
     // While the human has control, a request in the frame goes to the server instead of
     // hanging on a rule the agent may not answer.

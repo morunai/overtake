@@ -747,6 +747,37 @@ test('browser_type types nothing when the page moves the focus from the target t
   const own = await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'own' });
   assert.equal(own.receivedBy, undefined);
   assert.equal(await ev(`document.getElementById('name').value`), 'own');
+  // A field that removes itself on click and puts the focus on another field: nothing typed,
+  // and clear does not erase the other field.
+  await ev(`(() => {
+    const gone = document.createElement('input');
+    gone.id = 'gone';
+    gone.setAttribute('aria-label', 'Gone');
+    gone.addEventListener('click', () => { gone.remove(); document.getElementById('other').focus(); });
+    document.getElementById('pick').after(gone);
+  })()`);
+  await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#gone', text: 'meant for gone', clear: true }), (e: Error) => {
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+    assert.match(e.message, /left the page .*the focus is now on textbox "Other".*so nothing was typed/);
+    return true;
+  });
+  assert.equal(await ev(`document.getElementById('other').value`), 'via label!');
+  // The focus moved to an editable without a label: the error names it, never by its text.
+  await ev(`(() => {
+    const note = document.createElement('div');
+    note.id = 'note';
+    note.contentEditable = 'true';
+    note.textContent = 'confidential draft text';
+    document.getElementById('pick').after(note);
+    window.jump = () => note.focus();
+  })()`);
+  await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'x' }), (e: Error) => {
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+    assert.match(e.message, /the focus is now on textbox, so nothing was typed/);
+    assert.doesNotMatch(e.message, /confidential/);
+    return true;
+  });
+  assert.equal(await ev(`document.getElementById('note').textContent`), 'confidential draft text');
 });
 
 test('browser_drag completes native HTML5 drags and still does pointer drags', async () => {

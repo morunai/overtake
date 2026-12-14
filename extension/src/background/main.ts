@@ -62,9 +62,24 @@ const lastAgentAt = new Map<number, number>(); // spaceId -> last gated agent co
 const spaceDownloads = new Map<number, number[]>(); // spaceId -> chrome.downloads ids
 
 const dbg = new DebuggerManager(onCdpEvent, onDebuggerDetach, (tabId) => {
+  framePatterns.delete(tabId); // a new attachment intercepts nothing yet
   const s = spaceOfTab(tabId);
   if (s?.ctl.owner) emit(s.ctl.owner, { type: 'debugger-attached', tabId });
-});
+}, interceptInFrame);
+
+/** Request interception the agent has on each tab's own session (Fetch.enable patterns). A
+ *  cross-site iframe has its own session, and its requests pause only there: a new one gets
+ *  the same patterns before it starts, so it cannot make a request before they are on. The
+ *  agent's MCP server enables them on it too, but only after a round trip. */
+const framePatterns = new Map<number, unknown>();
+
+async function interceptInFrame(tabId: number, sessionId: string, target: { type: string }) {
+  const patterns = framePatterns.get(tabId);
+  const s = spaceOfTab(tabId);
+  // Only while the agent drives: interception is lifted while the human does.
+  if (target.type !== 'iframe' || patterns === undefined || !s || !s.ctl.ownerConnected || !shieldActive(s.ctl)) return;
+  await dbg.send(tabId, 'Fetch.enable', { patterns }, sessionId);
+}
 
 // ---------------------------------------------------------------------------
 // Persistence: local holds minimal durable metadata; session binds Chrome ids to
@@ -1431,6 +1446,7 @@ const IMMEDIATE = new Set([
 /** Stop agent-installed request interception so no request hangs while the human drives. */
 async function releaseInterception(s: Space) {
   for (const tabId of s.tabs.keys()) {
+    framePatterns.delete(tabId);
     if (!dbg.isAttached(tabId)) continue;
     // Cross-site iframes and workers have their own sessions, each with its own interception.
     const sessions = [undefined, ...dbg.childSessions(tabId).map((c) => c.sessionId)];
@@ -1667,7 +1683,10 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           return {};
         }
         await dbg.ensureAttached(tabId);
-        return dbg.send(tabId, method, sent, sessionId);
+        const result = await dbg.send(tabId, method, sent, sessionId);
+        if (!sessionId && method === 'Fetch.enable') framePatterns.set(tabId, (sent as { patterns?: unknown }).patterns ?? [{ urlPattern: '*' }]);
+        else if (!sessionId && method === 'Fetch.disable') framePatterns.delete(tabId);
+        return result;
       }, {
         tabId,
         pausedTimeoutMs: typeof args.pausedTimeoutMs === 'number' ? args.pausedTimeoutMs : undefined,

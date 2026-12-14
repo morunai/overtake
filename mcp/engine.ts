@@ -358,7 +358,11 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
       if (op === 'describe') {
         if (e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: null };
         let name = '';
-        try { name = nameOf ? nameOf.call(e) : ''; } catch { /* page overrides */ }
+        if ((e as HTMLElement).isContentEditable) {
+          // An editable element's text is what was typed into it: name it by its attributes only.
+          const l = (e.getAttribute('aria-label') || e.getAttribute('aria-placeholder') || e.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+          name = (e.getAttribute('role') || 'textbox') + (l ? ` "${l}"` : '');
+        } else try { name = nameOf ? nameOf.call(e) : ''; } catch { /* page overrides */ }
         return { result: name || `<${e.localName}${e.id ? '#' + e.id : ''}>` };
       }
       const field = e.localName === 'input' || e.localName === 'textarea';
@@ -830,8 +834,10 @@ export class Engine {
         // Bring OOPIF sessions to parity with the main session.
         const sid = p.sessionId as string;
         for (const m of ['Runtime.enable', 'Network.enable', 'Page.enable']) void this.cdp(tabId, m, {}, sid).catch(() => {});
-        // Interception rules cover the tab's cross-site iframes too. Refused while the human has
-        // control; #applyFetch puts the rules back on every session when control returns.
+        // Interception rules cover the tab's cross-site iframes too. The extension already put
+        // them on the frame before it started (so its first requests are caught); this keeps
+        // them in step. Refused while the human has control; #applyFetch puts the rules back on
+        // every session when control returns.
         if (info.type === 'iframe' && t.intercepts.length) void this.cdp(tabId, 'Fetch.enable', { patterns: this.#fetchPatterns(t) }, sid).catch(() => {});
         break;
       }
@@ -841,6 +847,10 @@ export class Engine {
         break;
       case 'Page.frameNavigated': {
         const frame = p.frame as Json;
+        // A cross-site frame attaches before it commits (it waits for the extension to set it
+        // up), so its URL is known only from here.
+        const child = sessionId ? t.children.get(sessionId) : undefined;
+        if (child && frame.id === child.targetId) child.url = frame.url as string;
         if (!frame.parentId && !sessionId) {
           t.refs.clear();
           t.refIds.clear();
@@ -2292,11 +2302,16 @@ export class Engine {
       // Pages can move the focus on focus or click (a busy app re-rendering, a form jumping to
       // the next field). Text meant for the target must not land in another field: when the
       // target is a text field (or labels or holds one) and the focus is not on it, type nothing.
+      // A target the check cannot read (its frame went away, say), or a text field the page
+      // removed, fails closed too: the focus is then wherever the page put it.
       let receivedBy: string | null = null;
       if (field) {
         const where = await this.#focusOnTarget(tabId, field);
-        if (where && where.state !== 'self') {
+        if (!where || where.state !== 'self') {
           receivedBy = ((await this.#onFocused(t, 'describe').catch(() => null)) as string | null) ?? null;
+          const now = receivedBy ? `the focus is now on ${receivedBy}` : 'nothing on the page has the focus';
+          if (!where) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but Overtake could not check that it took the focus (${now}), so nothing was typed. Check the page before you retry.`);
+          if (where.state === 'gone' && where.field) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked and then left the page (the page removed or replaced it; ${now}), so nothing was typed. Check the page and pick the field again before you retry.`);
           if (where.state === 'away' && where.field) {
             if (!receivedBy) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked but did not take the focus, so nothing was typed. Check the page (it may have moved the focus or replaced the field) before you retry.`);
             throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but the focus is now on ${receivedBy}, so nothing was typed. The page moved the focus; check the page before you retry.`);
@@ -2355,7 +2370,7 @@ export class Engine {
    * target is part of ('container'), on the control of the label the target is or sits in
    * ('label'), elsewhere ('away'), or the target left the page ('gone'). field: the target is
    * a text field or editable, a label for one, or holds one a person could type into (in its
-   * subtree or open shadow root).
+   * subtree or open shadow root); also judged for a target that left the page, from its markup.
    * Null when the check fails.
    */
   async #focusOnTarget(tabId: number, node: RefTarget & { objectId?: string }): Promise<{ state: 'self' | 'inside' | 'container' | 'label' | 'away' | 'gone'; field: boolean } | null> {
@@ -2368,8 +2383,10 @@ export class Engine {
       objectId, returnByValue: true,
       functionDeclaration: `function () {
         const e = this.nodeType === 1 ? this : this.parentElement;
-        if (!e || !e.isConnected) return { state: 'gone', field: false };
-        const text = (x) => !!x && (x.isContentEditable || x.localName === 'textarea'
+        if (!e) return { state: 'gone', field: true }; // a text node out of the page: nothing to judge
+        // isContentEditable is false once an element is out of the page: read the attribute too.
+        const editable = (x) => x.isContentEditable || /^(|true|plaintext-only)$/i.test(x.getAttribute('contenteditable') ?? '-');
+        const text = (x) => !!x && (editable(x) || x.localName === 'textarea'
           || x.localName === 'input' && !/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(x.type));
         // A field someone could type into: not the hidden native input of a custom select, say.
         const typable = (x) => text(x) && !x.disabled && !x.readOnly && !(Number(x.getAttribute('tabindex')) < 0) && !x.closest('[aria-hidden="true"], [inert]');
@@ -2377,6 +2394,7 @@ export class Engine {
         const label = e.closest('label');
         const control = label && label.control;
         const field = text(e) || text(control) || holds(e) || holds(e.shadowRoot);
+        if (!e.isConnected) return { state: 'gone', field };
         let state = 'away';
         if (e.matches(':focus') && !(e.shadowRoot && e.shadowRoot.activeElement)) state = 'self';
         else if (e.matches(':focus, :focus-within')) state = 'inside';

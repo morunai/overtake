@@ -75,7 +75,11 @@ Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue
 
 Take over, hand-off, stop and disconnect also reject every queued command and lift
 agent request interception (`Fetch.disable` on the tab and on each of its cross-site iframe
-sessions), so no request hangs while the human drives. Commands that resolve work the
+sessions), so no request hangs while the human drives. Each cross-site iframe or worker
+attaches waiting to start (`waitForDebuggerOnStart`). The extension first puts the tab's
+interception patterns on an iframe (only while the agent drives) and enables auto-attach for
+its children, then always lets it run (after 2 s at most), so a frame's first requests are
+intercepted too. Commands that resolve work the
 queue head is waiting on bypass the FIFO but are still ownership-gated. These are
 `Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
 `Page.handleJavaScriptDialog`, `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
