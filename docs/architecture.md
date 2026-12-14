@@ -202,10 +202,18 @@ another document than the one armed is not held back. Only when none did does th
 any interrupted burst. The message never names the key (it may be a character of a password typed
 slowly), and when earlier input of the same action went out first (earlier in the batch, or the
 click `browser_type` sends in a batch before its text) it says so and asks the agent to check the
-page rather than repeat the action. Some points and focuses are not judged by the
+page rather than repeat the action. The extension knows only its own batch, so its message asks to
+check the page before retrying; the MCP server, which knows whether an earlier batch of the action
+went out, turns that into a plain retry when none did. An MCP server from before `INPUT_BLOCKED`
+passes the extension's message on unchanged, and it stays safe. This relies on the overlay's
+capture listeners on `window` running before the page's, which holds for an overlay injected at
+`document_start`. One injected into a loaded page after an extension reload or update
+(`reinjectOverlay`, which marks the document first) may come after the page's own listeners, which
+can stop an event before it sees it: such a document never answers `blocked`, and answers that it
+saw input, until a new document replaces it. Some points and focuses are not judged by the
 destination: an `<iframe>`, `<frame>`, `<embed>`, `<object>`, `<fencedframe>` or `<portal>` (its
 input goes past the document, into the embedded one), a scrollbar or border (a press there need not
-cause a `pointerdown`; on an element that it or an ancestor scales, rotates or zooms, the scrollbars
+cause a `pointerdown`; that includes the body's own scrollbars when it scrolls on its own; on an element that it or an ancestor scales, rotates or zooms, the scrollbars
 are not where its layout size puts them, so a press anywhere on such an element with a scrollbar),
 and keys with the focus on a `<select>` or on an input that opens a page
 popup (date, time, color, or with a `list`), whose popup takes the keys while it is open.

@@ -28,7 +28,6 @@ test('INPUT_BLOCKED after an earlier batch of the action ran does not say to ret
   // browser_type: the click went out in its own batch, then the first key of the text was held back.
   const [down] = typeSteps('Q');
   const fromExtension = inputBlocked(down, 1, 2, false);
-  assert.equal(inputFailure(fromExtension), fromExtension, 'alone, the extension\'s answer stands');
   const e = inputFailure(fromExtension, '#name was clicked') as OvertakeError;
   assert.equal(e.code, ErrorCode.INPUT_BLOCKED);
   assert.match(e.message, /^A key press did not reach the page: Chrome held the input back\./);
@@ -40,4 +39,20 @@ test('INPUT_BLOCKED after an earlier batch of the action ran does not say to ret
   const partial = inputFailure(inputBlocked(down, 5, 8, true), '#name was clicked') as OvertakeError;
   assert.match(partial.message, /went out before it \(#name was clicked, then 4 of 8 input steps of the next batch\)/);
   assert.deepEqual(partial.data, { dispatched: 5, steps: 8, reached: 'partial' });
+});
+
+test('INPUT_BLOCKED from a batch that was the whole action says to retry, and keeps what the extension said held back', async () => {
+  const { inputBlocked } = await import('../../extension/src/background/input-blocked.ts');
+  const press = { method: 'Input.dispatchMouseEvent' as const, params: { type: 'mousePressed', x: 1, y: 2, button: 'left', clickCount: 1 } };
+  const fromExtension = inputBlocked(press, 2, 3, false);
+  const e = inputFailure(fromExtension) as OvertakeError;
+  assert.equal(e.code, ErrorCode.INPUT_BLOCKED);
+  assert.match(e.message, /^The mouse press did not reach the page: Chrome held the input back\..*close the dialog, then retry\.$/);
+  assert.deepEqual(e.data, { dispatched: 2, steps: 3, reached: false });
+  // Earlier input of the batch went out: the extension's own answer stands.
+  const partial = inputBlocked(press, 4, 5, true);
+  assert.equal(inputFailure(partial), partial);
+  // A message the server does not know the shape of is passed on as is.
+  const odd = new OvertakeError(ErrorCode.INPUT_BLOCKED, 'Held back.', { reached: false });
+  assert.equal(inputFailure(odd), odd);
 });

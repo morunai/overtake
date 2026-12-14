@@ -266,6 +266,11 @@ test('after an extension reload (what an update does), a Space tab loaded before
     const s = await E.call('spaces_create', { name: 'Reload input', url: `${SITE}/?reload=input` });
     ext = await h.extensionPage('overview.html');
     await eventually(() => h.eval<any>(ext, `chrome.storage.local.get('spaceCheckpoint').then(v => v.spaceCheckpoint)`), (c) => c.spaces.some((x: any) => x.id === s.spaceId && x.tabs[0]?.url.includes('reload=input')));
+    // A keyboard-driven page (a game, an editor) that takes its keys in a capture listener on
+    // window and stops them there. The overlay injected again after the reload comes after that
+    // listener, so it never sees the key, which still reached the page.
+    const early = await h.humanSession('?reload=input');
+    await h.eval(early, `(addEventListener('keydown', (e) => { if (e.key !== 'w') return; e.preventDefault(); e.stopImmediatePropagation(); window.__w = (window.__w || 0) + 1; }, true), 1)`);
     // An update ends in chrome.runtime.reload(). An extension loaded through CDP (as here) is
     // unloaded for good by that call, so the test reloads it the other way Chrome offers:
     // loading the same folder again. Both invalidate the content scripts of loaded pages and
@@ -281,6 +286,9 @@ test('after an extension reload (what an update does), a Space tab loaded before
     const before = await count();
     await E.call('browser_click', { tabId: s.tabId, target: '#btn' });
     assert.equal(await count(), before + 1, 'the agent click lands');
+    // Not INPUT_BLOCKED: the overlay saw nothing, but the page took the key.
+    await E.call('browser_press', { tabId: s.tabId, keys: 'w' });
+    assert.equal(await h.eval(human, 'window.__w'), 1, 'the page took the key');
     assert.match(await h.overlayClasses(human, 'wrap'), /\bon\b/, 'the shield is back');
     assert.ok(await h.overlayButton(human, 'Take over'), 'the dock is back');
     const box = await h.eval<{ x: number; y: number }>(human, `(() => { const r = document.getElementById('btn').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);

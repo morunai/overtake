@@ -42,9 +42,13 @@ test('INPUT_BLOCKED never names the key, which may be a character of a password'
   assert.match(e.message, /^A key press did not reach the page/);
 });
 
-test('INPUT_BLOCKED says to retry only when nothing of the action went out before', () => {
+test('INPUT_BLOCKED from the extension never says to retry outright: an earlier batch of the action may have acted', () => {
+  // Only the MCP server knows about earlier batches (mcp/input-error.ts). One from before
+  // INPUT_BLOCKED passes the extension's message on unchanged, and browser_type sends its click
+  // in a batch before its text: "retry" would click again.
   const first = inputBlocked(mouse('mousePressed'), 2, 3, false);
-  assert.match(first.message, /Hand off to the user \(space_handoff\) to close the dialog, then retry\.$/);
+  assert.match(first.message, /Hand off to the user \(space_handoff\) to close the dialog, then check the page before you retry/);
+  assert.doesNotMatch(first.message, /then retry/);
   assert.deepEqual(first.data, { dispatched: 2, steps: 3, reached: false });
   // The second click of a double click: the first one went through.
   const second = inputBlocked(mouse('mousePressed', { clickCount: 2 }), 4, 5, true);

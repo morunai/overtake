@@ -4,7 +4,7 @@
 // went through.
 
 import { OvertakeError, ErrorCode, type InputStep } from '../../../shared/protocol.ts';
-import { checkAfter, HELD_BACK, RETRY_AFTER } from '../../../shared/input-blocked.ts';
+import { CHECK_BEFORE_RETRY, checkAfter, HELD_BACK } from '../../../shared/input-blocked.ts';
 
 const SHIFT = 8;
 
@@ -38,14 +38,16 @@ export function mayHaveActed(step: InputStep): boolean {
 /**
  * What the agent is told when Chrome took a press or a key down that no document of the tab ever
  * saw. `earlier`: steps of this action that may have acted went out before it, so repeating the
- * whole action would repeat them (mcp/input-error.ts adds earlier batches of the action). The key
- * itself is never named: it may be a character of a password typed slowly.
+ * whole action would repeat them. Without `earlier`, the message still asks to check the page
+ * first, since an earlier batch of the action may have acted: the MCP server knows, and says to
+ * retry when none did (mcp/input-error.ts). The key itself is never named: it may be a character
+ * of a password typed slowly.
  */
 export function inputBlocked(step: InputStep, dispatched: number, steps: number, earlier: boolean): OvertakeError {
   const count = typeof step.params.clickCount === 'number' ? step.params.clickCount : 1;
   const what = step.method === 'Input.dispatchKeyEvent' ? 'A key press'
     : count > 1 ? `Click ${count} of this ${count === 2 ? 'double' : 'multiple'} click` : 'The mouse press';
   const cause = `${what} ${HELD_BACK}`;
-  if (!earlier) return new OvertakeError(ErrorCode.INPUT_BLOCKED, `${cause} ${RETRY_AFTER}`, { dispatched, steps, reached: false });
+  if (!earlier) return new OvertakeError(ErrorCode.INPUT_BLOCKED, `${cause} ${CHECK_BEFORE_RETRY}`, { dispatched, steps, reached: false });
   return new OvertakeError(ErrorCode.INPUT_BLOCKED, `${cause} ${checkAfter(`${dispatched - 1} of ${steps} input steps`)}`, { dispatched, steps, reached: 'partial' });
 }

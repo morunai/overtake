@@ -512,3 +512,31 @@ test('a press is judged on the client area only when the element is drawn at its
   stylesOf.set(button, { ...plain, transform: 'matrix(1.1, 0, 0, 1.1, 0, 0)', borderLeftWidth: '2px', borderRightWidth: '2px', borderTopWidth: '2px', borderBottomWidth: '2px' });
   assert.equal(inClientArea(button, { x: 105, y: 40 }, styleOf), true);
 });
+
+test('a press on the body is judged on its client area when the body scrolls on its own', async () => {
+  const { pressLands } = await import('../../extension/src/content/frame-input.ts');
+  const plain = { transform: 'none', scale: 'none', rotate: 'none', zoom: '1', borderLeftWidth: '0px', borderRightWidth: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' };
+  const styleOf = () => plain;
+  const box = (clientWidth: number, clientHeight: number, rect: { left: number; top: number; width: number; height: number }) => ({
+    clientWidth, clientHeight, clientLeft: 0, clientTop: 0, offsetWidth: rect.width, offsetHeight: rect.height,
+    getBoundingClientRect: () => rect, assignedSlot: null, parentElement: null, getRootNode: () => ({}),
+  }) as unknown as Element;
+  const root = box(1000, 800, { left: 0, top: 0, width: 1000, height: 800 });
+  // html { overflow: hidden } body { margin: 8px; height: 300px; overflow: auto }: the body has a
+  // 15 px scrollbar of its own, at x 977..992, and the root is the viewport's scroller.
+  const scroller = box(969, 300, { left: 8, top: 8, width: 984, height: 300 });
+  const own = { documentElement: root, body: scroller, compatMode: 'CSS1Compat', scrollingElement: root } as unknown as Document;
+  assert.equal(pressLands(scroller, { x: 985, y: 100 }, own, styleOf), false, 'on the body\'s own scrollbar');
+  assert.equal(pressLands(scroller, { x: 500, y: 100 }, own, styleOf), true);
+  // A body whose overflow scrolls the viewport has no scrollbar: a press anywhere on it is judged.
+  const body = box(984, 1200, { left: 8, top: 8, width: 984, height: 1200 });
+  const plainDoc = { documentElement: root, body, compatMode: 'CSS1Compat', scrollingElement: root } as unknown as Document;
+  assert.equal(pressLands(body, { x: 985, y: 100 }, plainDoc, styleOf), true);
+  // The viewport's own scrollbar (outside the root's client width) is never judged.
+  assert.equal(pressLands(root, { x: 1005, y: 100 }, plainDoc, styleOf), false);
+  assert.equal(pressLands(root, { x: 500, y: 100 }, plainDoc, styleOf), true);
+  // Quirks mode: the body scrolls the viewport and holds its size.
+  const quirksBody = box(1000, 800, { left: 8, top: 8, width: 984, height: 1200 });
+  const quirks = { documentElement: root, body: quirksBody, compatMode: 'BackCompat', scrollingElement: quirksBody } as unknown as Document;
+  assert.equal(pressLands(quirksBody, { x: 995, y: 100 }, quirks, styleOf), true);
+});

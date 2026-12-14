@@ -110,15 +110,20 @@ test('presses and keys that go into a PDF viewer, an <object>, a cross-site fram
 
 test('a dialog that opens on the click of browser_type: the agent is told the click went out, not to retry', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/input-blocked.html?authOnPress=1` });
-  // The press on the field opens the sign-in dialog: the click and the focus went through, then
-  // the text, in a batch of its own, is held back from its first key.
-  const e = await A.call('browser_type', { tabId, target: '#slow', text: 'Q'.repeat(20), slowly: true }).then(() => null, (err: Error) => err);
+  // The press on the field asks for HTTP authentication: the click and the focus go through, and
+  // the sign-in dialog comes up once the 401 is back, normally before the text (a batch of its
+  // own) starts. On a slow machine some keys may still get in first: either way the agent must
+  // hear that the click went out.
+  const text = 'Q'.repeat(60);
+  const e = await A.call('browser_type', { tabId, target: '#slow', text, slowly: true }).then(() => null, (err: Error) => err);
   assert.equal(code(e), 'INPUT_BLOCKED', String(e));
-  assert.equal(await evaluate(`document.getElementById('slow').value`), '', 'the dialog was up before the first key');
   assert.equal(await evaluate('document.activeElement.id'), 'slow', 'the click went through');
-  // Retrying would click the field again.
-  assert.doesNotMatch(e!.message, /then retry/);
-  assert.match(e!.message, /Earlier input of this action went out before it \(#slow was clicked\).*check the page and do only what is missing/);
+  const typed = (await evaluate(`document.getElementById('slow').value`) as string).length;
+  assert.ok(typed < text.length, `typed ${typed} of ${text.length} characters`);
+  // Retrying would click the field again (and type again what went in).
+  assert.doesNotMatch(e!.message, /then retry\./);
+  const before = typed === 0 ? '#slow was clicked' : `#slow was clicked, then \\d+ of \\d+ input steps of the next batch`;
+  assert.match(e!.message, new RegExp(`Earlier input of this action went out before it \\(${before}\\).*check the page and do only what is missing`));
   assert.doesNotMatch(e!.message, /Q/);
   await A.call('browser_navigate', { tabId, url: `${REMOTE_SITE}/results.html` });
 });

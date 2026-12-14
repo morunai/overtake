@@ -187,3 +187,23 @@ export function inClientArea(el: Element, point: Point, styleOf: (e: Element) =>
   const top = r.top + el.clientTop;
   return point.x >= left && point.x < left + el.clientWidth && point.y >= top && point.y < top + el.clientHeight;
 }
+
+type ViewportDoc = Pick<Document, 'documentElement' | 'body' | 'compatMode' | 'scrollingElement'>;
+
+/**
+ * Whether a press at `point` (layout viewport coordinates) on `el`, the element there, is sure to
+ * cause a pointerdown on it. Not on a scrollbar, of the viewport or of an element: Chrome may
+ * scroll on the compositor without one. Not on a border either, which is no loss.
+ */
+export function pressLands(el: Element, point: Point, doc: ViewportDoc = document, styleOf?: (e: Element) => Styles): boolean {
+  const root = doc.documentElement;
+  // In quirks mode the body holds the viewport's size.
+  const viewport = doc.compatMode === 'BackCompat' && doc.body ? doc.body : root;
+  if (point.x < 0 || point.y < 0 || point.x >= viewport.clientWidth || point.y >= viewport.clientHeight) return false;
+  // The element that scrolls the viewport (the root; the body in quirks mode, unless it scrolls
+  // on its own) has the viewport's scrollbars, left out above. A body that scrolls on its own (the
+  // root does not show its overflow) has scrollbars of its own: checked like any element. An
+  // inline box has no scrollbar.
+  if (el === root || el === doc.scrollingElement || (!el.clientWidth && !el.clientHeight)) return true;
+  return inClientArea(el, point, styleOf);
+}

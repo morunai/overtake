@@ -242,8 +242,13 @@ async function restore() {
 /** Runs the overlay content script in every frame of a tab that was loaded before this worker's
  *  extension instance existed (the manifest's content scripts reach new documents only). */
 async function reinjectOverlay(tabId: number) {
+  const target = { tabId, allFrames: true };
   try {
-    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['overlay.js'], injectImmediately: true });
+    // First marks the documents as loaded before the overlay (`late` in overlay.ts): the page's
+    // own listeners may run before the overlay's, so it cannot tell that no input reached the page. A
+    // document the overlay already runs in (a frame that loaded since) is not changed by the mark.
+    await chrome.scripting.executeScript({ target, injectImmediately: true, func: () => { (window as { __overtakeLate?: boolean }).__overtakeLate = true; } });
+    await chrome.scripting.executeScript({ target, files: ['overlay.js'], injectImmediately: true });
   } catch (e) {
     // A protected page (chrome://, the Web Store) takes no script; it takes no agent input either.
     console.warn(`overlay not restored in tab ${tabId}`, e);

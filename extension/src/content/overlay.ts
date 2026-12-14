@@ -28,15 +28,21 @@ interface OverlayState {
   recording?: 'live' | 'clean' | null;
 }
 
-import { childAt, inClientArea, installFrameOwnerLookup, nearPath, targetAt } from './frame-input.ts';
+import { childAt, installFrameOwnerLookup, nearPath, pressLands, targetAt } from './frame-input.ts';
 import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
 (() => {
-  const w = window as unknown as { __overtakeOverlay?: boolean };
+  const w = window as unknown as { __overtakeOverlay?: boolean; __overtakeLate?: boolean };
   if (w.__overtakeOverlay) return;
   w.__overtakeOverlay = true;
+  // Run into a document that was already loaded (after an extension reload or update, see
+  // reinjectOverlay in the worker, which marks it first), not at document_start before any page
+  // script. The page's own capture listeners on window may then come first and stop an event
+  // (stopImmediatePropagation), so input can reach the page without this document seeing it:
+  // it never tells that no input arrived (see 'overtake:permit'), until a new document replaces it.
+  const late = !!w.__overtakeLate;
   installFrameOwnerLookup();
 
   const isTop = window === window.top;
@@ -867,16 +873,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (!el) return false;
     if (EMBEDDED.includes(el.localName)) return false;
     if (!point) return el.localName !== 'select' && !(el instanceof HTMLInputElement && (POPUP_INPUTS.includes(el.type) || el.list));
-    // A press on a scrollbar, of the viewport or of an element, need not cause a pointerdown (Chrome
-    // may scroll on the compositor): not judged. Neither is one on a border, which is no loss.
-    // Points are in layout viewport coordinates, like the rects. In quirks mode the body holds
-    // the viewport's size.
-    const root = document.documentElement;
-    const viewport = document.compatMode === 'BackCompat' && document.body ? document.body : root;
-    if (point.x < 0 || point.y < 0 || point.x >= viewport.clientWidth || point.y >= viewport.clientHeight) return false;
-    // The root and the body scroll with the viewport; an inline box has no scrollbar.
-    if (el === root || el === document.body || (!el.clientWidth && !el.clientHeight)) return true;
-    return inClientArea(el, point);
+    return pressLands(el, point);
   }
 
   function ackAfterPermitted(sendResponse: (response: string) => void, since: number, timeout: number): true {
@@ -975,7 +972,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           // over the tab drops all input for it, and still answers). Any input that arrived
           // counts, let through or not (late, after a long task, say): it shows the tab takes
           // input. The worker then asks every document of the tab (see 'overtake:input-seen').
-          blocked = !!msg.expect && !!state?.shield && reachedDuring !== permit && judgeable(permit);
+          blocked = !!msg.expect && !late && !!state?.shield && reachedDuring !== permit && judgeable(permit);
           permit = null;
         }
         const outcome = msg.permit ? undefined : clickOutcome(msg.burstId);
@@ -983,7 +980,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         return false;
       }
       case 'overtake:input-seen':
-        sendResponse(reachedAt >= msg.since);
+        // A late document cannot tell that nothing reached it.
+        sendResponse(late || reachedAt >= msg.since);
         return false;
       case 'overtake:hidden':
         hidden = !!msg.hidden;
