@@ -219,6 +219,9 @@ test('wait, navigate and reload report the visible text they matched', async () 
   assert.equal((await resultsPage('#trash')).matched, 'Move to trash');
   const reload = await A.call('browser_navigate', { tabId, reload: true, waitFor: 'xpath=//button[@id="load"]' });
   assert.equal(reload.matched, 'Load');
+  // Attached: the hidden menu is what matched.
+  const attached = await A.call('browser_wait', { tabId, selector: '#menu', state: 'attached' });
+  assert.equal(attached.matched, 'File', JSON.stringify(attached));
   await click('#load');
   const loose = await A.call('browser_wait', { tabId, selector: 'text=File' });
   // A slow click receipt can arrive after the menu has appeared.
@@ -237,12 +240,27 @@ test('a click reports only the HTML modal it opened', async () => {
   assert.deepEqual((await click('#native')).modal, { name: 'Choose a location', buttons: ['Done'] });
 });
 
+test('a modal that opens after a fetch or a timer is reported with or without requests', async () => {
+  await resultsPage();
+  assert.deepEqual((await click('#later', { requests: false })).modal, { name: 'Delete 3 items?', buttons: ['Delete'] });
+  assert.deepEqual((await click('#timer', { requests: false })).modal, { name: 'Rename file', buttons: ['Rename it'] });
+  await resultsPage();
+  assert.equal((await click('#later')).modal?.name, 'Delete 3 items?');
+});
+
+test('a modal that fades in, or opens in an iframe, is reported', async () => {
+  await resultsPage();
+  assert.deepEqual((await click('#fadein')).modal, { name: 'Share with', buttons: ['Copy link'] });
+  assert.deepEqual((await click('#framed-open')).modal, { name: 'Framed dialog', buttons: ['OK'] });
+});
+
 test('action requests count telemetry and can be left out', async () => {
   await resultsPage();
   const r = await click('#beacon');
   const urls = r.requests.map((req: { url: string }) => req.url);
   assert.ok(urls.includes(`${SITE}/api/data`));
-  assert.ok(!urls.includes(`${SITE}/api/1/envelope/`));
+  assert.ok(urls.includes(`${SITE}/api/2/store/`), 'an app API on a Sentry-like path stays listed');
+  assert.ok(!urls.some((u: string) => u.includes('/api/1/envelope/')), JSON.stringify(urls));
   assert.equal(r.telemetry, 1);
   const quiet = await click('#beacon', { requests: false });
   assert.equal(quiet.requests, undefined);

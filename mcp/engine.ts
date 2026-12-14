@@ -238,7 +238,7 @@ const STALE_ELEMENT = 'The element is no longer in the page (it was removed or r
  *  the top document come first, then visible ones in iframes, then hidden ones anywhere. A loose
  *  text= that matches several elements, one of which has exactly that text (or aria-label),
  *  picks that one. With `probe` (browser_wait): every match in every document counted,
- *  { n, vis, m }, where m is the text of the visible match an action would pick, capped. */
+ *  { n, vis, m }, where m is the text of the match an action would pick, capped. */
 export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boolean, docs: Document[] | (() => Document[]), visibleOnly = false) {
       const exact = kind === 'text' && /^".*"$/.test(sel);
       const norm = (s: string) => exact ? s.trim() : s.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -288,18 +288,18 @@ export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boo
         }
         return true;
       };
-      if (probe) {
-        const all = documents().flatMap(inDoc);
-        const visible = all.filter(shown);
-        const first = visible[0];
-        if (!first) return { n: all.length, vis: 0, m: null };
-        const e = kind === 'text' && !exact ? pick(visible.filter((v) => v.ownerDocument === first.ownerDocument)) ?? first : first;
-        const label = (text(e).trim() || e.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-        return { n: all.length, vis: visible.length, m: label.length > 80 ? label.slice(0, 79) + '…' : label || null };
-      }
       // The top document first: frames are searched only when it has no visible match.
       const top = inDoc(document);
       const topVis = top.filter(shown);
+      if (probe) {
+        // Every match counts; m names the one an action would pick, among the same matches.
+        const inFrames = documents().slice(1).flatMap(inDoc);
+        const frameVis = inFrames.filter(shown);
+        const matches = topVis.length ? topVis : frameVis.length ? frameVis : [...top, ...inFrames];
+        const e = matches.length ? pick(matches) ?? matches[0] : null;
+        const label = e ? (text(e).trim() || e.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim() : '';
+        return { n: top.length + inFrames.length, vis: topVis.length + frameVis.length, m: label.length > 80 ? label.slice(0, 79) + '…' : label || null };
+      }
       if (topVis.length) return pick(topVis) ?? { count: topVis.length };
       const inFrames = documents().slice(1).flatMap(inDoc);
       const frameVis = inFrames.filter(shown);
@@ -440,10 +440,13 @@ function draggableNodes(snap: DomSnap): Set<number> {
   return out;
 }
 
+// Hosts that only collect. Not the products' own web apps (analytics.google.com,
+// insights.hotjar.com): an agent working in one needs its requests listed.
 const TELEMETRY_HOSTS = [
-  'google-analytics.com', 'analytics.google.com', 'googletagmanager.com', 'doubleclick.net',
+  'google-analytics.com', 'googletagmanager.com', 'doubleclick.net',
   'ingest.sentry.io', 'api.segment.io', 'cdn.segment.com', 'api.mixpanel.com', 'api-js.mixpanel.com',
-  'api.amplitude.com', 'api2.amplitude.com', 'hotjar.com', 'hotjar.io', 'clarity.ms',
+  'api.amplitude.com', 'api2.amplitude.com', 'in.hotjar.com', 'vars.hotjar.com', 'script.hotjar.com',
+  'static.hotjar.com', 'hotjar.io', 'clarity.ms',
 ];
 
 /** Recognize first-party collectors by their endpoint, and shared hosts only on telemetry paths. */
@@ -455,8 +458,9 @@ export function isTelemetry(url: string): boolean {
     if (TELEMETRY_HOSTS.some(under)) return true;
     if (under('play.google.com') && /^\/log(?:\/|$)/.test(pathname)) return true;
     if (/(^|\.)browser-intake-(?:[\w-]+[.-])?datadoghq\.(com|eu)$/.test(host) || /(^|\.)rum\.browser-intake-[\w-]+\./.test(host)) return true;
-    if (/\/api\/\d+\/(envelope|store)\/?$/.test(pathname)) return true;
-    if (under('sentry.io') && /^\/api\/.+\/(envelope|store)\/?$/.test(pathname)) return true;
+    // Sentry's ingest path: on its own hosts, or on any host (self-hosted) with the key the
+    // browser SDK puts in the URL. The path alone could be an app's own API (/api/2/store/).
+    if (/\/api\/\d+\/(envelope|store)\/?$/.test(pathname) && (under('sentry.io') || searchParams.has('sentry_key'))) return true;
     return /^\/g\/collect\/?$/.test(pathname) && (searchParams.has('tid') || searchParams.get('v') === '2');
   } catch {
     return false;
@@ -511,36 +515,40 @@ const VISIBLE_TEXT_JS = `
 
 // act serializes actions per tab, so a single weak set suffices even if an action fails.
 // A fresh document has no mark and cannot report a modal from its initial render.
-const MODALS = (function modals(token: string, mark: boolean) {
+// phase: 'mark' notes the dialogs open now (in the page and the iframes it reaches); 'check'
+// reports one opened since, keeping the mark when there is none yet; 'last' always drops it.
+const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last', frameDocs: () => Document[], frameShown: (e: Element) => boolean) {
   const w = window as Window & { __overtakeModals?: { token: string; open: WeakSet<Element> } };
+  // Shown, as are the iframes around it, and not see-through (a dialog kept at opacity 0 is closed).
   const visible = (e: Element) => {
-    if (!e.checkVisibility({ visibilityProperty: true })) return false;
+    if (!e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) || !frameShown(e)) return false;
     const box = e.getBoundingClientRect();
     return box.width > 0 && box.height > 0;
   };
-  const dialogs = [...document.querySelectorAll('[role=dialog], [role=alertdialog], dialog[open], [aria-modal=true]')];
-  if (mark) {
+  const dialogs = frameDocs().flatMap((d) => [...d.querySelectorAll('[role=dialog], [role=alertdialog], dialog[open], [aria-modal=true]')]);
+  if (phase === 'mark') {
     w.__overtakeModals = { token, open: new WeakSet(dialogs.filter(visible)) };
     return token;
   }
   const before = w.__overtakeModals;
   if (before?.token !== token) return;
-  delete w.__overtakeModals;
   const modal = dialogs.findLast((e) => visible(e) && !before.open.has(e));
+  if (modal || phase === 'last') delete w.__overtakeModals;
   if (!modal) return;
   const clean = (s?: string | null) => (s || '').replace(/\s+/g, ' ').trim();
   const label = (e: Element) => {
     const name = clean(e.getAttribute('aria-label'));
     const ids = clean(e.getAttribute('aria-labelledby'));
     if (name || !ids) return name;
-    return ids.split(' ').map((id) => clean(document.getElementById(id)?.textContent)).filter(Boolean).join(' ');
+    return ids.split(' ').map((id) => clean(e.ownerDocument.getElementById(id)?.textContent)).filter(Boolean).join(' ');
   };
   const cap = (s: string, n: number) => s.length > n ? s.slice(0, n - 1) + '…' : s;
   const name = label(modal) || clean(modal.querySelector('h1,h2,h3,h4,h5,h6,[role=heading]')?.textContent);
   const buttons: string[] = [];
   for (const e of modal.querySelectorAll<HTMLElement>('button, [role=button], input[type=button], input[type=submit]')) {
     if (!visible(e)) continue;
-    const text = label(e) || clean(e.innerText) || (e instanceof HTMLInputElement ? clean(e.value) : '');
+    // localName, not instanceof: an iframe's elements come from another realm.
+    const text = label(e) || clean(e.innerText) || (e.localName === 'input' ? clean((e as HTMLInputElement).value) : '');
     if (text) buttons.push(cap(text, 40));
     if (buttons.length === 5) break;
   }
@@ -1291,17 +1299,28 @@ export class Engine {
   async markModals(tabId: number) {
     if (this.#tabs.get(tabId)?.dialog) return;
     const token = crypto.randomUUID();
-    const expression = `(${MODALS})(${JSON.stringify(token)}, true)`;
-    const r = await this.cdp<{ result: { value?: string } }>(tabId, 'Runtime.evaluate', { expression, returnByValue: true }, undefined, 1000).catch(() => null);
-    if (r?.result?.value === token) return token;
+    const r = await this.#modals(tabId, token, 'mark');
+    if (r === token) return token;
   }
 
-  /** After an action: the HTML modal it opened ({ name, buttons }), if any. Nothing after a
+  /** After an action: the HTML modal it opened ({ name, buttons }), if any, in the page or the
+   *  iframes it reaches. One that opens a moment later (after a timer or an animation frame) is
+   *  caught too: with none yet, it looks again once `settleUntil` has passed. Nothing after a
    *  navigation: the new document has no mark. */
-  async openedModal(tabId: number, token: string) {
-    if (this.#tabs.get(tabId)?.dialog) return;
-    const expression = `(${MODALS})(${JSON.stringify(token)}, false)`;
-    const r = await this.cdp<{ result: { value?: { name: string; buttons: string[] } } }>(tabId, 'Runtime.evaluate', { expression, returnByValue: true }, undefined, 1000).catch(() => null);
+  async openedModal(tabId: number, token: string, settleUntil = 0) {
+    for (;;) {
+      if (this.#tabs.get(tabId)?.dialog) return;
+      const last = Date.now() >= settleUntil;
+      const modal = await this.#modals(tabId, token, last ? 'last' : 'check');
+      if (modal && typeof modal === 'object') return modal;
+      if (last) return;
+      await sleep(settleUntil - Date.now());
+    }
+  }
+
+  async #modals(tabId: number, token: string, phase: 'mark' | 'check' | 'last') {
+    const expression = `(${MODALS})(${JSON.stringify(token)}, ${JSON.stringify(phase)}, ${FRAME_DOCS}, ${FRAME_SHOWN_JS})`;
+    const r = await this.cdp<{ result: { value?: string | { name: string; buttons: string[] } } }>(tabId, 'Runtime.evaluate', { expression, returnByValue: true }, undefined, 1000).catch(() => null);
     return r?.result?.value;
   }
 
@@ -1535,7 +1554,9 @@ export class Engine {
             });
           });
           if (!ok) return false;
-          if (cond.selector && state !== 'hidden') matched = answers.find((a) => a?.v?.vis)?.v?.m ?? undefined;
+          // What matched, as an action would pick it: a visible match first; for "attached",
+          // a hidden one when nothing is visible.
+          if (cond.selector && state !== 'hidden') matched = (answers.find((a) => a?.v?.vis) ?? (state === 'attached' ? answers.find((a) => a?.v?.n) : undefined))?.v?.m ?? undefined;
         }
         const parts: string[] = [];
         if (cond.urlIncludes) parts.push(`location.href.includes(${JSON.stringify(cond.urlIncludes)})`);

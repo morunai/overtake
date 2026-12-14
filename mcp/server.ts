@@ -164,6 +164,9 @@ type ActionOpts = { waitForText?: string; waitTimeoutMs?: number; requests?: boo
  *  are never credited to another queued behind it. */
 const actChains = new Map<number, Promise<unknown>>();
 
+/** How long after an action a modal may still open (a timer, an animation frame) and count. */
+const MODAL_SETTLE_MS = 100;
+
 /** Run an input action: watch for waitForText and note the open modals from before it starts,
  *  then add what it caused to the receipt (the text appearing, the requests the page made, a
  *  modal it opened) and the snapshot. */
@@ -182,13 +185,16 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
     } finally {
       if (watch) await engine.unwatchText(a.tabId, watch);
     }
+    const ran = Date.now();
+    // The wait for requests in flight runs even when the list is left out: it is also what
+    // gives a modal opened after a fetch time to show, so requests: false misses none.
+    const net = await engine.requestsSince(a.tabId, t0, 1000, reports.active(a.tabId)).catch(() => null);
     if (a.requests !== false) {
-      const net = await engine.requestsSince(a.tabId, t0, 1000, reports.active(a.tabId)).catch(() => null);
       if (net?.requests.length) r.requests = net.requests;
       if (net?.telemetry) r.telemetry = net.telemetry;
     }
     if (token && r.navigated !== true) {
-      const modal = await engine.openedModal(a.tabId, token);
+      const modal = await engine.openedModal(a.tabId, token, ran + MODAL_SETTLE_MS);
       if (modal) r.modal = modal;
     }
     return { r, t0 };

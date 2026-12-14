@@ -9,14 +9,15 @@ import { matchesDownload } from '../../extension/src/background/download-close.t
 test('telemetry recognizes collectors on shared hosts and first-party endpoints', () => {
   for (const url of [
     'https://play.google.com/log?format=json', 'https://www.google-analytics.com/g/collect',
-    'https://region1.google-analytics.com', 'https://analytics.google.com', 'https://www.googletagmanager.com/gtm.js',
+    'https://region1.google-analytics.com', 'https://analytics.google.com/g/collect?v=2&tid=G-1', 'https://www.googletagmanager.com/gtm.js',
     'https://stats.g.doubleclick.net', 'https://o123.ingest.sentry.io/api/4/envelope/', 'https://o123.ingest.sentry.io/foo',
+    'https://o123.ingest.us.sentry.io/api/4/envelope/?sentry_version=7',
     'https://sentry.io/api/9/store/', 'https://api.segment.io/v1/t', 'https://cdn.segment.com',
     'https://api.mixpanel.com', 'https://api-js.mixpanel.com/track', 'https://api.amplitude.com',
     'https://api2.amplitude.com/2/httpapi', 'https://browser-intake-datadoghq.com/api/v2/rum',
     'https://rum.browser-intake-datadoghq.eu', 'https://browser-intake-us3.datadoghq.com',
-    'https://in.hotjar.com', 'https://static.hotjar.io', 'https://y.clarity.ms/collect',
-    'http://127.0.0.1:8765/api/1/envelope/', 'https://app.test/api/2/store/',
+    'https://in.hotjar.com/api/v2/client', 'https://vars.hotjar.com/box.html', 'https://static.hotjar.io', 'https://y.clarity.ms/collect',
+    'http://127.0.0.1:8765/api/1/envelope/?sentry_key=k&sentry_version=7', 'https://app.test/errors/api/2/store/?sentry_key=k',
     'https://app.test/g/collect?v=2', 'https://app.test/g/collect?tid=G-1',
   ]) assert.ok(isTelemetry(url), url);
   for (const url of [
@@ -24,6 +25,10 @@ test('telemetry recognizes collectors on shared hosts and first-party endpoints'
     'https://api.example.com/v1/tasks', 'http://127.0.0.1:8765/api/data', 'not a URL',
     'https://fakegoogle-analytics.com', 'https://google-analytics.com.example.com', 'https://sentry.io/issues',
     'https://app.datadoghq.eu', 'https://app.test/g/collect?v=20', 'https://app.test/api/orders/store/',
+    // The products' own web apps, and an app API on Sentry's path without its key.
+    'https://analytics.google.com/analytics/app/data/v2/save', 'https://insights.hotjar.com/api/v2/sites/1',
+    'https://www.hotjar.com/pricing', 'https://shop.example/api/2/store/', 'http://127.0.0.1:8765/api/1/envelope/',
+    'https://sentry.io/api/0/organizations/acme/issues/',
   ]) assert.equal(isTelemetry(url), false, url);
 });
 
@@ -58,7 +63,7 @@ test('loose text prefers one whole label at the current visibility tier', () => 
   assert.equal(finder([button('New item details'), icon])('new item'), icon);
 });
 
-test('waits count all matches and describe the first visible document', () => {
+test('waits count all matches and describe the one an action would pick', () => {
   const find = finder([button('New folder'), button(' New \n item ')], [button('New')]);
   assert.equal(find('new', true).m, 'New folder');
   assert.equal(find('new item', true).m, 'New item');
@@ -68,11 +73,15 @@ test('waits count all matches and describe the first visible document', () => {
   assert.equal(r.m, 'NEW');
   assert.equal(finder([button('x'.repeat(81))])('button', true, 'css').m, 'x'.repeat(79) + '…');
   assert.equal(finder([button('')])('button', true, 'css').m, null);
-  assert.equal(finder([button('New', '', false)])('new', true).m, null);
+  // As an action picks: frames together when the top has no visible match, then hidden ones.
+  assert.equal(finder([button('New', '', false)], [button('New folder')], [button('New')])('new', true).m, 'New');
+  const hidden = finder([button('New folder', '', false)], [button('New', '', false)])('new', true);
+  assert.deepEqual([hidden.n, hidden.vis, hidden.m], [2, 0, 'New']);
 });
 
 test('modal checks report the last newly visible dialog once and ignore a new document', async () => {
-  const box = { getBoundingClientRect: () => ({ width: 10, height: 10 }) };
+  const doc = { querySelectorAll: () => dialogs, getElementById: () => ({ textContent: ' Move   to trash? ' }), defaultView: null };
+  const box = { ownerDocument: doc, getBoundingClientRect: () => ({ width: 10, height: 10 }) };
   const buttons = ['Hidden', 'Cancel', 'Move', 'A', 'B', 'C'.repeat(41), 'D'].map((s) => ({ ...box, ...button(s, '', s !== 'Hidden') }));
   const dialog = {
     ...box, checkVisibility: () => true, getAttribute: (key: string) => key === 'aria-labelledby' ? 'title' : null,
@@ -80,8 +89,10 @@ test('modal checks report the last newly visible dialog once and ignore a new do
   };
   let open = false;
   const other = { ...dialog, getAttribute: () => 'Other' };
-  const dialogs = [{ ...other, checkVisibility: () => open }, { ...dialog, checkVisibility: () => open }, other];
-  const page = { window: {}, document: { querySelectorAll: () => dialogs, getElementById: () => ({ textContent: ' Move   to trash? ' }) } };
+  // The new dialog was there before, at opacity 0: not open yet.
+  const faded = (o?: { opacityProperty?: boolean }) => open || !o?.opacityProperty;
+  const dialogs = [{ ...other, checkVisibility: () => open }, { ...dialog, checkVisibility: faded }, other];
+  const page = { window: {}, document: doc };
   const client = Object.assign(new EventEmitter(), {
     async request(_op: string, args: { params: { expression: string } }) {
       return { result: { value: structuredClone(runInNewContext(args.params.expression, page)) } };
@@ -96,12 +107,23 @@ test('modal checks report the last newly visible dialog once and ignore a new do
   const old = await engine.markModals(1);
   page.window = {};
   assert.equal(await engine.openedModal(1, old!), undefined);
+  // One that opens a moment after the action counts until the settle time has passed.
+  open = false;
+  let late = await engine.markModals(1);
+  setTimeout(() => { open = true; }, 20);
+  assert.equal((await engine.openedModal(1, late!, Date.now() + 200))?.name, 'Move to trash?');
+  open = false;
+  late = await engine.markModals(1);
+  setTimeout(() => { open = true; }, 20);
+  assert.equal(await engine.openedModal(1, late!), undefined, 'no settle time: checked once');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(await engine.openedModal(1, late!), undefined, 'and the mark is gone');
 });
 
 test('the ten request limit applies after filtering and report ids survive', async () => {
   const client = new EventEmitter();
   const engine = new Engine(client as BrokerClient);
-  const urls = ['https://api.segment.io/v1/t', ...Array.from({ length: 12 }, (_, i) => 'https://app.test/' + i), 'https://app.test/api/1/store/'];
+  const urls = ['https://api.segment.io/v1/t', ...Array.from({ length: 12 }, (_, i) => 'https://app.test/' + i), 'https://app.test/api/1/store/?sentry_key=k'];
   urls.forEach((url, i) => client.emit('event', {
     type: 'cdp', tabId: 1, method: 'Network.requestWillBeSent', params: { requestId: String(i), request: { method: 'GET', url } },
   }));
