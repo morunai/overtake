@@ -3,6 +3,14 @@
 <head>
 <meta charset="utf-8">
 <title>Feature</title>
+<script>
+  // ?earlyfetch=1: a request the frame makes as soon as it starts, like a widget loading its config.
+  // It tells the page what it got.
+  if (location.search.includes('earlyfetch=1')) {
+    fetch('/api/data?oopif=early').then((r) => r.text(), (e) => 'failed: ' + e)
+      .then((early) => parent.postMessage({ early, n: new URLSearchParams(location.search).get('n') }, '*'));
+  }
+</script>
 <style>body { font: 14px system-ui; margin: 8px; } table { border-collapse: collapse; margin-top: 8px; } td, th { border: 1px solid #ccc; padding: 2px 6px; }</style>
 </head>
 <body>
