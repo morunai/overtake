@@ -50,6 +50,11 @@ async function shop(req, res, url) {
 export function startTestServer(p = port, { sitePort = p } = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/1/envelope/') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+      return;
+    }
     if (url.pathname === '/api/data') {
       // ?delay=ms answers late, like a real API, for the snapshot-after-action test.
       const delay = Math.min(Number(url.searchParams.get('delay')) || 0, 5000);
@@ -73,6 +78,9 @@ export function startTestServer(p = port, { sitePort = p } = {}) {
     }
     if (url.pathname === '/shop' || url.pathname === '/shop/cart/add' || url.pathname === '/api/cart') return shop(req, res, url);
     if (url.pathname === '/download') {
+      // ?delay=ms answers late, like an export the server builds first.
+      const delay = Math.min(Number(url.searchParams.get('delay')) || 0, 5000);
+      if (delay) await new Promise((r) => setTimeout(r, delay));
       const body = `report generated for ${url.searchParams.get('name') || 'test'}\n`;
       res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': `attachment; filename="overtake-report.txt"`, 'content-length': Buffer.byteLength(body) });
       res.end(body);
