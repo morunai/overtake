@@ -11,6 +11,7 @@ import { PanelHub } from './panel-hub.ts';
 import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, InputLedger } from './input-deadline.ts';
+import { inputBlocked, mayHaveActed, mustReachPage } from './input-blocked.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
@@ -241,8 +242,13 @@ async function restore() {
 /** Runs the overlay content script in every frame of a tab that was loaded before this worker's
  *  extension instance existed (the manifest's content scripts reach new documents only). */
 async function reinjectOverlay(tabId: number) {
+  const target = { tabId, allFrames: true };
   try {
-    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['overlay.js'], injectImmediately: true });
+    // First marks the documents as loaded before the overlay (`late` in overlay.ts): the page's
+    // own listeners may run before the overlay's, so it cannot tell that no input reached the page. A
+    // document the overlay already runs in (a frame that loaded since) is not changed by the mark.
+    await chrome.scripting.executeScript({ target, injectImmediately: true, func: () => { (window as { __overtakeLate?: boolean }).__overtakeLate = true; } });
+    await chrome.scripting.executeScript({ target, files: ['overlay.js'], injectImmediately: true });
   } catch (e) {
     // A protected page (chrome://, the Web Store) takes no script; it takes no agent input either.
     console.warn(`overlay not restored in tab ${tabId}`, e);
@@ -894,6 +900,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   let sourceChecked = false;
   let nativeWaited = false;
   let last = { x: 0, y: 0 };
+  // A step of this burst that may have changed the page already went out (see inputBlocked).
+  let actedBefore = false;
   if (label) {
     s.statusText = label;
     s.activityAt = Date.now();
@@ -991,6 +999,10 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       let route: FrameRoute | undefined;
       let stopRenewing: (() => void) | undefined;
       let click: ClickOutcome;
+      // The step went out and Chrome answered for it.
+      let answered = false;
+      // From here on, any input a document of the tab sees shows that the tab takes input.
+      const armedAt = Date.now();
       const synthetic = isSyntheticGesture(step);
       try {
         if (shield && step.method === 'Input.dispatchDragEvent') {
@@ -1054,6 +1066,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           if (e instanceof OvertakeError && e.code === ErrorCode.CDP_ERROR) ledger.sent--;
           throw e;
         }
+        answered = true;
         // The legacy CDP method returns before its compositor callback forwards the event, and
         // Chrome drops it if native input is ignored again by then: wait until it arrived.
         if (step.method === 'Input.emulateTouchFromMouseEvent' && route) {
@@ -1082,7 +1095,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       } finally {
         stopRenewing?.();
         if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
-        if (ownsGate()) click = await routing?.clear();
+        if (ownsGate()) click = await routing?.clear(answered && mustReachPage(step) ? { since: armedAt } : undefined);
         if (ownsGate() && shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null, burstId }).catch(() => 0);
       }
       // A pointer drag's release needs no click. Otherwise control comes first: a pause or a
@@ -1091,11 +1104,16 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       // human was in the way during this burst: a slow answer alone (a click that starts a
       // download, say) is not a lost click.
       if (click === 'unknown' && !((clickDisturbedAt.get(tabId) ?? 0) >= burstStartedAt)) click = undefined;
+      if (click === 'blocked') {
+        checkControl(index === steps.length - 1);
+        throw inputBlocked(step, ledger.sent, steps.length, actedBefore);
+      }
       if (click && step.drag !== 'pointer' && step.params.type === 'mouseReleased') {
         checkControl(index === steps.length - 1);
         throw clickInterrupted(click, step, ledger.sent, steps.length);
       }
       if (isDrop) dropped = true;
+      if (answered && mayHaveActed(step)) actedBefore = true;
       checkControl(index === steps.length - 1);
     }
   } catch (e) {

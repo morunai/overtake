@@ -555,6 +555,10 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   local dev server) the agent gets `CERT_ERROR` and hands off; click **Advanced**, then **Proceed**
   once and Chrome remembers it for that site until it restarts. A trusted local certificate
   ([mkcert](https://github.com/FiloSottile/mkcert)) avoids the warning entirely.
+- Chrome holds back all input to a tab while one of its own dialogs covers the page (an HTTP
+  sign-in prompt, a warning that a submitted password appeared in a data breach). The agent then
+  gets `INPUT_BLOCKED` instead of a click or a typed character that did nothing, and hands off so
+  you close the dialog.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
 - macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)

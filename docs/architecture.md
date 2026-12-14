@@ -183,6 +183,41 @@ them, so two more rules keep it from changing the agent's click:
   `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
   cleared. Later steps follow the focus, as a code field that moves to the next box expects.
 
+Chrome drops all input to a tab while one of its tab-modal dialogs covers it (the HTTP sign-in
+prompt, the warning that a submitted password appeared in a data breach), and still answers
+`Input.dispatchMouseEvent` and `Input.dispatchKeyEvent` as if the event went through. Such a
+dialog stays open across same-site navigations. A mouse press, and a key down that types one
+printable character with no modifier but Shift, always produce an event in their destination
+(`pointerdown`, `keydown`) when the tab takes input, and Chrome answers them only once the page has
+handled them. That holds for a page that has not rendered yet (a render-blocking stylesheet still
+loading): Chrome holds the press for it and delivers it, rather than answering and dropping it. Other keys are not judged: Chrome's autofill and password suggestions take arrows,
+Enter, Tab and Escape before the page, its shortcuts take keys with Control, Alt or Meta, and it
+answers for them all the same. When the worker revokes the permit of such a step it asks the
+destination whether any trusted input reached it while that permit was current, let through or not
+(an event handled late, after a long task, still shows that the tab takes input). A document whose
+shield is up and that saw nothing answers `blocked`; the worker then asks every document of the tab
+whether it saw any input since the step was armed (`overtake:input-seen`), since input that went to
+another document than the one armed is not held back. Only when none did does the agent get
+`INPUT_BLOCKED` instead of a click or key that silently did nothing; a press is released as after
+any interrupted burst. The message never names the key (it may be a character of a password typed
+slowly), and when earlier input of the same action went out first (earlier in the batch, or the
+click `browser_type` sends in a batch before its text) it says so and asks the agent to check the
+page rather than repeat the action. The extension knows only its own batch, so its message asks to
+check the page before retrying; the MCP server, which knows whether an earlier batch of the action
+went out, turns that into a plain retry when none did. An MCP server from before `INPUT_BLOCKED`
+passes the extension's message on unchanged, and it stays safe. This relies on the overlay's
+capture listeners on `window` running before the page's, which holds for an overlay injected at
+`document_start`. One injected into a loaded page after an extension reload or update
+(`reinjectOverlay`, which marks the document first) may come after the page's own listeners, which
+can stop an event before it sees it: such a document never answers `blocked`, and answers that it
+saw input, until a new document replaces it. Some points and focuses are not judged by the
+destination: an `<iframe>`, `<frame>`, `<embed>`, `<object>`, `<fencedframe>` or `<portal>` (its
+input goes past the document, into the embedded one), a scrollbar or border (a press there need not
+cause a `pointerdown`; that includes the body's own scrollbars when it scrolls on its own; on an element that it or an ancestor scales, rotates or zooms, the scrollbars
+are not where its layout size puts them, so a press anywhere on such an element with a scrollbar),
+and keys with the focus on a `<select>` or on an input that opens a page
+popup (date, time, color, or with a `list`), whose popup takes the keys while it is open.
+
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would
 swallow the human's drags). If the page starts a native drag during the pointer moves, Chrome

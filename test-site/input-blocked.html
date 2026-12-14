@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Input that must reach the page</title>
+  <style>
+    body { margin: 24px; font: 16px system-ui }
+    embed, object, iframe { display: block; margin: 8px 0; border: 1px solid #999 }
+  </style>
+</head>
+<body>
+  <!-- Input to each of these goes to another document than this one, or to a page popup. -->
+  <p><input id="date" type="date" aria-label="Date"> <input id="slow" aria-label="Slow field"></p>
+  <embed id="pdf" src="/doc.pdf" type="application/pdf" width="300" height="160">
+  <object id="obj" data="/input-blocked-frame.html?in=object" type="text/html" width="300" height="80"></object>
+  <iframe id="remote" title="Remote frame" src="http://localhost:__SITE_PORT__/input-blocked-frame.html?in=remote" width="300" height="80"></iframe>
+  <script>
+    // What reached each embedded document, as they report it.
+    window.seen = [];
+    addEventListener('message', (e) => { if (e.data && e.data.seen) window.seen.push(e.data.seen); });
+    // ?authOnKey=1: the first key typed into the slow field makes a request that needs HTTP
+    // authentication, so Chrome opens its sign-in dialog in the middle of the typing.
+    if (location.search.includes('authOnKey=1')) {
+      document.getElementById('slow').addEventListener('keydown', () => fetch('/api/auth-required').catch(() => {}), { once: true });
+    }
+    // ?authOnPress=1: pressing the slow field opens the dialog, before anything is typed.
+    if (location.search.includes('authOnPress=1')) {
+      document.getElementById('slow').addEventListener('pointerdown', () => fetch('/api/auth-required').catch(() => {}), { once: true });
+    }
+  </script>
+</body>
+</html>

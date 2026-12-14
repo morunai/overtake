@@ -42,6 +42,26 @@ async function shop(req, res, url) {
 <script>fetch('/api/cart').then((r) => r.json()).then((j) => { document.getElementById('count').textContent = j.count; });</script></body></html>`);
 }
 
+function onePagePdf() {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    '<< /Length 38 >>\nstream\nBT /F1 24 Tf 40 90 Td (Test PDF) Tj ET\nendstream',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((body, i) => {
+    const at = pdf.length;
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return at;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return pdf;
+}
+
 /**
  * Start the test site on 127.0.0.1:p. sitePort is the port of the main test site, which the
  * pages' cross-site frames point at; it defaults to p. Copies on other ports (a second origin
@@ -61,6 +81,27 @@ export function startTestServer(p = port, { sitePort = p } = {}) {
       if (delay) await new Promise((r) => setTimeout(r, delay));
       res.writeHead(200, { 'content-type': 'application/json', 'x-test-header': 'overtake' });
       res.end(JSON.stringify({ message: 'hello from api', query: Object.fromEntries(url.searchParams) }));
+      return;
+    }
+    if (url.pathname === '/api/auth-required') {
+      // HTTP authentication: Chrome answers with its sign-in dialog over the tab.
+      res.writeHead(401, { 'content-type': 'text/plain', 'www-authenticate': 'Basic realm="Overtake test"' });
+      res.end('sign in');
+      return;
+    }
+    if (url.pathname === '/slow.css') {
+      // ?delay=ms: a render-blocking stylesheet that arrives late, so the page does not render
+      // (and Chrome drops input to it) until then.
+      const delay = Math.min(Number(url.searchParams.get('delay')) || 0, 10000);
+      if (delay) await new Promise((r) => setTimeout(r, delay));
+      res.writeHead(200, { 'content-type': 'text/css', 'cache-control': 'no-store' });
+      res.end('body { outline: 0 }');
+      return;
+    }
+    if (url.pathname === '/doc.pdf') {
+      // A one-page PDF, for Chrome's PDF viewer in an <embed>.
+      res.writeHead(200, { 'content-type': 'application/pdf' });
+      res.end(onePagePdf());
       return;
     }
     if (url.pathname === '/late') {

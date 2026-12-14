@@ -73,7 +73,7 @@ export class InputLedger {
   explain(e: unknown, ms?: number): unknown {
     if (this.sent === 0) return e;
     const err = e instanceof OvertakeError ? e : new OvertakeError(ErrorCode.INTERNAL, e instanceof Error ? e.message : String(e));
-    if (err.code === ErrorCode.INPUT_INTERRUPTED) return err;
+    if (err.code === ErrorCode.INPUT_INTERRUPTED || err.code === ErrorCode.INPUT_BLOCKED) return err;
     if (err.code === ErrorCode.TIMEOUT) return this.cutOff('deadline', ms);
     const data = err.data && typeof err.data === 'object' ? err.data : {};
     return new OvertakeError(err.code, `${err.message} ${this.#count()}.`, { ...data, dispatched: this.sent, steps: this.total });
