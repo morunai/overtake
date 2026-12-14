@@ -39,3 +39,41 @@ export const FOCUS_STATE_FN = `function () {
   else if (control && !text(e) && control.matches(':focus')) state = 'label';
   return { state, field };
 }`;
+
+/**
+ * Page-side, called on a browser_type target the focus is held by: the element that has the
+ * focus, followed from the target's own document or shadow root into open shadow roots and
+ * same-origin frames (an element, not a value). The engine records it (InputStep.focus), and
+ * the extension's last check asks that it still has the focus (IS_FOCUSED_FN): a page that
+ * moves the focus to another field in the same wrapper gets nothing typed there.
+ */
+export const FOCUSED_FROM_FN = `function () {
+  const e = this.nodeType === 1 ? this : this.parentElement;
+  if (!e) return null;
+  let f = e.getRootNode().activeElement || e.ownerDocument.activeElement;
+  for (;;) {
+    let inner = null;
+    try { inner = f && (f.shadowRoot && f.shadowRoot.activeElement || f.contentDocument && f.contentDocument.activeElement); } catch {}
+    if (!inner) return f;
+    f = inner;
+  }
+}`;
+
+/**
+ * Page-side, called on the element FOCUSED_FROM_FN gave: whether it still has the focus. It
+ * must be the focused element of its document or shadow root, and so must each shadow host and
+ * same-origin frame it is in, up to the top document this frame's script can reach. Walked up
+ * from the element, so that a field inside a closed shadow root is judged too.
+ */
+export const IS_FOCUSED_FN = `function () {
+  if (this.nodeType !== 1 || !this.isConnected || !this.matches(':focus, :focus-within')) return false;
+  for (let e = this; ;) {
+    const root = e.getRootNode();
+    if (root.activeElement !== e) return false;
+    if (root.host) { e = root.host; continue; }
+    let frame = null;
+    try { frame = root.defaultView && root.defaultView.frameElement; } catch {}
+    if (!frame) return true;
+    e = frame;
+  }
+}`;

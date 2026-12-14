@@ -292,7 +292,9 @@ export interface InputStep {
   drag?: 'pointer' | 'native';
   /** Typing (browser_type): right before this step goes out, the target element (in the given
    *  frame session) must still hold the focus the way the engine saw after its click: `state`
-   *  as FOCUS_STATE_FN (shared/focus.ts) gives it. Otherwise the burst ends there with
+   *  as FOCUS_STATE_FN (shared/focus.ts) gives it, with the focus still on the element
+   *  `focusedNodeId` (in the same session; FOCUSED_FROM_FN gave it, IS_FOCUSED_FN checks it), so
+   *  not on another field inside the target. Otherwise the burst ends there with
    *  ELEMENT_NOT_ACTIONABLE and data.focusMoved, and this step and the rest are not sent. */
-  focus?: { backendNodeId: number; sessionId?: string; state: HeldFocusState };
+  focus?: { backendNodeId: number; sessionId?: string; state: HeldFocusState; focusedNodeId: number };
 }

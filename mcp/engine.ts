@@ -13,7 +13,7 @@ import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSu
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
 import { inputFailure } from './input-error.ts';
-import { FOCUS_STATE_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
+import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
 type Json = Record<string, unknown>;
 
@@ -2324,6 +2324,14 @@ export class Engine {
           }
         }
       }
+      // The element that has the focus now, which the field is classified by and receivedBy
+      // names: the last check before the input asks that the focus is still on it, not on
+      // another field inside the target.
+      let focusedNodeId: number | null = null;
+      if (held && field) {
+        focusedNodeId = await this.#focusedFrom(tabId, field);
+        if (focusedNodeId === null) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but Overtake could not check which element took the focus, so nothing was typed. Check the page before you retry.`);
+      }
       // Classify the actual input before typing: submit or page scripts may remove it or
       // move focus, and a password's visible label need not say 'password'. Fail closed.
       const sensitive = await this.#onFocused(t, 'secret').catch(() => null);
@@ -2340,8 +2348,8 @@ export class Engine {
       // re-render, in a select handler): the extension checks again right before the clearing
       // key and the first text go out. Once the text started in the target, the focus may
       // follow the page (a code field that moves to the next box after each digit).
-      if (held && field) {
-        const focus = { backendNodeId: field.backendNodeId, ...(field.sessionId ? { sessionId: field.sessionId } : {}), state: held };
+      if (held && field && focusedNodeId !== null) {
+        const focus = { backendNodeId: field.backendNodeId, ...(field.sessionId ? { sessionId: field.sessionId } : {}), state: held, focusedNodeId };
         for (const list of [clearSteps, textSteps]) if (list[0]) list[0] = { ...list[0], focus };
       }
       steps.push(...clearSteps, ...textSteps);
@@ -2399,6 +2407,22 @@ export class Engine {
     }, sid).catch(() => null);
     if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     return r?.result.value ?? null;
+  }
+
+  /** The backend node id of the element that has the focus, seen from a type target
+   *  (FOCUSED_FROM_FN), in the target's session. Null when the check fails. */
+  async #focusedFrom(tabId: number, node: RefTarget & { objectId?: string }): Promise<number | null> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
+    const r = await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: FOCUSED_FROM_FN }, sid).catch(() => null);
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    const focused = r?.result.objectId;
+    if (!focused) return null;
+    const d = await this.cdp<{ node: { backendNodeId: number } }>(tabId, 'DOM.describeNode', { objectId: focused }, sid).catch(() => null);
+    void this.cdp(tabId, 'Runtime.releaseObject', { objectId: focused }, sid).catch(() => {});
+    return d?.node.backendNodeId ?? null;
   }
 
   /** Whether a node has the focus, or contains the element that has it. False when the check fails. */

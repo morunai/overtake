@@ -848,6 +848,62 @@ test('browser_type types nothing when the page moves the focus after the check, 
   assert.deepEqual(await values(), ['new', 'keep']);
 });
 
+test('browser_type types nothing when the page moves the focus to another field inside the same target', async () => {
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/?focus-inside=1` });
+  const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);
+  await ev(`(() => {
+    // A sign-in widget: clicking it focuses the user field; the password field is in it too.
+    const box = document.createElement('div');
+    box.id = 'creds';
+    box.style.cssText = 'padding: 20px; border: 1px solid #999';
+    const user = document.createElement('input');
+    user.id = 'user';
+    user.setAttribute('aria-label', 'User');
+    const pass = document.createElement('input');
+    pass.id = 'pass';
+    pass.type = 'password';
+    pass.setAttribute('aria-label', 'Pass');
+    box.append(user, pass);
+    box.addEventListener('click', () => user.focus());
+    // Selecting the user field's text (clear) moves the focus to the password, when asked to.
+    window.jump = false;
+    user.addEventListener('select', () => { if (window.jump) pass.focus(); });
+    // The same, in a field of the widget's open shadow root.
+    const host = document.createElement('div');
+    host.id = 'shadowcreds';
+    host.style.cssText = 'padding: 20px; border: 1px solid #999';
+    const root = host.attachShadow({ mode: 'open' });
+    const suser = document.createElement('input');
+    suser.setAttribute('aria-label', 'Shadow user');
+    const spass = document.createElement('input');
+    spass.type = 'password';
+    spass.setAttribute('aria-label', 'Shadow pass');
+    root.append(suser, spass);
+    host.addEventListener('click', () => suser.focus());
+    suser.addEventListener('select', () => { if (window.jump) spass.focus(); });
+    document.getElementById('name').closest('label').after(box, host);
+    window.creds = () => [user.value, pass.value, suser.value, spass.value];
+  })()`);
+  await ev(`document.getElementById('user').value = 'old'; document.getElementById('creds').nextElementSibling.shadowRoot.querySelector('input').value = 'old'; window.jump = true`);
+  for (const target of ['#creds', '#shadowcreds']) {
+    await ev(`document.activeElement.blur()`);
+    await assert.rejects(A.call('browser_type', { tabId: space.tabId, target, text: 'meant for user', clear: true }), (e: Error) => {
+      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', `${target}: ${e.message}`);
+      assert.match(e.message, /the focus is now on textbox "(Shadow p|P)ass", so nothing was typed/, target);
+      return true;
+    });
+  }
+  assert.deepEqual(await ev(`creds()`), ['old', '', 'old', '']);
+  // With the page leaving the focus alone, the text goes into the field that has it.
+  await ev(`window.jump = false; document.activeElement.blur()`);
+  const r = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'new', clear: true });
+  assert.equal(r.receivedBy, 'textbox "User"');
+  await ev(`document.activeElement.blur()`);
+  const s = await A.call('browser_type', { tabId: space.tabId, target: '#shadowcreds', text: 'new', clear: true });
+  assert.equal(s.receivedBy, 'textbox "Shadow user"');
+  assert.deepEqual(await ev(`creds()`), ['new', '', 'new', '']);
+});
+
 test('browser_drag completes native HTML5 drags and still does pointer drags', async () => {
   await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/drag.html` });
   const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);

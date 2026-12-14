@@ -79,7 +79,8 @@ sessions), so no request hangs while the human drives. Each cross-site iframe or
 attaches waiting to start (`waitForDebuggerOnStart`). The extension first puts the tab's
 interception patterns on an iframe (only while the agent drives) and enables auto-attach for
 its children, then always lets it run (after 2 s at most), so a frame's first requests are
-intercepted too. Commands that resolve work the
+intercepted too. A `Fetch.disable` on the tab lifts them from the frames that got them this way
+first: the MCP server may not know of a frame that started while it cleared its rules. Commands that resolve work the
 queue head is waiting on bypass the FIFO but are still ownership-gated. These are
 `Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
 `Page.handleJavaScriptDialog`, `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
@@ -176,8 +177,9 @@ them, so two more rules keep it from changing the agent's click:
   when no click event reached the page but the target field itself has the focus, it types on.
   After the click the engine checks that a text field target holds the focus, and the burst that
   types checks it again right before the clearing key and the first text go out
-  (`InputStep.focus`, the same page-side check, `shared/focus.ts`). A page that moved the focus
-  in between (on a timer, after a re-render, in a select handler) gets nothing typed:
+  (`InputStep.focus`, the same page-side check, `shared/focus.ts`), and that the focus is still
+  on the element that had it after the click, not on another field inside the target. A page
+  that moved the focus in between (on a timer, after a re-render, in a select handler) gets nothing typed:
   `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
   cleared. Later steps follow the focus, as a code field that moves to the next box expects.
 
