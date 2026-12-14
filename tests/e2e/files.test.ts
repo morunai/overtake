@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
-import { Harness, envPort, startSite, type Agent } from './harness.ts';
+import { Harness, envPort, sleep, startSite, type Agent } from './harness.ts';
 
 // Own server on its own port (E2E_FILES_PORT): the shared one may be an older process reused
 // by another run, and this test needs the current routes (/download).
@@ -69,6 +69,27 @@ test('a download started by an agent click is listed, awaited and saved', async 
   assert.equal(readFileSync(out, 'utf8'), 'report generated for agent\n');
   const l = await A.call('browser_downloads', { spaceId, action: 'list' });
   assert.ok(l.downloads.some((d: { downloadId: number }) => d.downloadId === w.download.downloadId));
+});
+
+test('a tab opened only for a download says it closed itself, not that the user closed it', async () => {
+  const sinceMs = Date.now();
+  // The server answers late (an export it builds first), so the new tab is listed before
+  // Chrome closes it for the download.
+  const click = await A.call('browser_click', { tabId, target: '#download-tab' });
+  assert.equal(click.popups?.length, 1, JSON.stringify(click));
+  const popup = click.popups[0].tabId;
+  const w = await A.call('browser_downloads', { spaceId, action: 'wait', sinceMs, timeoutMs: 15000 });
+  assert.match(w.download.url, /\/download\?name=tab/);
+  assert.equal(w.download.state, 'complete');
+  const deadline = Date.now() + 5000;
+  const open = async () => (await A.call('browser_tabs', { action: 'list', spaceId })).tabs.some((t: { tabId: number }) => t.tabId === popup);
+  while ((await open()) && Date.now() < deadline) await sleep(50);
+  await assert.rejects(A.call('browser_wait', { tabId: popup, load: true, timeoutMs: 1000 }), (e: Error & { code?: string }) => {
+    assert.equal(e.code, 'TAB_CLOSED', e.message);
+    assert.match(e.message, /closed itself after its page started a download/);
+    assert.match(e.message, /browser_downloads/);
+    return true;
+  });
 });
 
 test('a target=_blank click reports the popup and the new tab belongs to the agent', async () => {

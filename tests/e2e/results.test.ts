@@ -202,3 +202,56 @@ test('Enter submits a form, and Space presses a focused button (the click Chrome
   await A.call('browser_press', { tabId, keys: 'Space' });
   assert.deepEqual((await A.call('browser_evaluate', { tabId, expression: 'window.__kf' })).value, ['submit', 'pressed']);
 });
+
+const resultsPage = (waitFor?: string) => A.call('browser_navigate', { tabId, url: `${SITE}/results.html`, waitFor });
+const click = (target: string, options = {}) => A.call('browser_click', { tabId, target, ...options });
+
+test('loose text picks one whole label and ambiguity suggests quoting', async () => {
+  await resultsPage();
+  for (const [target, id] of [['text=New', 'new'], ['text=new folder', 'folder']]) {
+    await click(target);
+    assert.equal((await A.call('browser_evaluate', { tabId, expression: 'document.body.dataset.choice' })).value, id);
+  }
+  await assert.rejects(click('text=Save'), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS' && e.message.includes('text="Save"'));
+});
+
+test('wait, navigate and reload report the visible text they matched', async () => {
+  assert.equal((await resultsPage('#trash')).matched, 'Move to trash');
+  const reload = await A.call('browser_navigate', { tabId, reload: true, waitFor: 'xpath=//button[@id="load"]' });
+  assert.equal(reload.matched, 'Load');
+  await click('#load');
+  const loose = await A.call('browser_wait', { tabId, selector: 'text=File' });
+  // A slow click receipt can arrive after the menu has appeared.
+  assert.ok(['Opening the file in Google Sheets...', 'File'].includes(loose.matched), JSON.stringify(loose));
+  const exact = await A.call('browser_wait', { tabId, selector: 'text="File"' });
+  assert.equal(exact.matched, 'File');
+  assert.equal((await A.call('browser_wait', { tabId, selector: 'text=File', state: 'attached' })).matched, 'File');
+});
+
+test('a click reports only the HTML modal it opened', async () => {
+  await resultsPage();
+  assert.equal((await click('#new')).modal, undefined);
+  assert.deepEqual((await click('#trash')).modal, { name: 'Move to trash?', buttons: ['Cancel', 'Move'] });
+  assert.equal((await click('#new')).modal, undefined, 'the dialog was already open');
+  assert.equal((await click('#cancel')).modal, undefined);
+  assert.deepEqual((await click('#native')).modal, { name: 'Choose a location', buttons: ['Done'] });
+});
+
+test('action requests count telemetry and can be left out', async () => {
+  await resultsPage();
+  const r = await click('#beacon');
+  const urls = r.requests.map((req: { url: string }) => req.url);
+  assert.ok(urls.includes(`${SITE}/api/data`));
+  assert.ok(!urls.includes(`${SITE}/api/1/envelope/`));
+  assert.equal(r.telemetry, 1);
+  const quiet = await click('#beacon', { requests: false });
+  assert.equal(quiet.requests, undefined);
+  assert.equal(quiet.telemetry, undefined);
+});
+
+test('a route change reports same-document and still reads control state', async () => {
+  await resultsPage();
+  const r = await click('#route');
+  assert.equal(r.navigated, 'same-document');
+  assert.equal(r.state.pressed, true);
+});

@@ -229,15 +229,29 @@ const FRAME_DOCS = (function frameDocs() {
       return docs;
     }).toString();
 
-/** Page-side finder shared by actions and browser_wait, over `docs` (FRAME_DOCS): returns the
- *  single match, or { count } when there are none or several. Visible matches in the top
- *  document come first, then visible ones in iframes, then hidden ones anywhere. With `all`,
- *  returns every match in every document. */
 // A target the page removed or replaced. Chrome may or may not still resolve its node,
 // so every path that finds it gone reports it the same way.
 const STALE_ELEMENT = 'The element is no longer in the page (it was removed or re-rendered, so this ref is stale). Take a new browser_snapshot.';
 
-const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, docs: Document[] | (() => Document[]), visibleOnly = false) {
+/** Page-side finder shared by actions and browser_wait, over `docs` (FRAME_DOCS). For an
+ *  action: the single match, or { count } when there are none or several. Visible matches in
+ *  the top document come first, then visible ones in iframes, then hidden ones anywhere. A loose
+ *  text= that matches several elements, one of which has exactly that text (or aria-label),
+ *  picks that one. With `probe` (browser_wait): every match in every document counted,
+ *  { n, vis, m }, where m is the text of the visible match an action would pick, capped. */
+export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boolean, docs: Document[] | (() => Document[]), visibleOnly = false) {
+      const exact = kind === 'text' && /^".*"$/.test(sel);
+      const norm = (s: string) => exact ? s.trim() : s.replace(/\s+/g, ' ').trim().toLowerCase();
+      const want = exact ? sel.slice(1, -1) : kind === 'text' ? norm(sel) : '';
+      const text = (e: Element) => (e as HTMLElement).innerText ?? e.textContent ?? '';
+      const pick = (matches: Element[]) => {
+        if (matches.length === 1) return matches[0];
+        if (kind === 'text' && !exact) {
+          const whole = matches.filter((e) => norm(text(e)) === want || norm(e.getAttribute('aria-label') || '') === want);
+          if (whole.length === 1) return whole[0];
+        }
+        return null;
+      };
       const deepAll = (root: Document | ShadowRoot, css: string): Element[] => {
         const out = [...root.querySelectorAll(css)];
         for (const e of root.querySelectorAll('*')) if (e.shadowRoot) out.push(...deepAll(e.shadowRoot, css));
@@ -250,12 +264,9 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
           const r = doc.evaluate(sel, doc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
           for (let i = 0; i < r.snapshotLength; i++) { const n = r.snapshotItem(i); if (n && n.nodeType === 1) m.push(n as Element); }
         } else {
-          const exact = /^".*"$/.test(sel);
-          const want = exact ? sel.slice(1, -1) : sel.replace(/\s+/g, ' ').trim().toLowerCase();
-          const norm = (s: string) => (exact ? s.trim() : s.replace(/\s+/g, ' ').trim().toLowerCase());
           const cands = [...doc.querySelectorAll('body *')].filter((e) => e.localName !== 'overtake-overlay' && e.localName !== 'script' && e.localName !== 'style');
           const hit = cands.filter((e) => {
-            const txt = norm((e as HTMLElement).innerText ?? e.textContent ?? '');
+            const txt = norm(text(e));
             const aria = norm(e.getAttribute('aria-label') || (e as HTMLInputElement).value || '');
             return exact ? txt === want || aria === want : txt.includes(want) || aria.includes(want);
           });
@@ -264,7 +275,6 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
         return m;
       };
       const documents = () => typeof docs === 'function' ? docs() : docs;
-      if (all) return documents().flatMap(inDoc);
       // Visible, and so is every iframe it sits in (as far up as this document can see).
       const shown = (e: Element) => {
         if (!((e as HTMLElement).checkVisibility?.({ visibilityProperty: true }) ?? true)) return false;
@@ -278,15 +288,23 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
         }
         return true;
       };
+      if (probe) {
+        const all = documents().flatMap(inDoc);
+        const visible = all.filter(shown);
+        const first = visible[0];
+        if (!first) return { n: all.length, vis: 0, m: null };
+        const e = kind === 'text' && !exact ? pick(visible.filter((v) => v.ownerDocument === first.ownerDocument)) ?? first : first;
+        const label = (text(e).trim() || e.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        return { n: all.length, vis: visible.length, m: label.length > 80 ? label.slice(0, 79) + '…' : label || null };
+      }
       // The top document first: frames are searched only when it has no visible match.
       const top = inDoc(document);
       const topVis = top.filter(shown);
-      if (topVis.length) return topVis.length === 1 ? topVis[0] : { count: topVis.length };
+      if (topVis.length) return pick(topVis) ?? { count: topVis.length };
       const inFrames = documents().slice(1).flatMap(inDoc);
       const frameVis = inFrames.filter(shown);
-      const pick = frameVis.length ? frameVis : visibleOnly ? [] : [...top, ...inFrames];
-      if (pick.length === 1) return pick[0];
-      return { count: pick.length };
+      const matches = frameVis.length ? frameVis : visibleOnly ? [] : [...top, ...inFrames];
+      return pick(matches) ?? { count: matches.length };
     }).toString();
 
 /** Page-side function: the element is visible, and so is every iframe it sits in (as far up as
@@ -422,6 +440,29 @@ function draggableNodes(snap: DomSnap): Set<number> {
   return out;
 }
 
+const TELEMETRY_HOSTS = [
+  'google-analytics.com', 'analytics.google.com', 'googletagmanager.com', 'doubleclick.net',
+  'ingest.sentry.io', 'api.segment.io', 'cdn.segment.com', 'api.mixpanel.com', 'api-js.mixpanel.com',
+  'api.amplitude.com', 'api2.amplitude.com', 'hotjar.com', 'hotjar.io', 'clarity.ms',
+];
+
+/** Recognize first-party collectors by their endpoint, and shared hosts only on telemetry paths. */
+export function isTelemetry(url: string): boolean {
+  try {
+    const { hostname, pathname, searchParams } = new URL(url);
+    const host = hostname.replace(/\.$/, '');
+    const under = (domain: string) => host === domain || host.endsWith('.' + domain);
+    if (TELEMETRY_HOSTS.some(under)) return true;
+    if (under('play.google.com') && /^\/log(?:\/|$)/.test(pathname)) return true;
+    if (/(^|\.)browser-intake-(?:[\w-]+[.-])?datadoghq\.(com|eu)$/.test(host) || /(^|\.)rum\.browser-intake-[\w-]+\./.test(host)) return true;
+    if (/\/api\/\d+\/(envelope|store)\/?$/.test(pathname)) return true;
+    if (under('sentry.io') && /^\/api\/.+\/(envelope|store)\/?$/.test(pathname)) return true;
+    return /^\/g\/collect\/?$/.test(pathname) && (searchParams.has('tid') || searchParams.get('v') === '2');
+  } catch {
+    return false;
+  }
+}
+
 /** A URL for an action receipt, shown without being asked for: no credentials, no query
  *  values (they can carry OAuth codes or tokens under any name), no fragment. Query names stay,
  *  for context; browser_network has the full (redacted) details. */
@@ -467,6 +508,44 @@ const VISIBLE_TEXT_JS = `
     }
     return n;
   };`;
+
+// act serializes actions per tab, so a single weak set suffices even if an action fails.
+// A fresh document has no mark and cannot report a modal from its initial render.
+const MODALS = (function modals(token: string, mark: boolean) {
+  const w = window as Window & { __overtakeModals?: { token: string; open: WeakSet<Element> } };
+  const visible = (e: Element) => {
+    if (!e.checkVisibility({ visibilityProperty: true })) return false;
+    const box = e.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  };
+  const dialogs = [...document.querySelectorAll('[role=dialog], [role=alertdialog], dialog[open], [aria-modal=true]')];
+  if (mark) {
+    w.__overtakeModals = { token, open: new WeakSet(dialogs.filter(visible)) };
+    return token;
+  }
+  const before = w.__overtakeModals;
+  if (before?.token !== token) return;
+  delete w.__overtakeModals;
+  const modal = dialogs.findLast((e) => visible(e) && !before.open.has(e));
+  if (!modal) return;
+  const clean = (s?: string | null) => (s || '').replace(/\s+/g, ' ').trim();
+  const label = (e: Element) => {
+    const name = clean(e.getAttribute('aria-label'));
+    const ids = clean(e.getAttribute('aria-labelledby'));
+    if (name || !ids) return name;
+    return ids.split(' ').map((id) => clean(document.getElementById(id)?.textContent)).filter(Boolean).join(' ');
+  };
+  const cap = (s: string, n: number) => s.length > n ? s.slice(0, n - 1) + '…' : s;
+  const name = label(modal) || clean(modal.querySelector('h1,h2,h3,h4,h5,h6,[role=heading]')?.textContent);
+  const buttons: string[] = [];
+  for (const e of modal.querySelectorAll<HTMLElement>('button, [role=button], input[type=button], input[type=submit]')) {
+    if (!visible(e)) continue;
+    const text = label(e) || clean(e.innerText) || (e instanceof HTMLInputElement ? clean(e.value) : '');
+    if (text) buttons.push(cap(text, 40));
+    if (buttons.length === 5) break;
+  }
+  return { name: cap(name, 80), buttons };
+}).toString();
 
 function inFlight(e: NetEntry, now: number) {
   if (e.endedAt) return false;
@@ -665,10 +744,14 @@ export class Engine {
         }
         for (const w of this.#controlWaiters) w();
         return;
-      case 'tab-closed':
+      case 'tab-closed': {
         this.#tabSpace.delete(e.tabId);
         // The latest close is the truth for this tab (it may have rejoined a Space since an older reason).
-        this.#gone.set(e.tabId, { code: e.code || ErrorCode.TAB_CLOSED, message: e.reason || `Tab ${e.tabId} was closed.` });
+        let message = e.reason || `Tab ${e.tabId} was closed.`;
+        const at = this.#tabs.get(e.tabId)?.downloadAt;
+        if (at && Date.now() - at <= 10_000 && !/download/i.test(message)) message += ' It had just started a download; use browser_downloads.';
+        this.#gone.set(e.tabId, { code: e.code || ErrorCode.TAB_CLOSED, message });
+      }
       // falls through
       case 'debugger-attached':
       case 'debugger-detached': {
@@ -1034,7 +1117,7 @@ export class Engine {
         const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
         if (w.url !== undefined) this.#saw(t, { url: w.url, title: w.title ?? '' });
         this.#acted({ tabId, kind: 'navigate', at: started, url });
-        return { url: w.url, title: w.title, readyState: w.readyState, loaded: isLoaded, sameDocument: !r.loaderId, found: opts.waitFor };
+        return { url: w.url, title: w.title, readyState: w.readyState, loaded: isLoaded, sameDocument: !r.loaderId, found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
       }
       const info = await this.pageInfo(tabId);
       this.#saw(t, info);
@@ -1071,15 +1154,16 @@ export class Engine {
           await sleep(200);
         }
       }
+      let matched: string | undefined;
       if (opts.waitFor) {
         const left = deadline - Date.now();
         if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Reload used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
-        await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+        matched = (await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left })).matched;
       }
       const info = await this.pageInfo(tabId);
       this.#saw(t, info);
       this.#acted({ tabId, kind: 'navigate', at: started, url: info.url, reload: true });
-      return { ...info, reloaded: true, loaded, ...(opts.waitFor ? { found: opts.waitFor } : {}) };
+      return { ...info, reloaded: true, loaded, ...(opts.waitFor ? { found: opts.waitFor } : {}), ...(matched ? { matched } : {}) };
     });
   }
 
@@ -1201,18 +1285,45 @@ export class Engine {
     await this.cdp(tabId, 'Runtime.evaluate', { expression: expr }).catch(() => {});
   }
 
+  /** Before an action: note the HTML modals already open in the page (one evaluate). Returns a
+   *  token for openedModal, or nothing when the page could not be asked (a JS dialog is open,
+   *  say); then no modal is reported. */
+  async markModals(tabId: number) {
+    if (this.#tabs.get(tabId)?.dialog) return;
+    const token = crypto.randomUUID();
+    const expression = `(${MODALS})(${JSON.stringify(token)}, true)`;
+    const r = await this.cdp<{ result: { value?: string } }>(tabId, 'Runtime.evaluate', { expression, returnByValue: true }, undefined, 1000).catch(() => null);
+    if (r?.result?.value === token) return token;
+  }
+
+  /** After an action: the HTML modal it opened ({ name, buttons }), if any. Nothing after a
+   *  navigation: the new document has no mark. */
+  async openedModal(tabId: number, token: string) {
+    if (this.#tabs.get(tabId)?.dialog) return;
+    const expression = `(${MODALS})(${JSON.stringify(token)}, false)`;
+    const r = await this.cdp<{ result: { value?: { name: string; buttons: string[] } } }>(tabId, 'Runtime.evaluate', { expression, returnByValue: true }, undefined, 1000).catch(() => null);
+    return r?.result?.value;
+  }
+
   /** Requests the page made since `since` (an action's start), skipping static assets. Waits
    *  briefly (at most maxMs) for ones still in flight, so a save the action triggered shows
    *  its status. */
   async requestsSince(tabId: number, since: number, maxMs = 1000, withIds = false) {
     const t = this.#tabs.get(tabId);
-    if (!t) return [];
+    if (!t) return { requests: [], telemetry: 0 };
     const skip = new Set(['Image', 'Font', 'Stylesheet', 'Script', 'Media', 'Manifest', 'Ping', 'CSPViolationReport', 'EventSource', 'WebSocket']);
-    const pick = () => [...t.net.values()].filter((e) => e.startedAt >= since && !skip.has(e.type || '') && !e.url.startsWith('data:'));
+    const pick = () => [...t.net.values()].filter((e) => e.startedAt >= since && !e.url.startsWith('data:'));
     await sleep(30); // a request started by the action's last event may not be reported yet
     const deadline = Date.now() + maxMs;
-    while (Date.now() < deadline && pick().some((e) => inFlight(e, Date.now()))) await sleep(25);
-    return pick().sort((a, b) => a.startedAt - b.startedAt).slice(0, 10).map((e) => ({ ...(withIds ? { requestId: e.requestId } : {}), method: e.method, url: receiptUrl(e.url), status: e.status ?? (e.failed ? `failed: ${e.failed}` : 'pending'), ms: e.endedAt ? e.endedAt - e.startedAt : undefined }));
+    while (Date.now() < deadline && pick().some((e) => !skip.has(e.type || '') && inFlight(e, Date.now()))) await sleep(25);
+    // Count beacons too, even when Chrome classified them as pings or images.
+    let telemetry = 0;
+    const entries = pick().filter((e) => {
+      if (isTelemetry(e.url)) { telemetry++; return false; }
+      return !skip.has(e.type || '');
+    });
+    const requests = entries.sort((a, b) => a.startedAt - b.startedAt).slice(0, 10).map((e) => ({ ...(withIds ? { requestId: e.requestId } : {}), method: e.method, url: receiptUrl(e.url), status: e.status ?? (e.failed ? `failed: ${e.failed}` : 'pending'), ms: e.endedAt ? e.endedAt - e.startedAt : undefined }));
+    return { requests, telemetry };
   }
 
   /** Page URL, title and readyState. timeoutMs bounds the whole call, retries included. */
@@ -1276,7 +1387,7 @@ export class Engine {
       const deadline = Date.now() + timeoutMs;
       // Selector and text are checked in every frame: the page with its same-origin iframes,
       // and each cross-site iframe through its own session. Each reports
-      // { n: matches, vis: visible matches, text: whether the text is in it, gone: whether the
+      // { n: matches, vis: visible matches, m: matched label, text: whether the text is in it, gone: whether the
       // textGone text is (still) in it }.
       let probe: ((ownDocOnly: boolean) => string) | null = null;
       if (cond.selector || cond.text || cond.textGone) {
@@ -1284,7 +1395,7 @@ export class Engine {
         probe = (ownDocOnly) => {
           const docs = ownDocOnly ? '[document]' : `(${FRAME_DOCS})()`;
           // Same selector forms as the action tools (css incl. open shadow roots, text=, xpath=).
-          const matches = cond.selector ? `(${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, true, docs)` : '[]';
+          const matches = cond.selector ? `(${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, true, docs)` : '{ n: 0, vis: 0, m: null }';
           // Text counts only in documents whose iframes are visible.
           // A document's visible text, with the text of its open shadow roots (innerText leaves
           // those out) under visible hosts.
@@ -1357,16 +1468,17 @@ export class Engine {
           // Whitespace compared as rendered: runs collapse to one space, on both sides.
           // gone: a document whose text could only be read in part still counts as showing it.
           const has = (text?: string, gone = false) => text ? `docs.some((d) => { let fe = null; try { fe = d.defaultView.frameElement; } catch {} if (!(d === document || !fe || shown(fe))) return false; const x = textOf(d); return ${gone ? 'x.partial || ' : ''}x.t.replace(/\\s+/g, ' ').includes(${JSON.stringify(text.replace(/\s+/g, ' '))}); })` : 'false';
-          return `(() => { const docs = ${docs}; const a = ${matches}; const shown = ${FRAME_SHOWN_JS}; const textOf = ${docText}; return { n: a.length, vis: a.filter(shown).length, text: ${has(cond.text)}, gone: ${has(cond.textGone, true)} }; })()`;
+          return `(() => { const docs = ${docs}; const shown = ${FRAME_SHOWN_JS}; const textOf = ${docText}; return { ...${matches}, text: ${has(cond.text)}, gone: ${has(cond.textGone, true)} }; })()`;
         };
       }
       const state = cond.state || 'visible';
+      let matched: string | undefined;
       const check = async (): Promise<boolean> => {
         if (probe) {
           const left = deadline - Date.now();
-          type V = { n: number; vis: number; text: boolean; gone: boolean };
+          type V = { n: number; vis: number; m: string | null; text: boolean; gone: boolean };
           type Probe = { result: { value?: V | null }; exceptionDetails?: unknown };
-          const absent: V = { n: 0, vis: 0, text: false, gone: false };
+          const absent: V = { n: 0, vis: 0, m: null, text: false, gone: false };
           // Selector and text are checked in every document: the page with the frames it
           // reaches, then each document it cannot reach, on its own. A probe that fails or times
           // out is unknown: it cannot prove absence (state "hidden"), but a match found elsewhere
@@ -1423,6 +1535,7 @@ export class Engine {
             });
           });
           if (!ok) return false;
+          if (cond.selector && state !== 'hidden') matched = answers.find((a) => a?.v?.vis)?.v?.m ?? undefined;
         }
         const parts: string[] = [];
         if (cond.urlIncludes) parts.push(`location.href.includes(${JSON.stringify(cond.urlIncludes)})`);
@@ -1457,7 +1570,7 @@ export class Engine {
         await sleep(elapsed < 1000 ? 20 : elapsed < 5000 ? 50 : 100);
       }
       const info = await within(this.pageInfo(tabId, 1000).catch(softFail(null)), 1000, null);
-      return { satisfied: true, ...(info ?? { url: undefined, title: undefined, readyState: undefined }) };
+      return { satisfied: true, ...(info ?? { url: undefined, title: undefined, readyState: undefined }), ...(matched ? { matched } : {}) };
     }
   }
 
@@ -1584,7 +1697,8 @@ export class Engine {
     const { kind, sel } = parseSelector(target);
     type Found = { result: { type: string; subtype?: string; objectId?: string; value?: string }; exceptionDetails?: Json };
     const countOf = (r: Found) => Number(/^count:(\d+)$/.exec(r.result.value ?? '')?.[1] ?? 0);
-    const tooMany = (count: number) => new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique (or use a snapshot @ref).`);
+    const hint = kind === 'text' && !/^".*"$/.test(sel) ? `(for the exact text, use text="${sel}"), or use a snapshot @ref.` : '(or use a snapshot @ref).';
+    const tooMany = (count: number) => new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique ${hint}`);
     // Visible matches first, everywhere: the page and the frames it reaches, then each document
     // it cannot reach (whose enclosing iframes must be visible too). Hidden matches count only
     // when nothing visible matches, so a hidden copy of a widget does not get in the way.
@@ -2035,8 +2149,9 @@ export class Engine {
       }
     }
     const info = t.dialog ? { url: '', title: '' } : await this.pageInfo(t.tabId).catch(() => ({ url: '', title: '' }));
-    // A requested navigation can turn into a download or be cancelled: report only commits.
-    const navigated = t.lastNavAt > navBefore;
+    // A requested navigation can turn into a download or be cancelled: only a commit is true.
+    // An app that changes its route in place (pushState, hash) reports 'same-document'.
+    const navigated = t.lastNavAt > navBefore ? true : t.sameDocAt > navBefore ? 'same-document' as const : false;
     if (t.dialog) return { navigated, dialog: t.dialog };
     // The url and title only when they changed since the agent last saw them: on apps that
     // keep state in the URL, repeating a long one after every click costs many tokens.
@@ -2103,7 +2218,7 @@ export class Engine {
       lap('receipt');
       // A checkbox, switch, toggle button or disclosure: its state after the click, so the
       // agent does not need another call to see whether it took.
-      const state = r.node && !receipt.navigated ? await this.#controlState(tabId, r.node) : null;
+      const state = r.node && receipt.navigated !== true ? await this.#controlState(tabId, r.node) : null;
       if (r.node?.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }, r.node.sessionId).catch(() => {});
       const popups = await this.#popups(tabId, before).catch(() => []);
       lap('popups');

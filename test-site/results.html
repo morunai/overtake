@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Action results</title>
+  <style>
+    body { margin: 40px; font: 16px system-ui }
+    button { margin: 4px; padding: 8px 14px; font: inherit }
+    [role=dialog] { border: 1px solid; padding: 16px }
+  </style>
+</head>
+<body>
+  <button id="new">New</button>
+  <button id="folder">New folder</button>
+  <button>Save</button>
+  <button>Save</button>
+  <p><button id="load">Load</button> <span id="status"></span> <button id="menu" hidden>File</button></p>
+  <button id="trash">Move to trash</button>
+  <button id="native">Open dialog</button>
+  <button id="beacon">Send requests</button>
+  <button id="route" aria-pressed="false">Change view</button>
+  <div id="confirm" role="dialog" aria-modal="true" aria-labelledby="dlg-title" hidden>
+    <h2 id="dlg-title">Move to trash?</h2>
+    <button id="cancel">Cancel</button><button id="move">Move</button>
+  </div>
+  <dialog><h2>Choose a location</h2><form method="dialog"><button>Done</button></form></dialog>
+  <script>
+    const byId = (id) => document.getElementById(id);
+    for (const id of ['new', 'folder']) byId(id).onclick = () => document.body.dataset.choice = id;
+    byId('load').onclick = () => {
+      byId('status').textContent = 'Opening the file in Google Sheets...';
+      setTimeout(() => byId('menu').hidden = false, 600);
+    };
+    byId('trash').onclick = () => byId('confirm').hidden = false;
+    byId('cancel').onclick = byId('move').onclick = () => byId('confirm').hidden = true;
+    byId('native').onclick = () => document.querySelector('dialog').showModal();
+    byId('beacon').onclick = () => {
+      fetch('/api/1/envelope/', { method: 'POST', body: '{}' });
+      fetch('/api/data');
+    };
+    byId('route').onclick = () => {
+      history.pushState({}, '', '?view=2');
+      byId('route').setAttribute('aria-pressed', 'true');
+    };
+  </script>
+</body>
+</html>
