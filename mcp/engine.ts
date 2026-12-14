@@ -336,8 +336,10 @@ type OtherDoc = { sid?: string; contextId?: number; guard: boolean; targetId?: s
  *  Returns { remote: true } when focus is inside a frame this document cannot reach
  *  (cross-site), and then `op` runs on the element: 'clear' selects an editable field's
  *  contents (true if it did), 'value' reads an editable field's value (null otherwise, capped,
- *  and only the length for a password), 'secret' classifies the field before input. */
-const FOCUSED_OP = (function focused(op: string) {
+ *  and only the length for a password), 'secret' classifies the field before input,
+ *  'describe' names the focused element (role and visible name, as nameOf gives them; never
+ *  its value), or null when nothing but the page has focus. */
+const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => string) {
       let e: Element | null = document.activeElement;
       for (let i = 0; e && i < 30; i++) {
         const sr = (e as HTMLElement).shadowRoot;
@@ -345,7 +347,7 @@ const FOCUSED_OP = (function focused(op: string) {
         if (e.localName === 'iframe' || e.localName === 'frame') {
           let d: Document | null = null;
           try { d = (e as HTMLIFrameElement).contentDocument; } catch { /* cross-origin */ }
-          if (!d) return { remote: true };
+          if (!d) return op === 'describe' ? { remote: true, result: `an element in the frame <${e.localName}${e.id ? '#' + e.id : ''}>` } : { remote: true };
           e = d.activeElement;
           continue;
         }
@@ -353,6 +355,12 @@ const FOCUSED_OP = (function focused(op: string) {
       }
       if (!e) return { result: op === 'clear' ? false : null };
       const d = e.ownerDocument;
+      if (op === 'describe') {
+        if (e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: null };
+        let name = '';
+        try { name = nameOf ? nameOf.call(e) : ''; } catch { /* page overrides */ }
+        return { result: name || `<${e.localName}${e.id ? '#' + e.id : ''}>` };
+      }
       const field = e.localName === 'input' || e.localName === 'textarea';
       const editable = field || (e as HTMLElement).isContentEditable;
       // Not a text field: focus may be past a closed shadow root this document cannot follow
@@ -2281,6 +2289,20 @@ export class Engine {
           if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || (await this.#onFocused(t, 'secret').catch(() => null)) === null) throw e;
         }
       }
+      // Pages can move the focus on focus or click (a busy app re-rendering, a form jumping to
+      // the next field). Text meant for the target must not land in another field: when the
+      // target is a text field (or labels or holds one) and the focus is not on it, type nothing.
+      let receivedBy: string | null = null;
+      if (field) {
+        const where = await this.#focusOnTarget(tabId, field);
+        if (where && where.state !== 'self') {
+          receivedBy = ((await this.#onFocused(t, 'describe').catch(() => null)) as string | null) ?? null;
+          if (where.state === 'away' && where.field) {
+            if (!receivedBy) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked but did not take the focus, so nothing was typed. Check the page (it may have moved the focus or replaced the field) before you retry.`);
+            throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but the focus is now on ${receivedBy}, so nothing was typed. The page moved the focus; check the page before you retry.`);
+          }
+        }
+      }
       // Classify the actual input before typing: submit or page scripts may remove it or
       // move focus, and a password's visible label need not say 'password'. Fail closed.
       const sensitive = await this.#onFocused(t, 'secret').catch(() => null);
@@ -2302,7 +2324,9 @@ export class Engine {
       const value = await this.#onFocused(t, 'value').catch(() => null);
       const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : {};
       this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
-      return { typedInto: desc, value, ...receipt };
+      // The element that took the text, when it is not the target itself (a field inside it, the
+      // field a label is for, or wherever a custom control put the focus).
+      return { typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value, ...receipt };
     });
   }
 
@@ -2325,6 +2349,46 @@ export class Engine {
     return r?.result.value === true;
   }
 
+  /**
+   * Where the focus is relative to a type target, after the click: on the target itself
+   * ('self'), inside it (a field in a wrapper or shadow host, 'inside'), on the editable host the
+   * target is part of ('container'), on the control of the label the target is or sits in
+   * ('label'), elsewhere ('away'), or the target left the page ('gone'). field: the target is
+   * a text field or editable, a label for one, or holds one a person could type into (in its
+   * subtree or open shadow root).
+   * Null when the check fails.
+   */
+  async #focusOnTarget(tabId: number, node: RefTarget & { objectId?: string }): Promise<{ state: 'self' | 'inside' | 'container' | 'label' | 'away' | 'gone'; field: boolean } | null> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
+    type V = { state: 'self' | 'inside' | 'container' | 'label' | 'away' | 'gone'; field: boolean };
+    const r = await this.cdp<{ result: { value?: V } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId, returnByValue: true,
+      functionDeclaration: `function () {
+        const e = this.nodeType === 1 ? this : this.parentElement;
+        if (!e || !e.isConnected) return { state: 'gone', field: false };
+        const text = (x) => !!x && (x.isContentEditable || x.localName === 'textarea'
+          || x.localName === 'input' && !/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(x.type));
+        // A field someone could type into: not the hidden native input of a custom select, say.
+        const typable = (x) => text(x) && !x.disabled && !x.readOnly && !(Number(x.getAttribute('tabindex')) < 0) && !x.closest('[aria-hidden="true"], [inert]');
+        const holds = (root) => !!root && Array.prototype.some.call(root.querySelectorAll('input, textarea, [contenteditable]'), typable);
+        const label = e.closest('label');
+        const control = label && label.control;
+        const field = text(e) || text(control) || holds(e) || holds(e.shadowRoot);
+        let state = 'away';
+        if (e.matches(':focus') && !(e.shadowRoot && e.shadowRoot.activeElement)) state = 'self';
+        else if (e.matches(':focus, :focus-within')) state = 'inside';
+        else if (e.parentElement && e.parentElement.closest(':focus') && e.parentElement.closest(':focus').isContentEditable) state = 'container';
+        else if (control && control.matches(':focus')) state = 'label';
+        return { state, field };
+      }`,
+    }, sid).catch(() => null);
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    return r?.result.value ?? null;
+  }
+
   /** Whether a node has the focus, or contains the element that has it. False when the check fails. */
   async #holdsFocus(tabId: number, node: RefTarget & { objectId?: string }): Promise<boolean> {
     const sid = node.sessionId;
@@ -2344,10 +2408,11 @@ export class Engine {
 
   /** Run FOCUSED_OP where focus is: the page (with its same-origin iframes), or the cross-site
    *  iframe that has focus. */
-  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret'): Promise<unknown> {
+  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret' | 'describe'): Promise<unknown> {
     type R = { result: { value?: { remote?: boolean; result?: unknown } } };
+    const call = `(${FOCUSED_OP})(${JSON.stringify(op)}${op === 'describe' ? `, ${NAME_FN}` : ''})`;
     const run = (sid?: string, guard = '') => this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-      expression: `(() => { ${guard} return (${FOCUSED_OP})(${JSON.stringify(op)}); })()`, returnByValue: true,
+      expression: `(() => { ${guard} return ${call}; })()`, returnByValue: true,
     }, sid).catch(() => null);
     const top = (await run())?.result.value;
     if (!top?.remote) return top?.result ?? null;
@@ -2357,7 +2422,7 @@ export class Engine {
     // focused frame have focus too, and answer remote.
     for (const o of this.#otherDocs(t)) {
       const r = await this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return (${FOCUSED_OP})(${JSON.stringify(op)}); })()`, returnByValue: true, ...(o.contextId ? { contextId: o.contextId } : {}),
+        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return ${call}; })()`, returnByValue: true, ...(o.contextId ? { contextId: o.contextId } : {}),
       }, o.sid).catch(() => null);
       const v = r?.result.value as { remote?: boolean; result?: unknown; away?: boolean } | undefined;
       if (v && !v.away && !v.remote) return v.result ?? null;

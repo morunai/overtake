@@ -505,7 +505,7 @@ server.registerTool('browser_select', {
 }, wrap(async (a: { tabId: number; target: string; values: string | string[]; force: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.select(a.tabId, a.target, a.values, a))));
 
 server.registerTool('browser_type', {
-  description: 'Type text. With target, clicks it first. clear replaces existing text; submit presses Enter; slowly sends per-key events instead of a single insertText. Returns the focused field\'s value afterwards (also inside iframes; null when focus is not on an editable field; long values are cut).',
+  description: 'Type text. With target, clicks it first; when the target is a text field and the page then moves the focus elsewhere, nothing is typed and the error names what has the focus (retrying is safe). receivedBy names the element that took the text when it is not the target itself (the field a label is for, a field inside the target). clear replaces existing text; submit presses Enter; slowly sends per-key events instead of a single insertText. Returns the focused field\'s value afterwards (also inside iframes; null when focus is not on an editable field; long values are cut).',
   inputSchema: { tabId, text: z.string(), target: target.optional(), clear: z.boolean().default(false), submit: z.boolean().default(false), slowly: z.boolean().default(false), label: z.string().max(60).optional(), ...actionOpts, ...snapshotOpts },
 }, wrap(async (a: { tabId: number; text: string; target?: string; clear: boolean; submit: boolean; slowly: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.type(a.tabId, a))));
 

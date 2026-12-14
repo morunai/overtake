@@ -700,6 +700,55 @@ test('typing, keys, scroll and drag use real input', async () => {
   assert.equal(d.dragged.to.x, 400);
 });
 
+test('browser_type types nothing when the page moves the focus from the target to another field', async () => {
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/?focus-jump=1` });
+  const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);
+  await ev(`(() => {
+    const other = document.createElement('input');
+    other.id = 'other';
+    other.setAttribute('aria-label', 'Other');
+    const label = document.createElement('label');
+    label.id = 'otherLabel';
+    label.htmlFor = 'other';
+    label.textContent = 'Other field';
+    // A custom select: its hidden native input is no field to type into, and a click on it moves
+    // the focus to a field elsewhere on purpose.
+    const pick = document.createElement('div');
+    pick.id = 'pick';
+    pick.tabIndex = 0;
+    pick.textContent = 'Pick one';
+    const hidden = document.createElement('input');
+    hidden.tabIndex = -1;
+    hidden.setAttribute('aria-hidden', 'true');
+    pick.append(hidden);
+    pick.addEventListener('click', () => other.focus());
+    document.getElementById('name').closest('label').after(label, other, pick);
+    // Like a heavy app that re-renders on focus and puts the focus somewhere else.
+    window.jump = () => other.focus();
+    document.getElementById('name').addEventListener('focus', () => window.jump());
+  })()`);
+  for (const slowly of [false, true]) {
+    await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'meant for name', slowly }), (e: Error) => {
+      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+      assert.match(e.message, /the focus is now on textbox "Other", so nothing was typed/);
+      return true;
+    });
+  }
+  assert.deepEqual(await ev(`[document.getElementById('name').value, document.getElementById('other').value]`), ['', '']);
+  // A label puts the focus on its field: that is typed into, and the result says which field.
+  await ev(`window.jump = () => {}`);
+  const r = await A.call('browser_type', { tabId: space.tabId, target: '#otherLabel', text: 'via label' });
+  assert.equal(r.receivedBy, 'textbox "Other"');
+  assert.equal(r.value, 'via label');
+  // A target that is no text field may hand the focus on: the text goes there, and the result says so.
+  assert.equal((await A.call('browser_type', { tabId: space.tabId, target: '#pick', text: '!' })).receivedBy, 'textbox "Other"');
+  assert.equal(await ev(`document.getElementById('other').value`), 'via label!');
+  // The target itself: no receivedBy.
+  const own = await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'own' });
+  assert.equal(own.receivedBy, undefined);
+  assert.equal(await ev(`document.getElementById('name').value`), 'own');
+});
+
 test('browser_drag completes native HTML5 drags and still does pointer drags', async () => {
   await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/drag.html` });
   const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);
