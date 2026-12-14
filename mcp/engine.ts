@@ -114,6 +114,7 @@ interface TabState {
   sameDocAt: number; // main-frame same-document navigation (hash link, history.pushState): it never commits
   lastLoadAt: number; // main-frame load event
   downloadAt: number; // a navigation turned into a download
+  navFrom: number; // when the latest action started its input: navigations after it are its doing
   mainFrameId: string | null;
   chooserWaiters: Set<(p: { backendNodeId: number; mode: string; sessionId?: string }) => void>;
   tracing: { chunks: string[]; done: ((stream?: string) => void) | null } | null;
@@ -244,21 +245,29 @@ export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boo
       const norm = (s: string) => exact ? s.trim() : s.replace(/\s+/g, ' ').trim().toLowerCase();
       const want = exact ? sel.slice(1, -1) : kind === 'text' ? norm(sel) : '';
       const text = (e: Element) => (e as HTMLElement).innerText ?? e.textContent ?? '';
-      // Its aria-label, or a field's value (an <li> or <progress> has a numeric one: not a name).
+      // What text= searches besides the text: its aria-label, or a field's value (an <li> or
+      // <progress> has a numeric one: not text).
       const name = (e: Element) => { const v = (e as HTMLInputElement).value; return e.getAttribute('aria-label') || (typeof v === 'string' ? v : ''); };
+      // The name it shows: its aria-label, or the value of a button-like <input> (its caption).
+      // Never another field's value: a password, a hidden token, or a checkbox's "on".
+      const label = (e: Element) => e.getAttribute('aria-label') || (e.localName === 'input' && /^(button|submit|reset)$/i.test((e as HTMLInputElement).type) ? (e as HTMLInputElement).value : '');
+      // A control a click on its inner text would activate.
+      const control = (e: Element) => /^(button|a|summary|select|input|textarea)$/.test(e.localName) || /^(button|link|menuitem|menuitemcheckbox|menuitemradio|tab|option|checkbox|radio|switch|treeitem)$/.test(e.getAttribute('role') || '');
       const pick = (matches: Element[]) => {
         if (matches.length === 1) return matches[0];
         if (kind === 'text' && !exact) {
-          // A match whose whole text or name is the query; or, for a match inside it, the
-          // nearest ancestor named exactly that (<button aria-label="New"><span>New
-          // document</span></button>), unless that ancestor holds other matches too.
+          // A match whose whole text or label is the query; or, for a match inside it, the
+          // nearest control around it, when that control is named exactly that (<button
+          // aria-label="New"><span>New document</span></button>) and holds no other match. Not
+          // a landmark or a region: a click at its centre lands on whatever is there.
           const named = (e: Element) => {
             for (let x = e.parentElement; x; x = x.parentElement) {
-              if (norm(x.getAttribute('aria-label') || '') === want) return matches.filter((o) => x!.contains(o)).length === 1 ? x : null;
+              if (!control(x)) continue;
+              return norm(x.getAttribute('aria-label') || '') === want && matches.filter((o) => x!.contains(o)).length === 1 ? x : null;
             }
             return null;
           };
-          const whole = new Set(matches.map((e) => norm(text(e)) === want || norm(name(e)) === want ? e : named(e)).filter((e) => e));
+          const whole = new Set(matches.map((e) => norm(text(e)) === want || norm(label(e)) === want ? e : named(e)).filter((e) => e));
           if (whole.size === 1) return [...whole][0];
         }
         return null;
@@ -308,8 +317,8 @@ export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boo
         const frameVis = inFrames.filter(shown);
         const matches = topVis.length ? topVis : frameVis.length ? frameVis : [...top, ...inFrames];
         const e = matches.length ? pick(matches) ?? matches[0] : null;
-        const label = e ? (text(e).trim() || name(e)).replace(/\s+/g, ' ').trim() : '';
-        return { n: top.length + inFrames.length, vis: topVis.length + frameVis.length, m: label.length > 80 ? label.slice(0, 79) + '…' : label || null };
+        const m = e ? (text(e).trim() || label(e)).replace(/\s+/g, ' ').trim() : '';
+        return { n: top.length + inFrames.length, vis: topVis.length + frameVis.length, m: m.length > 80 ? m.slice(0, 79) + '…' : m || null };
       }
       if (topVis.length) return pick(topVis) ?? { count: topVis.length };
       const inFrames = documents().slice(1).flatMap(inDoc);
@@ -554,13 +563,13 @@ const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last',
   if (modal || phase === 'last') delete w.__overtakeModals;
   if (!modal) return;
   const clean = (s?: string | null) => (s || '').replace(/\s+/g, ' ').trim();
+  // As ARIA names it: aria-labelledby first (when its ids point at text), then aria-label.
   const label = (e: Element) => {
-    const name = clean(e.getAttribute('aria-label'));
     const ids = clean(e.getAttribute('aria-labelledby'));
-    if (name || !ids) return name;
     // Ids resolve in the element's own tree: its shadow root, or else its document.
-    const root = e.getRootNode() as Document | ShadowRoot;
-    return ids.split(' ').map((id) => clean(root.getElementById(id)?.textContent)).filter(Boolean).join(' ');
+    const root = ids ? e.getRootNode() as Document | ShadowRoot : null;
+    const by = root ? ids.split(' ').map((id) => clean(root.getElementById(id)?.textContent)).filter(Boolean).join(' ') : '';
+    return by || clean(e.getAttribute('aria-label'));
   };
   const cap = (s: string, n: number) => s.length > n ? s.slice(0, n - 1) + '…' : s;
   const name = label(modal) || clean(modal.querySelector('h1,h2,h3,h4,h5,h6,[role=heading]')?.textContent);
@@ -605,7 +614,7 @@ export class Engine {
     if (!t) {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
-        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
+        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
       };
       this.#tabs.set(tabId, t);
     }
@@ -1738,9 +1747,9 @@ export class Engine {
     const { kind, sel } = parseSelector(target);
     type Found = { result: { type: string; subtype?: string; objectId?: string; value?: string }; exceptionDetails?: Json };
     const countOf = (r: Found) => Number(/^count:(\d+)$/.exec(r.result.value ?? '')?.[1] ?? 0);
-    // No quoted-form hint: a loose text= is ambiguous here only when none of its matches has
-    // exactly that text, or several do, and text="..." would then find none or the same several.
-    const hint = kind === 'text' && !/^".*"$/.test(sel) ? '(use more of its text, a CSS selector, or a snapshot @ref)' : '(or use a snapshot @ref)';
+    // The quoted form can settle what the loose one cannot: it is case-sensitive ("Save" and
+    // "SAVE"), and the matches counted here can come from separate frames, each resolved alone.
+    const hint = kind === 'text' && !/^".*"$/.test(sel) ? `(text="${sel.trim()}" matches only that exact text, case-sensitive; or use more of its text, a CSS selector, or a snapshot @ref)` : '(or use a snapshot @ref)';
     const tooMany = (count: number) => new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique ${hint}.`);
     // Visible matches first, everywhere: the page and the frames it reaches, then each document
     // it cannot reach (whose enclosing iframes must be visible too). Hidden matches count only
@@ -2209,6 +2218,18 @@ export class Engine {
     return this.#receiptAfter(t, navBefore);
   }
 
+  /** After an action and its waits (waitForText, requests in flight): a navigation or route
+   *  change the receipt could not see yet, as when a click fetches and then calls pushState.
+   *  `since` is when the action was started, so an older action's baseline is never used.
+   *  Returns the fields to update (navigated, url, title), or nothing when the receipt holds. */
+  async lateNavigation(tabId: number, since: number, was: unknown) {
+    const t = this.#tabs.get(tabId);
+    if (!t || t.navFrom < since || was === true) return {};
+    const now = t.lastNavAt > t.navFrom ? true : t.sameDocAt > t.navFrom ? 'same-document' : false;
+    if (now === false || now === was) return {};
+    return this.#receiptAfter(t, t.navFrom);
+  }
+
   /** The url (capped) and title, if they differ from what the agent last saw on this tab. */
   #changedPage(t: TabState, info: { url: string; title: string }): { url?: string; title?: string } {
     if (!info.url || (info.url === t.shown.url && info.title === t.shown.title)) return {};
@@ -2249,7 +2270,7 @@ export class Engine {
       // Checked before the click, as the page had it: a disabled control takes the click
       // without doing anything, and the receipt would otherwise read as a success.
       const disabled = r.node ? await this.#disabled(tabId, r.node) : null;
-      const navBefore = Date.now();
+      const navBefore = t.navFrom = Date.now();
       const before = await this.#tabsBefore(tabId);
       lap('tabs');
       const at = Date.now();
@@ -2360,7 +2381,7 @@ export class Engine {
         objectId = res.object.objectId;
       }
       const want = (Array.isArray(values) ? values : [values]).map(String);
-      const navBefore = Date.now();
+      const navBefore = t.navFrom = Date.now();
       type Out = { error?: string; tag?: string; missing?: string[]; available?: string[]; changed?: boolean; selected?: { value: string; label: string }[] };
       const res = await this.cdp<{ result: { value: Out } }>(tabId, 'Runtime.callFunctionOn', {
         objectId,
@@ -2461,7 +2482,7 @@ export class Engine {
       if (opts.slowly) steps.push(...typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })));
       else if (opts.text) steps.push({ method: 'Input.insertText', params: { text: opts.text } });
       if (opts.submit) steps.push(...chordSteps('Enter'));
-      const navBefore = Date.now();
+      const navBefore = t.navFrom = Date.now();
       if (steps.length) await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
       // The field's value, to check what was typed. Null when focus is not on an editable
       // field (the page body, say), capped for long values.
@@ -2535,7 +2556,7 @@ export class Engine {
     return this.action(tabId, async (t) => {
       const steps: InputStep[] = [];
       for (let i = 0; i < Math.min(repeat, 50); i++) steps.push(...chordSteps(keys));
-      const navBefore = Date.now();
+      const navBefore = t.navFrom = Date.now();
       await this.#input({ tabId, steps });
       const receipt = await this.#receiptAfter(t, navBefore);
       this.#acted({ tabId, kind: 'press', at: navBefore, keys, ...(repeat > 1 ? { count: Math.min(repeat, 50) } : {}) });
@@ -2597,7 +2618,7 @@ export class Engine {
       steps.push({ method: 'Input.dispatchDragEvent', params: { type: 'drop', x: pb.x, y: pb.y }, delayMs: 40, drag: 'native' });
       t.cursor = pb;
       const began = Date.now();
-      const navBefore = began;
+      const navBefore = t.navFrom = began;
       // Native drag events go to the top page's process and cannot reach a cross-site
       // (out-of-process) iframe. The extension hit-tests the press origin and, right before
       // the drop, the drop point; if either is such an iframe it cancels the drag (the source

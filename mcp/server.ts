@@ -178,8 +178,10 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
     const watch = a.waitForText ? await engine.watchText(a.tabId, a.waitForText, (a.waitTimeoutMs ?? 10_000) + 60_000) : undefined;
     let r: Record<string, unknown>;
     let token: string | undefined;
+    let started = 0;
     try {
       token = await engine.markModals(a.tabId);
+      started = Date.now();
       r = (await run()) as Record<string, unknown>;
       if (watch) r = { ...r, ...(await engine.awaitText(a.tabId, watch, a.waitForText!, a.waitTimeoutMs ?? 10_000)) };
     } finally {
@@ -193,6 +195,9 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
       if (net?.requests.length) r.requests = net.requests;
       if (net?.telemetry) r.telemetry = net.telemetry;
     }
+    // The receipt was taken right after the input; the waits since can have seen the page
+    // navigate or change its route (a fetch, then pushState).
+    Object.assign(r, await engine.lateNavigation(a.tabId, started, r.navigated).catch(() => ({})));
     if (token && r.navigated !== true) {
       const modal = await engine.openedModal(a.tabId, token, ran + MODAL_SETTLE_MS);
       if (modal) r.modal = modal;

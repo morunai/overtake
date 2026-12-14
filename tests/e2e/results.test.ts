@@ -206,14 +206,17 @@ test('Enter submits a form, and Space presses a focused button (the click Chrome
 const resultsPage = (waitFor?: string) => A.call('browser_navigate', { tabId, url: `${SITE}/results.html`, waitFor });
 const click = (target: string, options = {}) => A.call('browser_click', { tabId, target, ...options });
 
-test('loose text picks one whole label or name, and ambiguity does not suggest a form that fails', async () => {
+test('loose text picks one whole label or name, and ambiguity suggests the exact form', async () => {
   await resultsPage();
   for (const [target, id] of [['text=New', 'new'], ['text=new folder', 'folder'], ['text=Export', 'export']]) {
     await click(target);
     assert.equal((await A.call('browser_evaluate', { tabId, expression: 'document.body.dataset.choice' })).value, id, target);
   }
-  // Two "Save" buttons: text="Save" would match both again, so the hint does not offer it.
-  await assert.rejects(click('text=Save'), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS' && !e.message.includes('text="Save"') && /@ref/.test(e.message));
+  await assert.rejects(click('text=Save'), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS' && /@ref/.test(e.message));
+  // "Next" and "NEXT": the loose form ignores case, the quoted one does not.
+  await assert.rejects(click('text=Next'), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS' && e.message.includes('text="Next" matches only that exact text'));
+  await click('text="Next"');
+  assert.equal((await A.call('browser_evaluate', { tabId, expression: 'document.body.dataset.choice' })).value, 'next');
 });
 
 test('wait, navigate and reload report the visible text they matched', async () => {
@@ -277,6 +280,13 @@ test('a route change reports same-document and still reads control state', async
   const r = await click('#route');
   assert.equal(r.navigated, 'same-document');
   assert.equal(r.state.pressed, true);
+});
+
+test('a route change after a fetch is reported once waitForText has seen it', async () => {
+  await resultsPage();
+  const r = await click('#publish', { waitForText: 'Published' });
+  assert.equal(r.navigated, 'same-document', JSON.stringify(r));
+  assert.match(r.url, /\?published=1$/);
 });
 
 test('select, typing and drag report a route change too', async () => {

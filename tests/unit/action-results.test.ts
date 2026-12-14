@@ -32,8 +32,8 @@ test('telemetry recognizes collectors on shared hosts and first-party endpoints'
   ]) assert.equal(isTelemetry(url), false, url);
 });
 
-function button(innerText: string, aria = '', visible = true) {
-  return { innerText, getAttribute: () => aria, contains: (_o: unknown) => false, checkVisibility: () => visible };
+function button(innerText: string, aria = '', visible = true, localName = 'button') {
+  return { localName, innerText, getAttribute: (key: string) => key === 'aria-label' ? aria : null, contains: (_o: unknown) => false, checkVisibility: () => visible };
 }
 
 function finder(...pages: ReturnType<typeof button>[][]) {
@@ -66,22 +66,42 @@ test('loose text prefers one whole label at the current visibility tier', () => 
 test('loose text takes an ancestor named exactly that, unless it holds other matches too', () => {
   const nest = (outer: ReturnType<typeof button>, ...inner: ReturnType<typeof button>[]) => {
     for (const e of inner) Object.assign(e, { parentElement: outer });
-    outer.contains = (o: unknown) => o === outer || inner.includes(o as ReturnType<typeof button>);
+    outer.contains = (o: unknown) => o === outer || inner.some((i) => i === o || i.contains(o));
     return [outer, ...inner];
   };
   const named = button('New document', 'New');
   assert.equal(finder([...nest(named, button('New document')), button('New folder')])('new'), named);
   const section = button('New folder New file', 'New');
   assert.equal(finder(nest(section, button('New folder'), button('New file')))('new').count, 2);
+  // Through wrappers to the nearest control, and only a control: not a landmark around it.
+  const wrapper = button('New document', '', true, 'div');
+  const deep = button('New document', 'New');
+  assert.equal(finder([...nest(deep, wrapper), ...nest(wrapper, button('New document')).slice(1), button('New folder')])('new'), deep);
+  const main = button('Upload files', 'Files', true, 'main');
+  assert.equal(finder([...nest(main, button('Upload files')), button('Shared files', '', true, 'a')])('files').count, 2);
+  const other = button('New doc', 'Other');
+  const region = button('New doc', 'New', true, 'div');
+  assert.equal(finder([...nest(other, region), ...nest(region, button('New doc')).slice(1), button('New folder')])('new').count, 2, 'the control decides, not a named box inside it');
 });
 
 test('a field matched by its value is named by it; a numeric value is no name', () => {
-  const submit = Object.assign(button(''), { value: 'File' });
+  const submit = Object.assign(button('', '', true, 'input'), { type: 'submit', value: 'File' });
   assert.equal(finder([submit])('"File"'), submit);
   assert.equal(finder([submit])('"File"', true).m, 'File');
   const item = Object.assign(button('Step one'), { value: 3 });
   assert.equal(finder([item])('step'), item);
   assert.equal(finder([item])('3').count, 0);
+});
+
+test('only a button-like input is named by its value: no checkbox "on", password or token', () => {
+  const box = Object.assign(button('', '', true, 'input'), { type: 'checkbox', value: 'on' });
+  assert.equal(finder([box, button('Continue')])('on').count, 2, 'a checkbox value is not a whole label');
+  const password = Object.assign(button('', '', true, 'input'), { type: 'password', value: 'hunter2' });
+  const token = Object.assign(button('', '', false, 'input'), { type: 'hidden', value: 'csrf-123' });
+  assert.equal(finder([password])('#password', true, 'css').m, null);
+  assert.equal(finder([token])('input', true, 'css').m, null);
+  const reset = Object.assign(button('', '', true, 'input'), { type: 'RESET', value: 'Clear' });
+  assert.equal(finder([reset])('input', true, 'css').m, 'Clear');
 });
 
 test('waits count all matches and describe the one an action would pick', () => {
@@ -109,7 +129,7 @@ test('modal checks report the last newly visible dialog once and ignore a new do
     querySelectorAll: () => buttons,
   };
   let open = false;
-  const other = { ...dialog, getAttribute: () => 'Other' };
+  const other = { ...dialog, getAttribute: (key: string) => key === 'aria-label' ? 'Other' : null };
   // The new dialog was there before, at opacity 0: not open yet.
   const faded = (o?: { opacityProperty?: boolean }) => open || !o?.opacityProperty;
   const dialogs = [{ ...other, checkVisibility: () => open }, { ...dialog, checkVisibility: faded }, other];
@@ -164,6 +184,31 @@ test('a modal in an open shadow root is found and named from its own tree', asyn
   const token = await engine.markModals(1);
   open = true;
   assert.deepEqual(await engine.openedModal(1, token!), { name: 'Pick a color', buttons: ['Apply'] });
+});
+
+test('a modal and its buttons are named by aria-labelledby before aria-label', async () => {
+  let open = false;
+  const texts: Record<string, string> = { title: 'Delete account?', yes: 'Delete it' };
+  const doc: Record<string, unknown> = { querySelectorAll: (css: string) => css === '*' ? [] : [dialog], getElementById: (id: string) => id in texts ? { textContent: texts[id] } : null, defaultView: null };
+  const box = { ownerDocument: doc, getBoundingClientRect: () => ({ width: 10, height: 10 }), getRootNode: () => doc, checkVisibility: () => true };
+  const attrs = (a: Record<string, string>) => (key: string) => a[key] ?? null;
+  const dialog = {
+    ...box, checkVisibility: () => open, getAttribute: attrs({ 'aria-label': 'Confirmation', 'aria-labelledby': 'title' }),
+    querySelectorAll: () => [
+      { ...box, innerText: 'Yes', getAttribute: attrs({ 'aria-label': 'Confirm', 'aria-labelledby': 'yes' }) },
+      { ...box, innerText: 'No', getAttribute: attrs({ 'aria-label': 'Keep account', 'aria-labelledby': 'missing' }) },
+    ],
+  };
+  const page = { window: {}, document: doc };
+  const client = Object.assign(new EventEmitter(), {
+    async request(_op: string, args: { params: { expression: string } }) {
+      return { result: { value: structuredClone(runInNewContext(args.params.expression, page)) } };
+    },
+  });
+  const engine = new Engine(client as unknown as BrokerClient);
+  const token = await engine.markModals(1);
+  open = true;
+  assert.deepEqual(await engine.openedModal(1, token!), { name: 'Delete account?', buttons: ['Delete it', 'Keep account'] });
 });
 
 test('the ten request limit applies after filtering and report ids survive', async () => {

@@ -15,6 +15,9 @@
   <button id="folder">New folder</button>
   <button>Save</button>
   <button>Save</button>
+  <button id="next">Next</button>
+  <button id="next-caps">NEXT</button>
+  <button id="publish">Publish</button>
   <p><button id="load">Load</button> <span id="status"></span> <button id="menu" hidden>File</button></p>
   <button id="trash">Move to trash</button>
   <button id="native">Open dialog</button>
@@ -42,7 +45,7 @@
   <div id="fade" role="dialog" aria-label="Share with"><button>Copy link</button></div>
   <script>
     const byId = (id) => document.getElementById(id);
-    for (const id of ['new', 'folder', 'export', 'export-settings']) byId(id).onclick = () => document.body.dataset.choice = id;
+    for (const id of ['new', 'folder', 'export', 'export-settings', 'next', 'next-caps']) byId(id).onclick = () => document.body.dataset.choice = id;
     byId('load').onclick = () => {
       byId('status').textContent = 'Opening the file in Google Sheets...';
       setTimeout(() => byId('menu').hidden = false, 600);
@@ -56,6 +59,11 @@
       fetch('/api/data');
     };
     byId('later').onclick = () => fetch('/api/data?delay=300').then(() => byId('after-fetch').hidden = false);
+    // The route changes only after a fetch, well after the click's receipt.
+    byId('publish').onclick = () => fetch('/api/data?delay=300').then(() => {
+      history.pushState({}, '', '?published=1');
+      byId('status').textContent = 'Published';
+    });
     byId('timer').onclick = () => setTimeout(() => byId('after-timer').hidden = false, 50);
     byId('fadein').onclick = () => byId('fade').style.opacity = 1;
     // Route changes from a select, typing and a drag.
