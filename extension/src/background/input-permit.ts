@@ -29,7 +29,7 @@ export function permitFor(step: InputStep, held: boolean): Permit {
     // A move with the agent's button held can start a native drag: Chrome fires dragstart
     // at the press origin, not at this point.
     const loose = (held || (typeof p.buttons === 'number' && p.buttons > 0)) && p.type === 'mouseMoved' ? ['dragstart'] : undefined;
-    return { types: eventTypes(MOUSE_TYPES, p.type), loose };
+    return { types: eventTypes(MOUSE_TYPES, p.type), loose, ...(p.type === 'mouseWheel' ? { once: true } : {}) };
   }
   if (step.method === 'Input.dispatchDragEvent') {
     // Only drop is blocked by the shield (enter, over, leave and end are not). Native drag

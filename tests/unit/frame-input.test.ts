@@ -540,3 +540,9 @@ test('a press on the body is judged on its client area when the body scrolls on 
   const quirks = { documentElement: root, body: quirksBody, compatMode: 'BackCompat', scrollingElement: quirksBody } as unknown as Document;
   assert.equal(pressLands(quirksBody, { x: 995, y: 100 }, quirks, styleOf), true);
 });
+
+test('a wheel step admits one wheel event; a synthetic scroll gesture admits its many', () => {
+  assert.equal(permitFor({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: 3, y: 4, deltaY: 200 } }, false).once, true);
+  assert.equal(permitFor({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 3, y: 4 } }, false).once, undefined);
+  assert.equal(permitFor({ method: 'Input.synthesizeScrollGesture', params: { x: 3, y: 4, yDistance: -200 } }, false).once, undefined);
+});

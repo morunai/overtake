@@ -196,12 +196,15 @@ export class DebuggerManager {
     clearTimeout(timer);
   }
 
-  async detach(tabId: number): Promise<void> {
+  /** `before` runs once the captures are over, right before the session goes. */
+  async detach(tabId: number, before?: () => Promise<void>): Promise<void> {
     if (!this.#attached.has(tabId)) return;
     // For a capture Chrome resizes the page's view and puts the size back when the capture ends,
     // but not when the session goes first: the page would stay at the capture's size, in a corner
     // of its window. Let a capture in flight end (it takes well under a second, usually).
     await this.capturesSettled(tabId);
+    if (!this.#attached.has(tabId)) return;
+    await before?.();
     if (!this.#attached.has(tabId)) return;
     this.#attached.delete(tabId);
     this.#childSessions.delete(tabId);

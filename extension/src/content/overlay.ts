@@ -120,6 +120,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       }
       permit = { ...permit, types: permit.types.filter((t) => t !== 'drop'), drop: undefined }; // one drop per permit
     }
+    // In place: the permit stays the same one for what it tells about input that reached here.
+    if (permit.once) permit.types = permit.types.filter((t) => t !== e.type);
     return true;
   }
 

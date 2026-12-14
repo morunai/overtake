@@ -36,6 +36,10 @@ export interface Permit {
   loose?: string[];
   /** For a drop: the drag data it must carry (the agent's intercepted drag). */
   drop?: { mimeType: string; data?: string }[];
+  /** Each type is admitted once: one wheel step is one wheel event, and the step's permit stays
+   *  up while the worker waits for the page to handle it (a human wheel at the same point then
+   *  must not pass too). */
+  once?: boolean;
 }
 
 export type OverlayMessage =

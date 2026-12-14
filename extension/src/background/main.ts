@@ -824,7 +824,7 @@ function forgetInputRoutes(tabId: number) {
  *  network conditions) in the current debugger session. */
 const emulatedTabs = new Set<number>();
 
-async function detachDebugger(tabId: number) {
+function detachDebugger(tabId: number) {
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
@@ -832,11 +832,8 @@ async function detachDebugger(tabId: number) {
   // after a capture of the emulated page (Stop while a screenshot runs) can stay on the page in
   // Brave: the page keeps the device's size, in a corner of its window. Clear it first, once the
   // capture is over, as Take over does.
-  if (emulatedTabs.delete(tabId) && dbg.isAttached(tabId)) {
-    await dbg.capturesSettled(tabId);
-    await dbg.send(tabId, 'Emulation.clearDeviceMetricsOverride', {}).catch(() => {});
-  }
-  return dbg.detach(tabId);
+  const emulated = emulatedTabs.delete(tabId);
+  return dbg.detach(tabId, emulated ? () => dbg.send(tabId, 'Emulation.clearDeviceMetricsOverride', {}).then(() => {}, () => {}) : undefined);
 }
 
 /** Whether a native drag event at this point would land on a frame owner element. Drag events go

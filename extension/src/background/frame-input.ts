@@ -221,10 +221,13 @@ export class FrameInput {
    *  wheel scrolled it: the wheel would otherwise land in a document the permit is not in, which
    *  cancels it. Bounded: a wheel Chrome merged with the one before never arrives on its own. */
   async afterWheel(route: FrameRoute, since: number, deadline: number): Promise<void> {
-    const wait = Math.min(WHEEL_WAIT_MS, deadline - Date.now() - DISPATCH_MARGIN_MS);
-    if (wait <= 0) return;
-    await withFrameTimeout(chrome.tabs.sendMessage(this.#tabId, { type: 'overtake:paint', since, timeoutMs: wait } satisfies OverlayMessage, route.target).catch(() => undefined), wait + 50);
-    await askFrame(this.#tabId, TOP, { type: 'overtake:paint' });
+    const end = Math.min(Date.now() + WHEEL_WAIT_MS, deadline - DISPATCH_MARGIN_MS);
+    const ask = (target: Target, msg: OverlayMessage) => {
+      const left = end - Date.now();
+      return left > 0 ? withFrameTimeout(chrome.tabs.sendMessage(this.#tabId, msg, target).catch(() => undefined), left) : undefined;
+    };
+    await ask(route.target, { type: 'overtake:paint', since, timeoutMs: Math.max(0, end - Date.now()) });
+    await ask(TOP, { type: 'overtake:paint' });
   }
 
   /** Dragstart fires in the press document, even when the triggering move leaves it. */
