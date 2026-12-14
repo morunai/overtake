@@ -13,6 +13,7 @@ import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSu
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
 import { inputFailure } from './input-error.ts';
+import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
 type Json = Record<string, unknown>;
 
@@ -374,8 +375,10 @@ type OtherDoc = { sid?: string; contextId?: number; guard: boolean; targetId?: s
  *  Returns { remote: true } when focus is inside a frame this document cannot reach
  *  (cross-site), and then `op` runs on the element: 'clear' selects an editable field's
  *  contents (true if it did), 'value' reads an editable field's value (null otherwise, capped,
- *  and only the length for a password), 'secret' classifies the field before input. */
-const FOCUSED_OP = (function focused(op: string) {
+ *  and only the length for a password), 'secret' classifies the field before input,
+ *  'describe' names the focused element (role and visible name, as nameOf gives them; never
+ *  its value), or null when nothing but the page has focus. */
+const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => string) {
       let e: Element | null = document.activeElement;
       for (let i = 0; e && i < 30; i++) {
         const sr = (e as HTMLElement).shadowRoot;
@@ -383,7 +386,7 @@ const FOCUSED_OP = (function focused(op: string) {
         if (e.localName === 'iframe' || e.localName === 'frame') {
           let d: Document | null = null;
           try { d = (e as HTMLIFrameElement).contentDocument; } catch { /* cross-origin */ }
-          if (!d) return { remote: true };
+          if (!d) return op === 'describe' ? { remote: true, result: `an element in the frame <${e.localName}${e.id ? '#' + e.id : ''}>` } : { remote: true };
           e = d.activeElement;
           continue;
         }
@@ -391,6 +394,16 @@ const FOCUSED_OP = (function focused(op: string) {
       }
       if (!e) return { result: op === 'clear' ? false : null };
       const d = e.ownerDocument;
+      if (op === 'describe') {
+        if (e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: null };
+        let name = '';
+        if ((e as HTMLElement).isContentEditable) {
+          // An editable element's text is what was typed into it: name it by its attributes only.
+          const l = (e.getAttribute('aria-label') || e.getAttribute('aria-placeholder') || e.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+          name = (e.getAttribute('role') || 'textbox') + (l ? ` "${l}"` : '');
+        } else try { name = nameOf ? nameOf.call(e) : ''; } catch { /* page overrides */ }
+        return { result: name || `<${e.localName}${e.id ? '#' + e.id : ''}>` };
+      }
       const field = e.localName === 'input' || e.localName === 'textarea';
       const editable = field || (e as HTMLElement).isContentEditable;
       // Not a text field: focus may be past a closed shadow root this document cannot follow
@@ -942,6 +955,11 @@ export class Engine {
         // Bring OOPIF sessions to parity with the main session.
         const sid = p.sessionId as string;
         for (const m of ['Runtime.enable', 'Network.enable', 'Page.enable']) void this.cdp(tabId, m, {}, sid).catch(() => {});
+        // Interception rules cover the tab's cross-site iframes too. The extension already put
+        // them on the frame before it started (so its first requests are caught); this keeps
+        // them in step. Refused while the human has control; #applyFetch puts the rules back on
+        // every session when control returns.
+        if (info.type === 'iframe' && t.intercepts.length) void this.cdp(tabId, 'Fetch.enable', { patterns: this.#fetchPatterns(t) }, sid).catch(() => {});
         break;
       }
       case 'Target.detachedFromTarget':
@@ -950,6 +968,10 @@ export class Engine {
         break;
       case 'Page.frameNavigated': {
         const frame = p.frame as Json;
+        // A cross-site frame attaches before it commits (it waits for the extension to set it
+        // up), so its URL is known only from here.
+        const child = sessionId ? t.children.get(sessionId) : undefined;
+        if (child && frame.id === child.targetId) child.url = frame.url as string;
         if (!frame.parentId && !sessionId) {
           t.refs.clear();
           t.refIds.clear();
@@ -2468,6 +2490,38 @@ export class Engine {
           if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || (await this.#onFocused(t, 'secret').catch(() => null)) === null) throw e;
         }
       }
+      // Pages can move the focus on focus or click (a busy app re-rendering, a form jumping to
+      // the next field). Text meant for the target must not land in another field: when the
+      // target is a text field (or labels or holds one) and the focus is not on it, type nothing.
+      // A target the check cannot read (its frame went away, say), or a text field the page
+      // removed, fails closed too: the focus is then wherever the page put it.
+      let receivedBy: string | null = null;
+      let held: HeldFocusState | undefined;
+      const moved = async (what: string) => {
+        receivedBy = ((await this.#onFocused(t, 'describe').catch(() => null)) as string | null) ?? null;
+        return receivedBy ? `the focus is now on ${receivedBy}` : what;
+      };
+      if (field) {
+        const where = await this.#focusOnTarget(tabId, field);
+        if (where?.field && (HELD_FOCUS_STATES as readonly string[]).includes(where.state)) held = where.state as HeldFocusState;
+        if (!where || where.state !== 'self') {
+          const now = await moved('nothing on the page has the focus');
+          if (!where) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but Overtake could not check that it took the focus (${now}), so nothing was typed. Check the page before you retry.`);
+          if (where.state === 'gone' && where.field) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked and then left the page (the page removed or replaced it; ${now}), so nothing was typed. Check the page and pick the field again before you retry.`);
+          if (where.state === 'away' && where.field) {
+            if (!receivedBy) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked but did not take the focus, so nothing was typed. Check the page (it may have moved the focus or replaced the field) before you retry.`);
+            throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but the focus is now on ${receivedBy}, so nothing was typed. The page moved the focus; check the page before you retry.`);
+          }
+        }
+      }
+      // The element that has the focus now, which the field is classified by and receivedBy
+      // names: the last check before the input asks that the focus is still on it, not on
+      // another field inside the target.
+      let focusedNodeId: number | null = null;
+      if (held && field) {
+        focusedNodeId = await this.#focusedFrom(tabId, field);
+        if (focusedNodeId === null) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but Overtake could not check which element took the focus, so nothing was typed. Check the page before you retry.`);
+      }
       // Classify the actual input before typing: submit or page scripts may remove it or
       // move focus, and a password's visible label need not say 'password'. Fail closed.
       const sensitive = await this.#onFocused(t, 'secret').catch(() => null);
@@ -2478,18 +2532,38 @@ export class Engine {
       }
       const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
-      if (opts.clear && (await this.#onFocused(t, 'clear'))) steps.push(...chordSteps('Backspace'));
-      if (opts.slowly) steps.push(...typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })));
-      else if (opts.text) steps.push({ method: 'Input.insertText', params: { text: opts.text } });
+      const clearSteps: InputStep[] = opts.clear && (await this.#onFocused(t, 'clear')) ? chordSteps('Backspace') : [];
+      const textSteps: InputStep[] = opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [];
+      // The page can still move the focus after the check above (on a timer, in an effect after a
+      // re-render, in a select handler): the extension checks again right before the clearing
+      // key and the first text go out. Once the text started in the target, the focus may
+      // follow the page (a code field that moves to the next box after each digit).
+      if (held && field && focusedNodeId !== null) {
+        const focus = { backendNodeId: field.backendNodeId, ...(field.sessionId ? { sessionId: field.sessionId } : {}), state: held, focusedNodeId };
+        for (const list of [clearSteps, textSteps]) if (list[0]) list[0] = { ...list[0], focus };
+      }
+      steps.push(...clearSteps, ...textSteps);
       if (opts.submit) steps.push(...chordSteps('Enter'));
       const navBefore = t.navFrom = Date.now();
-      if (steps.length) await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
+      if (steps.length) {
+        try {
+          await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
+        } catch (e) {
+          if (!(e instanceof OvertakeError) || !(e.data as { focusMoved?: unknown } | undefined)?.focusMoved) throw e;
+          const now = await moved('nothing on the page has the focus any more');
+          const cleared = Number((e.data as { dispatched?: unknown }).dispatched) > 0;
+          if (cleared) throw new OvertakeError(ErrorCode.INPUT_INTERRUPTED, `${desc} was clicked and cleared, but then the page moved the focus (${now}), so the text was not typed. Check the page before you retry.`, e.data);
+          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but ${now}, so nothing was typed. The page moved the focus; check the page before you retry.`, { focusMoved: true, dispatched: 0 });
+        }
+      }
       // The field's value, to check what was typed. Null when focus is not on an editable
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
       const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : await this.#navReceiptIf(t, navBefore);
       this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
-      return { typedInto: desc, value, ...receipt };
+      // The element that took the text, when it is not the target itself (a field inside it, the
+      // field a label is for, or wherever a custom control put the focus).
+      return { typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value, ...receipt };
     });
   }
 
@@ -2512,6 +2586,35 @@ export class Engine {
     return r?.result.value === true;
   }
 
+  /** Where the focus is relative to a type target (FOCUS_STATE_FN). Null when the check fails. */
+  async #focusOnTarget(tabId: number, node: RefTarget & { objectId?: string }): Promise<{ state: FocusState; field: boolean } | null> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
+    const r = await this.cdp<{ result: { value?: { state: FocusState; field: boolean } } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId, returnByValue: true, functionDeclaration: FOCUS_STATE_FN,
+    }, sid).catch(() => null);
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    return r?.result.value ?? null;
+  }
+
+  /** The backend node id of the element that has the focus, seen from a type target
+   *  (FOCUSED_FROM_FN), in the target's session. Null when the check fails. */
+  async #focusedFrom(tabId: number, node: RefTarget & { objectId?: string }): Promise<number | null> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
+    const r = await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: FOCUSED_FROM_FN }, sid).catch(() => null);
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    const focused = r?.result.objectId;
+    if (!focused) return null;
+    const d = await this.cdp<{ node: { backendNodeId: number } }>(tabId, 'DOM.describeNode', { objectId: focused }, sid).catch(() => null);
+    void this.cdp(tabId, 'Runtime.releaseObject', { objectId: focused }, sid).catch(() => {});
+    return d?.node.backendNodeId ?? null;
+  }
+
   /** Whether a node has the focus, or contains the element that has it. False when the check fails. */
   async #holdsFocus(tabId: number, node: RefTarget & { objectId?: string }): Promise<boolean> {
     const sid = node.sessionId;
@@ -2531,10 +2634,11 @@ export class Engine {
 
   /** Run FOCUSED_OP where focus is: the page (with its same-origin iframes), or the cross-site
    *  iframe that has focus. */
-  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret'): Promise<unknown> {
+  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret' | 'describe'): Promise<unknown> {
     type R = { result: { value?: { remote?: boolean; result?: unknown } } };
+    const call = `(${FOCUSED_OP})(${JSON.stringify(op)}${op === 'describe' ? `, ${NAME_FN}` : ''})`;
     const run = (sid?: string, guard = '') => this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-      expression: `(() => { ${guard} return (${FOCUSED_OP})(${JSON.stringify(op)}); })()`, returnByValue: true,
+      expression: `(() => { ${guard} return ${call}; })()`, returnByValue: true,
     }, sid).catch(() => null);
     const top = (await run())?.result.value;
     if (!top?.remote) return top?.result ?? null;
@@ -2544,7 +2648,7 @@ export class Engine {
     // focused frame have focus too, and answer remote.
     for (const o of this.#otherDocs(t)) {
       const r = await this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return (${FOCUSED_OP})(${JSON.stringify(op)}); })()`, returnByValue: true, ...(o.contextId ? { contextId: o.contextId } : {}),
+        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return ${call}; })()`, returnByValue: true, ...(o.contextId ? { contextId: o.contextId } : {}),
       }, o.sid).catch(() => null);
       const v = r?.result.value as { remote?: boolean; result?: unknown; away?: boolean } | undefined;
       if (v && !v.away && !v.remote) return v.result ?? null;
@@ -2861,12 +2965,27 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Interception (Fetch domain)
 
+  #fetchPatterns(t: TabState) {
+    return t.intercepts.map((r) => ({ urlPattern: r.urlPattern, requestStage: 'Request' }));
+  }
+
+  /** Cross-site iframes of the tab: each has its own session, and its requests pause only there. */
+  #frameSessions(t: TabState): string[] {
+    return [...t.children].filter(([, c]) => c.type === 'iframe').map(([sid]) => sid);
+  }
+
+  /** Apply the rules on the tab and on every cross-site iframe session it has now (frames that
+   *  attach later get them in Target.attachedToTarget). */
   async #applyFetch(t: TabState) {
+    const frames = this.#frameSessions(t);
     if (!t.intercepts.length) {
-      await this.cdp(t.tabId, 'Fetch.disable').catch(() => {});
+      await Promise.all([undefined, ...frames].map((sid) => this.cdp(t.tabId, 'Fetch.disable', {}, sid).catch(() => {})));
       return;
     }
-    await this.cdp(t.tabId, 'Fetch.enable', { patterns: t.intercepts.map((r) => ({ urlPattern: r.urlPattern, requestStage: 'Request' })) });
+    const patterns = this.#fetchPatterns(t);
+    await this.cdp(t.tabId, 'Fetch.enable', { patterns });
+    // A frame session can go away at any moment (the frame navigated or was removed).
+    await Promise.all(frames.map((sid) => this.cdp(t.tabId, 'Fetch.enable', { patterns }, sid).catch(() => {})));
   }
 
   async #onRequestPaused(t: TabState, sessionId: string | undefined, p: Json) {

@@ -529,7 +529,7 @@ server.registerTool('browser_select', {
 }, wrap(async (a: { tabId: number; target: string; values: string | string[]; force: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.select(a.tabId, a.target, a.values, a))));
 
 server.registerTool('browser_type', {
-  description: 'Type text. With target, clicks it first. clear replaces existing text and submit presses Enter. Use slowly: true for per-key events in canvas-based editors (spreadsheets, some code editors), which often ignore bulk text insertion. Returns the focused field\'s value afterwards (also inside iframes), truncated for long values or null when focus is outside an editable field.',
+  description: 'Type text. With target, clicks it first; when the target is a text field and the page then moves the focus elsewhere or removes the field, nothing is typed and the error names what has the focus (retrying is safe). receivedBy names the element that took the text when it is not the target itself (the field a label is for, a field inside the target). clear replaces existing text; submit presses Enter; slowly sends per-key events instead of a single insertText; use it for canvas-based editors (spreadsheets, some code editors), which often ignore bulk text insertion. Returns the focused field\'s value afterwards (also inside iframes; null when focus is not on an editable field; long values are cut).',
   inputSchema: { tabId, text: z.string(), target: target.optional(), clear: z.boolean().default(false), submit: z.boolean().default(false), slowly: z.boolean().default(false), label: z.string().max(60).optional(), ...actionOpts, ...snapshotOpts },
 }, wrap(async (a: { tabId: number; text: string; target?: string; clear: boolean; submit: boolean; slowly: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.type(a.tabId, a))));
 
@@ -567,7 +567,7 @@ server.registerTool('browser_dialog', { description: 'Accept or dismiss an open 
 // Advanced CDP
 
 server.registerTool('browser_intercept', {
-  description: 'Intercept network requests in a tab (CDP Fetch): add a rule that fulfills (mock) or blocks matching URLs (glob with *), remove/clear rules, or list them. Interception is lifted automatically while the human has control.',
+  description: 'Intercept network requests in a tab (CDP Fetch): add a rule that fulfills (mock) or blocks matching URLs (glob with *), remove/clear rules, or list them. Rules also apply to requests made inside the tab\'s cross-site iframes. Interception is lifted automatically while the human has control.',
   inputSchema: { tabId, action: z.enum(['add', 'remove', 'list', 'clear']), urlPattern: z.string().optional(), block: z.boolean().optional(), status: z.number().int().optional(), body: z.string().optional(), contentType: z.string().optional(), headers: z.record(z.string(), z.string()).optional(), ruleId: z.number().int().optional() },
 }, wrap(async (a: { tabId: number; action: 'add' | 'remove' | 'list' | 'clear' } & Record<string, unknown>) => engine.intercept(a.tabId, a as Parameters<Engine['intercept']>[1])));
 

@@ -74,11 +74,16 @@ Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue
 - anything else: refuse (`USER_IN_CONTROL`, `NOT_OWNER`, `STOPPED`)
 
 Take over, hand-off, stop and disconnect also reject every queued command and lift
-agent request interception (`Fetch.disable`), so no request hangs while the human
-drives. Commands that resolve work the queue head is waiting on bypass the FIFO but are
-still ownership-gated. These are `Fetch.continue*/fulfill/fail`,
-`Debugger.resume/step*/evaluateOnCallFrame`, `Page.handleJavaScriptDialog`,
-`Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
+agent request interception (`Fetch.disable` on the tab and on each of its cross-site iframe
+sessions), so no request hangs while the human drives. Each cross-site iframe or worker
+attaches waiting to start (`waitForDebuggerOnStart`). The extension first puts the tab's
+interception patterns on an iframe (only while the agent drives) and enables auto-attach for
+its children, then always lets it run (after 2 s at most), so a frame's first requests are
+intercepted too. A `Fetch.disable` on the tab lifts them from the frames that got them this way
+first: the MCP server may not know of a frame that started while it cleared its rules. Commands that resolve work the
+queue head is waiting on bypass the FIFO but are still ownership-gated. These are
+`Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
+`Page.handleJavaScriptDialog`, `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
 or a paused request would deadlock the queue. Every queued command has a 45 s deadline
 (callers can raise it to 300 s), so a hung CDP call fails with `TIMEOUT` instead of wedging
 a Space. A real Claude Code session hit exactly this before it was fixed.
@@ -170,6 +175,13 @@ them, so two more rules keep it from changing the agent's click:
   The document forgets the agent's press once it has reported on it, and when the press becomes
   a native drag. `browser_type` clicks a field only to focus it, and the focus moves on the press:
   when no click event reached the page but the target field itself has the focus, it types on.
+  After the click the engine checks that a text field target holds the focus, and the burst that
+  types checks it again right before the clearing key and the first text go out
+  (`InputStep.focus`, the same page-side check, `shared/focus.ts`), and that the focus is still
+  on the element that had it after the click, not on another field inside the target. A page
+  that moved the focus in between (on a timer, after a re-render, in a select handler) gets nothing typed:
+  `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
+  cleared. Later steps follow the focus, as a code field that moves to the next box expects.
 
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would
