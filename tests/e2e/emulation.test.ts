@@ -172,6 +172,36 @@ test('switching from a phone to a plain size or a desktop preset drops touch and
   await A.call('spaces_close', { spaceId: s.spaceId });
 });
 
+// Each tick of a scroll is one wheel step with its own route: the document under its point gets
+// the permit. Chrome can answer a wheel before the page handled it, and scrolls for it only then.
+// So the next step must wait for it: found by hit-testing a page not yet scrolled, its route would
+// point into another document than the one the wheel lands in, whose shield cancels the wheel,
+// and Chrome drops a scroll that comes while it ignores input again. A slow page (CPU throttled)
+// and a frame the point moves into and out of make each of these happen.
+test('every wheel tick scrolls when the point crosses an iframe on a slow page', async () => {
+  const s = await open('wheel');
+  // A cross-site frame: Chrome routes the wheel to its own renderer.
+  const frame = `http://localhost:${new URL(SITE).port}/frame.html`;
+  await A.call('browser_evaluate', { tabId: s.tabId, expression: `(() => {
+    const half = Math.round(innerHeight / 2);
+    document.body.innerHTML = '<div style="height:' + (half + 100) + 'px"></div><iframe src="${frame}" style="display:block;width:100%;height:300px;border:0"></iframe><div style="height:5000px"></div>';
+    document.body.style.margin = '0';
+  })()` });
+  await A.call('browser_cdp', { tabId: s.tabId, method: 'Emulation.setCPUThrottlingRate', params: { rate: 4 } });
+  try {
+    for (let i = 0; i < 3; i++) {
+      await h.eval(s.human, 'scrollTo(0, 0)');
+      await A.call('browser_scroll', { tabId: s.tabId, dy: 600 });
+      let y = 0;
+      for (let k = 0; k < 20 && y < 600; k++) (await sleep(100), y = await h.eval<number>(s.human, 'Math.round(scrollY)'));
+      assert.equal(y, 600, `scroll ${i + 1}: the page scrolled by every wheel tick`);
+    }
+  } finally {
+    await A.call('browser_cdp', { tabId: s.tabId, method: 'Emulation.setCPUThrottlingRate', params: { rate: 1 } }).catch(() => {});
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
 /**
  * Watches the extension's captures of a tab from its service worker: `capture.started` resolves
  * when Chrome gets one, and `capture.seen` lists, in order, each human action the worker received

@@ -49,7 +49,7 @@ export type OverlayMessage =
   | { type: 'overtake:input-seen'; since: number }
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
-  | { type: 'overtake:paint'; since?: number }
+  | { type: 'overtake:paint'; since?: number; timeoutMs?: number }
   | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }
@@ -74,9 +74,9 @@ export async function askFrameOnce<T>(tabId: number, target: { frameId: number }
   ]).finally(() => clearTimeout(timer));
 }
 
-export function withFrameTimeout<T>(p: Promise<T>): Promise<T | undefined> {
+export function withFrameTimeout<T>(p: Promise<T>, ms = FRAME_TIMEOUT_MS): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([p, new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), FRAME_TIMEOUT_MS); })])
+  return Promise.race([p, new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), ms); })])
     .finally(() => clearTimeout(timer));
 }
 

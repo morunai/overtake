@@ -12,6 +12,7 @@ import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, InputLedger } from './input-deadline.ts';
 import { inputBlocked, mayHaveActed, mustReachPage } from './input-blocked.ts';
+import { scaledSize, type Size } from './scaled-size.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
@@ -823,11 +824,18 @@ function forgetInputRoutes(tabId: number) {
  *  network conditions) in the current debugger session. */
 const emulatedTabs = new Set<number>();
 
-function detachDebugger(tabId: number) {
+async function detachDebugger(tabId: number) {
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
-  emulatedTabs.delete(tabId); // Chrome drops a session's emulation with the session
+  // Chrome drops a session's emulation with the session. But a device size dropped that way right
+  // after a capture of the emulated page (Stop while a screenshot runs) can stay on the page in
+  // Brave: the page keeps the device's size, in a corner of its window. Clear it first, once the
+  // capture is over, as Take over does.
+  if (emulatedTabs.delete(tabId) && dbg.isAttached(tabId)) {
+    await dbg.capturesSettled(tabId);
+    await dbg.send(tabId, 'Emulation.clearDeviceMetricsOverride', {}).catch(() => {});
+  }
   return dbg.detach(tabId);
 }
 
@@ -1072,6 +1080,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           throw e;
         }
         answered = true;
+        // Before Chrome ignores input again and before the next step finds its route (see afterWheel).
+        if (step.method === 'Input.dispatchMouseEvent' && step.params.type === 'mouseWheel' && route) await routing?.afterWheel(route, sentAt, deadline.at);
         // The legacy CDP method returns before its compositor callback forwards the event, and
         // Chrome drops it if native input is ignored again by then: wait until it arrived.
         if (step.method === 'Input.emulateTouchFromMouseEvent' && route) {
@@ -1614,14 +1624,14 @@ async function liftTabEmulation(s: Space, tabId: number) {
   }
 }
 
-/** A screenshot image scaled by `factor` (to CSS pixels), in the same format. */
-async function scaleImage(data: string, factor: number, format: string, quality?: number): Promise<string> {
+/** A screenshot image scaled by `factor` (to CSS pixels), in the same format, at the view's `size`
+ *  when given (see scaledSize). */
+async function scaleImage(data: string, factor: number, format: string, quality?: number, size?: Size): Promise<string> {
   const type = `image/${format === 'jpeg' || format === 'webp' ? format : 'png'}`;
   const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
   const bitmap = await createImageBitmap(new Blob([bytes], { type }));
   try {
-    const w = Math.max(1, Math.round(bitmap.width * factor));
-    const h = Math.max(1, Math.round(bitmap.height * factor));
+    const { width: w, height: h } = scaledSize(bitmap.width, bitmap.height, factor, size);
     const canvas = new OffscreenCanvas(w, h);
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('no 2d context');
@@ -1934,6 +1944,9 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const includeOverlay = args.includeOverlay === true;
       // Above 1 at a browser zoom below 100%, where the page's pixels are smaller than CSS pixels.
       const rescale = typeof args.rescale === 'number' && args.rescale > 0 && args.rescale <= 4 && Math.abs(args.rescale - 1) > 0.001 ? args.rescale : undefined;
+      const sz = args.size as { width?: unknown; height?: unknown } | undefined;
+      const size: Size | undefined = sz && Number.isSafeInteger(sz.width) && Number.isSafeInteger(sz.height) && (sz.width as number) > 0 && (sz.height as number) > 0
+        ? { width: sz.width as number, height: sz.height as number } : undefined;
       return gated(space, agentKey, 'screenshot', async () => {
         await dbg.ensureAttached(tabId);
         const hide = !includeOverlay && shieldActive(space.ctl);
@@ -1946,7 +1959,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         }
         if (!rescale) return shot;
         const format = typeof params.format === 'string' ? params.format : 'png';
-        const data = await scaleImage(shot.data, rescale, format, typeof params.quality === 'number' ? params.quality : undefined).catch(() => null);
+        const data = await scaleImage(shot.data, rescale, format, typeof params.quality === 'number' ? params.quality : undefined, size).catch(() => null);
         return data ? { data, rescaled: true } : shot;
       }, { tabId });
     }

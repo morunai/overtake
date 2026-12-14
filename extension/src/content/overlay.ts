@@ -885,7 +885,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       clearTimeout(timer);
       sendResponse('ack');
     };
-    const check = () => { if (permittedAt >= since) finish(); };
+    // Answered once the event's dispatch is over: Chrome takes the page's answer for the event
+    // (whether it was cancelled) at its end, and acts on it (a scroll for a wheel) then.
+    const check = () => { if (permittedAt >= since) setTimeout(finish, 0); };
     const timer = setTimeout(finish, timeout);
     permittedWaiters.add(check);
     check();
@@ -929,7 +931,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       case 'overtake:paint':
-        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, 350);
+        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, typeof msg.timeoutMs === 'number' ? Math.min(Math.max(msg.timeoutMs, 0), 2000) : 350);
         return ackAfterPaint(sendResponse, 50);
       case 'overtake:mouse-capture':
         sendResponse(capturedPointers.has(msg.pointerType));
