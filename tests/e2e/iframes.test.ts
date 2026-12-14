@@ -725,3 +725,54 @@ test('transferring and adopting a tab discards its previous touch route', async 
     await h.browser.send('Target.detachFromTarget', { sessionId: ext });
   }
 });
+
+test('browser_intercept rules apply inside a cross-site iframe, and are lifted there while the human drives', async () => {
+  const s = await A.call('spaces_create', { name: 'iframes intercept', url: `${SITE}/iframe-app.html` });
+  const ext = await h.extensionPage('overview.html', { background: true });
+  const frameId = async () => {
+    await A.call('browser_wait', { tabId: s.tabId, selector: 'text=Run remote query', timeoutMs: 15_000 });
+    return (await A.call('browser_frames', { tabId: s.tabId })).frames.find((f: { outOfProcess: boolean; sessionId?: string }) => f.outOfProcess && f.sessionId).frameId;
+  };
+  const fetchIn = async (fid: string) => (await A.call('browser_evaluate', { tabId: s.tabId, frameId: fid, expression: `fetch('/api/data?oopif=1').then((r) => r.text())` })).value;
+  const mocked = JSON.stringify({ message: 'mocked in the cross-site frame' });
+  try {
+    // A rule added while the frame's session exists.
+    let fid = await frameId();
+    await A.call('browser_intercept', { tabId: s.tabId, action: 'add', urlPattern: '*/api/data?oopif=*', body: mocked });
+    assert.equal(await fetchIn(fid), mocked);
+    // A frame that attaches after the rule was added.
+    await A.call('browser_navigate', { tabId: s.tabId, url: `${SITE}/iframe-app.html?again=1` });
+    fid = await frameId();
+    assert.equal(await fetchIn(fid), mocked);
+    const listed = await A.call('browser_intercept', { tabId: s.tabId, action: 'list' });
+    assert.ok(listed.rules[0].hits >= 2, JSON.stringify(listed));
+
+    // While the human has control, a request in the frame goes to the server instead of
+    // hanging on a rule the agent may not answer.
+    await h.humanAction(ext, 'takeover', s.spaceId);
+    const { targetInfos } = await h.browser.send<{ targetInfos: { targetId: string; type: string; url: string }[] }>('Target.getTargets');
+    const frame = targetInfos.find((x) => x.type === 'iframe' && x.url.startsWith(`${REMOTE_SITE}/iframe-app-inner.html`));
+    assert.ok(frame, JSON.stringify(targetInfos.map((x) => [x.type, x.url])));
+    const { sessionId } = await h.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId: frame!.targetId, flatten: true });
+    try {
+      const got = await h.eval<string>(sessionId, `Promise.race([fetch('/api/data?oopif=1').then((r) => r.text()), new Promise((r) => setTimeout(() => r('hung'), 3000))])`);
+      assert.match(got, /hello from api/);
+    } finally {
+      await h.browser.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    }
+
+    // Given back: the rules are on the frame again; clear lifts them there too.
+    await h.humanAction(ext, 'giveback', s.spaceId);
+    let again = '';
+    for (let i = 0; i < 30 && again !== mocked; i++) {
+      again = await fetchIn(fid);
+      if (again !== mocked) await sleep(100);
+    }
+    assert.equal(again, mocked);
+    await A.call('browser_intercept', { tabId: s.tabId, action: 'clear' });
+    assert.match(await fetchIn(fid), /hello from api/);
+  } finally {
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+    await h.browser.send('Target.detachFromTarget', { sessionId: ext }).catch(() => {});
+  }
+});

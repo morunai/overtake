@@ -1431,7 +1431,10 @@ const IMMEDIATE = new Set([
 /** Stop agent-installed request interception so no request hangs while the human drives. */
 async function releaseInterception(s: Space) {
   for (const tabId of s.tabs.keys()) {
-    if (dbg.isAttached(tabId)) await dbg.send(tabId, 'Fetch.disable', {}).catch(() => {});
+    if (!dbg.isAttached(tabId)) continue;
+    // Cross-site iframes and workers have their own sessions, each with its own interception.
+    const sessions = [undefined, ...dbg.childSessions(tabId).map((c) => c.sessionId)];
+    await Promise.all(sessions.map((sid) => dbg.send(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
   }
 }
 

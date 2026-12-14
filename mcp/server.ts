@@ -543,7 +543,7 @@ server.registerTool('browser_dialog', { description: 'Accept or dismiss an open 
 // Advanced CDP
 
 server.registerTool('browser_intercept', {
-  description: 'Intercept network requests in a tab (CDP Fetch): add a rule that fulfills (mock) or blocks matching URLs (glob with *), remove/clear rules, or list them. Interception is lifted automatically while the human has control.',
+  description: 'Intercept network requests in a tab (CDP Fetch): add a rule that fulfills (mock) or blocks matching URLs (glob with *), remove/clear rules, or list them. Rules also apply to requests made inside the tab\'s cross-site iframes. Interception is lifted automatically while the human has control.',
   inputSchema: { tabId, action: z.enum(['add', 'remove', 'list', 'clear']), urlPattern: z.string().optional(), block: z.boolean().optional(), status: z.number().int().optional(), body: z.string().optional(), contentType: z.string().optional(), headers: z.record(z.string(), z.string()).optional(), ruleId: z.number().int().optional() },
 }, wrap(async (a: { tabId: number; action: 'add' | 'remove' | 'list' | 'clear' } & Record<string, unknown>) => engine.intercept(a.tabId, a as Parameters<Engine['intercept']>[1])));
 

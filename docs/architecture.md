@@ -74,11 +74,11 @@ Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue
 - anything else: refuse (`USER_IN_CONTROL`, `NOT_OWNER`, `STOPPED`)
 
 Take over, hand-off, stop and disconnect also reject every queued command and lift
-agent request interception (`Fetch.disable`), so no request hangs while the human
-drives. Commands that resolve work the queue head is waiting on bypass the FIFO but are
-still ownership-gated. These are `Fetch.continue*/fulfill/fail`,
-`Debugger.resume/step*/evaluateOnCallFrame`, `Page.handleJavaScriptDialog`,
-`Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
+agent request interception (`Fetch.disable` on the tab and on each of its cross-site iframe
+sessions), so no request hangs while the human drives. Commands that resolve work the
+queue head is waiting on bypass the FIFO but are still ownership-gated. These are
+`Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
+`Page.handleJavaScriptDialog`, `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
 or a paused request would deadlock the queue. Every queued command has a 45 s deadline
 (callers can raise it to 300 s), so a hung CDP call fails with `TIMEOUT` instead of wedging
 a Space. A real Claude Code session hit exactly this before it was fixed.

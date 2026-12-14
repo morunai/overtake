@@ -822,6 +822,9 @@ export class Engine {
         // Bring OOPIF sessions to parity with the main session.
         const sid = p.sessionId as string;
         for (const m of ['Runtime.enable', 'Network.enable', 'Page.enable']) void this.cdp(tabId, m, {}, sid).catch(() => {});
+        // Interception rules cover the tab's cross-site iframes too. Refused while the human has
+        // control; #applyFetch puts the rules back on every session when control returns.
+        if (info.type === 'iframe' && t.intercepts.length) void this.cdp(tabId, 'Fetch.enable', { patterns: this.#fetchPatterns(t) }, sid).catch(() => {});
         break;
       }
       case 'Target.detachedFromTarget':
@@ -2669,12 +2672,27 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Interception (Fetch domain)
 
+  #fetchPatterns(t: TabState) {
+    return t.intercepts.map((r) => ({ urlPattern: r.urlPattern, requestStage: 'Request' }));
+  }
+
+  /** Cross-site iframes of the tab: each has its own session, and its requests pause only there. */
+  #frameSessions(t: TabState): string[] {
+    return [...t.children].filter(([, c]) => c.type === 'iframe').map(([sid]) => sid);
+  }
+
+  /** Apply the rules on the tab and on every cross-site iframe session it has now (frames that
+   *  attach later get them in Target.attachedToTarget). */
   async #applyFetch(t: TabState) {
+    const frames = this.#frameSessions(t);
     if (!t.intercepts.length) {
-      await this.cdp(t.tabId, 'Fetch.disable').catch(() => {});
+      await Promise.all([undefined, ...frames].map((sid) => this.cdp(t.tabId, 'Fetch.disable', {}, sid).catch(() => {})));
       return;
     }
-    await this.cdp(t.tabId, 'Fetch.enable', { patterns: t.intercepts.map((r) => ({ urlPattern: r.urlPattern, requestStage: 'Request' })) });
+    const patterns = this.#fetchPatterns(t);
+    await this.cdp(t.tabId, 'Fetch.enable', { patterns });
+    // A frame session can go away at any moment (the frame navigated or was removed).
+    await Promise.all(frames.map((sid) => this.cdp(t.tabId, 'Fetch.enable', { patterns }, sid).catch(() => {})));
   }
 
   async #onRequestPaused(t: TabState, sessionId: string | undefined, p: Json) {
