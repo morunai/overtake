@@ -28,15 +28,21 @@ interface OverlayState {
   recording?: 'live' | 'clean' | null;
 }
 
-import { childAt, installFrameOwnerLookup, nearPath } from './frame-input.ts';
+import { childAt, installFrameOwnerLookup, nearPath, pressLands, targetAt } from './frame-input.ts';
 import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
 (() => {
-  const w = window as unknown as { __overtakeOverlay?: boolean };
+  const w = window as unknown as { __overtakeOverlay?: boolean; __overtakeLate?: boolean };
   if (w.__overtakeOverlay) return;
   w.__overtakeOverlay = true;
+  // Run into a document that was already loaded (after an extension reload or update, see
+  // reinjectOverlay in the worker, which marks it first), not at document_start before any page
+  // script. The page's own capture listeners on window may then come first and stop an event
+  // (stopImmediatePropagation), so input can reach the page without this document seeing it:
+  // it never tells that no input arrived (see 'overtake:permit'), until a new document replaces it.
+  const late = !!w.__overtakeLate;
   installFrameOwnerLookup();
 
   const isTop = window === window.top;
@@ -58,6 +64,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   // Every document filters trusted input against its own current step.
   let permit: (Permit & { until: number; burstId: string }) | null = null;
+  // Trusted input reaching this document, whether it was let through or not: tells a press or
+  // key that reached the tab from one Chrome held back (see 'overtake:permit').
+  // `reachedDuring`: the permit current when input last arrived; `reachedAt`: when.
+  let reachedDuring: object | null = null;
+  let reachedAt = 0;
+  // Native drag events reach the page even while Chrome ignores input: they prove nothing.
+  const DRAG_EVENTS = ['dragstart', 'drop'];
   const capturedPointers = new Set<PointerKind>();
 
   const onMouseCapture = (event: PointerEvent) => {
@@ -187,6 +200,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   function onInput(e: Event) {
     if (!alive || !e.isTrusted) return;
+    if (!DRAG_EVENTS.includes(e.type)) {
+      reachedDuring = permit;
+      reachedAt = Date.now();
+    }
     if (host && e.composedPath().includes(host)) {
       // The dock stays usable. A press on the shield between two of the agent's steps still
       // counts: Chrome pairs it with the agent's next release like any other.
@@ -840,6 +857,25 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     render();
   }
 
+  // Elements whose input goes to another document, past this one: frames, plugins (a PDF viewer,
+  // say), <object> documents.
+  const EMBEDDED = ['iframe', 'frame', 'embed', 'object', 'fencedframe', 'portal'];
+  // Controls that open a page popup (the list of a select on Linux and Windows, the date, time
+  // and color pickers): while it is open, keys go to the popup and not to this document.
+  const POPUP_INPUTS = ['date', 'datetime-local', 'month', 'week', 'time', 'color'];
+
+  /** Whether the event a dispatched press or key down must cause (see mustReachPage in the
+   *  worker) is sure to come to this document, given where the permit points or the focus is.
+   *  When it is not sure, the step is not judged here. */
+  function judgeable(p: Permit): boolean {
+    const point = p.points?.[0];
+    const el = targetAt(point);
+    if (!el) return false;
+    if (EMBEDDED.includes(el.localName)) return false;
+    if (!point) return el.localName !== 'select' && !(el instanceof HTMLInputElement && (POPUP_INPUTS.includes(el.type) || el.list));
+    return pressLands(el, point);
+  }
+
   function ackAfterPermitted(sendResponse: (response: string) => void, since: number, timeout: number): true {
     let done = false;
     const finish = () => {
@@ -927,11 +963,25 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       }
-      case 'overtake:permit':
+      case 'overtake:permit': {
+        let blocked = false;
         if (msg.permit) permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
-        else if (permit?.burstId === msg.burstId) permit = null;
+        else if (permit?.burstId === msg.burstId) {
+          // Chrome answers a dispatched press or key only once the page has handled it, so by now
+          // this document has seen its events, unless Chrome held them back (a browser dialog
+          // over the tab drops all input for it, and still answers). Any input that arrived
+          // counts, let through or not (late, after a long task, say): it shows the tab takes
+          // input. The worker then asks every document of the tab (see 'overtake:input-seen').
+          blocked = !!msg.expect && !late && !!state?.shield && reachedDuring !== permit && judgeable(permit);
+          permit = null;
+        }
         const outcome = msg.permit ? undefined : clickOutcome(msg.burstId);
-        sendResponse(outcome ? `click-${outcome}` : 'ack');
+        sendResponse(blocked ? 'blocked' : outcome ? `click-${outcome}` : 'ack');
+        return false;
+      }
+      case 'overtake:input-seen':
+        // A late document cannot tell that nothing reached it.
+        sendResponse(late || reachedAt >= msg.since);
         return false;
       case 'overtake:hidden':
         hidden = !!msg.hidden;

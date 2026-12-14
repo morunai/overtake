@@ -196,8 +196,12 @@ test('Enter submits a form, and Space presses a focused button (the click Chrome
     document.getElementById('kfbtn').addEventListener('click', () => window.__kf.push('pressed'));
     return 1;
   })()` });
-  await A.call('browser_type', { tabId, target: '#kfa', text: 'demo' });
-  await A.call('browser_type', { tabId, target: '#kfb', text: 'secret', submit: true });
+  // Credentials no data breach holds: Chrome checks submitted ones against known leaks and, for a
+  // leaked pair such as demo/secret, covers the tab with a warning that holds back all input to it,
+  // across same-site navigations, and the later tests here failed: their clicks never reached the page.
+  const unique = crypto.randomUUID();
+  await A.call('browser_type', { tabId, target: '#kfa', text: `user-${unique.slice(0, 8)}` });
+  await A.call('browser_type', { tabId, target: '#kfb', text: unique, submit: true });
   await A.call('browser_evaluate', { tabId, expression: `document.getElementById('kfbtn').focus()` });
   await A.call('browser_press', { tabId, keys: 'Space' });
   assert.deepEqual((await A.call('browser_evaluate', { tabId, expression: 'window.__kf' })).value, ['submit', 'pressed']);

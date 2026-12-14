@@ -43,6 +43,8 @@ export const ErrorCode = {
   TIMEOUT: 'TIMEOUT',
   /** Input ended early after some of it reached the page; data.dispatched says how much. */
   INPUT_INTERRUPTED: 'INPUT_INTERRUPTED',
+  /** Chrome did not pass the agent's input to the page (a browser dialog over the tab, say). */
+  INPUT_BLOCKED: 'INPUT_BLOCKED',
   ELEMENT_NOT_FOUND: 'ELEMENT_NOT_FOUND',
   ELEMENT_AMBIGUOUS: 'ELEMENT_AMBIGUOUS',
   ELEMENT_NOT_ACTIONABLE: 'ELEMENT_NOT_ACTIONABLE',
