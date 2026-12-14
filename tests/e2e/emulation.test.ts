@@ -169,6 +169,46 @@ test('switching from a phone to a plain size or a desktop preset drops touch and
   await A.call('spaces_close', { spaceId: s.spaceId });
 });
 
+/**
+ * Watches the extension's captures of a tab from its service worker: `capture.started` resolves
+ * when Chrome gets one, and `capture.seen` lists, in order, each human action the worker received
+ * and each device metrics override it sent for the tab, with whether a capture was still running
+ * then ("during") or not ("after"). That tells whether a test met the race it is about. With
+ * `slowClear`, a clear of the device metrics reaches Chrome 300 ms late, as on a busy page.
+ */
+async function watchCaptures(tabId: number, { slowClear = false } = {}) {
+  await h.eval(sw, `(() => {
+    const send = chrome.debugger.sendCommand;
+    const note = (what) => capture.seen.push(what + (capture.pending ? ' during' : ' after'));
+    const human = (msg) => { if (msg?.type === 'overtake:human') note(msg.action); };
+    globalThis.capture = { pending: 0, seen: [], restore: () => { chrome.debugger.sendCommand = send; chrome.runtime.onMessage.removeListener(human); } };
+    chrome.runtime.onMessage.addListener(human);
+    chrome.debugger.sendCommand = (...args) => {
+      const own = args[0].tabId === ${tabId} && !args[0].sessionId;
+      if (own && args[1] === 'Emulation.setDeviceMetricsOverride') note('metrics');
+      if (own && args[1] === 'Emulation.clearDeviceMetricsOverride') {
+        note('clear');
+        if (${slowClear}) return new Promise((r) => setTimeout(r, 300)).then(() => send.apply(chrome.debugger, args));
+      }
+      const sent = send.apply(chrome.debugger, args);
+      if (own && args[1] === 'Page.captureScreenshot') {
+        capture.pending++;
+        capture.started?.();
+        sent.finally(() => capture.pending--).catch(() => {});
+      }
+      return sent;
+    };
+  })()`);
+  return {
+    started: () => h.eval(sw, 'new Promise((resolve) => { capture.started = resolve; })'),
+    seen: () => h.eval<string[]>(sw, 'capture.seen'),
+    restore: () => h.eval(sw, 'capture.restore(); delete globalThis.capture'),
+  };
+}
+
+/** A raw capture of the emulated iPhone, big enough to still run while the test acts. */
+const BIG_CAPTURE = { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: 393, height: 5000, scale: 1 } };
+
 // For a capture with a clip, or of an emulated device, Chrome resizes the page's view for the
 // capture and puts the size back when the capture ends. When the debugger detaches first (the
 // human presses Stop), nothing puts it back: the page stays at the capture's size, in a corner
@@ -176,26 +216,19 @@ test('switching from a phone to a plain size or a desktop preset drops touch and
 test('Stop while a screenshot is being captured leaves the page at its real size', async () => {
   const s = await open('stop');
   await A.call('browser_emulate', { tabId: s.tabId, device: 'iPhone 15' });
-  await h.eval(sw, `(() => {
-    const send = chrome.debugger.sendCommand;
-    globalThis.capture = { restore: () => { chrome.debugger.sendCommand = send; } };
-    chrome.debugger.sendCommand = (...args) => {
-      const sent = send.apply(chrome.debugger, args);
-      if (args[0].tabId === ${s.tabId} && args[1] === 'Page.captureScreenshot') capture.started?.();
-      return sent;
-    };
-  })()`);
+  const capture = await watchCaptures(s.tabId);
   try {
-    const started = h.eval(sw, 'new Promise((resolve) => { capture.started = resolve; })');
+    const started = capture.started();
     const shot = A.call('browser_screenshot', { tabId: s.tabId, fullPage: true }).then(() => 'captured', (e: Error) => e.message);
     await started;
     await h.humanAction(ext, 'stop', s.spaceId);
     const outcome = await shot;
+    assert.equal((await capture.seen())[0], 'stop during', 'Stop reached the extension while the capture ran');
     await sleep(800);
     const now = await s.seen();
     assert.deepEqual([now.w, now.h, now.dpr], [s.real.w, s.real.h, s.real.dpr], `the page after Stop (the screenshot: ${outcome})`);
   } finally {
-    await h.eval(sw, 'capture.restore(); delete globalThis.capture');
+    await capture.restore();
     await h.humanAction(ext, 'close', s.spaceId).catch(() => {});
   }
 });
@@ -205,28 +238,71 @@ test('Stop while a screenshot is being captured leaves the page at its real size
 test('Take over while a raw CDP capture runs leaves the human the real page', async () => {
   const s = await open('rawshot');
   await A.call('browser_emulate', { tabId: s.tabId, device: 'iPhone 15' });
-  await h.eval(sw, `(() => {
-    const send = chrome.debugger.sendCommand;
-    globalThis.capture = { restore: () => { chrome.debugger.sendCommand = send; } };
-    chrome.debugger.sendCommand = (...args) => {
-      const sent = send.apply(chrome.debugger, args);
-      if (args[0].tabId === ${s.tabId} && args[1] === 'Page.captureScreenshot') capture.started?.();
-      return sent;
-    };
-  })()`);
+  const capture = await watchCaptures(s.tabId);
   try {
-    const started = h.eval(sw, 'new Promise((resolve) => { capture.started = resolve; })');
-    // A big capture beyond the viewport, at a high scale, so that it is still running at Take over.
-    const shot = A.call('browser_cdp', { tabId: s.tabId, method: 'Page.captureScreenshot', params: { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: 393, height: 5000, scale: 1 } } })
+    const started = capture.started();
+    const shot = A.call('browser_cdp', { tabId: s.tabId, method: 'Page.captureScreenshot', params: BIG_CAPTURE })
       .then(() => 'captured', (e: Error) => e.message);
     await started;
     await h.humanAction(ext, 'takeover', s.spaceId);
     const outcome = await shot;
+    assert.equal((await capture.seen())[0], 'takeover during', 'Take over reached the extension while the capture ran');
     await sleep(800);
     const now = await s.seen();
     assert.deepEqual([now.w, now.h, now.dpr, now.touchPoints], [s.real.w, s.real.h, s.real.dpr, s.real.touchPoints], `the page after Take over (the capture: ${outcome})`);
   } finally {
-    await h.eval(sw, 'capture.restore(); delete globalThis.capture');
+    await capture.restore();
     await h.humanAction(ext, 'close', s.spaceId).catch(() => {});
   }
+});
+
+// Take over waits for a capture in flight before it lifts the emulation. When the human gives
+// control back meanwhile (the shortcut pressed twice), the engine applies its emulation again:
+// the late lift must not undo it. The lift's clear is slowed so that, if it were sent, it would
+// land after the engine's metrics rather than just before them.
+test('Take over then Give back while a capture runs leaves the agent its emulated device', async () => {
+  const s = await open('backforth');
+  await A.call('browser_emulate', { tabId: s.tabId, device: 'iPhone 15' });
+  const capture = await watchCaptures(s.tabId, { slowClear: true });
+  try {
+    const started = capture.started();
+    const shot = A.call('browser_cdp', { tabId: s.tabId, method: 'Page.captureScreenshot', params: BIG_CAPTURE })
+      .then(() => 'captured', (e: Error) => e.message);
+    await started;
+    const message = (action: string) => `chrome.runtime.sendMessage(${JSON.stringify({ type: 'overtake:human', action, spaceId: s.spaceId })})`;
+    await h.eval(ext, `Promise.all([${message('takeover')}, ${message('giveback')}])`);
+    const outcome = await shot;
+    await sleep(800);
+    const w = await A.call('browser_evaluate', { tabId: s.tabId, expression: '[innerWidth, devicePixelRatio, navigator.maxTouchPoints, /iPhone/.test(navigator.userAgent)]' });
+    assert.deepEqual(w.value, [393, 3, 5, true], 'the emulation the agent set');
+    // The device's metrics wait for the capture in the extension's queue, as Take over's lift does;
+    // the lift then finds the agent in control and clears nothing.
+    assert.deepEqual(await capture.seen(), ['takeover during', 'giveback during', 'metrics after'],
+      `control came back while the capture ran, and the engine applied the device again (the capture: ${outcome})`);
+  } finally {
+    await capture.restore();
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
+// Emulation the agent sets or clears through browser_cdp counts like browser_emulate's: a raw clear
+// is not undone after a hand-off, and raw metrics come back like the others.
+test('device metrics cleared or set through browser_cdp stay so across a hand-off', async () => {
+  const s = await open('rawemu');
+  // The page takes a few frames to report a new size.
+  const agent = async () => (await sleep(500), (await A.call('browser_evaluate', { tabId: s.tabId, expression: '[innerWidth, devicePixelRatio]' })).value);
+  await A.call('browser_emulate', { tabId: s.tabId, device: 'iPhone 15' });
+  await A.call('browser_cdp', { tabId: s.tabId, method: 'Emulation.clearDeviceMetricsOverride', params: {} });
+  await A.call('space_handoff', { spaceId: s.spaceId, reason: 'Check the page' });
+  await A.call('space_resume', { spaceId: s.spaceId });
+  assert.deepEqual(await agent(), [s.real.w, s.real.dpr], 'the raw clear stays');
+
+  await A.call('browser_cdp', { tabId: s.tabId, method: 'Emulation.setDeviceMetricsOverride', params: { width: 500, height: 700, deviceScaleFactor: 2, mobile: false } });
+  await A.call('space_handoff', { spaceId: s.spaceId, reason: 'Check the page' });
+  await sleep(500);
+  const human = await s.seen();
+  assert.deepEqual([human.w, human.dpr], [s.real.w, s.real.dpr], 'the human gets the real page');
+  await A.call('space_resume', { spaceId: s.spaceId });
+  assert.deepEqual(await agent(), [500, 2], 'the raw metrics are back');
+  await A.call('spaces_close', { spaceId: s.spaceId });
 });

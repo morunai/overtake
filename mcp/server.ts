@@ -568,7 +568,7 @@ server.registerTool('browser_cdp', {
 }, wrap(async (a: { tabId: number; method: string; params: Record<string, unknown>; sessionId?: string }) => {
   if (a.method.startsWith('Network.') || a.method.startsWith('Runtime.') || a.method.startsWith('Page.')) await engine.ensureTab(a.tabId);
   // Raw results can carry credentials (headers, cookies, bodies); mask them like browser_network does.
-  return redactCdp(await client.request('cdp', { tabId: a.tabId, method: a.method, params: a.params, sessionId: a.sessionId }));
+  return redactCdp(await engine.rawCdp(a.tabId, a.method, a.params, a.sessionId));
 }));
 
 server.registerTool('browser_capabilities', { description: 'Probe which CDP domains work on this tab through the extension-owned debugger, and whether the browser-level input gate is available.', inputSchema: { tabId } },

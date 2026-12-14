@@ -51,7 +51,7 @@ async function viewsDuring(fn: () => Promise<unknown>): Promise<string[]> {
   views = views.slice(-1);
   await fn();
   await sleep(400);
-  return views;
+  return [...views]; // a copy: what comes after (a reset) is not part of it
 }
 
 test('a viewport screenshot on a HiDPI screen does not resize the page in its window', async () => {
@@ -75,4 +75,17 @@ test('a viewport screenshot of an emulated phone on a HiDPI screen does not resi
   await A.call('browser_emulate', { tabId: space.tabId, reset: true });
   assert.deepEqual(during, ['393x852'], `the view went through ${during.join(' -> ')}`);
   assert.deepEqual(images, Array(3).fill('393x852 scale 1'));
+});
+
+// A plain size has deviceScaleFactor 1: the page's ratio (1) is not the screen's (2) either.
+test('a viewport screenshot of an emulated size at deviceScaleFactor 1 on a HiDPI screen does not resize the page in its window', async () => {
+  await A.call('browser_emulate', { tabId: space.tabId, width: 390, height: 844 });
+  assert.equal(await h.eval(human, 'devicePixelRatio'), 1);
+  const images: string[] = [];
+  const during = await viewsDuring(async () => {
+    for (let i = 0; i < 3; i++) images.push(await shot());
+  });
+  await A.call('browser_emulate', { tabId: space.tabId, reset: true });
+  assert.deepEqual(during, ['390x844'], `the view went through ${during.join(' -> ')}`);
+  assert.deepEqual(images, Array(3).fill('390x844 scale 1'));
 });

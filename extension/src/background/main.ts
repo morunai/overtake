@@ -1463,30 +1463,38 @@ async function captureTab<T>(s: Space, tabId: number, params: Record<string, unk
   try {
     return await dbg.send<T>(tabId, 'Page.captureScreenshot', params);
   } finally {
-    if (humanHasPage(s)) await liftTabEmulation(tabId);
+    if (humanHasPage(s)) await liftTabEmulation(s, tabId);
   }
 }
 
 /** Give the human the real page: no device size, touch, user agent, media or network
  *  emulation. The agent's engine applies its emulation again when it gets control back. */
 async function liftEmulation(s: Space) {
-  for (const tabId of s.tabs.keys()) await liftTabEmulation(tabId);
+  for (const tabId of [...s.tabs.keys()]) await liftTabEmulation(s, tabId);
 }
 
-async function liftTabEmulation(tabId: number) {
+const LIFT: [string, Record<string, unknown>][] = [
+  ['Emulation.clearDeviceMetricsOverride', {}],
+  ['Emulation.setTouchEmulationEnabled', { enabled: false }],
+  ['Emulation.setUserAgentOverride', { userAgent: '' }],
+  ['Emulation.setEmulatedMedia', { media: '', features: [] }],
+  ['Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }],
+];
+
+async function liftTabEmulation(s: Space, tabId: number) {
   if (!emulatedTabs.has(tabId)) return;
   // A capture of an emulated device resizes the page's view and, when it ends, puts back the view
   // size and the emulation it started with. A clear in between is lost for the view: the next one
   // finds no emulated size to undo, and the page stays at the device's size in its window. Clear
   // once the capture is over (it is usually a matter of milliseconds).
   await dbg.capturesSettled(tabId);
-  if (!dbg.isAttached(tabId)) return;
-  const send = (method: string, params: Record<string, unknown> = {}) => dbg.send(tabId, method, params).catch(() => {});
-  await send('Emulation.clearDeviceMetricsOverride');
-  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
-  await send('Emulation.setUserAgentOverride', { userAgent: '' });
-  await send('Emulation.setEmulatedMedia', { media: '', features: [] });
-  await send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  // Each step checks again that the human still has the page: control may have come back to the
+  // agent meanwhile (Take over then Give back, or a reconnect), and its engine then applies the
+  // emulation again. A late clear would undo that, or leave half of it.
+  for (const [method, params] of LIFT) {
+    if (!humanHasPage(s) || !s.tabs.has(tabId) || !dbg.isAttached(tabId)) return;
+    await dbg.send(tabId, method, params).catch(() => {});
+  }
 }
 
 /** A screenshot image scaled by `factor` (to CSS pixels), in the same format. */

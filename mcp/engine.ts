@@ -117,23 +117,20 @@ interface TabState {
   mainFrameId: string | null;
   chooserWaiters: Set<(p: { backendNodeId: number; mode: string; sessionId?: string }) => void>;
   tracing: { chunks: string[]; done: ((stream?: string) => void) | null } | null;
-  /** What browser_emulate set on this tab. The extension lifts it while the human has control;
-   *  it is applied again when the agent gets control back. */
-  emulation: Emulated | null;
-  /** The screen's device pixel ratio, measured before browser_emulate set metrics (see screenshot). */
+  /** The emulation browser_emulate (or browser_cdp) set on this tab: the last parameters of each
+   *  EMULATION_METHODS command. The extension lifts it while the human has control; it is applied
+   *  again when the agent gets control back. */
+  emulation: Map<string, Json> | null;
+  /** The screen's device pixel ratio, measured before the first metrics were set (see screenshot). */
   screenDpr: number | null;
   /** A re-application of the emulation is queued (one is enough). */
   reapplying: boolean;
 }
 
-interface Emulated {
-  metrics?: { width: number; height: number; deviceScaleFactor: number; mobile: boolean };
-  /** '' is the browser's own user agent. */
-  userAgent?: string;
-  touch?: boolean;
-  colorScheme?: 'light' | 'dark';
-  offline?: boolean;
-}
+/** The commands of an emulation the extension lifts while the human has control, in the order
+ *  they are applied again. */
+const METRICS = 'Emulation.setDeviceMetricsOverride';
+const EMULATION_METHODS = [METRICS, 'Emulation.setUserAgentOverride', 'Emulation.setTouchEmulationEnabled', 'Emulation.setEmulatedMedia', 'Network.emulateNetworkConditions'];
 
 const MAX_NET = 400;
 const MAX_CONSOLE = 400;
@@ -2531,17 +2528,18 @@ export class Engine {
       // reset the zoom, changing what the user sees. Its scale then says how to convert.
       const pinched = !clipped && Math.abs(pinch - 1) > 0.01;
       const cssScale = !opts.hiDpi && !pinched && Math.abs(native - 1) > 0.01;
-      const emulated = !!t.emulation?.metrics;
-      // For a capture with a clip, or of an emulated device, Chrome resizes the page's view in its
-      // window to the size of the image it makes (in screen pixels) and back afterwards: the page
-      // flashes in a corner of the window. A viewport shot therefore keeps the view's size and the
+      const emulated = !!t.emulation?.has(METRICS);
+      // Without a known screen ratio, 1: the view then flashes, as before, but the image is right.
+      const screen = emulated ? t.screenDpr ?? 1 : dpr;
+      // For a capture with a clip, or of an emulated device whose pixel ratio is not the screen's
+      // (deviceScaleFactor 1 on a HiDPI screen too), Chrome resizes the page's view in its window
+      // to the size of the image it makes (in screen pixels) and back afterwards: the page flashes
+      // in a corner of the window. A viewport shot therefore keeps the view's size and the
       // extension scales the image down to CSS pixels: without a clip when not emulated, and with
       // a clip at the screen's pixel ratio when emulated (image = clip x scale x the page's ratio).
       let downscale: number | undefined;
-      if (cssScale && !clip) {
+      if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
         const viewport = { x: m.cssVisualViewport.pageX, y: m.cssVisualViewport.pageY, width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight };
-        // Without a known screen ratio, 1: the view then flashes, as before, but the image is right.
-        const screen = emulated ? t.screenDpr ?? 1 : dpr;
         if (emulated) params.clip = { ...viewport, scale: screen / dpr };
         if (Math.abs(screen - 1) > 0.01) downscale = 1 / screen;
         clip = viewport;
@@ -2783,34 +2781,32 @@ export class Engine {
       // after a phone has no touch screen.
       const touch = opts.touch ?? metrics?.mobile;
       // The screen's own pixel ratio, read before the first metrics hide it (screenshots need it).
-      if (metrics && !t.emulation?.metrics) t.screenDpr = await this.#screenDpr(tabId);
+      if (metrics) await this.#measureScreen(t);
       // Each setting is remembered once Chrome took it: one it refused (a negative width, say)
       // must not replace what is on the page when the emulation is applied again.
-      const remember = (patch: Emulated) => { t.emulation = { ...t.emulation, ...patch }; };
+      const set = async (method: string, params: Json) => {
+        await this.cdp(tabId, method, params);
+        this.#rememberEmulation(t, method, params);
+      };
       const applied: Json = {};
       if (metrics) {
-        await this.cdp(tabId, 'Emulation.setDeviceMetricsOverride', metrics);
-        remember({ metrics });
+        await set(METRICS, metrics);
         applied.metrics = metrics;
       }
       if (ua !== undefined) {
-        await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: ua });
-        remember({ userAgent: ua });
+        await set('Emulation.setUserAgentOverride', { userAgent: ua });
         applied.userAgent = ua || 'the browser\'s own';
       }
       if (touch !== undefined) {
-        await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: touch, maxTouchPoints: touch ? 5 : 1 });
-        remember({ touch });
+        await set('Emulation.setTouchEmulationEnabled', { enabled: touch, maxTouchPoints: touch ? 5 : 1 });
         applied.touch = touch;
       }
       if (opts.colorScheme) {
-        await this.cdp(tabId, 'Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: opts.colorScheme }] });
-        remember({ colorScheme: opts.colorScheme });
+        await set('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: opts.colorScheme }] });
         applied.colorScheme = opts.colorScheme;
       }
       if (opts.offline !== undefined) {
-        await this.cdp(tabId, 'Network.emulateNetworkConditions', { offline: opts.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-        remember({ offline: opts.offline });
+        await set('Network.emulateNetworkConditions', { offline: opts.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
         applied.offline = opts.offline;
       }
       return { applied, note: 'The emulation is lifted while the user has control of the Space (hand-off, take over) and applied again when you get control back.' };
@@ -2825,13 +2821,34 @@ export class Engine {
       t.reapplying = false;
       const e = t.emulation;
       if (!e || this.#tabs.get(t.tabId) !== t) return;
-      const send = (method: string, params: Json) => this.cdp(t.tabId, method, params).catch(() => {});
-      if (e.metrics) await send('Emulation.setDeviceMetricsOverride', e.metrics);
-      if (e.userAgent !== undefined) await send('Emulation.setUserAgentOverride', { userAgent: e.userAgent });
-      if (e.touch !== undefined) await send('Emulation.setTouchEmulationEnabled', { enabled: e.touch, maxTouchPoints: e.touch ? 5 : 1 });
-      if (e.colorScheme) await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: e.colorScheme }] });
-      if (e.offline !== undefined) await send('Network.emulateNetworkConditions', { offline: e.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      for (const method of EMULATION_METHODS) {
+        const params = e.get(method);
+        if (params) await this.cdp(t.tabId, method, params).catch(() => {});
+      }
     });
+  }
+
+  /** Chrome took `params` for an emulation command on the tab's own session. */
+  #rememberEmulation(t: TabState, method: string, params: Json) {
+    if (method === 'Emulation.clearDeviceMetricsOverride') t.emulation?.delete(METRICS);
+    else if (EMULATION_METHODS.includes(method)) (t.emulation ??= new Map()).set(method, params);
+    if (!t.emulation?.size) t.emulation = null;
+  }
+
+  /** Before the first metrics: the screen's pixel ratio, which they hide. */
+  async #measureScreen(t: TabState) {
+    if (!t.emulation?.has(METRICS)) t.screenDpr = await this.#screenDpr(t.tabId);
+  }
+
+  /** A raw CDP command (browser_cdp). Emulation sent this way is remembered like browser_emulate's:
+   *  it is applied again after the human had control, and a raw clear is not undone then. */
+  async rawCdp(tabId: number, method: string, params: Json, sessionId?: string): Promise<unknown> {
+    const own = !sessionId && (method === 'Emulation.clearDeviceMetricsOverride' || EMULATION_METHODS.includes(method));
+    const t = own ? this.#tab(tabId) : undefined;
+    if (t && method === METRICS) await this.#measureScreen(t);
+    const r = await this.client.request('cdp', { tabId, method, params, ...(sessionId ? { sessionId } : {}) });
+    if (t) this.#rememberEmulation(t, method, params);
+    return r;
   }
 
   /** The screen's device pixel ratio for a tab that is not emulated: the page's ratio without
