@@ -80,7 +80,23 @@ attaches waiting to start (`waitForDebuggerOnStart`). The extension first puts t
 interception patterns on an iframe (only while the agent drives) and enables auto-attach for
 its children, then always lets it run (after 2 s at most), so a frame's first requests are
 intercepted too. A `Fetch.disable` on the tab lifts them from the frames that got them this way
-first: the MCP server may not know of a frame that started while it cleared its rules. Commands that resolve work the
+first: the MCP server may not know of a frame that started while it cleared its rules.
+Take over, hand-off and disconnect also lift device emulation (size, touch,
+user agent, media, network conditions), so the human gets the real page. The lift waits for
+a capture in flight (any `Page.captureScreenshot` on the tab's own session, up to 5 s), and a
+capture that ends with the human in control is followed by another lift: Chrome puts back the
+view size and the emulation a capture started with, and a clear made in between leaves the page
+at the device's size in its window. Pause lifts neither:
+the human's input stays blocked, and the agent's action in flight goes on at Resume on the
+page it started on. The engine remembers what `browser_emulate` (or `browser_cdp`, for the same
+commands, a clear and `Network.setUserAgentOverride` included) set and applies it again when the
+agent gets control back, and after a new debugger session (when that session starts during a
+pause or a hand-off, once the agent has control again). A lift
+that waited checks before each command that the human still has the page: when control came back
+meanwhile, the engine's re-apply must not be undone. An emulation command checks again once the
+debugger is attached: the human may have got the page meanwhile, with nothing yet to lift. A debugger detach waits for a capture in flight (up to 5 s): Chrome
+resizes the page's view for a capture and only puts it back if the session is still there.
+Commands that resolve work the
 queue head is waiting on bypass the FIFO but are still ownership-gated. These are
 `Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
 `Page.handleJavaScriptDialog`, `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint

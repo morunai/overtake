@@ -819,10 +819,15 @@ function forgetInputRoutes(tabId: number) {
   activeMousePresses.delete(tabId);
 }
 
+/** Tabs where an agent sent emulation commands (device metrics, touch, user agent, media,
+ *  network conditions) in the current debugger session. */
+const emulatedTabs = new Set<number>();
+
 function detachDebugger(tabId: number) {
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
+  emulatedTabs.delete(tabId); // Chrome drops a session's emulation with the session
   return dbg.detach(tabId);
 }
 
@@ -1462,6 +1467,7 @@ const healing = new Map<number, number>(); // tabId -> recent auto re-attach cou
 function onDebuggerDetach(tabId: number, reason: string) {
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
+  emulatedTabs.delete(tabId);
   const s = spaceOfTab(tabId);
   if (!s) return;
   if (s.ctl.owner) emit(s.ctl.owner, { type: 'debugger-detached', tabId, reason });
@@ -1493,8 +1499,9 @@ const PROBES: [string, Record<string, unknown>][] = [
   ['Network.enable', {}],
   ['Fetch.enable', { patterns: [{ urlPattern: '*__overtake_probe_never__*' }] }],
   ['Fetch.disable', {}],
-  ['Emulation.setDeviceMetricsOverride', { width: 400, height: 300, deviceScaleFactor: 1, mobile: true }],
-  ['Emulation.clearDeviceMetricsOverride', {}],
+  // Asks without changing anything: setting and clearing metrics resized the page, and cleared
+  // the agent's own emulation.
+  ['Emulation.canEmulate', {}],
   ['Performance.enable', {}],
   ['Performance.getMetrics', {}],
   ['Tracing.getCategories', {}],
@@ -1514,6 +1521,11 @@ async function probeCapabilities(tabId: number) {
   await dbg.ensureAttached(tabId);
   const results: Record<string, string> = {};
   for (const [m, p] of PROBES) {
+    // A capture of an emulated device resizes the page's view in its window while it runs.
+    if (m === 'Page.captureScreenshot' && emulatedTabs.has(tabId)) {
+      results[m] = 'ok (not tried: the tab emulates a device)';
+      continue;
+    }
     try {
       await dbg.send(tabId, m, p);
       results[m] = 'ok';
@@ -1549,6 +1561,79 @@ async function releaseInterception(s: Space) {
     // Cross-site iframes and workers have their own sessions, each with its own interception.
     const sessions = [undefined, ...dbg.childSessions(tabId).map((c) => c.sessionId)];
     await Promise.all(sessions.map((sid) => dbg.send(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
+  }
+}
+
+function emulates(method: string) {
+  return method.startsWith('Emulation.') || method === 'Network.emulateNetworkConditions' || method === 'Network.setUserAgentOverride';
+}
+
+/** Whether the human has the page now (hand-off, take over, stop), or is about to. A pause leaves
+ *  the page to the agent: its action in flight goes on when the human resumes. */
+function humanHasPage(s: Space) {
+  return !shieldActive(s.ctl);
+}
+
+/** Page.captureScreenshot on the tab's own session. At the end of a capture Chrome puts back the
+ *  emulation it started with: lift it again when the human got the page meanwhile. */
+async function captureTab<T>(s: Space, tabId: number, params: Record<string, unknown>): Promise<T> {
+  try {
+    return await dbg.send<T>(tabId, 'Page.captureScreenshot', params);
+  } finally {
+    if (humanHasPage(s)) await liftTabEmulation(s, tabId);
+  }
+}
+
+/** Give the human the real page: no device size, touch, user agent, media or network
+ *  emulation. The agent's engine applies its emulation again when it gets control back. */
+async function liftEmulation(s: Space) {
+  for (const tabId of [...s.tabs.keys()]) await liftTabEmulation(s, tabId);
+}
+
+const LIFT: [string, Record<string, unknown>][] = [
+  ['Emulation.clearDeviceMetricsOverride', {}],
+  ['Emulation.setTouchEmulationEnabled', { enabled: false }],
+  ['Emulation.setUserAgentOverride', { userAgent: '' }],
+  ['Emulation.setEmulatedMedia', { media: '', features: [] }],
+  ['Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }],
+];
+
+async function liftTabEmulation(s: Space, tabId: number) {
+  if (!emulatedTabs.has(tabId)) return;
+  // A capture of an emulated device resizes the page's view and, when it ends, puts back the view
+  // size and the emulation it started with. A clear in between is lost for the view: the next one
+  // finds no emulated size to undo, and the page stays at the device's size in its window. Clear
+  // once the capture is over (it is usually a matter of milliseconds).
+  await dbg.capturesSettled(tabId);
+  // Each step checks again that the human still has the page: control may have come back to the
+  // agent meanwhile (Take over then Give back, or a reconnect), and its engine then applies the
+  // emulation again. A late clear would undo that, or leave half of it.
+  for (const [method, params] of LIFT) {
+    if (!humanHasPage(s) || !s.tabs.has(tabId) || !dbg.isAttached(tabId)) return;
+    await dbg.send(tabId, method, params).catch(() => {});
+  }
+}
+
+/** A screenshot image scaled by `factor` (to CSS pixels), in the same format. */
+async function scaleImage(data: string, factor: number, format: string, quality?: number): Promise<string> {
+  const type = `image/${format === 'jpeg' || format === 'webp' ? format : 'png'}`;
+  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  const bitmap = await createImageBitmap(new Blob([bytes], { type }));
+  try {
+    const w = Math.max(1, Math.round(bitmap.width * factor));
+    const h = Math.max(1, Math.round(bitmap.height * factor));
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('no 2d context');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    const blob = await canvas.convertToBlob({ type, ...(type !== 'image/png' && quality ? { quality: quality / 100 } : {}) });
+    const out = new Uint8Array(await blob.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < out.length; i += 0x8000) bin += String.fromCharCode(...out.subarray(i, i + 0x8000));
+    return btoa(bin);
+  } finally {
+    bitmap.close();
   }
 }
 
@@ -1642,6 +1727,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       executorFor(s).cancelQueued(ErrorCode.USER_IN_CONTROL, 'Control was handed to the user.');
       await releaseInterception(s);
+      await liftEmulation(s);
       return summary(s);
     }
 
@@ -1781,6 +1867,16 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           return {};
         }
         await dbg.ensureAttached(tabId);
+        if (!sessionId && emulates(method)) {
+          // The human may have got the page while the debugger attached: the lift found nothing
+          // to lift then, and this emulation would stay on the human's page.
+          if (humanHasPage(space)) {
+            const d = gate(space.ctl, agentKey);
+            throw d.run || d.wait ? new OvertakeError(ErrorCode.USER_IN_CONTROL, 'The human has control of this space.') : new OvertakeError(d.code, d.message);
+          }
+          emulatedTabs.add(tabId);
+        }
+        if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent);
         // Before the tab's own: a frame that starts meanwhile gets no patterns.
         if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
         const result = await dbg.send(tabId, method, sent, sessionId);
@@ -1836,15 +1932,22 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const { space, tabId } = managedTab(agentKey, args.tabId);
       const params = (args.params as Record<string, unknown> | undefined) || {};
       const includeOverlay = args.includeOverlay === true;
+      // Above 1 at a browser zoom below 100%, where the page's pixels are smaller than CSS pixels.
+      const rescale = typeof args.rescale === 'number' && args.rescale > 0 && args.rescale <= 4 && Math.abs(args.rescale - 1) > 0.001 ? args.rescale : undefined;
       return gated(space, agentKey, 'screenshot', async () => {
         await dbg.ensureAttached(tabId);
         const hide = !includeOverlay && shieldActive(space.ctl);
         if (hide) await sendTopAcked(tabId, { type: 'overtake:hidden', hidden: true });
+        let shot: { data: string };
         try {
-          return await dbg.send(tabId, 'Page.captureScreenshot', params);
+          shot = await captureTab<{ data: string }>(space, tabId, params);
         } finally {
           if (hide) sendTop(tabId, { type: 'overtake:hidden', hidden: false });
         }
+        if (!rescale) return shot;
+        const format = typeof params.format === 'string' ? params.format : 'png';
+        const data = await scaleImage(shot.data, rescale, format, typeof params.quality === 'number' ? params.quality : undefined).catch(() => null);
+        return data ? { data, rescaled: true } : shot;
       }, { tabId });
     }
   }
@@ -1888,6 +1991,7 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
       executorFor(s).cancelQueued(ErrorCode.USER_IN_CONTROL, 'The human took over this space.');
       for (const tabId of s.tabs.keys()) if (dbg.isAttached(tabId)) await setNativeIgnore(tabId, false).catch(() => {});
       await releaseInterception(s);
+      await liftEmulation(s);
       return summary(s);
     }
     case 'giveback': {
@@ -2282,7 +2386,7 @@ function onAgent(agentKey: string, name: string, connected: boolean, reconnectPr
     if (!connected) {
       applyControl(s, { type: 'AGENT_DISCONNECTED', agent: agentKey });
       executors.get(s.id)?.cancelQueued(ErrorCode.USER_IN_CONTROL, 'The owning agent disconnected.');
-      void releaseInterception(s);
+      void releaseInterception(s).then(() => liftEmulation(s));
     } else {
       applyControl(s, { type: 'AGENT_RECONNECTED', agent: agentKey });
     }

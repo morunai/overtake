@@ -19,6 +19,8 @@ const PROTECTED_RE = /^(chrome|chrome-extension|devtools|edge|about:(?!blank)|vi
 export class DebuggerManager {
   #attached = new Set<number>();
   #attaching = new Map<number, Promise<void>>();
+  /** Page captures in flight, by tab (see detach). */
+  #captures = new Map<number, Set<Promise<unknown>>>();
   #childSessions = new Map<number, Map<string, { targetId: string; type: string; url: string }>>();
   #overlayContexts = new Map<number, Map<string, OverlayContext>>();
   #onEvent: CdpEventListener;
@@ -184,7 +186,22 @@ export class DebuggerManager {
     await new Promise((r) => setTimeout(r, 150)); // let the removed frames' hosts go away
   }
 
+  /** Resolves when the tab's page captures in flight (Page.captureScreenshot on its own session)
+   *  have ended, or after `ms`. */
+  async capturesSettled(tabId: number, ms = 5000): Promise<void> {
+    const captures = this.#captures.get(tabId);
+    if (!captures?.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.allSettled([...captures]), new Promise((r) => (timer = setTimeout(r, ms)))]);
+    clearTimeout(timer);
+  }
+
   async detach(tabId: number): Promise<void> {
+    if (!this.#attached.has(tabId)) return;
+    // For a capture Chrome resizes the page's view and puts the size back when the capture ends,
+    // but not when the session goes first: the page would stay at the capture's size, in a corner
+    // of its window. Let a capture in flight end (it takes well under a second, usually).
+    await this.capturesSettled(tabId);
     if (!this.#attached.has(tabId)) return;
     this.#attached.delete(tabId);
     this.#childSessions.delete(tabId);
@@ -197,7 +214,17 @@ export class DebuggerManager {
     const target: chrome.debugger.Debuggee & { sessionId?: string } = { tabId };
     if (sessionId) target.sessionId = sessionId;
     try {
-      const result = (await chrome.debugger.sendCommand(target, method, params)) as T;
+      const sent = chrome.debugger.sendCommand(target, method, params);
+      if (method === 'Page.captureScreenshot' && !sessionId) {
+        let set = this.#captures.get(tabId);
+        if (!set) this.#captures.set(tabId, (set = new Set()));
+        set.add(sent);
+        void sent.catch(() => {}).finally(() => {
+          set.delete(sent);
+          if (!set.size && this.#captures.get(tabId) === set) this.#captures.delete(tabId);
+        });
+      }
+      const result = (await sent) as T;
       if (method === 'Runtime.disable') this.#clearContexts(tabId, sessionId);
       return result;
     } catch (e) {
