@@ -78,9 +78,14 @@ test('a viewport screenshot of an emulated phone on a HiDPI screen does not resi
 });
 
 // A plain size has deviceScaleFactor 1: the page's ratio (1) is not the screen's (2) either.
+// It is not emulated as mobile, so its scrollbar takes room in the view, as on a screen with
+// classic scrollbars (Linux, a Mac with a mouse). The page styles its scrollbar so that it does
+// here too, also on a Mac whose scrollbars float over the page.
 test('a viewport screenshot of an emulated size at deviceScaleFactor 1 on a HiDPI screen does not resize the page in its window', async () => {
+  await h.eval(human, `(() => { const s = document.createElement('style'); s.id = 'bar'; s.textContent = '::-webkit-scrollbar { width: 15px; height: 15px; background: #ddd }'; document.head.appendChild(s); })()`);
   await A.call('browser_emulate', { tabId: space.tabId, width: 390, height: 844 });
   assert.equal(await h.eval(human, 'devicePixelRatio'), 1);
+  assert.equal(await h.eval(human, 'innerWidth - document.documentElement.clientWidth'), 15);
   const images: string[] = [];
   const during = await viewsDuring(async () => {
     for (let i = 0; i < 3; i++) images.push(await shot());

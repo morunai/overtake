@@ -158,8 +158,10 @@ test('screenshots are in CSS pixels by default on a HiDPI page; hiDpi gives devi
       return { size: pngSize(r.content.find((c) => c.type === 'image').data), meta: JSON.parse(r.content.find((c) => c.type === 'text').text) };
     };
     const css = await shot();
-    assert.equal(css.size.width, css.meta.viewport.width);
-    assert.equal(css.size.height, css.meta.viewport.height);
+    // The whole view, with its scrollbars (meta.viewport leaves out classic ones), as clip says.
+    const view = (await A.call('browser_evaluate', { tabId, expression: '[innerWidth, innerHeight]' })).value;
+    assert.deepEqual([css.size.width, css.size.height], view);
+    assert.deepEqual([css.meta.clip.width, css.meta.clip.height], view);
     assert.equal(css.meta.scale, 1);
     const dev = await shot({ hiDpi: true });
     assert.equal(dev.meta.scale, 2);

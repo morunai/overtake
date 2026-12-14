@@ -2522,8 +2522,10 @@ export class Engine {
       // CSS pixels by default, the units clicks take: on a HiDPI screen, a zoomed page or a
       // pinch-zoomed one, a device-pixel image would need every coordinate divided by the
       // device pixel ratio times the pinch zoom.
-      const dprR = await this.cdp<{ result: { value?: number } }>(tabId, 'Runtime.evaluate', { expression: 'devicePixelRatio', returnByValue: true }).catch(() => null);
-      const dpr = typeof dprR?.result.value === 'number' && dprR.result.value > 0 ? dprR.result.value : 1;
+      // The view's size with its scrollbars (cssVisualViewport leaves out classic ones).
+      const dprR = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
+      const [dprV, innerW, innerH] = Array.isArray(dprR?.result.value) ? dprR.result.value : [];
+      const dpr = typeof dprV === 'number' && dprV > 0 ? dprV : 1;
       const pinch = m.cssVisualViewport.scale && m.cssVisualViewport.scale > 0 ? m.cssVisualViewport.scale : 1;
       const factor = dpr * pinch;
       // A capture with a clip comes out at clip size times devicePixelRatio (pinch zoom does not
@@ -2543,10 +2545,13 @@ export class Engine {
       // in a corner of the window. A viewport shot therefore keeps the view's size and the
       // extension scales the image to CSS pixels (up, at a browser zoom below 100%): without a clip
       // when not emulated, and with a clip at the screen's pixel ratio when emulated (image = clip
-      // x scale x the page's ratio).
+      // x scale x the page's ratio). That clip is the whole view, scrollbars included: one the
+      // width of the view without its scrollbar (a screen with classic scrollbars, a page that is
+      // not emulated as mobile) would still resize the view by the scrollbar's width.
       let rescale: number | undefined;
       if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
-        const viewport = { x: m.cssVisualViewport.pageX, y: m.cssVisualViewport.pageY, width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight };
+        const vv = m.cssVisualViewport;
+        const viewport = { x: vv.pageX, y: vv.pageY, width: typeof innerW === 'number' && innerW >= vv.clientWidth ? innerW : vv.clientWidth, height: typeof innerH === 'number' && innerH >= vv.clientHeight ? innerH : vv.clientHeight };
         if (emulated) params.clip = { ...viewport, scale: screen / dpr };
         if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
         clip = viewport;
