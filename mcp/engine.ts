@@ -117,6 +117,20 @@ interface TabState {
   mainFrameId: string | null;
   chooserWaiters: Set<(p: { backendNodeId: number; mode: string; sessionId?: string }) => void>;
   tracing: { chunks: string[]; done: ((stream?: string) => void) | null } | null;
+  /** What browser_emulate set on this tab. The extension lifts it while the human has control;
+   *  it is applied again when the agent gets control back. */
+  emulation: Emulated | null;
+  /** A re-application of the emulation is queued (one is enough). */
+  reapplying: boolean;
+}
+
+interface Emulated {
+  metrics?: { width: number; height: number; deviceScaleFactor: number; mobile: boolean };
+  /** '' is the browser's own user agent. */
+  userAgent?: string;
+  touch?: boolean;
+  colorScheme?: 'light' | 'dark';
+  offline?: boolean;
 }
 
 const MAX_NET = 400;
@@ -499,6 +513,7 @@ export class Engine {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
         contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
+        emulation: null, reapplying: false,
       };
       this.#tabs.set(tabId, t);
     }
@@ -644,18 +659,22 @@ export class Engine {
 
   #applyEvent(e: AgentEvent) {
     switch (e.type) {
-      case 'control':
+      case 'control': {
+        const before = this.#spaces.get(e.space.spaceId);
         this.#spaces.set(e.space.spaceId, e.space);
         for (const tab of e.space.tabs) this.#joined(tab.tabId, e.space.spaceId);
         if (e.space.control === 'AGENT_CONTROL' && e.space.owner === this.client.agentKey) {
-          // Interception is lifted while the human drives; restore it on return.
+          // Interception and emulation are lifted while the human has control; restore them on return.
+          const back = !before || before.control !== 'AGENT_CONTROL' || before.owner !== this.client.agentKey;
           for (const tab of e.space.tabs) {
             const t = this.#tabs.get(tab.tabId);
             if (t?.intercepts.length) void this.#applyFetch(t).catch(() => {});
+            if (t?.emulation && back) this.#reapplyEmulation(t, e.space.spaceId);
           }
         }
         for (const w of this.#controlWaiters) w();
         return;
+      }
       case 'space-closed':
         this.#spaces.delete(e.spaceId);
         for (const [tabId, spaceId] of this.#tabSpace) {
@@ -681,7 +700,14 @@ export class Engine {
           if (e.type === 'tab-closed') this.#tabs.delete(e.tabId);
         }
         if (e.type === 'tab-closed') this.#screencasts.delete(e.tabId);
-        else if (e.type === 'debugger-attached' && this.#screencasts.has(e.tabId)) {
+        if (e.type === 'debugger-attached' && t?.emulation) {
+          // A new debugger session starts without the emulation: apply it again while the agent
+          // has control (otherwise it comes back with control).
+          const spaceId = this.#tabSpace.get(e.tabId);
+          const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
+          if (spaceId !== undefined && s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) this.#reapplyEmulation(t, spaceId);
+        }
+        if (e.type === 'debugger-attached' && this.#screencasts.has(e.tabId)) {
           // A fresh debugger session has no screencast: start it again for the recording.
           const params = this.#screencasts.get(e.tabId)!;
           void this.ensureTab(e.tabId).then(() => {
@@ -2720,8 +2746,9 @@ export class Engine {
   // Emulation
 
   async emulate(tabId: number, opts: { device?: string; width?: number; height?: number; deviceScaleFactor?: number; mobile?: boolean; userAgent?: string; touch?: boolean; colorScheme?: 'light' | 'dark'; offline?: boolean; reset?: boolean }) {
-    return this.action(tabId, async () => {
+    return this.action(tabId, async (t) => {
       if (opts.reset) {
+        t.emulation = null;
         await this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride');
         await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
@@ -2733,18 +2760,27 @@ export class Engine {
       if (opts.device && !dev) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Unknown device "${opts.device}". Known: ${Object.keys(DEVICES).join(', ')}`);
       const width = opts.width ?? dev?.width;
       const height = opts.height ?? dev?.height;
+      const next: Emulated = { ...t.emulation };
+      if (width && height) next.metrics = { width, height, deviceScaleFactor: opts.deviceScaleFactor ?? dev?.deviceScaleFactor ?? 1, mobile: opts.mobile ?? dev?.mobile ?? false };
+      // A device brings its own user agent; one without (a desktop) brings the browser's.
+      const ua = opts.userAgent ?? (dev ? dev.userAgent ?? '' : undefined);
+      if (ua !== undefined) next.userAgent = ua;
+      // New metrics without an explicit touch setting take touch from mobile, so a desktop size
+      // after a phone has no touch screen.
+      const touch = opts.touch ?? (width && height ? next.metrics!.mobile : undefined);
+      if (touch !== undefined) next.touch = touch;
+      if (opts.colorScheme) next.colorScheme = opts.colorScheme;
+      if (opts.offline !== undefined) next.offline = opts.offline;
+      t.emulation = next;
       const applied: Json = {};
       if (width && height) {
-        const metrics = { width, height, deviceScaleFactor: opts.deviceScaleFactor ?? dev?.deviceScaleFactor ?? 1, mobile: opts.mobile ?? dev?.mobile ?? false };
-        await this.cdp(tabId, 'Emulation.setDeviceMetricsOverride', metrics);
-        applied.metrics = metrics;
+        await this.cdp(tabId, 'Emulation.setDeviceMetricsOverride', next.metrics);
+        applied.metrics = next.metrics;
       }
-      const ua = opts.userAgent ?? dev?.userAgent;
-      if (ua) {
+      if (ua !== undefined) {
         await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: ua });
-        applied.userAgent = ua;
+        applied.userAgent = ua || 'the browser\'s own';
       }
-      const touch = opts.touch ?? dev?.mobile;
       if (touch !== undefined) {
         await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: touch, maxTouchPoints: touch ? 5 : 1 });
         applied.touch = touch;
@@ -2757,7 +2793,24 @@ export class Engine {
         await this.cdp(tabId, 'Network.emulateNetworkConditions', { offline: opts.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
         applied.offline = opts.offline;
       }
-      return { applied };
+      return { applied, note: 'The emulation is lifted while the user has control of the Space (hand-off, take over, pause) and applied again when you get control back.' };
+    });
+  }
+
+  /** Apply the remembered emulation again, before the agent's next command on this Space. */
+  #reapplyEmulation(t: TabState, spaceId: number) {
+    if (t.reapplying) return;
+    t.reapplying = true;
+    void this.#mutex.run(spaceId, async () => {
+      t.reapplying = false;
+      const e = t.emulation;
+      if (!e || this.#tabs.get(t.tabId) !== t) return;
+      const send = (method: string, params: Json) => this.cdp(t.tabId, method, params).catch(() => {});
+      if (e.metrics) await send('Emulation.setDeviceMetricsOverride', e.metrics);
+      if (e.userAgent !== undefined) await send('Emulation.setUserAgentOverride', { userAgent: e.userAgent });
+      if (e.touch !== undefined) await send('Emulation.setTouchEmulationEnabled', { enabled: e.touch, maxTouchPoints: e.touch ? 5 : 1 });
+      if (e.colorScheme) await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: e.colorScheme }] });
+      if (e.offline !== undefined) await send('Network.emulateNetworkConditions', { offline: e.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     });
   }
 

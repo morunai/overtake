@@ -775,10 +775,15 @@ function forgetInputRoutes(tabId: number) {
   activeMousePresses.delete(tabId);
 }
 
+/** Tabs where an agent sent emulation commands (device metrics, touch, user agent, media,
+ *  network conditions) in the current debugger session. */
+const emulatedTabs = new Set<number>();
+
 function detachDebugger(tabId: number) {
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
+  emulatedTabs.delete(tabId); // Chrome drops a session's emulation with the session
   return dbg.detach(tabId);
 }
 
@@ -1350,6 +1355,7 @@ const healing = new Map<number, number>(); // tabId -> recent auto re-attach cou
 function onDebuggerDetach(tabId: number, reason: string) {
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
+  emulatedTabs.delete(tabId);
   const s = spaceOfTab(tabId);
   if (!s) return;
   if (s.ctl.owner) emit(s.ctl.owner, { type: 'debugger-detached', tabId, reason });
@@ -1381,8 +1387,9 @@ const PROBES: [string, Record<string, unknown>][] = [
   ['Network.enable', {}],
   ['Fetch.enable', { patterns: [{ urlPattern: '*__overtake_probe_never__*' }] }],
   ['Fetch.disable', {}],
-  ['Emulation.setDeviceMetricsOverride', { width: 400, height: 300, deviceScaleFactor: 1, mobile: true }],
-  ['Emulation.clearDeviceMetricsOverride', {}],
+  // Asks without changing anything: setting and clearing metrics resized the page, and cleared
+  // the agent's own emulation.
+  ['Emulation.canEmulate', {}],
   ['Performance.enable', {}],
   ['Performance.getMetrics', {}],
   ['Tracing.getCategories', {}],
@@ -1402,6 +1409,11 @@ async function probeCapabilities(tabId: number) {
   await dbg.ensureAttached(tabId);
   const results: Record<string, string> = {};
   for (const [m, p] of PROBES) {
+    // A capture of an emulated device resizes the page's view in its window while it runs.
+    if (m === 'Page.captureScreenshot' && emulatedTabs.has(tabId)) {
+      results[m] = 'ok (not tried: the tab emulates a device)';
+      continue;
+    }
     try {
       await dbg.send(tabId, m, p);
       results[m] = 'ok';
@@ -1433,6 +1445,31 @@ async function releaseInterception(s: Space) {
   for (const tabId of s.tabs.keys()) {
     if (dbg.isAttached(tabId)) await dbg.send(tabId, 'Fetch.disable', {}).catch(() => {});
   }
+}
+
+function emulates(method: string) {
+  return method.startsWith('Emulation.') || method === 'Network.emulateNetworkConditions';
+}
+
+/** Whether the agent drives the Space now. Otherwise the human has the page, or is about to. */
+function agentDrives(s: Space) {
+  return s.ctl.control === 'AGENT_CONTROL';
+}
+
+/** Give the human the real page: no device size, touch, user agent, media or network
+ *  emulation. The agent's engine applies its emulation again when it gets control back. */
+async function liftEmulation(s: Space) {
+  for (const tabId of s.tabs.keys()) await liftTabEmulation(tabId);
+}
+
+async function liftTabEmulation(tabId: number) {
+  if (!emulatedTabs.has(tabId) || !dbg.isAttached(tabId)) return;
+  const send = (method: string, params: Record<string, unknown> = {}) => dbg.send(tabId, method, params).catch(() => {});
+  await send('Emulation.clearDeviceMetricsOverride');
+  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await send('Emulation.setUserAgentOverride', { userAgent: '' });
+  await send('Emulation.setEmulatedMedia', { media: '', features: [] });
+  await send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
 }
 
 async function handleRequest(agentKey: string, op: Operation, args: Record<string, unknown>): Promise<unknown> {
@@ -1525,6 +1562,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       executorFor(s).cancelQueued(ErrorCode.USER_IN_CONTROL, 'Control was handed to the user.');
       await releaseInterception(s);
+      await liftEmulation(s);
       return summary(s);
     }
 
@@ -1664,6 +1702,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           return {};
         }
         await dbg.ensureAttached(tabId);
+        if (!sessionId && emulates(method)) emulatedTabs.add(tabId);
         return dbg.send(tabId, method, sent, sessionId);
       }, {
         tabId,
@@ -1717,6 +1756,9 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           return await dbg.send(tabId, 'Page.captureScreenshot', params);
         } finally {
           if (hide) sendTop(tabId, { type: 'overtake:hidden', hidden: false });
+          // At the end of a capture Chrome puts back the emulation it started with: lift it
+          // again when the human got the page meanwhile.
+          if (!agentDrives(space)) await liftTabEmulation(tabId);
         }
       }, { tabId });
     }
@@ -1761,6 +1803,7 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
       executorFor(s).cancelQueued(ErrorCode.USER_IN_CONTROL, 'The human took over this space.');
       for (const tabId of s.tabs.keys()) if (dbg.isAttached(tabId)) await setNativeIgnore(tabId, false).catch(() => {});
       await releaseInterception(s);
+      await liftEmulation(s);
       return summary(s);
     }
     case 'giveback': {
@@ -1771,6 +1814,7 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
     case 'pause': {
       const r = applyControl(s, { type: 'HUMAN_PAUSE' });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
+      await liftEmulation(s);
       return summary(s);
     }
     case 'resume': {
@@ -2155,7 +2199,7 @@ function onAgent(agentKey: string, name: string, connected: boolean, reconnectPr
     if (!connected) {
       applyControl(s, { type: 'AGENT_DISCONNECTED', agent: agentKey });
       executors.get(s.id)?.cancelQueued(ErrorCode.USER_IN_CONTROL, 'The owning agent disconnected.');
-      void releaseInterception(s);
+      void releaseInterception(s).then(() => liftEmulation(s));
     } else {
       applyControl(s, { type: 'AGENT_RECONNECTED', agent: agentKey });
     }

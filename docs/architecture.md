@@ -75,7 +75,13 @@ Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue
 
 Take over, hand-off, stop and disconnect also reject every queued command and lift
 agent request interception (`Fetch.disable`), so no request hangs while the human
-drives. Commands that resolve work the queue head is waiting on bypass the FIFO but are
+drives. Take over, hand-off, pause and disconnect also lift device emulation (size, touch,
+user agent, media, network conditions), so the human gets the real page; a screenshot that
+was running is followed by another lift, because Chrome puts back the emulation a capture
+started with. The engine remembers what `browser_emulate` set and applies it again when the
+agent gets control back. A debugger detach waits for a capture in flight (up to 5 s): Chrome
+resizes the page's view for a capture and only puts it back if the session is still there.
+Commands that resolve work the queue head is waiting on bypass the FIFO but are
 still ownership-gated. These are `Fetch.continue*/fulfill/fail`,
 `Debugger.resume/step*/evaluateOnCallFrame`, `Page.handleJavaScriptDialog`,
 `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
