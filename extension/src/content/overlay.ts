@@ -108,6 +108,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       if (!source?.firesTouchEvents) return false;
     }
     if (!matchesPoint(e, permit)) return false;
+    if (permit.wheel && e instanceof WheelEvent && (Math.sign(e.deltaX) !== permit.wheel.x || Math.sign(e.deltaY) !== permit.wheel.y)) return false;
     if (permit.key !== undefined && e instanceof KeyboardEvent && e.key !== permit.key && e.key.toLowerCase() !== permit.key.toLowerCase()) return false;
     if (e.type === 'drop') {
       // Native drag events reach the page even while Chrome ignores input: a drop passes

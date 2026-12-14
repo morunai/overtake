@@ -1106,7 +1106,9 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         }
       } finally {
         stopRenewing?.();
-        if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
+        // Not when the human got the page meanwhile (Take over lets input through already): the
+        // burst gives the gate back in its end anyway.
+        if (ownsGate() && !humanHasPage(s)) await setNativeIgnore(tabId, true).catch(() => {});
         if (ownsGate()) click = await routing?.clear(answered && mustReachPage(step) ? { since: armedAt } : undefined);
         if (ownsGate() && shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null, burstId }).catch(() => 0);
       }

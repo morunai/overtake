@@ -12,6 +12,8 @@ export type ChildSetup = (tabId: number, sessionId: string, target: ChildTarget)
 
 /** How long a new child may wait on its setup before it is started anyway. */
 const CHILD_SETUP_MS = 2000;
+/** How long detach waits for what must happen right before it (see detach). */
+const BEFORE_DETACH_MS = 1000;
 export interface OverlayContext { id: number; uniqueId: string; frameId: string; sessionId?: string }
 
 const PROTECTED_RE = /^(chrome|chrome-extension|devtools|edge|about:(?!blank)|view-source|chrome-search|chrome-untrusted):/i;
@@ -21,6 +23,8 @@ export class DebuggerManager {
   #attaching = new Map<number, Promise<void>>();
   /** Page captures in flight, by tab (see detach). */
   #captures = new Map<number, Set<Promise<unknown>>>();
+  /** Tabs whose session is going: no new capture starts on them (see detach). */
+  #detaching = new Set<number>();
   #childSessions = new Map<number, Map<string, { targetId: string; type: string; url: string }>>();
   #overlayContexts = new Map<number, Map<string, OverlayContext>>();
   #onEvent: CdpEventListener;
@@ -196,15 +200,26 @@ export class DebuggerManager {
     clearTimeout(timer);
   }
 
-  /** `before` runs once the captures are over, right before the session goes. */
+  /** `before` runs once the captures are over, right before the session goes (bounded: a command
+   *  that gets no answer does not hold the detach). */
   async detach(tabId: number, before?: () => Promise<void>): Promise<void> {
     if (!this.#attached.has(tabId)) return;
     // For a capture Chrome resizes the page's view and puts the size back when the capture ends,
     // but not when the session goes first: the page would stay at the capture's size, in a corner
-    // of its window. Let a capture in flight end (it takes well under a second, usually).
-    await this.capturesSettled(tabId);
-    if (!this.#attached.has(tabId)) return;
-    await before?.();
+    // of its window. Let a capture in flight end (it takes well under a second, usually), and start
+    // no other one meanwhile.
+    this.#detaching.add(tabId);
+    try {
+      await this.capturesSettled(tabId);
+      if (!this.#attached.has(tabId)) return;
+      if (before) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([before().catch(() => {}), new Promise((r) => (timer = setTimeout(r, BEFORE_DETACH_MS)))]);
+        clearTimeout(timer);
+      }
+    } finally {
+      this.#detaching.delete(tabId);
+    }
     if (!this.#attached.has(tabId)) return;
     this.#attached.delete(tabId);
     this.#childSessions.delete(tabId);
@@ -214,6 +229,9 @@ export class DebuggerManager {
 
   async send<T = unknown>(tabId: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
     if (!this.#attached.has(tabId)) throw new OvertakeError(ErrorCode.DEBUGGER_DETACHED, `Debugger is not attached to tab ${tabId}.`);
+    if (method === 'Page.captureScreenshot' && !sessionId && this.#detaching.has(tabId)) {
+      throw new OvertakeError(ErrorCode.DEBUGGER_DETACHED, `The debugger is detaching from tab ${tabId}.`);
+    }
     const target: chrome.debugger.Debuggee & { sessionId?: string } = { tabId };
     if (sessionId) target.sessionId = sessionId;
     try {

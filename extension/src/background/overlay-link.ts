@@ -40,6 +40,8 @@ export interface Permit {
    *  up while the worker waits for the page to handle it (a human wheel at the same point then
    *  must not pass too). */
   once?: boolean;
+  /** For a wheel step: the signs of its deltas (-1, 0 or 1), which the admitted wheel must have. */
+  wheel?: { x: number; y: number };
 }
 
 export type OverlayMessage =
