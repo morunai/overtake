@@ -186,14 +186,25 @@ them, so two more rules keep it from changing the agent's click:
 Chrome drops all input to a tab while one of its tab-modal dialogs covers it (the HTTP sign-in
 prompt, the warning that a submitted password appeared in a data breach), and still answers
 `Input.dispatchMouseEvent` and `Input.dispatchKeyEvent` as if the event went through. Such a
-dialog stays open across same-site navigations. A press and a key down always produce an event in
-their destination (`pointerdown`, `keydown`), and Chrome answers them only once the page has
-handled them, so when the worker revokes the permit of such a step it asks the destination whether
-that permit let anything through. A document whose shield is up and whose permit admitted nothing
-answers `blocked` (anything that came later would be blocked anyway, the permit being gone), and the
-agent gets `INPUT_BLOCKED` instead of a click or key that silently did nothing; a press is
-released as after any interrupted burst. A point or focus on an `<iframe>`, `<embed>` or `<object>`
-of that document is not judged there: its input goes past it, into the embedded document.
+dialog stays open across same-site navigations. A mouse press, and a key down that types one
+printable character with no modifier but Shift, always produce an event in their destination
+(`pointerdown`, `keydown`) when the tab takes input, and Chrome answers them only once the page has
+handled them. Other keys are not judged: Chrome's autofill and password suggestions take arrows,
+Enter, Tab and Escape before the page, its shortcuts take keys with Control, Alt or Meta, and it
+answers for them all the same. When the worker revokes the permit of such a step it asks the
+destination whether any trusted input reached it while that permit was current, let through or not
+(an event handled late, after a long task, still shows that the tab takes input). A document whose
+shield is up and that saw nothing answers `blocked`; the worker then asks every document of the tab
+whether it saw any input since the step was armed (`overtake:input-seen`), since input that went to
+another document than the one armed is not held back. Only when none did does the agent get
+`INPUT_BLOCKED` instead of a click or key that silently did nothing; a press is released as after
+any interrupted burst. The message never names the key (it may be a character of a password typed
+slowly), and when earlier input of the same action went out first it says so and asks the agent to
+check the page rather than repeat the action. Some points and focuses are not judged by the
+destination: an `<iframe>`, `<frame>`, `<embed>`, `<object>`, `<fencedframe>` or `<portal>` (its
+input goes past the document, into the embedded one), a scrollbar or border (a press there need not
+cause a `pointerdown`), and keys with the focus on a `<select>` or on an input that opens a page
+popup (date, time, color, or with a `list`), whose popup takes the keys while it is open.
 
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would

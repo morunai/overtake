@@ -42,8 +42,11 @@ export type OverlayMessage =
   | { type: 'overtake:state'; state: OverlayState }
   | { type: 'overtake:pass'; pass: boolean; burstId: string; paint?: boolean } // agent burst in progress
   // A native drop, or a revocation. `expect`: the step went out and must have produced a page
-  // event (a press, a key down); the answer is 'blocked' when this permit admitted none.
+  // event (a press, a key down); the answer is 'blocked' when no input reached the document
+  // while this permit was current.
   | { type: 'overtake:permit'; permit: Permit | null; burstId: string; expect?: boolean }
+  // Whether trusted input reached the document since `since` (answered true or false).
+  | { type: 'overtake:input-seen'; since: number }
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
   | { type: 'overtake:paint'; since?: number }
@@ -91,6 +94,14 @@ export async function sendAllFramesAcked(tabId: number, msg: OverlayMessage): Pr
   const ids = await frameIds(tabId);
   const acks = await Promise.all(ids.map((frameId) => askFrame(tabId, { frameId }, msg)));
   return acks.filter((ack) => ack === 'ack').length;
+}
+
+/** Whether any document of the tab says trusted input reached it since `since`. A frame that does
+ *  not answer says nothing. */
+export async function anyFrameSawInput(tabId: number, since: number): Promise<boolean> {
+  const ids = await frameIds(tabId);
+  const seen = await Promise.all(ids.map((frameId) => askFrame<boolean>(tabId, { frameId }, { type: 'overtake:input-seen', since })));
+  return seen.includes(true);
 }
 
 export async function sendTopAcked(tabId: number, msg: OverlayMessage): Promise<boolean> {

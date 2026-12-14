@@ -1,6 +1,6 @@
 import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
 import type { DebuggerManager, OverlayContext } from './debugger.ts';
-import { askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
+import { anyFrameSawInput, askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
 /** A document a permit request went to. `late`: a request was not answered in time, so whether
@@ -296,15 +296,22 @@ export class FrameInput {
    *  document also says when a human button event got between the agent's press and release and
    *  the page saw no click: 'lost' when both hit the same element, 'unclear' when they did not;
    *  'unknown' when a document that is still live did not answer. `expect`: the step was
-   *  dispatched and must have produced an event in its destination (a press, a key down); the
-   *  destination says 'blocked' when it saw none, because Chrome held the input back. */
-  async clear(expect = false): Promise<ClickOutcome> {
+   *  dispatched and must have produced an event in its destination (see mustReachPage). The
+   *  destination says 'blocked' when no input reached it during its permit; the step is then
+   *  'blocked' only when no document of the tab saw any input since `since` either, which is
+   *  how Chrome holding back all input to the tab looks (a browser dialog over it). Input that
+   *  went to another document than the one armed (the page moved an iframe under the point, say)
+   *  is not that. */
+  async clear(expect?: { since: number }): Promise<ClickOutcome> {
     const armed = [...this.#armed.values()];
     const destination = this.#pending;
     this.#armed.clear();
     this.#pending = undefined;
     this.#dragStart = undefined;
-    const outcomes = await Promise.all(armed.map((p) => this.#clear(p, expect && p === destination)));
+    const outcomes = await Promise.all(armed.map((p) => this.#clear(p, !!expect && p === destination)));
+    if (outcomes.includes('blocked') && expect && await anyFrameSawInput(this.#tabId, expect.since)) {
+      outcomes.splice(outcomes.indexOf('blocked'), 1, undefined);
+    }
     for (const o of ['blocked', 'unclear', 'lost', 'unknown'] as const) if (outcomes.includes(o)) return o;
     return undefined;
   }

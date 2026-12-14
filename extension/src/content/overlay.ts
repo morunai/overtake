@@ -58,9 +58,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   // Every document filters trusted input against its own current step.
   let permit: (Permit & { until: number; burstId: string }) | null = null;
-  // The permit that last let an event through: tells a press or key that reached this document
-  // from one Chrome held back (see 'overtake:permit').
-  let admittedBy: object | null = null;
+  // Trusted input reaching this document, whether it was let through or not: tells a press or
+  // key that reached the tab from one Chrome held back (see 'overtake:permit').
+  // `reachedDuring`: the permit current when input last arrived; `reachedAt`: when.
+  let reachedDuring: object | null = null;
+  let reachedAt = 0;
+  // Native drag events reach the page even while Chrome ignores input: they prove nothing.
+  const DRAG_EVENTS = ['dragstart', 'drop'];
   const capturedPointers = new Set<PointerKind>();
 
   const onMouseCapture = (event: PointerEvent) => {
@@ -190,6 +194,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   function onInput(e: Event) {
     if (!alive || !e.isTrusted) return;
+    if (!DRAG_EVENTS.includes(e.type)) {
+      reachedDuring = permit;
+      reachedAt = Date.now();
+    }
     if (host && e.composedPath().includes(host)) {
       // The dock stays usable. A press on the shield between two of the agent's steps still
       // counts: Chrome pairs it with the agent's next release like any other.
@@ -216,7 +224,6 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     }
     if (!abortedClick && !state?.shield) return;
     if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e) && !strayClick(e)) {
-      admittedBy = permit;
       followClick(e, true);
       permittedAt = Date.now();
       for (const wake of permittedWaiters) wake();
@@ -844,9 +851,35 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     render();
   }
 
-  function intoEmbedded(p: Permit): boolean {
-    const el = targetAt(p.points?.[0]);
-    return el instanceof HTMLIFrameElement || el instanceof HTMLFrameElement || el instanceof HTMLEmbedElement || el instanceof HTMLObjectElement;
+  // Elements whose input goes to another document, past this one: frames, plugins (a PDF viewer,
+  // say), <object> documents.
+  const EMBEDDED = ['iframe', 'frame', 'embed', 'object', 'fencedframe', 'portal'];
+  // Controls that open a page popup (the list of a select on Linux and Windows, the date, time
+  // and color pickers): while it is open, keys go to the popup and not to this document.
+  const POPUP_INPUTS = ['date', 'datetime-local', 'month', 'week', 'time', 'color'];
+
+  /** Whether the event a dispatched press or key down must cause (see mustReachPage in the
+   *  worker) is sure to come to this document, given where the permit points or the focus is.
+   *  When it is not sure, the step is not judged here. */
+  function judgeable(p: Permit): boolean {
+    const point = p.points?.[0];
+    const el = targetAt(point);
+    if (!el) return false;
+    if (EMBEDDED.includes(el.localName)) return false;
+    if (!point) return el.localName !== 'select' && !(el instanceof HTMLInputElement && (POPUP_INPUTS.includes(el.type) || el.list));
+    // A press on a scrollbar, of the viewport or of an element, need not cause a pointerdown (Chrome
+    // may scroll on the compositor): not judged. Neither is one on a border, which is no loss.
+    // Points are in layout viewport coordinates, like the rects. In quirks mode the body holds
+    // the viewport's size.
+    const root = document.documentElement;
+    const viewport = document.compatMode === 'BackCompat' && document.body ? document.body : root;
+    if (point.x < 0 || point.y < 0 || point.x >= viewport.clientWidth || point.y >= viewport.clientHeight) return false;
+    // The root and the body scroll with the viewport; an inline box has no scrollbar.
+    if (el === root || el === document.body || (!el.clientWidth && !el.clientHeight)) return true;
+    const r = el.getBoundingClientRect();
+    const left = r.left + el.clientLeft;
+    const top = r.top + el.clientTop;
+    return point.x >= left && point.x < left + el.clientWidth && point.y >= top && point.y < top + el.clientHeight;
   }
 
   function ackAfterPermitted(sendResponse: (response: string) => void, since: number, timeout: number): true {
@@ -942,16 +975,19 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         else if (permit?.burstId === msg.burstId) {
           // Chrome answers a dispatched press or key only once the page has handled it, so by now
           // this document has seen its events, unless Chrome held them back (a browser dialog
-          // over the tab drops all input for it, and still answers). Anything later is blocked
-          // anyway, the permit being gone. Input meant for an embedded document (a plugin, an
-          // <object>) goes there, past this document, so it is not judged here.
-          blocked = !!msg.expect && !!state?.shield && admittedBy !== permit && !intoEmbedded(permit);
+          // over the tab drops all input for it, and still answers). Any input that arrived
+          // counts, let through or not (late, after a long task, say): it shows the tab takes
+          // input. The worker then asks every document of the tab (see 'overtake:input-seen').
+          blocked = !!msg.expect && !!state?.shield && reachedDuring !== permit && judgeable(permit);
           permit = null;
         }
         const outcome = msg.permit ? undefined : clickOutcome(msg.burstId);
         sendResponse(blocked ? 'blocked' : outcome ? `click-${outcome}` : 'ack');
         return false;
       }
+      case 'overtake:input-seen':
+        sendResponse(reachedAt >= msg.since);
+        return false;
       case 'overtake:hidden':
         hidden = !!msg.hidden;
         if (host) host.style.setProperty('visibility', hidden ? 'hidden' : 'visible', 'important');

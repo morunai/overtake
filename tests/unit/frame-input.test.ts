@@ -175,13 +175,14 @@ test('a cross-document drag arms only dragstart in the press document and clears
 });
 
 /** FrameInput on the top document only, with a mocked chrome.tabs.sendMessage and clock. */
-async function topRouting(t: import('node:test').TestContext, answer: (message: { type: string; until?: number }, call: number) => Promise<unknown>, owns?: () => boolean) {
+async function topRouting(t: import('node:test').TestContext, answer: (message: { type: string; until?: number }, call: number) => Promise<unknown>, owns?: () => boolean, frames = [0]) {
   const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   let call = 0;
-  const sends = t.mock.fn(async (_tabId: number, message: { type: string; until?: number }) => answer(message, call++));
+  const sends = t.mock.fn(async (_tabId: number, message: { type: string; until?: number }, _target?: unknown) => answer(message, call++));
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
-  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: sends } } });
+  const webNavigation = { getAllFrames: async () => frames.map((frameId) => ({ frameId })) };
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: sends }, webNavigation } });
   t.after(() => {
     if (previous) Object.defineProperty(globalThis, 'chrome', previous);
     else Reflect.deleteProperty(globalThis, 'chrome');
@@ -216,15 +217,29 @@ test('a permit acknowledged after the 400 ms frame timeout is asked again and th
   assert.equal(checks, 1, 'control is checked before the request is sent again');
 });
 
-test('a dispatched press or key its destination never saw is reported as blocked; other steps ask nothing', async (t) => {
-  // The destination answers 'blocked' only when asked whether its permit let anything through.
-  const { routing, sends } = await topRouting(t, (m) => Promise.resolve(m.type === 'overtake:permit' && (m as { expect?: boolean }).expect ? 'blocked' : 'ack'));
+test('a dispatched press or key no document of the tab saw is reported as blocked; other steps ask nothing', async (t) => {
+  // The destination answers 'blocked' only when asked whether input reached it during its permit.
+  const { routing, sends } = await topRouting(t, (m) => Promise.resolve(m.type === 'overtake:permit' && (m as { expect?: boolean }).expect ? 'blocked'
+    : m.type === 'overtake:input-seen' ? false : 'ack'));
   await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['pointerdown', 'mousedown'] }, { deadline: Date.now() + 45_000 });
-  assert.equal(await routing.clear(true), 'blocked');
+  assert.equal(await routing.clear({ since: 1234 }), 'blocked');
   await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['pointerup', 'mouseup'] }, { deadline: Date.now() + 45_000 });
   assert.equal(await routing.clear(), undefined);
-  const revokes = sends.mock.calls.map((c) => c.arguments[1] as { type: string; expect?: boolean }).filter((m) => m.type === 'overtake:permit');
-  assert.deepEqual(revokes.map((m) => m.expect), [true, undefined]);
+  const asked = sends.mock.calls.map((c) => c.arguments[1] as { type: string; expect?: boolean; since?: number }).filter((m) => m.type !== 'overtake:route-input');
+  assert.deepEqual(asked.map((m) => [m.type, m.expect ?? m.since]), [
+    ['overtake:permit', true], ['overtake:input-seen', 1234], ['overtake:permit', undefined],
+  ]);
+});
+
+test('a press its destination did not see is not blocked when another document of the tab saw input', async (t) => {
+  // The page moved an iframe under the point between the permit and the press: the press went
+  // there. Chrome did not hold anything back, so this is not INPUT_BLOCKED.
+  const { routing, sends } = await topRouting(t, (m) => Promise.resolve(m.type === 'overtake:permit' && (m as { expect?: boolean }).expect ? 'blocked'
+    : m.type === 'overtake:input-seen' ? true : 'ack'), undefined, [0, 3]);
+  await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['pointerdown', 'mousedown'] }, { deadline: Date.now() + 45_000 });
+  assert.equal(await routing.clear({ since: 1 }), undefined);
+  const seen = sends.mock.calls.filter((c) => (c.arguments[1] as { type: string }).type === 'overtake:input-seen');
+  assert.deepEqual(seen.map((c) => c.arguments[2]), [{ frameId: 0 }, { frameId: 3 }], 'every frame of the tab is asked');
 });
 
 test('a permit never acknowledged fails the step after about 3 s, and is still revoked', async (t) => {
