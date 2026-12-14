@@ -23,6 +23,10 @@
     if (location.search.includes('authOnKey=1')) {
       document.getElementById('slow').addEventListener('keydown', () => fetch('/api/auth-required').catch(() => {}), { once: true });
     }
+    // ?authOnPress=1: pressing the slow field opens the dialog, before anything is typed.
+    if (location.search.includes('authOnPress=1')) {
+      document.getElementById('slow').addEventListener('pointerdown', () => fetch('/api/auth-required').catch(() => {}), { once: true });
+    }
   </script>
 </body>
 </html>

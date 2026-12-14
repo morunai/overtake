@@ -89,6 +89,15 @@ export function startTestServer(p = port, { sitePort = p } = {}) {
       res.end('sign in');
       return;
     }
+    if (url.pathname === '/slow.css') {
+      // ?delay=ms: a render-blocking stylesheet that arrives late, so the page does not render
+      // (and Chrome drops input to it) until then.
+      const delay = Math.min(Number(url.searchParams.get('delay')) || 0, 10000);
+      if (delay) await new Promise((r) => setTimeout(r, delay));
+      res.writeHead(200, { 'content-type': 'text/css', 'cache-control': 'no-store' });
+      res.end('body { outline: 0 }');
+      return;
+    }
     if (url.pathname === '/doc.pdf') {
       // A one-page PDF, for Chrome's PDF viewer in an <embed>.
       res.writeHead(200, { 'content-type': 'application/pdf' });

@@ -107,3 +107,34 @@ test('presses and keys that go into a PDF viewer, an <object>, a cross-site fram
   await A.call('browser_press', { tabId, keys: '1' });
   await A.call('browser_press', { tabId, keys: 'Escape' });
 });
+
+test('a dialog that opens on the click of browser_type: the agent is told the click went out, not to retry', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/input-blocked.html?authOnPress=1` });
+  // The press on the field opens the sign-in dialog: the click and the focus went through, then
+  // the text, in a batch of its own, is held back from its first key.
+  const e = await A.call('browser_type', { tabId, target: '#slow', text: 'Q'.repeat(20), slowly: true }).then(() => null, (err: Error) => err);
+  assert.equal(code(e), 'INPUT_BLOCKED', String(e));
+  assert.equal(await evaluate(`document.getElementById('slow').value`), '', 'the dialog was up before the first key');
+  assert.equal(await evaluate('document.activeElement.id'), 'slow', 'the click went through');
+  // Retrying would click the field again.
+  assert.doesNotMatch(e!.message, /then retry/);
+  assert.match(e!.message, /Earlier input of this action went out before it \(#slow was clicked\).*check the page and do only what is missing/);
+  assert.doesNotMatch(e!.message, /Q/);
+  await A.call('browser_navigate', { tabId, url: `${REMOTE_SITE}/results.html` });
+});
+
+test('a press on a page that has not rendered yet is not blamed on a browser dialog', async () => {
+  // A render-blocking stylesheet keeps the page from rendering for a while, with no dialog
+  // anywhere. Chrome holds the press until it renders or delivers it anyway (it does not answer
+  // for it and drop it, as it does behind a dialog): the agent must not be told to hand off.
+  await A.call('browser_navigate', { tabId, url: `${SITE}/render-blocked.html`, waitUntil: 'commit' });
+  for (let i = 0; i < 50 && !(await evaluate(`!!document.getElementById('go')`).catch(() => false)); i++) await sleep(50);
+  const e = await A.call('browser_click', { tabId, target: '#go' }).then(() => null, (err: Error) => err);
+  assert.notEqual(code(e), 'INPUT_BLOCKED', String(e));
+  assert.equal(await evaluate(`performance.getEntriesByType('paint').length`), 0, 'the click went out before the page rendered');
+  // Once it renders, input reaches it.
+  await A.call('browser_wait', { tabId, load: true, timeoutMs: 20000 });
+  await evaluate('delete document.body.dataset.clicked');
+  await A.call('browser_click', { tabId, target: '#go' });
+  assert.equal(await evaluate('document.body.dataset.clicked ?? null'), 'yes');
+});

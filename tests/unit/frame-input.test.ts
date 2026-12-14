@@ -470,3 +470,45 @@ test('with less than the dispatch margin left before the deadline, no permit is 
   assert.equal(sends.mock.callCount(), 0);
 });
 
+
+test('a press is judged on the client area only when the element is drawn at its layout size', async () => {
+  const { inClientArea } = await import('../../extension/src/content/frame-input.ts');
+  const plain = { transform: 'none', scale: 'none', rotate: 'none', zoom: '1', borderLeftWidth: '0px', borderRightWidth: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' };
+  // A 400 x 400 scroll container with a 15 px vertical scrollbar, at (100, 100) before transforms.
+  const scroller = (rect: { left: number; top: number; width: number; height: number }, styles: Record<string, string> = {}, parent: Element | null = null) => {
+    const el = {
+      clientWidth: 385, clientHeight: 400, clientLeft: 0, clientTop: 0, offsetWidth: 400, offsetHeight: 400,
+      getBoundingClientRect: () => rect, assignedSlot: null, parentElement: parent, getRootNode: () => ({}),
+    } as unknown as Element;
+    stylesOf.set(el, { ...plain, ...styles });
+    return el;
+  };
+  const stylesOf = new Map<Element, typeof plain>();
+  const styleOf = (e: Element) => stylesOf.get(e) ?? plain;
+  const flat = scroller({ left: 100, top: 100, width: 400, height: 400 });
+  assert.equal(inClientArea(flat, { x: 300, y: 300 }, styleOf), true);
+  assert.equal(inClientArea(flat, { x: 492, y: 300 }, styleOf), false, 'on the scrollbar');
+  // A translation moves the rect only: still judged by it.
+  const moved = scroller({ left: 150, top: 100, width: 400, height: 400 }, { transform: 'matrix(1, 0, 0, 1, 50, 0)' });
+  assert.equal(inClientArea(moved, { x: 542, y: 300 }, styleOf), false, 'on the translated scrollbar');
+  assert.equal(inClientArea(moved, { x: 350, y: 300 }, styleOf), true);
+  // Scaled to half: the scrollbar is drawn at x 292..300, well inside the unscaled client width.
+  const half = scroller({ left: 100, top: 100, width: 200, height: 200 }, { transform: 'matrix(0.5, 0, 0, 0.5, -100, -100)' });
+  assert.equal(inClientArea(half, { x: 296, y: 150 }, styleOf), false, 'on the scaled scrollbar');
+  // Turned a quarter: the scrollbar is at the bottom, inside the client height.
+  const turned = scroller({ left: 100, top: 100, width: 400, height: 400 }, { transform: 'matrix(0, 1, -1, 0, 0, 0)' });
+  assert.equal(inClientArea(turned, { x: 300, y: 492 }, styleOf), false, 'on the turned scrollbar');
+  const turnedOrScaled: Record<string, string>[] = [{ scale: '0.5' }, { rotate: '90deg' }, { zoom: '0.5' }, { transform: 'matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)' }];
+  for (const styles of turnedOrScaled) {
+    assert.equal(inClientArea(scroller({ left: 100, top: 100, width: 200, height: 200 }, styles), { x: 296, y: 150 }, styleOf), false, JSON.stringify(styles));
+  }
+  // The transform may be on an ancestor.
+  const ancestor = { parentElement: null, assignedSlot: null, getRootNode: () => ({}) } as unknown as Element;
+  stylesOf.set(ancestor, { ...plain, transform: 'matrix(0.5, 0, 0, 0.5, 0, 0)' });
+  assert.equal(inClientArea(scroller({ left: 50, top: 50, width: 200, height: 200 }, {}, ancestor), { x: 246, y: 100 }, styleOf), false, 'inside a scaled ancestor');
+  // A scaled element with no scrollbar (a button that grows on hover, with its border) is judged.
+  const button = { clientWidth: 96, clientHeight: 36, clientLeft: 2, clientTop: 2, offsetWidth: 100, offsetHeight: 40,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 110, height: 44 }), assignedSlot: null, parentElement: null, getRootNode: () => ({}) } as unknown as Element;
+  stylesOf.set(button, { ...plain, transform: 'matrix(1.1, 0, 0, 1.1, 0, 0)', borderLeftWidth: '2px', borderRightWidth: '2px', borderTopWidth: '2px', borderBottomWidth: '2px' });
+  assert.equal(inClientArea(button, { x: 105, y: 40 }, styleOf), true);
+});

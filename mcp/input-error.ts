@@ -2,9 +2,20 @@
 // action reached the page, because an agent retries on it, and a retried click is a second click.
 
 import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
+import { checkAfter, HELD_BACK } from '../shared/input-blocked.ts';
 
 /** `earlier` describes input this action already dispatched in a previous batch. */
 export function inputFailure(e: unknown, earlier?: string): unknown {
+  if (e instanceof OvertakeError && e.code === ErrorCode.INPUT_BLOCKED && earlier) {
+    // The extension only knows its own batch: the action did more before it (browser_type's
+    // click), and retrying would do that again.
+    const end = e.message.indexOf(HELD_BACK);
+    const cause = end < 0 ? 'Input of this action did not reach the page.' : e.message.slice(0, end + HELD_BACK.length);
+    const data = e.data as { dispatched?: unknown; steps?: unknown; reached?: unknown } | undefined;
+    const more = data?.reached === 'partial' && typeof data.dispatched === 'number' && typeof data.steps === 'number'
+      ? `, then ${data.dispatched - 1} of ${data.steps} input steps of the next batch` : '';
+    return new OvertakeError(ErrorCode.INPUT_BLOCKED, `${cause} ${checkAfter(earlier + more)}`, { ...data, reached: 'partial' });
+  }
   if (!(e instanceof OvertakeError) || e.code !== ErrorCode.TIMEOUT) return e;
   const noReply = (e.data as { noReply?: boolean } | undefined)?.noReply === true;
   if (noReply) {

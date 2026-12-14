@@ -143,3 +143,47 @@ export function nearPath(x: number, y: number, path: Point[]): boolean {
     return Math.hypot(x - from.x - progress * dx, y - from.y - progress * dy) <= 2;
   });
 }
+
+type Styles = Pick<CSSStyleDeclaration, 'transform' | 'scale' | 'rotate' | 'zoom' | 'borderLeftWidth' | 'borderRightWidth' | 'borderTopWidth' | 'borderBottomWidth'>;
+
+/** Whether a style draws its element at its layout size and the right way up: no transform but a
+ *  translation, no scale, rotate or zoom. */
+function unscaled(s: Styles): boolean {
+  if ((s.scale && s.scale !== 'none') || (s.rotate && s.rotate !== 'none')) return false;
+  if (s.zoom && s.zoom !== '1' && s.zoom !== 'normal') return false;
+  if (!s.transform || s.transform === 'none') return true;
+  const m = /^matrix\(([^)]*)\)$/.exec(s.transform);
+  if (!m) return false; // matrix3d: perspective, or a 3D rotation
+  const [a, b, c, d] = m[1].split(',').map(Number);
+  return a === 1 && b === 0 && c === 0 && d === 1;
+}
+
+/**
+ * Whether a press at `point` (layout viewport coordinates, like the element's rects) is sure to
+ * cause a pointerdown on `el`, the element at that point: not when it is on one of its scrollbars,
+ * which Chrome may take on the compositor. Its client area is: a border is left out with the
+ * scrollbars (a press there does cause a pointerdown, so that is no loss). The client size is in
+ * the element's own, untransformed pixels, while its bounding rect is transformed: when the
+ * element or an ancestor is scaled, rotated, skewed or zoomed, the two do not line up, and the
+ * answer is true only for an element that has no scrollbar.
+ */
+export function inClientArea(el: Element, point: Point, styleOf: (e: Element) => Styles = (e) => getComputedStyle(e)): boolean {
+  let transformed = false;
+  for (let n: Element | null = el, i = 0; n && i < 1000 && !transformed; i++) {
+    transformed = !unscaled(styleOf(n));
+    n = n.assignedSlot ?? n.parentElement ?? ((n.getRootNode() as Partial<ShadowRoot>).host ?? null);
+  }
+  if (transformed) {
+    const box = el as Partial<HTMLElement>;
+    if (typeof box.offsetWidth !== 'number' || typeof box.offsetHeight !== 'number') return false;
+    const s = styleOf(el);
+    const px = (v: string) => parseFloat(v) || 0;
+    const scrollbarX = box.offsetWidth - el.clientWidth - px(s.borderLeftWidth) - px(s.borderRightWidth);
+    const scrollbarY = box.offsetHeight - el.clientHeight - px(s.borderTopWidth) - px(s.borderBottomWidth);
+    return scrollbarX < 0.5 && scrollbarY < 0.5;
+  }
+  const r = el.getBoundingClientRect();
+  const left = r.left + el.clientLeft;
+  const top = r.top + el.clientTop;
+  return point.x >= left && point.x < left + el.clientWidth && point.y >= top && point.y < top + el.clientHeight;
+}

@@ -28,7 +28,7 @@ interface OverlayState {
   recording?: 'live' | 'clean' | null;
 }
 
-import { childAt, installFrameOwnerLookup, nearPath, targetAt } from './frame-input.ts';
+import { childAt, inClientArea, installFrameOwnerLookup, nearPath, targetAt } from './frame-input.ts';
 import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
@@ -876,10 +876,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (point.x < 0 || point.y < 0 || point.x >= viewport.clientWidth || point.y >= viewport.clientHeight) return false;
     // The root and the body scroll with the viewport; an inline box has no scrollbar.
     if (el === root || el === document.body || (!el.clientWidth && !el.clientHeight)) return true;
-    const r = el.getBoundingClientRect();
-    const left = r.left + el.clientLeft;
-    const top = r.top + el.clientTop;
-    return point.x >= left && point.x < left + el.clientWidth && point.y >= top && point.y < top + el.clientHeight;
+    return inClientArea(el, point);
   }
 
   function ackAfterPermitted(sendResponse: (response: string) => void, since: number, timeout: number): true {
