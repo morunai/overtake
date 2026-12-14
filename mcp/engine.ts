@@ -120,6 +120,8 @@ interface TabState {
   /** What browser_emulate set on this tab. The extension lifts it while the human has control;
    *  it is applied again when the agent gets control back. */
   emulation: Emulated | null;
+  /** The screen's device pixel ratio, measured before browser_emulate set metrics (see screenshot). */
+  screenDpr: number | null;
   /** A re-application of the emulation is queued (one is enough). */
   reapplying: boolean;
 }
@@ -513,7 +515,7 @@ export class Engine {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
         contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
-        emulation: null, reapplying: false,
+        emulation: null, screenDpr: null, reapplying: false,
       };
       this.#tabs.set(tabId, t);
     }
@@ -2528,12 +2530,25 @@ export class Engine {
       // reset the zoom, changing what the user sees. Its scale then says how to convert.
       const pinched = !clipped && Math.abs(pinch - 1) > 0.01;
       const cssScale = !opts.hiDpi && !pinched && Math.abs(native - 1) > 0.01;
-      if (cssScale && !clip) clip = { x: m.cssVisualViewport.pageX, y: m.cssVisualViewport.pageY, width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight };
-      if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
+      const emulated = !!t.emulation?.metrics;
+      // For a capture with a clip, or of an emulated device, Chrome resizes the page's view in its
+      // window to the size of the image it makes (in screen pixels) and back afterwards: the page
+      // flashes in a corner of the window. A viewport shot therefore keeps the view's size and the
+      // extension scales the image down to CSS pixels: without a clip when not emulated, and with
+      // a clip at the screen's pixel ratio when emulated (image = clip x scale x the page's ratio).
+      let downscale: number | undefined;
+      if (cssScale && !clip) {
+        const viewport = { x: m.cssVisualViewport.pageX, y: m.cssVisualViewport.pageY, width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight };
+        // Without a known screen ratio, 1: the view then flashes, as before, but the image is right.
+        const screen = emulated ? t.screenDpr ?? 1 : dpr;
+        if (emulated) params.clip = { ...viewport, scale: screen / dpr };
+        if (Math.abs(screen - 1) > 0.01) downscale = 1 / screen;
+        clip = viewport;
+      } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
       const from = Date.now();
-      let r: { data: string };
+      let r: { data: string; downscaled?: boolean };
       try {
-        r = await this.client.request<{ data: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay }, 60_000);
+        r = await this.client.request<{ data: string; downscaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(downscale ? { downscale } : {}) }, 60_000);
       } finally {
         if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
       }
@@ -2554,8 +2569,8 @@ export class Engine {
         contentSize: m.cssContentSize,
         clip,
         fullPage: !!opts.fullPage,
-        // Image pixels per CSS pixel: 1 unless hiDpi.
-        scale: cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
+        // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it down).
+        scale: downscale && !r.downscaled ? Math.round(1000 / downscale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
       };
     });
   }
@@ -2771,6 +2786,8 @@ export class Engine {
       if (touch !== undefined) next.touch = touch;
       if (opts.colorScheme) next.colorScheme = opts.colorScheme;
       if (opts.offline !== undefined) next.offline = opts.offline;
+      // The screen's own pixel ratio, read before the first metrics hide it (screenshots need it).
+      if (next.metrics && !t.emulation?.metrics) t.screenDpr = await this.#screenDpr(tabId);
       t.emulation = next;
       const applied: Json = {};
       if (width && height) {
@@ -2812,6 +2829,17 @@ export class Engine {
       if (e.colorScheme) await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: e.colorScheme }] });
       if (e.offline !== undefined) await send('Network.emulateNetworkConditions', { offline: e.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     });
+  }
+
+  /** The screen's device pixel ratio for a tab that is not emulated: the page's ratio without
+   *  the browser zoom. */
+  async #screenDpr(tabId: number): Promise<number | null> {
+    const r = await this.cdp<{ result: { value?: number } }>(tabId, 'Runtime.evaluate', { expression: 'devicePixelRatio', returnByValue: true }).catch(() => null);
+    const m = await this.cdp<{ cssVisualViewport: { zoom?: number } }>(tabId, 'Page.getLayoutMetrics').catch(() => null);
+    const dpr = r?.result.value;
+    if (typeof dpr !== 'number' || !(dpr > 0)) return null;
+    const zoom = m?.cssVisualViewport.zoom && m.cssVisualViewport.zoom > 0 ? m.cssVisualViewport.zoom : 1;
+    return dpr / zoom;
   }
 
   // -------------------------------------------------------------------------

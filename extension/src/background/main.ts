@@ -1472,6 +1472,29 @@ async function liftTabEmulation(tabId: number) {
   await send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
 }
 
+/** A screenshot image scaled by `factor` (to CSS pixels), in the same format. */
+async function scaleImage(data: string, factor: number, format: string, quality?: number): Promise<string> {
+  const type = `image/${format === 'jpeg' || format === 'webp' ? format : 'png'}`;
+  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  const bitmap = await createImageBitmap(new Blob([bytes], { type }));
+  try {
+    const w = Math.max(1, Math.round(bitmap.width * factor));
+    const h = Math.max(1, Math.round(bitmap.height * factor));
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('no 2d context');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    const blob = await canvas.convertToBlob({ type, ...(type !== 'image/png' && quality ? { quality: quality / 100 } : {}) });
+    const out = new Uint8Array(await blob.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < out.length; i += 0x8000) bin += String.fromCharCode(...out.subarray(i, i + 0x8000));
+    return btoa(bin);
+  } finally {
+    bitmap.close();
+  }
+}
+
 async function handleRequest(agentKey: string, op: Operation, args: Record<string, unknown>): Promise<unknown> {
   // Commands made for a browser_run carry its runId. Once the run ends (run.cancel), any of
   // them still queued, for example behind a pause, is refused instead of running late.
@@ -1748,18 +1771,24 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const { space, tabId } = managedTab(agentKey, args.tabId);
       const params = (args.params as Record<string, unknown> | undefined) || {};
       const includeOverlay = args.includeOverlay === true;
+      const downscale = typeof args.downscale === 'number' && args.downscale > 0 && args.downscale < 1 ? args.downscale : undefined;
       return gated(space, agentKey, 'screenshot', async () => {
         await dbg.ensureAttached(tabId);
         const hide = !includeOverlay && shieldActive(space.ctl);
         if (hide) await sendTopAcked(tabId, { type: 'overtake:hidden', hidden: true });
+        let shot: { data: string };
         try {
-          return await dbg.send(tabId, 'Page.captureScreenshot', params);
+          shot = await dbg.send<{ data: string }>(tabId, 'Page.captureScreenshot', params);
         } finally {
           if (hide) sendTop(tabId, { type: 'overtake:hidden', hidden: false });
           // At the end of a capture Chrome puts back the emulation it started with: lift it
           // again when the human got the page meanwhile.
           if (!agentDrives(space)) await liftTabEmulation(tabId);
         }
+        if (!downscale) return shot;
+        const format = typeof params.format === 'string' ? params.format : 'png';
+        const data = await scaleImage(shot.data, downscale, format, typeof params.quality === 'number' ? params.quality : undefined).catch(() => null);
+        return data ? { data, downscaled: true } : shot;
       }, { tabId });
     }
   }
