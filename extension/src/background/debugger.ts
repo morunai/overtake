@@ -153,13 +153,22 @@ export class DebuggerManager {
     await new Promise((r) => setTimeout(r, 150)); // let the removed frames' hosts go away
   }
 
+  /** Resolves when the tab's page captures in flight (Page.captureScreenshot on its own session)
+   *  have ended, or after `ms`. */
+  async capturesSettled(tabId: number, ms = 5000): Promise<void> {
+    const captures = this.#captures.get(tabId);
+    if (!captures?.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.allSettled([...captures]), new Promise((r) => (timer = setTimeout(r, ms)))]);
+    clearTimeout(timer);
+  }
+
   async detach(tabId: number): Promise<void> {
     if (!this.#attached.has(tabId)) return;
     // For a capture Chrome resizes the page's view and puts the size back when the capture ends,
     // but not when the session goes first: the page would stay at the capture's size, in a corner
     // of its window. Let a capture in flight end (it takes well under a second, usually).
-    const captures = this.#captures.get(tabId);
-    if (captures?.size) await Promise.race([Promise.allSettled([...captures]), new Promise((r) => setTimeout(r, 5000))]);
+    await this.capturesSettled(tabId);
     if (!this.#attached.has(tabId)) return;
     this.#attached.delete(tabId);
     this.#childSessions.delete(tabId);

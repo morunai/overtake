@@ -667,7 +667,8 @@ export class Engine {
         for (const tab of e.space.tabs) this.#joined(tab.tabId, e.space.spaceId);
         if (e.space.control === 'AGENT_CONTROL' && e.space.owner === this.client.agentKey) {
           // Interception and emulation are lifted while the human has control; restore them on return.
-          const back = !before || before.control !== 'AGENT_CONTROL' || before.owner !== this.client.agentKey;
+          // A pause lifts neither (the agent's action in flight goes on when it ends).
+          const back = !before || (before.control !== 'AGENT_CONTROL' && before.control !== 'AGENT_PAUSED') || before.owner !== this.client.agentKey;
           for (const tab of e.space.tabs) {
             const t = this.#tabs.get(tab.tabId);
             if (t?.intercepts.length) void this.#applyFetch(t).catch(() => {});
@@ -2763,8 +2764,8 @@ export class Engine {
   async emulate(tabId: number, opts: { device?: string; width?: number; height?: number; deviceScaleFactor?: number; mobile?: boolean; userAgent?: string; touch?: boolean; colorScheme?: 'light' | 'dark'; offline?: boolean; reset?: boolean }) {
     return this.action(tabId, async (t) => {
       if (opts.reset) {
-        t.emulation = null;
         await this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride');
+        t.emulation = null;
         await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
@@ -2775,42 +2776,44 @@ export class Engine {
       if (opts.device && !dev) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Unknown device "${opts.device}". Known: ${Object.keys(DEVICES).join(', ')}`);
       const width = opts.width ?? dev?.width;
       const height = opts.height ?? dev?.height;
-      const next: Emulated = { ...t.emulation };
-      if (width && height) next.metrics = { width, height, deviceScaleFactor: opts.deviceScaleFactor ?? dev?.deviceScaleFactor ?? 1, mobile: opts.mobile ?? dev?.mobile ?? false };
+      const metrics = width && height ? { width, height, deviceScaleFactor: opts.deviceScaleFactor ?? dev?.deviceScaleFactor ?? 1, mobile: opts.mobile ?? dev?.mobile ?? false } : undefined;
       // A device brings its own user agent; one without (a desktop) brings the browser's.
       const ua = opts.userAgent ?? (dev ? dev.userAgent ?? '' : undefined);
-      if (ua !== undefined) next.userAgent = ua;
       // New metrics without an explicit touch setting take touch from mobile, so a desktop size
       // after a phone has no touch screen.
-      const touch = opts.touch ?? (width && height ? next.metrics!.mobile : undefined);
-      if (touch !== undefined) next.touch = touch;
-      if (opts.colorScheme) next.colorScheme = opts.colorScheme;
-      if (opts.offline !== undefined) next.offline = opts.offline;
+      const touch = opts.touch ?? metrics?.mobile;
       // The screen's own pixel ratio, read before the first metrics hide it (screenshots need it).
-      if (next.metrics && !t.emulation?.metrics) t.screenDpr = await this.#screenDpr(tabId);
-      t.emulation = next;
+      if (metrics && !t.emulation?.metrics) t.screenDpr = await this.#screenDpr(tabId);
+      // Each setting is remembered once Chrome took it: one it refused (a negative width, say)
+      // must not replace what is on the page when the emulation is applied again.
+      const remember = (patch: Emulated) => { t.emulation = { ...t.emulation, ...patch }; };
       const applied: Json = {};
-      if (width && height) {
-        await this.cdp(tabId, 'Emulation.setDeviceMetricsOverride', next.metrics);
-        applied.metrics = next.metrics;
+      if (metrics) {
+        await this.cdp(tabId, 'Emulation.setDeviceMetricsOverride', metrics);
+        remember({ metrics });
+        applied.metrics = metrics;
       }
       if (ua !== undefined) {
         await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: ua });
+        remember({ userAgent: ua });
         applied.userAgent = ua || 'the browser\'s own';
       }
       if (touch !== undefined) {
         await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: touch, maxTouchPoints: touch ? 5 : 1 });
+        remember({ touch });
         applied.touch = touch;
       }
       if (opts.colorScheme) {
         await this.cdp(tabId, 'Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: opts.colorScheme }] });
+        remember({ colorScheme: opts.colorScheme });
         applied.colorScheme = opts.colorScheme;
       }
       if (opts.offline !== undefined) {
         await this.cdp(tabId, 'Network.emulateNetworkConditions', { offline: opts.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+        remember({ offline: opts.offline });
         applied.offline = opts.offline;
       }
-      return { applied, note: 'The emulation is lifted while the user has control of the Space (hand-off, take over, pause) and applied again when you get control back.' };
+      return { applied, note: 'The emulation is lifted while the user has control of the Space (hand-off, take over) and applied again when you get control back.' };
     });
   }
 

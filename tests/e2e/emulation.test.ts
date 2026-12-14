@@ -70,9 +70,15 @@ test('an emulated device is lifted while the human has control and is back when 
   await h.humanAction(ext, 'giveback', s.spaceId);
   await agent('Give back');
 
+  // A pause leaves the page as it is: the human's input stays blocked, and a command the pause
+  // held runs on the emulated page at Resume (not on the real one, before a re-apply).
   await h.humanAction(ext, 'pause', s.spaceId);
-  await human('Pause');
+  const held = A.call('browser_evaluate', { tabId: s.tabId, expression: '[innerWidth, devicePixelRatio, navigator.maxTouchPoints]' });
+  await sleep(800);
+  const paused = await s.seen();
+  assert.deepEqual([paused.w, paused.dpr, paused.touchPoints], [393, 3, 5], 'the page while paused');
   await h.humanAction(ext, 'resume', s.spaceId);
+  assert.deepEqual((await held).value, [393, 3, 5], 'a command held by the pause');
   await agent('Resume');
 
   // A reset made while the human had control is not undone when the agent comes back.
@@ -80,6 +86,18 @@ test('an emulated device is lifted while the human has control and is back when 
   await A.call('space_handoff', { spaceId: s.spaceId, reason: 'Check the page' });
   await A.call('space_resume', { spaceId: s.spaceId });
   assert.equal((await s.seen()).w, s.real.w);
+  await A.call('spaces_close', { spaceId: s.spaceId });
+});
+
+test('an emulation Chrome refuses does not replace the one on the page', async () => {
+  const s = await open('refused');
+  await A.call('browser_emulate', { tabId: s.tabId, device: 'iPhone 15' });
+  const r = await A.callRaw('browser_emulate', { tabId: s.tabId, width: -1, height: 800 });
+  assert.ok(r.isError, 'Chrome refuses a negative width');
+  await A.call('space_handoff', { spaceId: s.spaceId, reason: 'Check the page' });
+  await A.call('space_resume', { spaceId: s.spaceId });
+  const w = await A.call('browser_evaluate', { tabId: s.tabId, expression: '[innerWidth, devicePixelRatio, navigator.maxTouchPoints]' });
+  assert.deepEqual(w.value, [393, 3, 5], 'the iPhone is back after the hand-off');
   await A.call('spaces_close', { spaceId: s.spaceId });
 });
 
@@ -176,6 +194,37 @@ test('Stop while a screenshot is being captured leaves the page at its real size
     await sleep(800);
     const now = await s.seen();
     assert.deepEqual([now.w, now.h, now.dpr], [s.real.w, s.real.h, s.real.dpr], `the page after Stop (the screenshot: ${outcome})`);
+  } finally {
+    await h.eval(sw, 'capture.restore(); delete globalThis.capture');
+    await h.humanAction(ext, 'close', s.spaceId).catch(() => {});
+  }
+});
+
+// The same holds for a capture sent through browser_cdp (and the recorder's first frame): when the
+// human takes over while it runs, the emulation Chrome puts back at its end is lifted again.
+test('Take over while a raw CDP capture runs leaves the human the real page', async () => {
+  const s = await open('rawshot');
+  await A.call('browser_emulate', { tabId: s.tabId, device: 'iPhone 15' });
+  await h.eval(sw, `(() => {
+    const send = chrome.debugger.sendCommand;
+    globalThis.capture = { restore: () => { chrome.debugger.sendCommand = send; } };
+    chrome.debugger.sendCommand = (...args) => {
+      const sent = send.apply(chrome.debugger, args);
+      if (args[0].tabId === ${s.tabId} && args[1] === 'Page.captureScreenshot') capture.started?.();
+      return sent;
+    };
+  })()`);
+  try {
+    const started = h.eval(sw, 'new Promise((resolve) => { capture.started = resolve; })');
+    // A big capture beyond the viewport, at a high scale, so that it is still running at Take over.
+    const shot = A.call('browser_cdp', { tabId: s.tabId, method: 'Page.captureScreenshot', params: { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: 393, height: 5000, scale: 1 } } })
+      .then(() => 'captured', (e: Error) => e.message);
+    await started;
+    await h.humanAction(ext, 'takeover', s.spaceId);
+    const outcome = await shot;
+    await sleep(800);
+    const now = await s.seen();
+    assert.deepEqual([now.w, now.h, now.dpr, now.touchPoints], [s.real.w, s.real.h, s.real.dpr, s.real.touchPoints], `the page after Take over (the capture: ${outcome})`);
   } finally {
     await h.eval(sw, 'capture.restore(); delete globalThis.capture');
     await h.humanAction(ext, 'close', s.spaceId).catch(() => {});

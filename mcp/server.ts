@@ -548,7 +548,7 @@ server.registerTool('browser_intercept', {
 }, wrap(async (a: { tabId: number; action: 'add' | 'remove' | 'list' | 'clear' } & Record<string, unknown>) => engine.intercept(a.tabId, a as Parameters<Engine['intercept']>[1])));
 
 server.registerTool('browser_emulate', {
-  description: `Device/viewport emulation. Presets: ${Object.keys(DEVICES).join(', ')}. Or set width/height/deviceScaleFactor/mobile, userAgent, touch, colorScheme, offline. New width/height without touch set touch from mobile; a device without a user agent restores the browser's own. reset clears all. The emulation is lifted while the user has control of the Space (hand-off, take over, pause) and applied again when you get control back.`,
+  description: `Device/viewport emulation. Presets: ${Object.keys(DEVICES).join(', ')}. Or set width/height/deviceScaleFactor/mobile, userAgent, touch, colorScheme, offline. New width/height without touch set touch from mobile; a device without a user agent restores the browser's own. reset clears all. The emulation is lifted while the user has control of the Space (hand-off, take over) and applied again when you get control back.`,
   inputSchema: { tabId, device: z.string().optional(), width: z.number().int().optional(), height: z.number().int().optional(), deviceScaleFactor: z.number().optional(), mobile: z.boolean().optional(), userAgent: z.string().optional(), touch: z.boolean().optional(), colorScheme: z.enum(['light', 'dark']).optional(), offline: z.boolean().optional(), reset: z.boolean().optional() },
 }, wrap(async (a: { tabId: number } & Record<string, unknown>) => engine.emulate(a.tabId, a as Parameters<Engine['emulate']>[1])));
 

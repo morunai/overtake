@@ -75,10 +75,14 @@ Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue
 
 Take over, hand-off, stop and disconnect also reject every queued command and lift
 agent request interception (`Fetch.disable`), so no request hangs while the human
-drives. Take over, hand-off, pause and disconnect also lift device emulation (size, touch,
-user agent, media, network conditions), so the human gets the real page; a screenshot that
-was running is followed by another lift, because Chrome puts back the emulation a capture
-started with. The engine remembers what `browser_emulate` set and applies it again when the
+drives. Take over, hand-off and disconnect also lift device emulation (size, touch,
+user agent, media, network conditions), so the human gets the real page. The lift waits for
+a capture in flight (any `Page.captureScreenshot` on the tab's own session, up to 5 s), and a
+capture that ends with the human in control is followed by another lift: Chrome puts back the
+view size and the emulation a capture started with, and a clear made in between leaves the page
+at the device's size in its window. Pause lifts neither:
+the human's input stays blocked, and the agent's action in flight goes on at Resume on the
+page it started on. The engine remembers what `browser_emulate` set and applies it again when the
 agent gets control back. A debugger detach waits for a capture in flight (up to 5 s): Chrome
 resizes the page's view for a capture and only puts it back if the session is still there.
 Commands that resolve work the queue head is waiting on bypass the FIFO but are

@@ -1451,9 +1451,20 @@ function emulates(method: string) {
   return method.startsWith('Emulation.') || method === 'Network.emulateNetworkConditions';
 }
 
-/** Whether the agent drives the Space now. Otherwise the human has the page, or is about to. */
-function agentDrives(s: Space) {
-  return s.ctl.control === 'AGENT_CONTROL';
+/** Whether the human has the page now (hand-off, take over, stop), or is about to. A pause leaves
+ *  the page to the agent: its action in flight goes on when the human resumes. */
+function humanHasPage(s: Space) {
+  return !shieldActive(s.ctl);
+}
+
+/** Page.captureScreenshot on the tab's own session. At the end of a capture Chrome puts back the
+ *  emulation it started with: lift it again when the human got the page meanwhile. */
+async function captureTab<T>(s: Space, tabId: number, params: Record<string, unknown>): Promise<T> {
+  try {
+    return await dbg.send<T>(tabId, 'Page.captureScreenshot', params);
+  } finally {
+    if (humanHasPage(s)) await liftTabEmulation(tabId);
+  }
 }
 
 /** Give the human the real page: no device size, touch, user agent, media or network
@@ -1463,7 +1474,13 @@ async function liftEmulation(s: Space) {
 }
 
 async function liftTabEmulation(tabId: number) {
-  if (!emulatedTabs.has(tabId) || !dbg.isAttached(tabId)) return;
+  if (!emulatedTabs.has(tabId)) return;
+  // A capture of an emulated device resizes the page's view and, when it ends, puts back the view
+  // size and the emulation it started with. A clear in between is lost for the view: the next one
+  // finds no emulated size to undo, and the page stays at the device's size in its window. Clear
+  // once the capture is over (it is usually a matter of milliseconds).
+  await dbg.capturesSettled(tabId);
+  if (!dbg.isAttached(tabId)) return;
   const send = (method: string, params: Record<string, unknown> = {}) => dbg.send(tabId, method, params).catch(() => {});
   await send('Emulation.clearDeviceMetricsOverride');
   await send('Emulation.setTouchEmulationEnabled', { enabled: false });
@@ -1726,6 +1743,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         }
         await dbg.ensureAttached(tabId);
         if (!sessionId && emulates(method)) emulatedTabs.add(tabId);
+        if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent);
         return dbg.send(tabId, method, sent, sessionId);
       }, {
         tabId,
@@ -1778,12 +1796,9 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         if (hide) await sendTopAcked(tabId, { type: 'overtake:hidden', hidden: true });
         let shot: { data: string };
         try {
-          shot = await dbg.send<{ data: string }>(tabId, 'Page.captureScreenshot', params);
+          shot = await captureTab<{ data: string }>(space, tabId, params);
         } finally {
           if (hide) sendTop(tabId, { type: 'overtake:hidden', hidden: false });
-          // At the end of a capture Chrome puts back the emulation it started with: lift it
-          // again when the human got the page meanwhile.
-          if (!agentDrives(space)) await liftTabEmulation(tabId);
         }
         if (!downscale) return shot;
         const format = typeof params.format === 'string' ? params.format : 'png';
@@ -1843,7 +1858,6 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
     case 'pause': {
       const r = applyControl(s, { type: 'HUMAN_PAUSE' });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
-      await liftEmulation(s);
       return summary(s);
     }
     case 'resume': {
