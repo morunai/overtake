@@ -13,6 +13,7 @@ import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSu
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
 import { inputFailure } from './input-error.ts';
+import { FOCUS_STATE_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
 type Json = Record<string, unknown>;
 
@@ -2305,11 +2306,16 @@ export class Engine {
       // A target the check cannot read (its frame went away, say), or a text field the page
       // removed, fails closed too: the focus is then wherever the page put it.
       let receivedBy: string | null = null;
+      let held: HeldFocusState | undefined;
+      const moved = async (what: string) => {
+        receivedBy = ((await this.#onFocused(t, 'describe').catch(() => null)) as string | null) ?? null;
+        return receivedBy ? `the focus is now on ${receivedBy}` : what;
+      };
       if (field) {
         const where = await this.#focusOnTarget(tabId, field);
+        if (where?.field && (HELD_FOCUS_STATES as readonly string[]).includes(where.state)) held = where.state as HeldFocusState;
         if (!where || where.state !== 'self') {
-          receivedBy = ((await this.#onFocused(t, 'describe').catch(() => null)) as string | null) ?? null;
-          const now = receivedBy ? `the focus is now on ${receivedBy}` : 'nothing on the page has the focus';
+          const now = await moved('nothing on the page has the focus');
           if (!where) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but Overtake could not check that it took the focus (${now}), so nothing was typed. Check the page before you retry.`);
           if (where.state === 'gone' && where.field) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked and then left the page (the page removed or replaced it; ${now}), so nothing was typed. Check the page and pick the field again before you retry.`);
           if (where.state === 'away' && where.field) {
@@ -2328,12 +2334,30 @@ export class Engine {
       }
       const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
-      if (opts.clear && (await this.#onFocused(t, 'clear'))) steps.push(...chordSteps('Backspace'));
-      if (opts.slowly) steps.push(...typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })));
-      else if (opts.text) steps.push({ method: 'Input.insertText', params: { text: opts.text } });
+      const clearSteps: InputStep[] = opts.clear && (await this.#onFocused(t, 'clear')) ? chordSteps('Backspace') : [];
+      const textSteps: InputStep[] = opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [];
+      // The page can still move the focus after the check above (on a timer, in an effect after a
+      // re-render, in a select handler): the extension checks again right before the clearing
+      // key and the first text go out. Once the text started in the target, the focus may
+      // follow the page (a code field that moves to the next box after each digit).
+      if (held && field) {
+        const focus = { backendNodeId: field.backendNodeId, ...(field.sessionId ? { sessionId: field.sessionId } : {}), state: held };
+        for (const list of [clearSteps, textSteps]) if (list[0]) list[0] = { ...list[0], focus };
+      }
+      steps.push(...clearSteps, ...textSteps);
       if (opts.submit) steps.push(...chordSteps('Enter'));
       const navBefore = Date.now();
-      if (steps.length) await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
+      if (steps.length) {
+        try {
+          await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
+        } catch (e) {
+          if (!(e instanceof OvertakeError) || !(e.data as { focusMoved?: unknown } | undefined)?.focusMoved) throw e;
+          const now = await moved('nothing on the page has the focus any more');
+          const cleared = Number((e.data as { dispatched?: unknown }).dispatched) > 0;
+          if (cleared) throw new OvertakeError(ErrorCode.INPUT_INTERRUPTED, `${desc} was clicked and cleared, but then the page moved the focus (${now}), so the text was not typed. Check the page before you retry.`, e.data);
+          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but ${now}, so nothing was typed. The page moved the focus; check the page before you retry.`, { focusMoved: true, dispatched: 0 });
+        }
+      }
       // The field's value, to check what was typed. Null when focus is not on an editable
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
@@ -2364,44 +2388,14 @@ export class Engine {
     return r?.result.value === true;
   }
 
-  /**
-   * Where the focus is relative to a type target, after the click: on the target itself
-   * ('self'), inside it (a field in a wrapper or shadow host, 'inside'), on the editable host the
-   * target is part of ('container'), on the control of the label the target is or sits in
-   * ('label'), elsewhere ('away'), or the target left the page ('gone'). field: the target is
-   * a text field or editable, a label for one, or holds one a person could type into (in its
-   * subtree or open shadow root); also judged for a target that left the page, from its markup.
-   * Null when the check fails.
-   */
-  async #focusOnTarget(tabId: number, node: RefTarget & { objectId?: string }): Promise<{ state: 'self' | 'inside' | 'container' | 'label' | 'away' | 'gone'; field: boolean } | null> {
+  /** Where the focus is relative to a type target (FOCUS_STATE_FN). Null when the check fails. */
+  async #focusOnTarget(tabId: number, node: RefTarget & { objectId?: string }): Promise<{ state: FocusState; field: boolean } | null> {
     const sid = node.sessionId;
     const existing = sid ? undefined : node.objectId;
     const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
     if (!objectId) return null;
-    type V = { state: 'self' | 'inside' | 'container' | 'label' | 'away' | 'gone'; field: boolean };
-    const r = await this.cdp<{ result: { value?: V } }>(tabId, 'Runtime.callFunctionOn', {
-      objectId, returnByValue: true,
-      functionDeclaration: `function () {
-        const e = this.nodeType === 1 ? this : this.parentElement;
-        if (!e) return { state: 'gone', field: true }; // a text node out of the page: nothing to judge
-        // isContentEditable is false once an element is out of the page: read the attribute too.
-        const editable = (x) => x.isContentEditable || /^(|true|plaintext-only)$/i.test(x.getAttribute('contenteditable') ?? '-');
-        const text = (x) => !!x && (editable(x) || x.localName === 'textarea'
-          || x.localName === 'input' && !/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(x.type));
-        // A field someone could type into: not the hidden native input of a custom select, say.
-        const typable = (x) => text(x) && !x.disabled && !x.readOnly && !(Number(x.getAttribute('tabindex')) < 0) && !x.closest('[aria-hidden="true"], [inert]');
-        const holds = (root) => !!root && Array.prototype.some.call(root.querySelectorAll('input, textarea, [contenteditable]'), typable);
-        const label = e.closest('label');
-        const control = label && label.control;
-        const field = text(e) || text(control) || holds(e) || holds(e.shadowRoot);
-        if (!e.isConnected) return { state: 'gone', field };
-        let state = 'away';
-        if (e.matches(':focus') && !(e.shadowRoot && e.shadowRoot.activeElement)) state = 'self';
-        else if (e.matches(':focus, :focus-within')) state = 'inside';
-        else if (e.parentElement && e.parentElement.closest(':focus') && e.parentElement.closest(':focus').isContentEditable) state = 'container';
-        else if (control && control.matches(':focus')) state = 'label';
-        return { state, field };
-      }`,
+    const r = await this.cdp<{ result: { value?: { state: FocusState; field: boolean } } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId, returnByValue: true, functionDeclaration: FOCUS_STATE_FN,
     }, sid).catch(() => null);
     if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     return r?.result.value ?? null;

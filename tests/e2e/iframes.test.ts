@@ -763,7 +763,9 @@ test('browser_intercept rules apply inside a cross-site iframe, and are lifted t
     // hanging on a rule the agent may not answer.
     await h.humanAction(ext, 'takeover', s.spaceId);
     const { targetInfos } = await h.browser.send<{ targetInfos: { targetId: string; type: string; url: string }[] }>('Target.getTargets');
-    const frame = targetInfos.find((x) => x.type === 'iframe' && x.url.startsWith(`${REMOTE_SITE}/iframe-app-inner.html`));
+    // The frame of this Space (an out-of-process frame's id is its target id), not a frame with
+    // the same page in another tab.
+    const frame = targetInfos.find((x) => x.type === 'iframe' && x.targetId === fid);
     assert.ok(frame, JSON.stringify(targetInfos.map((x) => [x.type, x.url])));
     const { sessionId } = await h.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId: frame!.targetId, flatten: true });
     try {

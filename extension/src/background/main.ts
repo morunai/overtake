@@ -13,6 +13,7 @@ import { CommandDeadline, InputLedger } from './input-deadline.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
+import { FOCUS_STATE_FN, HELD_FOCUS_STATES } from '../../../shared/focus.ts';
 import {
   OvertakeError, ErrorCode, NATIVE_HOST_NAME, PROTOCOL_VERSION, toWireError,
   type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab, type UpdateState,
@@ -836,6 +837,18 @@ function clickInterrupted(outcome: 'lost' | 'unclear' | 'unknown', step: InputSt
     { dispatched, steps, clickReached: outcome === 'lost' ? false : 'unknown' });
 }
 
+/** Whether a browser_type target still holds the focus the way the engine saw it. False when
+ *  the check fails (the frame went away, say): the caller then sends nothing. */
+async function focusStillOn(tabId: number, f: NonNullable<InputStep['focus']>): Promise<boolean> {
+  const node = await dbg.send<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: f.backendNodeId }, f.sessionId).catch(() => null);
+  if (!node) return false;
+  const r = await dbg.send<{ result: { value?: { state?: string } } }>(tabId, 'Runtime.callFunctionOn', {
+    objectId: node.object.objectId, returnByValue: true, functionDeclaration: FOCUS_STATE_FN,
+  }, f.sessionId).catch(() => null);
+  void dbg.send(tabId, 'Runtime.releaseObject', { objectId: node.object.objectId }, f.sessionId).catch(() => {});
+  return r?.result.value?.state === f.state;
+}
+
 async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: CommandDeadline, label?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean }> {
   const ledger = new InputLedger(steps.length);
   if (deadline.passed()) throw ledger.cutOff('deadline');
@@ -989,6 +1002,11 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             crossFrame = true;
             step = { ...step, params: { ...step.params, type: 'dragCancel', x: pressed?.params.x ?? p.x, y: pressed?.params.y ?? p.y } };
           }
+        }
+        // Typing: the page may have moved the focus since the engine checked it. Checked last,
+        // so that as little as possible runs between this and the step.
+        if (step.focus && !(await focusStillOn(tabId, step.focus))) {
+          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page moved the focus off the target before the input went out.', { focusMoved: true });
         }
         checkControl();
         await setNativeIgnore(tabId, false);
@@ -1701,6 +1719,12 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       for (const st of steps) {
         const pol = checkCdpMethod(st?.method, st?.params ?? {});
         if (!pol.input) throw new OvertakeError(ErrorCode.BAD_REQUEST, `${st.method} is not an input method.`);
+        if (st.focus !== undefined) {
+          const f = st.focus;
+          const ok = !!f && typeof f === 'object' && Number.isSafeInteger(f.backendNodeId) && (f.sessionId === undefined || typeof f.sessionId === 'string')
+            && (HELD_FOCUS_STATES as readonly string[]).includes(f.state) && (st.method === 'Input.insertText' || st.method === 'Input.dispatchKeyEvent');
+          if (!ok) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'focus checks go on key or text steps, with a backendNodeId and a focus state.');
+        }
         if (st.drag !== undefined) {
           const ok = (st.drag === 'pointer' && st.method === 'Input.dispatchMouseEvent') || (st.drag === 'native' && st.method === 'Input.dispatchDragEvent');
           if (!ok || st.sessionId) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'drag steps are mouse events (pointer) or drag events (native) in the top frame.');

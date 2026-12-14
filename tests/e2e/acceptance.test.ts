@@ -780,6 +780,74 @@ test('browser_type types nothing when the page moves the focus from the target t
   assert.equal(await ev(`document.getElementById('note').textContent`), 'confidential draft text');
 });
 
+test('browser_type types nothing when the page moves the focus after the check, before the text goes out', async () => {
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/?focus-late=1` });
+  const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);
+  await ev(`(() => {
+    const name = document.getElementById('name');
+    const other = document.createElement('input');
+    other.id = 'other';
+    other.setAttribute('aria-label', 'Other');
+    other.value = 'keep';
+    // An input inside a label for another field: the label's field is not where its text goes.
+    const label = document.createElement('label');
+    label.htmlFor = 'other';
+    const wrapped = document.createElement('input');
+    wrapped.id = 'wrapped';
+    wrapped.setAttribute('aria-label', 'Wrapped');
+    wrapped.addEventListener('focus', () => other.focus());
+    label.append(wrapped);
+    name.closest('label').after(other, label);
+    // Like an app whose effect runs a moment after the field took the focus: the focus moves on a
+    // timer, armed by a step the page sees only after the focus check passed (the field's labels
+    // are read to classify it before the input), so the move lands between the check and the input.
+    const labels = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'labels').get;
+    window.late = true;
+    let armed = false;
+    name.addEventListener('focus', () => { armed = window.late; });
+    Object.defineProperty(name, 'labels', { get() { if (armed) { armed = false; setTimeout(() => other.focus()); } return labels.call(this); } });
+    // Selecting the field's text (clear) moves the focus, when asked to.
+    window.selectJump = false;
+    name.addEventListener('select', () => { if (window.selectJump) other.focus(); });
+  })()`);
+  const values = () => ev(`[document.getElementById('name').value, document.getElementById('other').value]`);
+  for (const opts of [{}, { slowly: true }, { clear: true }]) {
+    await ev(`document.getElementById('name').value = 'old'; document.activeElement.blur()`);
+    await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'meant for name', ...opts }), (e: Error) => {
+      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', `${JSON.stringify(opts)}: ${e.message}`);
+      assert.match(e.message, /the focus is now on textbox "Other", so nothing was typed/);
+      return true;
+    });
+    assert.deepEqual(await values(), ['old', 'keep'], JSON.stringify(opts));
+  }
+  // The select handler of clear moves the focus: neither the Backspace nor the text go there.
+  await ev(`window.late = false; window.selectJump = true; document.activeElement.blur()`);
+  await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'meant for name', clear: true }), (e: Error) => {
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+    assert.match(e.message, /the focus is now on textbox "Other", so nothing was typed/);
+    return true;
+  });
+  assert.deepEqual(await values(), ['old', 'keep']);
+  // A text field inside a label for another field: the focus moving to that field is no reason
+  // to type there.
+  await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#wrapped', text: 'meant for wrapped' }), (e: Error) => {
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+    assert.match(e.message, /the focus is now on textbox "Other", so nothing was typed/);
+    return true;
+  });
+  assert.deepEqual(await ev(`[document.getElementById('wrapped').value, document.getElementById('other').value]`), ['', 'keep']);
+  // With the page leaving the focus alone, the same calls type into the target.
+  await ev(`window.selectJump = false; document.activeElement.blur()`);
+  for (const opts of [{}, { slowly: true }]) {
+    await ev(`document.activeElement.blur()`);
+    const r = await A.call('browser_type', { tabId: space.tabId, target: '#name', text: '!', ...opts });
+    assert.equal(r.receivedBy, undefined);
+  }
+  const r = await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'new', clear: true });
+  assert.equal(r.value, 'new');
+  assert.deepEqual(await values(), ['new', 'keep']);
+});
+
 test('browser_drag completes native HTML5 drags and still does pointer drags', async () => {
   await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/drag.html` });
   const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);

@@ -174,6 +174,12 @@ them, so two more rules keep it from changing the agent's click:
   The document forgets the agent's press once it has reported on it, and when the press becomes
   a native drag. `browser_type` clicks a field only to focus it, and the focus moves on the press:
   when no click event reached the page but the target field itself has the focus, it types on.
+  After the click the engine checks that a text field target holds the focus, and the burst that
+  types checks it again right before the clearing key and the first text go out
+  (`InputStep.focus`, the same page-side check, `shared/focus.ts`). A page that moved the focus
+  in between (on a timer, after a re-render, in a select handler) gets nothing typed:
+  `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
+  cleared. Later steps follow the focus, as a code field that moves to the next box expects.
 
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would
