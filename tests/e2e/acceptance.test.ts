@@ -64,7 +64,10 @@ test('5. viewport screenshot has the viewport size and hides the overlay', async
 });
 
 test('6. full-page screenshot covers the whole document', async () => {
-  const file = join(SHOTS, 'agent-fullpage.png');
+  // A fresh folder outside the home folder: a path under a "." folder (a worktree in .claude/)
+  // would be refused, and the file must not exist yet.
+  const dir = mkdtempSync(join(tmpdir(), 'overtake-shot-'));
+  const file = join(dir, 'agent-fullpage.png');
   const r = await A.callRaw('browser_screenshot', { tabId: space.tabId, fullPage: true, path: file });
   // With a path, the image is saved rather than returned inline (keeps agent context small).
   assert.equal(r.content.find((c) => c.type === 'image'), undefined);
@@ -74,6 +77,14 @@ test('6. full-page screenshot covers the whole document', async () => {
   assert.ok(size.height > meta.viewport.height, 'taller than the viewport');
   assert.equal(size.height, Math.ceil(meta.contentSize.height));
   assert.equal(size.width, Math.ceil(meta.contentSize.width));
+  // An existing file is replaced only with overwrite.
+  writeFileSync(file, 'keep');
+  await assert.rejects(A.call('browser_screenshot', { tabId: space.tabId, path: file }), /already exists; pass overwrite: true/);
+  assert.equal(readFileSync(file, 'utf8'), 'keep');
+  const again = JSON.parse((await A.callRaw('browser_screenshot', { tabId: space.tabId, path: file, overwrite: true })).content.find((c) => c.type === 'text').text);
+  assert.equal(again.savedTo, file);
+  assert.equal(pngSize(readFileSync(file).toString('base64')).width > 0, true);
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('7. DOM / accessibility snapshot with refs, including iframes', async () => {
@@ -1124,8 +1135,17 @@ test('console, exceptions, interception, emulation, tracing, debugging', async (
 
   await A.call('browser_trace', { tabId: space.tabId, action: 'start' });
   await A.call('browser_click', { tabId: space.tabId, target: '#slow' });
-  const tr = await A.call('browser_trace', { tabId: space.tabId, action: 'stop' });
+  // A path that already holds a file is refused before the trace ends, so it keeps running.
+  const traceDir = mkdtempSync(join(tmpdir(), 'overtake-trace-'));
+  const traceFile = join(traceDir, 'trace.json');
+  writeFileSync(traceFile, 'keep');
+  await assert.rejects(A.call('browser_trace', { tabId: space.tabId, action: 'stop', path: traceFile }), /already exists; pass overwrite: true/);
+  assert.equal(readFileSync(traceFile, 'utf8'), 'keep');
+  const tr = await A.call('browser_trace', { tabId: space.tabId, action: 'stop', path: traceFile, overwrite: true });
   assert.ok(tr.eventCount > 50, `trace events: ${tr.eventCount}`);
+  assert.equal(tr.savedTo, traceFile);
+  assert.ok(JSON.parse(readFileSync(traceFile, 'utf8')).traceEvents.length > 50);
+  rmSync(traceDir, { recursive: true, force: true });
 
   await A.call('browser_debug', { tabId: space.tabId, action: 'enable' });
   const bp = await A.call('browser_debug', { tabId: space.tabId, action: 'set_breakpoint', urlRegex: `127\\.0\\.0\\.1:${SITE_PORT}/\\?nav=3`, line: 35 });

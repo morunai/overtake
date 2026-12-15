@@ -21,6 +21,12 @@ credited in the release notes unless you prefer otherwise.
 
 Overtake is an early preview. Only the latest commit on `main` receives security fixes.
 
+Installs update themselves, but a running MCP server keeps the code it started with until its
+agent session restarts. A release with fixes in the MCP server can make the broker refuse
+servers of older releases; 0.3.0 does (protocol 2), so after updating to it, restart every agent
+session that uses Overtake. Until then their browser tools fail with a message that says so.
+See [docs/auto-update.md](docs/auto-update.md#mcp-server).
+
 ## In scope
 
 Problems in Overtake's own protections, for example:

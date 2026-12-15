@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BrokerClient } from '../../mcp/broker-client.ts';
+import { PROTOCOL_VERSION } from '../../shared/protocol.ts';
 import { Harness, SITE, sleep, type Agent } from './harness.ts';
 
 const h = new Harness();
@@ -165,7 +166,7 @@ test('a legacy connection copying the reclaimed owner key cannot inherit its cac
   });
   try {
     await new Promise(resolve => raw.once('connect', resolve));
-    raw.write(JSON.stringify({ t: 'hello', protocol: 1, token: readFileSync(join(h.home, 'token'), 'utf8').trim(), agentKey: list.you, agentName: 'legacy copy' }) + '\n');
+    raw.write(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: readFileSync(join(h.home, 'token'), 'utf8').trim(), agentKey: list.you, agentName: 'legacy copy' }) + '\n');
     await eventually(async () => messages.find(m => m.t === 'welcome'), Boolean);
     const requests = [
       ['space.claim', { spaceId: s.spaceId }], ['space.resume', { spaceId: s.spaceId }], ['spaces.close', { spaceId: s.spaceId }],

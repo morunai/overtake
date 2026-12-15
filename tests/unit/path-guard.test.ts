@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, realpathSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, realpathSync, rmSync, existsSync, readFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkHostPath, checkPageUrl, writeCaptureFile } from '../../mcp/path-guard.ts';
+import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from '../../mcp/path-guard.ts';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'pg-')));
 const home = join(root, 'home');
@@ -19,7 +19,8 @@ const darwin = process.platform === 'darwin';
 
 test('ordinary project and document locations are allowed', () => {
   ok(join(home, 'Documents', 'a.pdf'));
-  ok(join(home, 'Desktop', 'proj', '.playwright-mcp', 's.png'));
+  ok(join(home, 'Desktop', 'proj', '.playwright-mcp', 's.png'), 'read');
+  ok(join(home, 'Desktop', 'proj', 'shots', 's.png'));
   ok(join(home, 'Library', 'Mobile Documents', 'x'));
   ok(join(root, 'elsewhere', 'file.txt'));
   ok(join(oh, 'reports', 'x', 'step-1.png'), 'read');
@@ -34,6 +35,23 @@ test('dot-folders, Library and the state folder are refused', () => {
   no(join(oh, 'reports', 'x', 'new.txt'), 'write');
   no(join(oh, 'run', 'broker.sock'), 'read');
   assert.throws(() => checkHostPath('relative.txt', 'read', o), /absolute/);
+});
+
+test('writes into a "." file or folder at any depth under home are refused; reads are not', () => {
+  for (const p of [['Desktop', 'proj', '.git', 'config'], ['Desktop', 'proj', '.git', 'hooks', 'pre-commit'], ['Desktop', 'proj', '.mcp.json'],
+    ['Desktop', 'proj', '.envrc'], ['Desktop', 'proj', '.vscode', 'tasks.json'], ['Documents', 'a', 'b', '.npmrc'], ['Desktop', 'proj', '.playwright-mcp', 's.png']]) {
+    const f = join(home, ...p);
+    assert.throws(() => checkHostPath(f, 'write', o), (e: Error) => /not allowed: files and folders that start with "\."/.test(e.message) && /OVERTAKE_ALLOW_PATHS/.test(e.message), f);
+    ok(f, 'read');
+  }
+  // A link to one is held to the same rule.
+  mk(home, 'Desktop', 'proj', '.git');
+  symlinkSync(join(home, 'Desktop', 'proj', '.git', 'config'), join(home, 'Documents', 'gitcfg'));
+  no(join(home, 'Documents', 'gitcfg'), 'write');
+  // Outside the home folder the rule does not apply.
+  ok(join(root, 'elsewhere', '.cache', 'x.png'));
+  // The allow list lifts it.
+  ok(join(home, 'Desktop', 'proj', '.git', 'config'), 'write', { ...o, allow: [join(home, 'Desktop', 'proj')] });
 });
 
 test('the allow list lifts home rules but not the state folder', () => {
@@ -141,6 +159,50 @@ test('default captures are owner-only, private folder, and never replace a file'
   assert.equal(statSync(join(h, 'captures')).mode & 0o777, 0o700);
   assert.throws(() => writeCaptureFile('shot.png', Buffer.from('y'), h), /EEXIST/);
   ok(f, 'read', { home, overtakeHome: h, allow: [] });
+});
+
+test('a chosen screenshot or trace path never replaces a file unless overwrite is set', () => {
+  const d = mk(home, 'Documents', 'shots');
+  const f = join(d, 'a.png');
+  writeHostFile(f, 'one', false, o);
+  assert.equal(statSync(f).mode & 0o777, 0o600);
+  assert.throws(() => checkHostWrite(f, false, o), /already exists; pass overwrite: true/);
+  assert.throws(() => writeHostFile(f, 'two', false, o), /already exists; pass overwrite: true/);
+  assert.equal(readFileSync(f, 'utf8'), 'one');
+  assert.doesNotThrow(() => checkHostWrite(f, true, o));
+  writeHostFile(f, 'three', true, o);
+  assert.equal(readFileSync(f, 'utf8'), 'three');
+  // A symlink at the path counts as a file there, also when it dangles: it is not written through.
+  const target = join(root, 'elsewhere-target.txt');
+  symlinkSync(target, join(d, 'link.png'));
+  assert.throws(() => checkHostWrite(join(d, 'link.png'), false, o), /already exists/);
+  assert.throws(() => writeHostFile(join(d, 'link.png'), 'x', false, o), /already exists/);
+  assert.equal(existsSync(target), false);
+  // A new file in a new folder is fine; the path rules still apply first.
+  writeHostFile(join(d, 'new', 'b.png'), 'b', false, o);
+  assert.equal(readFileSync(join(d, 'new', 'b.png'), 'utf8'), 'b');
+  assert.throws(() => writeHostFile(join(home, 'Desktop', 'proj', '.git', 'x.png'), 'x', true, o), /not allowed/);
+  // A path that cannot hold a file is refused before anything is done with it (a trace keeps running).
+  assert.throws(() => checkHostWrite(join(f, 'trace.json'), false, o), /a folder on its way is a file/);
+  assert.throws(() => checkHostWrite(join(f, 'trace.json'), true, o), /a folder on its way is a file/);
+  assert.throws(() => checkHostWrite(join(d, 'new'), true, o), /is a folder/);
+  // A replaced file is owner-only too, not only a new one.
+  chmodSync(f, 0o644);
+  writeHostFile(f, 'four', true, o);
+  assert.equal(statSync(f).mode & 0o777, 0o600);
+});
+
+test('a trace that has ended is never lost to a path that fails after its check', () => {
+  const caps = join(root, 'ovt-caps');
+  const x = { ...o, overtakeHome: caps };
+  const f = join(mk(home, 'Documents', 'traces'), 't.json');
+  assert.deepEqual(writeHostFileOrCapture(f, '{"a":1}', false, 'trace-1.json', x), { savedTo: f });
+  // A file appeared at the path after the check: it is kept, and the trace goes to captures.
+  const r = writeHostFileOrCapture(f, '{"a":2}', false, 'trace-2.json', x);
+  assert.equal(readFileSync(f, 'utf8'), '{"a":1}');
+  assert.equal(r.savedTo, join(caps, 'captures', 'trace-2.json'));
+  assert.equal(readFileSync(r.savedTo, 'utf8'), '{"a":2}');
+  assert.match(r.warning!, /already exists.*saved to .*trace-2\.json instead/);
 });
 
 test('local files cannot be opened as pages, in any spelling Chrome accepts', () => {

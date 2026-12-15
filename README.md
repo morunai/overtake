@@ -381,8 +381,10 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   report export, script files) refuse home folders that start with `.` (`~/.ssh`, `~/.config`),
   `~/Library` (except iCloud Drive and `CloudStorage`), and the Overtake state folder
   (`~/.overtake`: nothing can be written there, and only `reports`, `recordings` and `captures`
-  can be read). Saving a download never replaces an existing file unless `overwrite` is true.
-  Screenshots and traces without a path go to `~/.overtake/captures`, owner-only. The same
+  can be read). Writing is also refused into any file or folder whose name starts with `.` deeper
+  under the home folder (a project's `.git/config`, `.envrc`, `.vscode/tasks.json`,
+  `.mcp.json`): tools load and run those. Saving a download, a screenshot or a trace never
+  replaces an existing file unless `overwrite` is true. Screenshots and traces without a path go to `~/.overtake/captures`, owner-only. The same
   rule applies to file paths in raw `DOM.setFileInputFiles` and `Input.dispatchDragEvent`
   commands, and a folder there may not hold the home or state folder (the page would get every
   file below it). Paths are compared after symlinks, and also by file identity, so another name
@@ -390,7 +392,7 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   rule. `browser_navigate`, `browser_tabs` new, `spaces_create` and raw `Page.navigate` refuse
   `file:` URLs (and `view-source:` of them): a local file opened as a page can open any other
   file, so serve a local folder over http instead. To allow a project that lives under a
-  dot-folder, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
+  dot-folder, or writes into one, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
   separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state folder
   stays protected even then.
 - **No local pages for agents.** Whatever opens it (page script, a link, history, the human), a

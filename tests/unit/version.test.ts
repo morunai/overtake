@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { OVERTAKE_VERSION, compareVersions, parseVersion } from '../../shared/version.ts';
-import { PROTOCOL_VERSION, protocolSupported } from '../../shared/protocol.ts';
+import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, protocolSupported } from '../../shared/protocol.ts';
 import { agentHolds, initialControl, transition, type ControlSnapshot } from '../../shared/control.ts';
 import { updateNotice } from '../../mcp/update-notice.ts';
 import { updateSummary } from '../../extension/src/overview/ui.ts';
@@ -31,6 +31,10 @@ test('a broker accepts its protocol and the one before it, nothing else', () => 
   assert.ok(!protocolSupported(PROTOCOL_VERSION + 1));
   assert.ok(!protocolSupported(0));
   assert.ok(!protocolSupported('1'));
+  // Protocol 2 drops protocol 1: a server of 0.2.0 or earlier must restart.
+  assert.equal(PROTOCOL_VERSION, 2);
+  assert.ok(!protocolSupported(1));
+  assert.ok(MIN_PROTOCOL_VERSION <= PROTOCOL_VERSION);
   // The rule for a later protocol: current and previous.
   assert.ok(protocolSupported(3, 4) && protocolSupported(4, 4));
   assert.ok(!protocolSupported(2, 4) && !protocolSupported(5, 4) && !protocolSupported(3.5, 4));

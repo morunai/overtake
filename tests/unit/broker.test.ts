@@ -60,7 +60,7 @@ before(async () => {
       await new Promise((r) => setTimeout(r, 50));
     }
   }
-  toBroker({ t: 'ready', extensionVersion: 'test', protocol: 1 });
+  toBroker({ t: 'ready', extensionVersion: 'test', protocol: PROTOCOL_VERSION });
 });
 
 after(async () => {
@@ -152,7 +152,7 @@ test('reconnect proof is derived from a private secret and never sent to other c
   const secret = 's'.repeat(43);
   const raw = net.connect(sock);
   await new Promise((r) => raw.on('connect', r));
-  raw.write(JSON.stringify({ t: 'hello', protocol: 1, token: TOKEN, agentKey: 'proofagent_1', agentName: 'proof', reconnectSecret: secret, reconnectProof: 'forged' }) + '\n');
+  raw.write(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: TOKEN, agentKey: 'proofagent_1', agentName: 'proof', reconnectSecret: secret, reconnectProof: 'forged' }) + '\n');
   const welcome = await new Promise<string>((r) => raw.once('data', (d) => r(String(d))));
   assert.deepEqual(JSON.parse(welcome.trim()).browser, await identifyBrowser(process.platform, process.pid));
   const announced = await nextMsg((m) => m.t === 'agent' && m.agentKey === 'proofagent_1' && m.connected === true);
@@ -176,19 +176,23 @@ test('the welcome names the broker version, and a client with an unknown protoco
   await c.connect();
   assert.equal(c.brokerVersion, OVERTAKE_VERSION);
   c.close();
-  for (const protocol of [0, PROTOCOL_VERSION + 1]) {
+  // 1 is what MCP servers of 0.2.0 and earlier speak: they are refused, and told why, at once.
+  for (const protocol of [0, 1, PROTOCOL_VERSION + 1]) {
     const s = net.connect(sock);
     await new Promise((r) => s.on('connect', r));
+    const closed = new Promise((r) => s.once('close', r));
     s.write(JSON.stringify({ t: 'hello', protocol, token: TOKEN, agentKey: `proto_${protocol}_x`, agentName: 'p' }) + '\n');
     const reply = JSON.parse(await new Promise<string>((r) => s.once('data', (d) => r(String(d)))));
     assert.equal(reply.t, 'bye');
     assert.match(reply.error.message, new RegExp(`Protocol ${protocol} unsupported; broker ${OVERTAKE_VERSION.replaceAll('.', '\\.')} speaks .*Restart the agent session`));
+    // The broker ends the connection: a client waiting for a welcome is not left hanging.
+    await Promise.race([closed, new Promise((_, reject) => setTimeout(() => reject(new Error('the broker kept the connection open')), 5000).unref())]);
     s.destroy();
   }
 });
 
 test('an extension that is not an installed release gets the update state, development mode, no checks', async () => {
-  toBroker({ t: 'ready', extensionVersion: 'test', protocol: 1, layout: 'dev' });
+  toBroker({ t: 'ready', extensionVersion: 'test', protocol: PROTOCOL_VERSION, layout: 'dev' });
   const m = await nextMsg((x) => x.t === 'update');
   const state = m.state as { mode: string; version: string; status: string };
   assert.equal(state.mode, 'dev', 'the broker runs from the checkout, not from versions/');

@@ -46,6 +46,11 @@ const DENY: Record<string, string> = {
   'Memory.getBrowserSamplingProfile': 'samples memory of the whole browser, not the tab',
   'Tracing.requestMemoryDump': 'dumps the memory of every browser process, not the tab',
   'Cast.startDesktopMirroring': 'mirrors the user\'s whole desktop',
+  // chrome.debugger does not expose these today; denied so a Chrome that does cannot turn off
+  // certificate checks for the whole browser.
+  'Security.setIgnoreCertificateErrors': 'turns off certificate checks for the whole browser',
+  'Security.setOverrideCertificateErrors': 'lets the agent accept invalid certificates; the user decides on Chrome\'s warning page',
+  'Security.handleCertificateError': 'accepts an invalid certificate; the user decides on Chrome\'s warning page',
   // In older Chrome versions only.
   'Browser.addPrivacySandboxEnrollmentOverride': 'changes Privacy Sandbox enrollment for the whole browser',
   'Browser.addPrivacySandboxCoordinatorKeyConfig': 'changes Privacy Sandbox keys for the whole user profile',

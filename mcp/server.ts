@@ -338,14 +338,15 @@ server.registerTool('browser_snapshot', {
 }));
 
 server.registerTool('browser_screenshot', {
-  description: 'Screenshot via CDP Page.captureScreenshot: viewport (default), fullPage, or one element. For visual checks; to read data use browser_evaluate or browser_run. The image is in CSS pixels, the units click coordinates use (pass hiDpi for device pixels; a pinch-zoomed viewport is captured as it is; scale in the result is image pixels per CSS pixel). The Overtake overlay is hidden from the capture unless includeOverlay. Optionally saves to an absolute path (owner-only file; not into home dot-folders, ~/Library or the Overtake state folder). Without a path a large image is saved under ~/.overtake/captures.',
+  description: 'Screenshot via CDP Page.captureScreenshot: viewport (default), fullPage, or one element. For visual checks; to read data use browser_evaluate or browser_run. The image is in CSS pixels, the units click coordinates use (pass hiDpi for device pixels; a pinch-zoomed viewport is captured as it is; scale in the result is image pixels per CSS pixel). The Overtake overlay is hidden from the capture unless includeOverlay. Optionally saves to an absolute path (owner-only file; refuses an existing file unless overwrite is true, and any "." file or folder under the home folder, ~/Library and the Overtake state folder). Without a path a large image is saved under ~/.overtake/captures.',
   inputSchema: {
     tabId, fullPage: z.boolean().default(false), target: target.optional(), format: z.enum(['png', 'jpeg', 'webp']).default('png'), quality: z.number().int().min(1).max(100).optional(),
     path: z.string().optional().describe('Absolute file path to save the image. With a path, the image is not also returned inline unless inline is true (saves context).'),
+    overwrite: z.boolean().optional().describe('Replace an existing file at path. Default false.'),
     inline: z.boolean().optional().describe('Return the image inline. Default: true without path, false with path.'), includeOverlay: z.boolean().default(false),
     hiDpi: z.boolean().default(false).describe('Capture in device pixels (sharper on HiDPI screens); divide image coordinates by scale before clicking.'),
   },
-}, wrap(async (a: { tabId: number; fullPage: boolean; target?: string; format: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; inline?: boolean; includeOverlay: boolean; hiDpi: boolean }) => {
+}, wrap(async (a: { tabId: number; fullPage: boolean; target?: string; format: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; inline?: boolean; includeOverlay: boolean; hiDpi: boolean }) => {
   const r = await engine.screenshot(a.tabId, a);
   const meta = { mimeType: r.mimeType, bytes: r.bytes, savedTo: r.savedTo, viewport: r.viewport, contentSize: r.contentSize, clip: r.clip, fullPage: r.fullPage, scale: r.scale };
   const content: Content[] = [{ type: 'text', text: JSON.stringify(meta) }];
@@ -447,7 +448,7 @@ server.registerTool('browser_report', {
     'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
     'start: begin on this tab with title (and bugId, environment, preconditions, expected, actual). step: call BEFORE doing each step, with step (a short title) and how (what a person does, in plain words, with the details that matter, e.g. "normal reload, not a hard reload"); without how, the report lists your actions. The previous step is closed with its requests (with requestIds) and a screenshot, and returned.',
     'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step.',
-    'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder, not inside home dot-folders, ~/Library or the Overtake state folder; default ~/.overtake/reports).',
+    'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder, not inside any "." folder under the home folder, ~/Library or the Overtake state folder; default ~/.overtake/reports).',
     'Refer to requests by requestId; never type request details yourself. The report labels your words as yours and the requests and screenshots as captured.',
   ].join(' '),
   inputSchema: {
@@ -560,7 +561,7 @@ server.registerTool('browser_upload', {
 }, wrap(async (a: { tabId: number; target: string; files: string[]; label?: string }) => engine.upload(a.tabId, a.target, a.files, a.label)));
 
 server.registerTool('browser_downloads', {
-  description: 'Downloads started from your Space. list; wait (for downloadId, or the newest download started since sinceMs, default the last 15 s) until it completes; save (copy a completed download to an absolute path; refuses an existing file unless overwrite is true, and home dot-folders, ~/Library and the Overtake state folder). Files land in the user\'s normal download folder first.',
+  description: 'Downloads started from your Space. list; wait (for downloadId, or the newest download started since sinceMs, default the last 15 s) until it completes; save (copy a completed download to an absolute path; refuses an existing file unless overwrite is true, and any "." file or folder under the home folder, ~/Library and the Overtake state folder). Files land in the user\'s normal download folder first.',
   inputSchema: {
     spaceId, action: z.enum(['list', 'wait', 'save']).default('list'), downloadId: z.number().int().optional(),
     sinceMs: z.number().int().optional().describe('Epoch ms; wait picks the newest download started after this.'),
@@ -586,13 +587,14 @@ server.registerTool('browser_emulate', {
 }, wrap(async (a: { tabId: number } & Record<string, unknown>) => engine.emulate(a.tabId, a as Parameters<Engine['emulate']>[1])));
 
 server.registerTool('browser_trace', {
-  description: 'Performance tracing: start, then stop to save a Chrome trace JSON (loadable in DevTools Performance) with a metrics summary. path: absolute file (same location rules as browser_screenshot); default ~/.overtake/captures.',
+  description: 'Performance tracing: start, then stop to save a Chrome trace JSON (loadable in DevTools Performance) with a metrics summary. path: absolute file (same location rules as browser_screenshot; an existing file is refused unless overwrite is true, and the trace keeps running for a retry; if the path fails once the trace has ended, it is saved under ~/.overtake/captures with a warning); default ~/.overtake/captures.',
   inputSchema: {
     tabId, action: z.enum(['start', 'stop']),
     categories: z.array(z.string()).optional().describe('Trace categories (default: the page timeline). Only categories about the page itself are accepted: devtools.timeline, disabled-by-default-devtools.timeline, disabled-by-default-devtools.timeline.frame, disabled-by-default-devtools.timeline.stack, disabled-by-default-v8.cpu_profiler, v8.execute, v8, blink.user_timing, blink.console, loading, latencyInfo.'),
     path: z.string().optional(),
+    overwrite: z.boolean().optional().describe('stop: replace an existing file at path. Default false.'),
   },
-}, wrap(async (a: { tabId: number; action: 'start' | 'stop'; categories?: string[]; path?: string }) => (a.action === 'start' ? engine.traceStart(a.tabId, a.categories) : engine.traceStop(a.tabId, a.path))));
+}, wrap(async (a: { tabId: number; action: 'start' | 'stop'; categories?: string[]; path?: string; overwrite?: boolean }) => (a.action === 'start' ? engine.traceStart(a.tabId, a.categories) : engine.traceStop(a.tabId, a.path, !!a.overwrite))));
 
 server.registerTool('browser_debug', {
   description: 'JavaScript debugger: enable, set_breakpoint (url|urlRegex + 1-based line, optional condition), remove_breakpoint, pause, resume, step_over, step_into, step_out, state (call frames + locals), evaluate (on the top paused frame), disable.',
