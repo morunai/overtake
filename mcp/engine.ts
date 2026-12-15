@@ -6,7 +6,7 @@
 import { writeFile, mkdir, stat, copyFile } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { checkHostPath, writeCaptureFile } from './path-guard.ts';
+import { checkHostPath, checkPageUrl, writeCaptureFile } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { buildSnapshot, frameKey, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
@@ -1168,6 +1168,7 @@ export class Engine {
   // Navigation and waiting
 
   async navigate(tabId: number, url: string, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string } = {}) {
+    checkPageUrl(url);
     return this.action(tabId, async (t) => {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       const started = Date.now();
@@ -3183,6 +3184,7 @@ export class Engine {
     // Local files named in a command are read by the browser for the page: same rule as browser_upload.
     const named = method === 'DOM.setFileInputFiles' ? params.files : method === 'Input.dispatchDragEvent' ? (params.data as { files?: unknown } | undefined)?.files : undefined;
     if (Array.isArray(named)) for (const f of named) if (typeof f === 'string') checkHostPath(f, 'read');
+    if (method === 'Page.navigate') checkPageUrl(params.url);
     const own = !sessionId && (method === 'Emulation.clearDeviceMetricsOverride' || EMULATION_METHODS.includes(EMULATION_ALIASES[method] ?? method));
     const t = own ? this.#tab(tabId) : undefined;
     if (t && method === METRICS) await this.#measureScreen(t);

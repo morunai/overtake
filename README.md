@@ -387,9 +387,12 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   commands, and a folder there may not hold the home or state folder (the page would get every
   file below it). Paths are compared after symlinks, and also by file identity, so another name
   for the same folder (such as `/System/Volumes/Data/Users/...` on macOS) is held to the same
-  rule. To allow a project that lives under a dot-folder, set `OVERTAKE_ALLOW_PATHS` in the MCP
-  server's environment (absolute folders separated by `:`, `;` on Windows). No tool parameter
-  can lift the rule, and the state folder stays protected even then.
+  rule. `browser_navigate`, `browser_tabs` new, `spaces_create` and raw `Page.navigate` refuse
+  `file:` URLs (and `view-source:` of them): a local file opened as a page can open any other
+  file, so serve a local folder over http instead. To allow a project that lives under a
+  dot-folder, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
+  separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state folder
+  stays protected even then.
 - **CDP policy.** Profile-wide cookie access, cache clearing, background service data, web app
   and extension management, and browser shutdown are denied. Raw commands that name a site
   (cookies, storage, IndexedDB, Cache Storage, service workers, permissions, credentialed

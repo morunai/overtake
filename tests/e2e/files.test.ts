@@ -167,3 +167,21 @@ test('host path rules: saves, uploads, raw CDP file commands and report export r
   await assert.rejects(A.call('browser_report', { tabId, action: 'export', dir: join(fakeHome, '.config') }), /not allowed/);
   await assert.rejects(A.call('browser_screenshot', { tabId, path: join(h.home, 'token') }), /not allowed/);
 });
+
+test('browser tools refuse to open a local file as a page', async () => {
+  const secret = `file://${join(fakeHome, '.config', 'secret')}`;
+  const plain = `file://${join(dir, 'a.txt')}`;
+  const tabs = async () => (await A.call('browser_tabs', { action: 'list', spaceId })).tabs.length;
+  const before = await tabs();
+  for (const url of [secret, plain, `FILE://${join(dir, 'a.txt')}`, `view-source:${plain}`]) {
+    await assert.rejects(A.call('browser_navigate', { tabId, url }), /not allowed/, url);
+    await assert.rejects(A.call('browser_cdp', { tabId, method: 'Page.navigate', params: { url } }), /not allowed/, url);
+    await assert.rejects(A.call('browser_tabs', { action: 'new', spaceId, url }), /not allowed/, url);
+    await assert.rejects(A.call('spaces_create', { name: 'file page', url }), /not allowed/, url);
+  }
+  assert.equal(await tabs(), before);
+  // Script on a web page cannot go there either (Chrome refuses it).
+  await A.call('browser_evaluate', { tabId, expression: `location.href = ${JSON.stringify(secret)}; 1` }).catch(() => {});
+  await sleep(500);
+  assert.equal((await A.call('browser_evaluate', { tabId, expression: 'location.protocol' })).value, 'http:');
+});

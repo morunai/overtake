@@ -170,6 +170,19 @@ export function checkHostPath(path: string, mode: PathMode, opts: PathGuardOptio
   }
 }
 
+/** Throws BAD_REQUEST when url would open a local file as a page (file:, or view-source: of one).
+ *  Not only protected files: from any file: page, script and links reach every other file on the
+ *  computer (a folder listing links to its parent), so no file: page is safe to hand an agent.
+ *  Chrome ignores tabs and newlines in a URL and spaces before it, and schemes are case-blind. */
+export function checkPageUrl(url: unknown): void {
+  if (typeof url !== 'string') return;
+  let s = url.replace(/[\t\n\r]/g, '').replace(/^[\x00-\x20]+/, '').toLowerCase();
+  while (s.startsWith('view-source:')) s = s.slice('view-source:'.length).replace(/^[\x00-\x20]+/, '');
+  if (s.startsWith('file:')) {
+    throw new OvertakeError(ErrorCode.BAD_REQUEST, `${url.slice(0, 200)} is not allowed: a local file opened as a page can open any other file on this computer. Serve the folder over http (for example npx serve <folder>) and open that, or use browser_upload to give a file to a page.`);
+  }
+}
+
 /** Write bytes for a capture (screenshot, trace) that has no user-given path: under the Overtake
  *  state folder, owner-only, and never over an existing file. Returns the path. */
 export function writeCaptureFile(name: string, data: string | Uint8Array, home = overtakeHome()): string {

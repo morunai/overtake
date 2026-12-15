@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, realpathSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkHostPath, writeCaptureFile } from '../../mcp/path-guard.ts';
+import { checkHostPath, checkPageUrl, writeCaptureFile } from '../../mcp/path-guard.ts';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'pg-')));
 const home = join(root, 'home');
@@ -107,6 +107,16 @@ test('default captures are owner-only, private folder, and never replace a file'
   assert.equal(statSync(join(h, 'captures')).mode & 0o777, 0o700);
   assert.throws(() => writeCaptureFile('shot.png', Buffer.from('y'), h), /EEXIST/);
   ok(f, 'read', { home, overtakeHome: h, allow: [] });
+});
+
+test('local files cannot be opened as pages, in any spelling Chrome accepts', () => {
+  for (const u of ['file:///etc/hosts', `file://${home}/Documents/a.html`, 'FILE:///x', ' \tfile:///x', 'fi\nle:///x', 'file:/x', 'file://localhost/x',
+    'view-source:file:///x', 'VIEW-SOURCE: file:///x', 'view-source:view-source:file:///x']) {
+    assert.throws(() => checkPageUrl(u), /not allowed/, JSON.stringify(u));
+  }
+  for (const u of ['https://example.com/file:///x', 'about:blank', 'data:text/html,file:', 'view-source:https://example.com/', 'chrome://newtab/', 'http://file/', undefined]) {
+    assert.doesNotThrow(() => checkPageUrl(u), JSON.stringify(u));
+  }
 });
 
 test('cleanup', () => rmSync(root, { recursive: true, force: true }));

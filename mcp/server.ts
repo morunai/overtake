@@ -9,7 +9,7 @@ import { BrokerClient } from './broker-client.ts';
 import { Engine, DEVICES } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { readScriptFile, runScript, scriptName } from './run.ts';
-import { checkHostPath } from './path-guard.ts';
+import { checkHostPath, checkPageUrl } from './path-guard.ts';
 import { isAbsolute } from 'node:path';
 import { Reports } from './report.ts';
 import { Recorder } from './recorder.ts';
@@ -229,6 +229,7 @@ server.registerTool('spaces_create', {
   description: 'Create an agent Space: a dedicated Chrome window (opened without stealing focus) owned by you, with one tab. Returns spaceId and tabId. Note: Spaces share the Chrome profile (cookies/logins).',
   inputSchema: { name: z.string().min(1).max(80).describe('Unique, descriptive goal name.'), url: z.string().optional().describe('Initial URL (default about:blank).') },
 }, wrap(async ({ name, url }: { name: string; url?: string }) => {
+  checkPageUrl(url);
   const s = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>('spaces.create', { name, url });
   return { ...s, tabId: s.tabs[0]?.tabId };
 }));
@@ -280,7 +281,9 @@ server.registerTool('browser_tabs', {
   };
   switch (a.action) {
     case 'list': return client.request('tabs.list', { spaceId: need(a.spaceId, 'spaceId') });
-    case 'new': return client.request('tabs.create', { spaceId: need(a.spaceId, 'spaceId'), url: a.url });
+    case 'new':
+      checkPageUrl(a.url);
+      return client.request('tabs.create', { spaceId: need(a.spaceId, 'spaceId'), url: a.url });
     case 'close': return client.request('tabs.close', { tabId: need(a.tabId, 'tabId') });
     case 'select': return client.request('tabs.activate', { tabId: need(a.tabId, 'tabId') });
     case 'adopt': return client.request('tabs.adopt', { tabId: need(a.tabId, 'tabId') });
