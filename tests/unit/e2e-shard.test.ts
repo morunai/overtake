@@ -65,23 +65,44 @@ test('shard numbers are whole numbers from 1 to the total', () => {
   }
 });
 
-test('ci.yml runs every shard: each sharded e2e job lists shards 1..N and passes N as the total', () => {
+test('ci.yml runs every file of every pass: a sharded pass lists shards 1..N once each, an unsharded pass is one job', () => {
   const yml = readFileSync(join(root, '.github', 'workflows', 'ci.yml'), 'utf8');
   const jobs = yml.split(/^jobs:\n/m)[1].split(/^(?=  [a-z0-9-]+:\n)/m);
   // The jobs that run the e2e steps (defined under `e2e` as &e2e-steps, reused as *e2e-steps).
-  const sharded = jobs.filter((j) => /^    steps: [&*]e2e-steps$/m.test(j));
-  assert.ok(sharded.length >= 3, 'expected the e2e, e2e-extra and Brave macOS jobs');
-  for (const job of sharded) {
+  const e2eJobs = jobs.filter((j) => /^    steps: [&*]e2e-steps$/m.test(j));
+  assert.ok(e2eJobs.length >= 3, 'expected the e2e, e2e-extra and Brave macOS jobs');
+  let shardedPasses = 0;
+  for (const job of e2eJobs) {
     const name = job.match(/^  ([a-z0-9-]+):/)![1];
-    const shards = job.match(/^\s+shard: \[([\d, ]+)\]$/m);
-    const total = job.match(/^\s+E2E_SHARD_TOTAL: '?(\d+)'?$/m);
-    assert.ok(shards && total, `${name}: shard matrix or E2E_SHARD_TOTAL missing`);
-    const n = Number(total[1]);
-    assert.deepEqual(shards[1].split(',').map((s) => Number(s.trim())), Array.from({ length: n }, (_, i) => i + 1), name);
-    assert.match(job, /E2E_SHARD: \$\{\{ matrix\.shard \}\}/, name);
-    assert.ok(job.includes(`name: E2E \${{ matrix.target.label }} (\${{ matrix.shard }}/${n})`), `${name}: job name`);
+    // Each job passes its matrix entry's shard and total (1 of 1 when the entry has none) and
+    // names the shard only when there is one.
+    assert.match(job, /^      E2E_SHARD: \$\{\{ matrix\.shard \|\| 1 \}\}$/m, name);
+    assert.match(job, /^      E2E_SHARD_TOTAL: \$\{\{ matrix\.shards \|\| 1 \}\}$/m, name);
+    assert.ok(job.includes("name: E2E ${{ matrix.label }}${{ matrix.shards && format(' ({0}/{1})', matrix.shard, matrix.shards) || '' }}"), `${name}: job name`);
+    assert.doesNotMatch(job, /^\s+shard: \[/m, `${name}: shards are listed per include entry`);
+    const entries = [...job.matchAll(/^          - \{ (.*) \}$/gm)].map((m) => m[1]);
+    assert.ok(entries.length > 0, `${name}: no matrix entries`);
+    const passes = new Map<string, { shard?: number; shards?: number }[]>();
+    for (const e of entries) {
+      const shard = e.match(/\bshard: (\d+)/)?.[1];
+      const shards = e.match(/\bshards: (\d+)/)?.[1];
+      const key = e.replace(/, shards?: \d+/g, '');
+      if (!passes.has(key)) passes.set(key, []);
+      passes.get(key)!.push({ shard: shard ? Number(shard) : undefined, shards: shards ? Number(shards) : undefined });
+    }
+    for (const [pass, list] of passes) {
+      const n = list[0].shards;
+      if (n === undefined) {
+        assert.deepEqual(list, [{ shard: undefined, shards: undefined }], `${name}: ${pass} runs once, with all files`);
+        continue;
+      }
+      shardedPasses++;
+      assert.ok(list.every((x) => x.shards === n), `${name}: ${pass}: one shard total`);
+      assert.deepEqual(list.map((x) => x.shard).sort(), Array.from({ length: n }, (_, i) => i + 1), `${name}: ${pass}: shards 1..${n}, once each`);
+    }
   }
-  // The e2e steps run the sharded runner, never the whole suite.
+  assert.ok(shardedPasses >= 1, 'no sharded pass');
+  // Every e2e job runs the runner with the file-level retry, never the plain suite.
   assert.doesNotMatch(yml, /npm run test:e2e(?!:ci)/);
 });
 
