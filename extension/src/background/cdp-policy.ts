@@ -2,6 +2,7 @@
 // authority: the MCP server validates too, but cannot be trusted to.
 
 import { ErrorCode, OvertakeError, INPUT_METHODS } from '../../../shared/protocol.ts';
+import { KNOWN_CDP_METHODS } from './cdp-known-methods.ts';
 
 const METHOD_RE = /^[A-Z][A-Za-z]{1,40}\.[a-z][A-Za-z]{1,60}$/;
 
@@ -32,6 +33,22 @@ const DENY: Record<string, string> = {
   'Browser.resetPermissions': 'resets site permissions for the whole user profile',
   'ServiceWorker.stopAllWorkers': 'stops service workers of every site in the user profile',
   'Browser.cancelDownload': 'cancels downloads anywhere in the user profile, including the user\'s own',
+  'Browser.executeBrowserCommand': 'runs browser UI commands outside the tab',
+  'Browser.getBrowserCommandLine': 'reveals how the user\'s browser was started',
+  'Target.createBrowserContext': 'browser contexts are browser-wide; tabs are created inside the owned Space',
+  'Target.disposeBrowserContext': 'browser contexts are browser-wide',
+  'Target.getBrowserContexts': 'lists browser-wide contexts',
+  'Target.sendMessageToTarget': 'it carries a command inside its params, which would skip every check here; use sessionId',
+  'Target.setRemoteLocations': 'changes browser-wide network port forwarding',
+  'Network.enableDeviceBoundSessions': 'changes device-bound session handling for the whole user profile',
+  'Network.deleteDeviceBoundSession': 'deletes a device-bound session of any site in the user profile',
+  'Memory.getBrowserSamplingProfile': 'samples memory of the whole browser, not the tab',
+  'Cast.startDesktopMirroring': 'mirrors the user\'s whole desktop',
+  // In older Chrome versions only.
+  'Browser.addPrivacySandboxEnrollmentOverride': 'changes Privacy Sandbox enrollment for the whole browser',
+  'Browser.addPrivacySandboxCoordinatorKeyConfig': 'changes Privacy Sandbox keys for the whole user profile',
+  'Network.setIPProtectionProxyBypassEnabled': 'changes IP Protection for the whole user profile',
+  'Network.setRequestInterception': 'it is not stopped when the human takes over, so the human\'s requests would hang; use Fetch.enable',
 };
 
 /**
@@ -261,8 +278,15 @@ export function checkCdpMethod(method: unknown, params: unknown): PolicyResult {
   if (!scoped && !UNSCOPED.has(method) && SCOPED_DOMAINS.has(domain)) {
     throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed: it is not known to stay within the tab's own site.`);
   }
+  // Last: a method this version has never reviewed (Chrome adds some every release) is refused,
+  // so a profile-wide method added later cannot be reached until it is listed or denied here.
+  if (!KNOWN_CDP_METHODS.has(method)) {
+    throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not known to this Overtake version; update Overtake.`);
+  }
   return { input: INPUT_METHODS.has(method), scoped };
 }
 
 export const DENIED_METHODS = Object.keys(DENY);
 export const DENIED_DOMAINS = Object.keys(DENY_DOMAINS);
+/** Methods the site-scope checks know about: each must also be in KNOWN_CDP_METHODS. */
+export const SITE_CHECKED_METHODS = [...Object.keys(SCOPED), ...UNSCOPED];
