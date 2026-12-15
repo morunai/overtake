@@ -140,7 +140,7 @@ function short(v: unknown, n = 60): string {
 
 type Opts = Record<string, unknown> | undefined;
 type Call = { id: number; op: string; args?: unknown[]; undef?: number[]; line?: number };
-type Where = { step?: number; op?: string; line?: number };
+type Where = { step: number; op?: string; line?: number };
 
 export async function runScript(engine: Engine, client: BrokerClient, o: RunOptions): Promise<RunOutcome> {
   const { tabId } = o;
@@ -284,7 +284,8 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       guard?.kill('SIGKILL');
       resolve({ ...r, steps, ms: Date.now() - t0, logs, trail: trail.slice(-MAX_TRAIL), lastActionAt });
     };
-    const hardStop = (code: string, message: string, where: Where = active ?? {}) =>
+    // Between calls, report the next step so "the steps before it ran" stays accurate.
+    const hardStop = (code: string, message: string, where: Where = active ?? { step: steps + 1 }) =>
       finish({ ok: false, hardStop: { code, message }, error: { code, message, ...where } });
     const fail = (error: RunOutcome['error'] & object) => finish({ ok: false, error });
 
