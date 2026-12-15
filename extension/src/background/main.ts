@@ -1174,6 +1174,9 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       checkBetween();
     }
   } catch (e) {
+    // The path is decided now, before the cleanup below waits on anything: a native drag
+    // intercepted from here on is a late one, and the finally cancels it.
+    drag.settle();
     // A failed burst never counts as complete, even if the timer fires during the cleanup below.
     ledger.fail();
     // Worded now: what went to the page before this failure, not the cleanup below.
@@ -1204,8 +1207,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     }
     throw reported;
   } finally {
-    // The path is decided by now, however the burst ended (a failure during the wait for a late
-    // native drag, say): a native drag intercepted from here on is a late one, and is cancelled.
+    // The path is decided by now, however the burst ended: a native drag intercepted from here
+    // on is a late one, and is cancelled.
     drag.settle();
     // Stop intercepting first. Chrome delivers an interception ahead of this reply, so a native
     // drag the page started after the burst decided on its path is known here, and is ended

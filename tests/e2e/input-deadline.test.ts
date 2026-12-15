@@ -44,6 +44,7 @@ async function hookCommands(tabId: number, hook: string) {
       if (args[1].startsWith('Input.dispatch')) hooked.sent.push(args[2].type);
       hooked.commands.push(args[1] === 'Input.setInterceptDrags' ? args[1] + ':' + args[2].enabled
         : args[1] === 'Input.setIgnoreInputEvents' ? args[1] + ':' + args[2].ignore : args[1]);
+      hooked.lastAt = performance.now();
       return (async (args, send) => { ${hook} })(args, (...a) => send.apply(chrome.debugger, a));
     };
   })()`);
@@ -64,11 +65,13 @@ async function unhook(): Promise<Teardown> {
         if (hooked.resumeWait && !hooked.resumed) {
           hooked.resumeWait();
           out.resumed = true;
-          // The burst's end gives the gate back last (setIgnoreInputEvents off), after it turned
-          // interception off and cancelled any late native drag.
+          // The burst's end turns interception off, cancels a late native drag (opening and
+          // closing the gate for it), and gives the gate back last: ended once the last command
+          // is that, after interception went off, and no command followed for a while.
           const ended = () => {
             const off = hooked.commands.lastIndexOf('Input.setInterceptDrags:false');
-            return off >= 0 && hooked.commands.indexOf('Input.setIgnoreInputEvents:false', off) > off;
+            return off >= 0 && hooked.commands.at(-1) === 'Input.setIgnoreInputEvents:false'
+              && hooked.commands.length - 1 > off && performance.now() - hooked.lastAt > 300;
           };
           for (let i = 0; i < 100 && !ended(); i++) await new Promise((r) => hooked.realSetTimeout(r, 20));
           out.ended = ended();
@@ -395,8 +398,7 @@ test('a pointer drag whose release ends the debugger session reports the drag, n
     assert.deepEqual(await h.eval(human, 'window.drag'), { down: 1, up: 1 }, 'the drag reached the page');
     await h.eval(sw, 'hooked.done()');
     const outcome = await dragged.then(() => null, (e: Error) => e);
-    assert.ok(!outcome || !['INPUT_INTERRUPTED', 'TIMEOUT'].includes(code(outcome)!),
-      `the drag completed, but the agent was told: ${outcome?.message}`);
+    assert.equal(outcome, null, `the drag completed, but the agent was told: ${outcome && `${code(outcome)}: ${outcome.message}`}`);
     const sent: string[] = await h.eval(sw, 'hooked.sent');
     assert.equal(sent.at(-1), 'mouseReleased', 'no native drag event after the pointer release');
   } finally {
