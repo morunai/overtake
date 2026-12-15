@@ -29,14 +29,16 @@ const fold = (s: string) => (process.platform === 'darwin' || process.platform =
  *  plus the remaining names. A dangling symlink is followed, so writing through it is seen. */
 function realish(p: string, depth = 0): string {
   const abs = resolve(p);
-  if (depth > 16) return abs;
+  if (depth > 16) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Too many symbolic links to resolve: ${p}`);
   const rest: string[] = [];
   let cur = abs;
   for (;;) {
     try {
       return join(realpathSync.native(cur), ...rest);
-    } catch {
-      // Missing, or a dangling link.
+    } catch (e) {
+      // Missing or dangling is fine; anything else (too many links, no permission) cannot be vouched for.
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Cannot resolve ${p}: ${code ?? (e as Error).message}`);
     }
     let link: string | null = null;
     try {
@@ -44,7 +46,7 @@ function realish(p: string, depth = 0): string {
     } catch {
       // Not there at all.
     }
-    if (link !== null) return join(realish(resolve(dirname(cur), link), depth + 1), ...rest);
+    if (link !== null) return join(realish(resolve(realish(dirname(cur), depth + 1), link), depth + 1), ...rest);
     const up = dirname(cur);
     if (up === cur) return abs;
     rest.unshift(cur.slice(up.length).replace(/^[\\/]+/, ''));
@@ -74,6 +76,8 @@ const OPT_OUT = `If you need it, the user can allow a folder in the MCP server c
 /** Throws BAD_REQUEST when the agent may not read or write this host path. */
 export function checkHostPath(path: string, mode: PathMode, opts: PathGuardOptions = {}): void {
   if (!isAbsolute(path)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Path must be absolute: ${path}`);
+  // "a/../b" means something else once a/ is a symlink; resolving it by name would check the wrong file.
+  if (path.split(/[\\/]/).includes('..')) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Path must not contain "..": ${path}`);
   const real = realish(path);
 
   // Overtake's own state: never writable; readable only where it holds output. The allow list

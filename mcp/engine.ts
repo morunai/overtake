@@ -3226,6 +3226,8 @@ export class Engine {
   async traceStop(tabId: number, path?: string) {
     return this.action(tabId, async (t) => {
       if (!t.tracing) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'No trace is running for this tab.');
+      // Before the trace ends, so a refused path leaves it running for a retry.
+      if (path && isAbsolute(path)) checkHostPath(path, 'write');
       const tr = t.tracing;
       const done = new Promise<void>((resolve) => {
         tr.done = () => resolve();

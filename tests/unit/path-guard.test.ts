@@ -14,7 +14,7 @@ mk(home, '.ssh'); mk(home, '.codex', 'worktrees', 'p'); mk(oh, 'reports', 'x'); 
 writeFileSync(join(home, '.ssh', 'id_ed25519'), 'k'); writeFileSync(join(oh, 'token'), 't');
 const o = { home, overtakeHome: oh, allow: [] as string[] };
 const ok = (p: string, m: 'read' | 'write' = 'write', x = o) => assert.doesNotThrow(() => checkHostPath(p, m, x), p);
-const no = (p: string, m: 'read' | 'write' = 'write', x = o) => assert.throws(() => checkHostPath(p, m, x), /BAD_REQUEST|not allowed/, p);
+const no = (p: string, m: 'read' | 'write' = 'write', x = o) => assert.throws(() => checkHostPath(p, m, x), /not allowed|must not contain/, p);
 const darwin = process.platform === 'darwin';
 
 test('ordinary project and document locations are allowed', () => {
@@ -50,6 +50,12 @@ test('a symlink into a protected folder is refused, also when the target is miss
   no(join(home, 'Documents', 'dangling'), 'write');
   symlinkSync(home + '/.ssh', join(home, 'Documents', 'dir'));
   no(join(home, 'Documents', 'dir', 'authorized_keys'), 'write');
+});
+
+test('a path with ".." is refused, since it would be resolved around a symlink', () => {
+  symlinkSync(join(home, '.ssh'), join(home, 'Documents', 'hop'));
+  no(`${home}/Documents/hop/../x`, 'read');
+  no(`${home}/Documents/../Documents/a.pdf`, 'read');
 });
 
 test('case variants are caught on case-insensitive systems', { skip: !darwin && 'case-sensitive file system' }, () => {
