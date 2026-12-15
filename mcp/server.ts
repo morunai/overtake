@@ -587,7 +587,7 @@ server.registerTool('browser_emulate', {
 }, wrap(async (a: { tabId: number } & Record<string, unknown>) => engine.emulate(a.tabId, a as Parameters<Engine['emulate']>[1])));
 
 server.registerTool('browser_trace', {
-  description: 'Performance tracing: start, then stop to save a Chrome trace JSON (loadable in DevTools Performance) with a metrics summary. path: absolute file (same location rules as browser_screenshot; an existing file is refused unless overwrite is true, and the trace keeps running for a retry); default ~/.overtake/captures.',
+  description: 'Performance tracing: start, then stop to save a Chrome trace JSON (loadable in DevTools Performance) with a metrics summary. path: absolute file (same location rules as browser_screenshot; an existing file is refused unless overwrite is true, and the trace keeps running for a retry; if the path fails once the trace has ended, it is saved under ~/.overtake/captures with a warning); default ~/.overtake/captures.',
   inputSchema: {
     tabId, action: z.enum(['start', 'stop']),
     categories: z.array(z.string()).optional().describe('Trace categories (default: the page timeline). Only categories about the page itself are accepted: devtools.timeline, disabled-by-default-devtools.timeline, disabled-by-default-devtools.timeline.frame, disabled-by-default-devtools.timeline.stack, disabled-by-default-v8.cpu_profiler, v8.execute, v8, blink.user_timing, blink.console, loading, latencyInfo.'),

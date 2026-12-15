@@ -233,9 +233,10 @@ their own. So:
 - 0.3.0 is such a release: it speaks protocol 2 and accepts only 2 (`MIN_PROTOCOL_VERSION`, and
   `protocol.min` in its manifest), because a 0.2.0 server has neither the `browser_run` sandbox
   nor the host path rules of 0.3.0. After the update to 0.3.0, every agent session that was
-  running must be restarted: until then, each Overtake tool call of a 0.2.0 server fails at
-  once with "Protocol 1 unsupported; broker 0.3.0 speaks 2. Restart the agent session." The
-  restarted session runs the 0.3.0 server from `current`.
+  running must be restarted: until then, each tool call of a 0.2.0 server that needs the
+  browser fails at once with "Protocol 1 unsupported; broker 0.3.0 speaks 2. Restart the agent
+  session." (Work a 0.2.0 server does on its own, such as exporting a report it already holds,
+  still runs with 0.2.0's rules.) The restarted session runs the 0.3.0 server from `current`.
 - The broker's welcome carries its version. When an MCP server sees a broker newer than itself,
   it adds one line to its next tool result: "Overtake was updated to X; restart this agent
   session to use the new tools." It never stops working on its own.

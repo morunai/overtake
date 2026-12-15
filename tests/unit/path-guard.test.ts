@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, realpathSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, realpathSync, rmSync, existsSync, readFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile } from '../../mcp/path-guard.ts';
+import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from '../../mcp/path-guard.ts';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'pg-')));
 const home = join(root, 'home');
@@ -182,6 +182,27 @@ test('a chosen screenshot or trace path never replaces a file unless overwrite i
   writeHostFile(join(d, 'new', 'b.png'), 'b', false, o);
   assert.equal(readFileSync(join(d, 'new', 'b.png'), 'utf8'), 'b');
   assert.throws(() => writeHostFile(join(home, 'Desktop', 'proj', '.git', 'x.png'), 'x', true, o), /not allowed/);
+  // A path that cannot hold a file is refused before anything is done with it (a trace keeps running).
+  assert.throws(() => checkHostWrite(join(f, 'trace.json'), false, o), /a folder on its way is a file/);
+  assert.throws(() => checkHostWrite(join(f, 'trace.json'), true, o), /a folder on its way is a file/);
+  assert.throws(() => checkHostWrite(join(d, 'new'), true, o), /is a folder/);
+  // A replaced file is owner-only too, not only a new one.
+  chmodSync(f, 0o644);
+  writeHostFile(f, 'four', true, o);
+  assert.equal(statSync(f).mode & 0o777, 0o600);
+});
+
+test('a trace that has ended is never lost to a path that fails after its check', () => {
+  const caps = join(root, 'ovt-caps');
+  const x = { ...o, overtakeHome: caps };
+  const f = join(mk(home, 'Documents', 'traces'), 't.json');
+  assert.deepEqual(writeHostFileOrCapture(f, '{"a":1}', false, 'trace-1.json', x), { savedTo: f });
+  // A file appeared at the path after the check: it is kept, and the trace goes to captures.
+  const r = writeHostFileOrCapture(f, '{"a":2}', false, 'trace-2.json', x);
+  assert.equal(readFileSync(f, 'utf8'), '{"a":1}');
+  assert.equal(r.savedTo, join(caps, 'captures', 'trace-2.json'));
+  assert.equal(readFileSync(r.savedTo, 'utf8'), '{"a":2}');
+  assert.match(r.warning!, /already exists.*saved to .*trace-2\.json instead/);
 });
 
 test('local files cannot be opened as pages, in any spelling Chrome accepts', () => {

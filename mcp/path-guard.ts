@@ -5,7 +5,7 @@
 // (token, socket, install). Writes are also refused into any "." file or folder deeper under the
 // home folder (project settings that tools run). The opt-out is the user's MCP config, never a
 // tool parameter.
-import { lstatSync, mkdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, fchmodSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { overtakeHome } from '../bridge/paths.ts';
@@ -205,31 +205,54 @@ const exists = (e: unknown, path: string): never => {
   throw e;
 };
 
-/** Throws BAD_REQUEST when the agent may not write path, or when something is already there
- *  (a file, a folder, or a symlink, dangling or not) and overwrite is not set. */
+/** Throws BAD_REQUEST when the agent may not write path, when something is already there (a
+ *  file, a folder, or a symlink, dangling or not) and overwrite is not set, or when the path
+ *  cannot hold a file (it is a folder, or a folder on its way is a file). */
 export function checkHostWrite(path: string, overwrite = false, opts: PathGuardOptions = {}): void {
   checkHostPath(path, 'write', opts);
-  if (overwrite) return;
   try {
     lstatSync(path);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    if (code === 'ENOENT') return;
+    if (code === 'ENOTDIR') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${path} cannot be written: a folder on its way is a file.`);
     throw e;
   }
-  exists({ code: 'EEXIST' }, path);
+  if (!overwrite) exists({ code: 'EEXIST' }, path);
+  if (isFolder(path)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `${path} is a folder; give the path of a file.`);
 }
 
 /** Write bytes to a path the agent chose (screenshot, trace), owner-only, after the path rules.
  *  Never over an existing file unless overwrite is set: the check and the write are one step
- *  (O_EXCL), so a file that appears in between is not replaced either. */
+ *  (O_EXCL), so a file that appears in between is not replaced either. A replaced file is made
+ *  owner-only too (the mode given to open applies only to a new file). */
 export function writeHostFile(path: string, data: string | Uint8Array, overwrite = false, opts: PathGuardOptions = {}): void {
   checkHostPath(path, 'write', opts);
   mkdirSync(dirname(path), { recursive: true });
+  let fd: number;
   try {
-    writeFileSync(path, data, { mode: 0o600, flag: overwrite ? 'w' : 'wx' });
+    fd = openSync(path, overwrite ? 'w' : 'wx', 0o600);
   } catch (e) {
-    exists(e, path);
+    return exists(e, path);
+  }
+  try {
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, data);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** For output that cannot be made again (a trace that has ended): written to path as
+ *  writeHostFile does, or, when that fails after the checks before it (a file appeared there,
+ *  the disk refused), to the captures folder, with a warning that says why. */
+export function writeHostFileOrCapture(path: string, data: string | Uint8Array, overwrite: boolean, captureName: string, opts: PathGuardOptions = {}): { savedTo: string; warning?: string } {
+  try {
+    writeHostFile(path, data, overwrite, opts);
+    return { savedTo: path };
+  } catch (e) {
+    const savedTo = writeCaptureFile(captureName, data, opts.overtakeHome);
+    return { savedTo, warning: `${path} could not be written (${(e as Error).message}); saved to ${savedTo} instead.` };
   }
 }
 

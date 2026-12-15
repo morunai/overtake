@@ -6,7 +6,7 @@
 import { mkdir, stat, copyFile } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile } from './path-guard.ts';
+import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { buildSnapshot, frameKey, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
@@ -3294,16 +3294,13 @@ export class Engine {
       const events = tr.chunks.map((c) => JSON.parse(c) as { name?: string; dur?: number; cat?: string });
       const metrics = await this.cdp<{ metrics: { name: string; value: number }[] }>(tabId, 'Performance.getMetrics').catch(() => ({ metrics: [] }));
       const body = JSON.stringify({ traceEvents: events });
-      let out: string;
-      if (path && isAbsolute(path)) {
-        writeHostFile(path, body, overwrite);
-        out = path;
-      } else {
-        out = writeCaptureFile(`overtake-trace-${tabId}-${Date.now()}.json`, body);
-      }
+      const name = `overtake-trace-${tabId}-${Date.now()}.json`;
+      // The trace has ended and cannot be made again: if the path fails after the check above (a
+      // file appeared there meanwhile, the disk refused), it goes to the captures folder instead.
+      const { savedTo: out, warning } = path && isAbsolute(path) ? writeHostFileOrCapture(path, body, overwrite, name) : { savedTo: writeCaptureFile(name, body), warning: undefined };
       const longTasks = events.filter((e) => e.name === 'RunTask' && (e.dur ?? 0) > 50_000).length;
       const pick = ['JSHeapUsedSize', 'Nodes', 'LayoutCount', 'RecalcStyleCount', 'ScriptDuration', 'TaskDuration'];
-      return { savedTo: out, eventCount: events.length, longTasksOver50ms: longTasks, metrics: Object.fromEntries(metrics.metrics.filter((m) => pick.includes(m.name)).map((m) => [m.name, m.value])), note: 'Open the file in Chrome DevTools > Performance > Load profile.' };
+      return { savedTo: out, ...(warning ? { warning } : {}), eventCount: events.length, longTasksOver50ms: longTasks, metrics: Object.fromEntries(metrics.metrics.filter((m) => pick.includes(m.name)).map((m) => [m.name, m.value])), note: 'Open the file in Chrome DevTools > Performance > Load profile.' };
     });
   }
 
