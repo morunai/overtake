@@ -102,8 +102,8 @@ process.on('exit', () => {
 
 // Flags of the script process. node:sqlite opens files without asking the permission model, so
 // it is switched off; trace files (written to the working folder on some Node 24 releases) go
-// nowhere.
-export const SANDBOX_FLAGS = ['--permission', '--no-experimental-sqlite', '--trace-event-file-pattern=/dev/null', '--max-old-space-size=256'];
+// nowhere; V8 flags cannot change once the process has started (some make V8 write files).
+export const SANDBOX_FLAGS = ['--permission', '--no-experimental-sqlite', '--trace-event-file-pattern=/dev/null', '--freeze-flags-after-init', '--max-old-space-size=256'];
 // A message from the script process longer than this fails the run (it would otherwise be held
 // in the server's memory however large it grows).
 const MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
@@ -240,6 +240,9 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       // Empty, and NODE_V8_COVERAGE set to undefined: Node copies that one variable from this
       // process into a child's environment unless the environment names it.
       env: { NODE_V8_COVERAGE: undefined },
+      // Not the server's working folder: the script has no use for its path, and a core dump
+      // the system writes to the working folder of a crashed process goes nowhere.
+      cwd: '/',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (e) {
@@ -250,11 +253,12 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
   worker.once('exit', () => liveChildren.delete(worker));
   worker.once('error', () => liveChildren.delete(worker));
   const guard = worker.pid ? watchdog(worker.pid) : null;
-  // Only the start of stderr is kept, to explain a process that could not start.
+  // Only the start of stderr is kept, to explain a process that could not start or ran out of
+  // memory.
   let stderr = '';
   worker.stderr!.setEncoding('utf8');
   worker.stderr!.on('data', (d: string) => {
-    if (stderr.length < 2000) stderr += d;
+    if (stderr.length < 8000) stderr += d;
   });
   worker.stdin!.on('error', () => {}); // the process died: its exit fails the run
   const send = (m: object) => {
@@ -397,6 +401,8 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     // On close, not exit: by then every line the child wrote has been read.
     worker.on('close', (code, signal) => {
       const why = /SANDBOX_UNAVAILABLE[^\n]*|bad option[^\n]*/.exec(stderr)?.[0];
+      // Name the common case: the script went over its 256 MB heap.
+      if (!why && /heap out of memory/.test(stderr)) return fail({ code: 'SCRIPT_ERROR', message: 'The script ran out of memory (JS heap out of memory).', ...(active ?? { step: steps }) });
       fail({ code: why ? 'SANDBOX_UNAVAILABLE' : 'SCRIPT_ERROR', message: `The script process exited (${code ?? signal})${why ? `: ${why}` : ''}.`, ...(active ?? { step: steps }) });
     });
     send({ type: 'start', code: o.code, filename: o.filename, args: o.args ?? null });

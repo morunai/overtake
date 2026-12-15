@@ -235,6 +235,85 @@ test('an escaped script cannot signal other processes', async () => {
   assert.deepEqual(r.end?.value, ['ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED']);
 });
 
+test('an escaped script cannot open the inspector of another process', async () => {
+  // SIGUSR1 opens the inspector of a Node process and ends most other programs: a sleep here.
+  const victim = spawn('sleep', ['30'], { stdio: 'ignore' });
+  try {
+    const r = await runInChild(`${HOST}
+      try { process._debugProcess(${victim.pid}); return 'ran'; } catch (e) { return e.code; }`);
+    assert.equal(r.end?.value, 'ERR_ACCESS_DENIED');
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(alive(victim.pid!), 'the other process was signalled');
+  } finally {
+    victim.kill('SIGKILL');
+  }
+});
+
+test('an escaped script cannot set V8 flags that write files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ovt-sbx-v8-'));
+  try {
+    const r = await runInChild(`${HOST}
+      const v8 = process.getBuiltinModule('node:v8');
+      let out;
+      try { v8.setFlagsFromString(${JSON.stringify(`--trace-turbo-path=${dir}`)}); v8.setFlagsFromString('--trace-turbo'); out = 'set'; } catch (e) { out = e.code; }
+      function hot(x) { return x * 2 + 1; }
+      let s = 0; for (let i = 0; i < 3e6; i++) s += hot(i);
+      return out;`);
+    assert.equal(r.end?.value, 'ERR_ACCESS_DENIED');
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('V8 flags are frozen in the script process even without the API guard', async () => {
+  // The second layer: --freeze-flags-after-init stops the process instead of setting the flag.
+  const dir = mkdtempSync(join(tmpdir(), 'ovt-sbx-v8f-'));
+  try {
+    const code = `require('node:v8').setFlagsFromString('--trace-turbo'); function hot(x) { return x + 1; } let s = 0; for (let i = 0; i < 3e6; i++) s += hot(i); console.log('ran');`;
+    const r = await new Promise<{ status: number | null; out: string }>((resolve) => {
+      const c = spawn(process.execPath, [...SANDBOX_FLAGS, '-e', code], { env: {}, cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] });
+      let out = '';
+      c.stdout.on('data', (d) => (out += d));
+      c.on('close', (status) => resolve({ status, out }));
+    });
+    assert.notEqual(r.status, 0);
+    assert.doesNotMatch(r.out, /ran/);
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an escaped script cannot choose where a diagnostic report is written', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ovt-sbx-rep-'));
+  try {
+    const r = await runInChild(`${HOST}
+      try {
+        process.report.directory = ${JSON.stringify(dir)};
+        process.report.filename = 'report.json';
+        process.report.reportOnFatalError = true;
+        process.report.reportOnUncaughtException = true;
+      } catch {}
+      log(String(process.report.reportOnFatalError) + ' ' + String(process.report.directory));
+      const a = []; for (;;) a.push({ x: Math.random(), y: 'r' + Math.random() });`);
+    assert.equal(r.end, undefined);
+    assert.deepEqual(r.logs, ['undefined undefined']);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a script that runs out of memory says so, and the process does not run in the server folder', async () => {
+  const r = await runScript(fakeEngine(), fakeClient, { tabId: 1, code: `${HOST} log(process.cwd()); const a = []; for (;;) a.push({ x: Math.random(), y: 'm' + Math.random() });`, filename: 'a.js', timeoutMs: 30000, maxSteps: 50 });
+  assert.equal(r.ok, false);
+  assert.equal(r.error?.code, 'SCRIPT_ERROR');
+  assert.match(r.error!.message, /out of memory/);
+  assert.deepEqual(r.logs, ['/']);
+});
+
 test('arguments keep null and undefined apart', async () => {
   const seen: unknown[] = [];
   const engine = fakeEngine({

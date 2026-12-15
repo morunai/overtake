@@ -29,8 +29,15 @@ if (!sandboxed()) {
   process.stderr.write('SANDBOX_UNAVAILABLE: the script process was not started with the permission model.\n');
   process.exit(3);
 }
-// The permission model does not cover signals: without this, an escaped script could signal any
-// process of the user (the MCP server, the browser) or lower its priority.
+// What the permission model does not cover, switched off before any script runs:
+// - signals: an escaped script could signal any process of the user (the MCP server, the
+//   browser) or lower its priority. _debugProcess sends SIGUSR1, which opens the inspector of
+//   any Node process (the server included) and ends most other programs.
+// - V8 flags: logging and tracing flags make V8 write files wherever the script says. The server
+//   also starts this process with --freeze-flags-after-init, so any other way of setting one
+//   stops the process instead.
+// - diagnostic reports: their settings choose a folder and file name that Node writes to on a
+//   fatal error, without asking the permission model.
 {
   const denied = () => {
     const e = new Error('Access to this API has been restricted') as Error & { code: string };
@@ -38,9 +45,13 @@ if (!sandboxed()) {
     throw e;
   };
   const os = process.getBuiltinModule('node:os');
-  for (const [obj, key] of [[process, 'kill'], [process, '_kill'], [os, 'setPriority']] as const) {
+  const v8 = process.getBuiltinModule('node:v8');
+  for (const [obj, key] of [[process, 'kill'], [process, '_kill'], [process, '_debugProcess'], [os, 'setPriority'], [v8, 'setFlagsFromString']] as const) {
     Object.defineProperty(obj, key, { value: denied, writable: false, configurable: false });
   }
+  Object.defineProperty(process, 'report', { value: Object.freeze({ getReport: denied, writeReport: denied }), writable: false, configurable: false, enumerable: true });
+  // An ES module view of node:v8, if a script reaches one, then has the same functions.
+  process.getBuiltinModule('node:module').syncBuiltinESMExports();
 }
 const send = (m: object) => {
   process.stdout.write(`${JSON.stringify(m)}\n`);
