@@ -44,6 +44,11 @@ const DENY: Record<string, string> = {
   'Network.deleteDeviceBoundSession': 'deletes a device-bound session of any site in the user profile',
   'Memory.getBrowserSamplingProfile': 'samples memory of the whole browser, not the tab',
   'Cast.startDesktopMirroring': 'mirrors the user\'s whole desktop',
+  // In older Chrome versions only.
+  'Browser.addPrivacySandboxEnrollmentOverride': 'changes Privacy Sandbox enrollment for the whole browser',
+  'Browser.addPrivacySandboxCoordinatorKeyConfig': 'changes Privacy Sandbox keys for the whole user profile',
+  'Network.setIPProtectionProxyBypassEnabled': 'changes IP Protection for the whole user profile',
+  'Network.setRequestInterception': 'it is not stopped when the human takes over, so the human\'s requests would hang; use Fetch.enable',
 };
 
 /**
@@ -283,3 +288,5 @@ export function checkCdpMethod(method: unknown, params: unknown): PolicyResult {
 
 export const DENIED_METHODS = Object.keys(DENY);
 export const DENIED_DOMAINS = Object.keys(DENY_DOMAINS);
+/** Methods the site-scope checks know about: each must also be in KNOWN_CDP_METHODS. */
+export const SITE_CHECKED_METHODS = [...Object.keys(SCOPED), ...UNSCOPED];

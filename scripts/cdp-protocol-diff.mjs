@@ -4,26 +4,34 @@
 //   node scripts/cdp-protocol-diff.mjs                 diff against the pinned revision
 //   node scripts/cdp-protocol-diff.mjs --latest        diff against the newest revision
 //   node scripts/cdp-protocol-diff.mjs --ref <sha>     diff against a given revision
-//   node scripts/cdp-protocol-diff.mjs --latest --write   also rewrite the file
+//   node scripts/cdp-protocol-diff.mjs --history <dir> every revision from the oldest one in the file
+//                                                      to the pinned (or --ref) one, read from a
+//                                                      local clone of ChromeDevTools/devtools-protocol
+//   add --write to any of these to also rewrite the file
 //
-// Methods are only ever added: an older Chrome still has what a later protocol dropped.
-// After adding methods, review the new Browser.*, Network.* and Storage.* ones: any that act
-// beyond the tab belong in the DENY list of cdp-policy.ts.
+// Methods are only ever added: an older Chrome still has what a later protocol dropped. The
+// oldest revision predates the extension's minimum_chrome_version, so --history covers every
+// supported Chrome. After adding methods, review the new ones, Browser.*, Network.*, Storage.*
+// and Target.* first: any that act beyond the tab belong in the DENY list of cdp-policy.ts.
 
+import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const FILE = fileURLToPath(new URL('../extension/src/background/cdp-known-methods.ts', import.meta.url));
 const REPO = 'ChromeDevTools/devtools-protocol';
 const PARTS = ['browser_protocol.json', 'js_protocol.json'];
+const SHA = /^[0-9a-f]{40}$/;
 
 const args = process.argv.slice(2);
 const write = args.includes('--write');
-const refArg = args.indexOf('--ref');
+const argOf = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
 
 const current = readFileSync(FILE, 'utf8');
 const pinned = /^\/\/ Pinned revision: ([0-9a-f]{40})$/m.exec(current)?.[1];
+const oldest = /^\/\/ Oldest revision: ([0-9a-f]{40})\b/m.exec(current)?.[1];
 const known = new Set([...current.matchAll(/^  '([A-Za-z]+\.[A-Za-z]+)',$/gm)].map((m) => m[1]));
+if (!SHA.test(oldest ?? '')) throw new Error('the file has no oldest revision');
 
 async function get(url) {
   const r = await fetch(url, { headers: { 'user-agent': 'overtake-cdp-protocol-diff' } });
@@ -31,33 +39,42 @@ async function get(url) {
   return r;
 }
 
-let ref;
-if (refArg >= 0) ref = args[refArg + 1];
-else if (args.includes('--latest')) ref = (await (await get(`https://api.github.com/repos/${REPO}/commits/master`)).json()).sha;
-else ref = pinned;
-if (!/^[0-9a-f]{40}$/.test(ref ?? '')) throw new Error('need a 40-character revision (--ref <sha>, or a pinned one in the file)');
+let ref = argOf('--ref');
+if (ref === undefined && args.includes('--latest')) ref = (await (await get(`https://api.github.com/repos/${REPO}/commits/master`)).json()).sha;
+ref ??= pinned;
+if (!SHA.test(ref ?? '')) throw new Error('need a 40-character revision (--ref <sha>, or a pinned one in the file)');
 
 const fresh = new Set();
-for (const part of PARTS) {
-  const doc = await (await get(`https://raw.githubusercontent.com/${REPO}/${ref}/json/${part}`)).json();
-  for (const d of doc.domains) for (const c of d.commands ?? []) fresh.add(`${d.domain}.${c.name}`);
+const addDoc = (doc) => { for (const d of doc.domains) for (const c of d.commands ?? []) fresh.add(`${d.domain}.${c.name}`); };
+const history = argOf('--history');
+let revisions = 1;
+if (history) {
+  const git = (...a) => execFileSync('git', ['-C', history, ...a], { encoding: 'utf8', maxBuffer: 1 << 28 });
+  git('merge-base', '--is-ancestor', oldest, ref);
+  const revs = [oldest, ...git('rev-list', '--reverse', `${oldest}..${ref}`, '--', ...PARTS.map((p) => `json/${p}`)).split('\n').filter(Boolean)];
+  for (const r of revs) for (const part of PARTS) addDoc(JSON.parse(git('show', `${r}:json/${part}`)));
+  revisions = revs.length;
+} else {
+  for (const part of PARTS) addDoc(await (await get(`https://raw.githubusercontent.com/${REPO}/${ref}/json/${part}`)).json());
 }
 
 const added = [...fresh].filter((m) => !known.has(m)).sort();
 const gone = [...known].filter((m) => !fresh.has(m)).sort();
-console.log(`revision ${ref}: ${fresh.size} methods; known here: ${known.size}`);
+console.log(`revision ${ref}${history ? ` and ${revisions - 1} before it, back to ${oldest}` : ''}: ${fresh.size} methods; known here: ${known.size}`);
 console.log(`added (${added.length}):\n${added.map((m) => `  + ${m}`).join('\n')}`);
-console.log(`not in this revision, kept (${gone.length}):\n${gone.map((m) => `  = ${m}`).join('\n')}`);
+console.log(`not in ${history ? 'these revisions' : 'this revision'}, kept (${gone.length}):\n${gone.map((m) => `  = ${m}`).join('\n')}`);
 
 if (write) {
   const all = [...new Set([...known, ...fresh])].sort();
   const out = `// Generated by scripts/cdp-protocol-diff.mjs --write. Do not edit by hand.
 //
 // Every command in the Chrome DevTools Protocol (browser_protocol.json and js_protocol.json),
-// as "Domain.method". Raw CDP calls from agents are refused when the method is not listed,
-// so a method Chrome adds later cannot reach the browser until it is reviewed and added here.
-// Methods are never removed: an older Chrome still has what a later protocol dropped.
+// as "Domain.method", in every revision from the oldest one to the pinned one. Raw CDP calls
+// from agents are refused when the method is not listed, so a method Chrome adds later cannot
+// reach the browser until it is reviewed and added here. Methods are never removed: an older
+// Chrome still has what a later protocol dropped.
 //
+// Oldest revision: ${oldest} (r1280070, before Chrome 125, the minimum_chrome_version)
 // Pinned revision: ${ref}
 
 export const KNOWN_CDP_METHODS: ReadonlySet<string> = new Set([

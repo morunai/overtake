@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { checkCdpMethod, checkCdpScope, DENIED_METHODS, DENIED_DOMAINS } from '../../extension/src/background/cdp-policy.ts';
+import { checkCdpMethod, checkCdpScope, DENIED_METHODS, DENIED_DOMAINS, SITE_CHECKED_METHODS } from '../../extension/src/background/cdp-policy.ts';
 import { KNOWN_CDP_METHODS } from '../../extension/src/background/cdp-known-methods.ts';
 
 const TAB = 'http://localhost:8790/checkout?x=1';
@@ -189,9 +189,21 @@ test('cdp known methods: every denied method stays denied', () => {
   assert.ok(DENIED_METHODS.length > 20);
   for (const m of DENIED_METHODS) assert.throws(() => run(m, {}), denied, m);
   for (const d of DENIED_DOMAINS) assert.throws(() => run(`${d}.anything`, {}), denied, d);
-  for (const m of ['Browser.executeBrowserCommand', 'Target.createBrowserContext', 'Cast.startDesktopMirroring', 'Target.sendMessageToTarget']) {
+  for (const m of ['Browser.executeBrowserCommand', 'Target.createBrowserContext', 'Cast.startDesktopMirroring', 'Target.sendMessageToTarget',
+    'Browser.addPrivacySandboxEnrollmentOverride', 'Network.setRequestInterception']) {
     assert.ok(DENIED_METHODS.includes(m), m);
   }
+});
+
+test('cdp known methods: methods of older supported Chrome versions stay known', () => {
+  // Dropped from the protocol after Chrome 125 (the minimum version), still there in it.
+  for (const m of ['Network.setAcceptedEncodings', 'Audits.checkContrast', 'Page.getAdScriptId', 'Database.executeSQL']) {
+    assert.doesNotThrow(() => run(m, {}), m);
+  }
+  assert.doesNotThrow(() => run('Storage.getInterestGroupDetails', { ownerOrigin: 'http://localhost:8790', name: 'g' }));
+  assert.throws(() => run('Storage.getInterestGroupDetails', { ownerOrigin: OTHER, name: 'g' }), denied);
+  // The site-scope lists would be dead entries if the method were refused as unknown.
+  for (const m of SITE_CHECKED_METHODS) assert.ok(KNOWN_CDP_METHODS.has(m), `${m} has a site check but is not in cdp-known-methods.ts`);
 });
 
 /** CDP events the engine listens for: not commands, so not in the known set. */
@@ -223,9 +235,13 @@ test('cdp known methods: every command literal in the engine is in the known lis
   const files = [...sourceFiles(join(root, 'extension', 'src')), ...sourceFiles(join(root, 'mcp')), ...sourceFiles(join(root, 'shared'))]
     .filter((f) => !/cdp-known-methods\.ts$|cdp-policy\.ts$/.test(f));
   const seen = new Set<string>();
+  /** Sent by the engine through the same check (the recorder drives its own headless Chrome). */
+  const engine = new Set<string>();
   for (const f of files) {
     for (const m of readFileSync(f, 'utf8').matchAll(/['"`]([A-Z][A-Za-z]+\.[a-z][A-Za-z]+)['"`]/g)) {
-      if (domains.has(m[1].split('.')[0])) seen.add(m[1]);
+      if (!domains.has(m[1].split('.')[0])) continue;
+      seen.add(m[1]);
+      if (f.startsWith(join(root, 'mcp')) && !f.endsWith('recorder.ts')) engine.add(m[1]);
     }
   }
   assert.ok(seen.size > 60, `found ${seen.size} CDP method literals`);
@@ -233,4 +249,5 @@ test('cdp known methods: every command literal in the engine is in the known lis
     if (EVENTS.has(m)) assert.ok(!KNOWN_CDP_METHODS.has(m), `${m} is an event, not a command`);
     else assert.ok(KNOWN_CDP_METHODS.has(m), `${m} is sent by the engine but missing from cdp-known-methods.ts (or add it to EVENTS if it is an event)`);
   }
+  for (const m of engine) if (!EVENTS.has(m)) assert.ok(!DENIED_METHODS.includes(m), `${m} is sent by the engine but denied`);
 });
