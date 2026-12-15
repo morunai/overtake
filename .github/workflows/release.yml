@@ -2,16 +2,22 @@ name: Release
 
 # On a version tag (vX.Y.Z, the version in package.json): build the release tarball, attest it
 # with GitHub artifact attestations (Sigstore, keyless: no signing key is stored anywhere),
-# check it exactly as the broker's updater will, and publish the tarball and the attestation's
-# Sigstore bundle as release assets. The updater accepts a release only if its attestation was
-# made by this workflow, in this repository, on the release's tag (docs/auto-update.md).
+# check it exactly as the broker's updater will, load it in headless Chrome, and publish the
+# tarball and the attestation's Sigstore bundle as release assets. The updater accepts a release
+# only if its attestation was made by this workflow, in this repository, on the release's tag
+# (docs/auto-update.md).
 #
-# Two jobs. `build` installs dependencies (with no install scripts), tests and builds, with
-# read-only repository access and no way to sign. `publish` holds the signing and release
-# permissions and runs no dependency install scripts, no tests and no build: it attests the
-# tarball `build` produced, verifies it with scripts/verify-release.mjs (which needs only the
-# runtime dependencies, installed with --omit=dev --ignore-scripts from the lockfile), and
-# publishes.
+# Four jobs, so that no npm code runs where anything can be signed or published:
+#   build    contents: read. npm ci --ignore-scripts, typecheck, unit tests, build; uploads the
+#            tarball as a workflow artifact.
+#   attest   id-token + attestations. Attests the tarball and saves the Sigstore bundle. No
+#            checkout, no Node, no npm: the attest action and jq only.
+#   verify   contents: read. Checks tarball and bundle as the updater will (runtime dependencies
+#            only, --omit=dev --ignore-scripts), then loads the release's extension in headless
+#            Chrome with the release's own broker and waits for it to report ready. A release
+#            whose extension cannot start is never published.
+#   publish  contents: write. Checks the two files against the digests build and attest
+#            recorded, then creates the release with them. No checkout, no npm.
 #
 # Assets: overtake-X.Y.Z.tar.gz and overtake-X.Y.Z.tar.gz.sigstore.json
 on:
@@ -34,6 +40,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +50,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
 
       - run: npm ci --ignore-scripts
 
@@ -62,6 +70,14 @@ jobs:
       - name: Build the release tarball
         run: node scripts/build-release.mjs --out dist/release
 
+      # Publish checks the files it uploads against these digests (job outputs, which no later
+      # job can change), not against whatever artifacts the run holds by then.
+      - name: Record the tarball's digest
+        id: digest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: echo "sha256=$(sha256sum "dist/release/overtake-$VERSION.tar.gz" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-tarball
@@ -69,15 +85,53 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: Attest, verify and publish
+  attest:
+    name: Attest
     needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write      # the short-lived Sigstore certificate for this run
+      attestations: write  # store the attestation in the repository
+    outputs:
+      bundle_sha256: ${{ steps.bundle.outputs.sha256 }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-tarball
+          path: release
+
+      - name: Attest build provenance
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/overtake-${{ env.VERSION }}.tar.gz
+
+      - name: Save the Sigstore bundle
+        id: bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          jq -c . "$BUNDLE" | head -n 1 > "release/overtake-$VERSION.tar.gz.sigstore.json"
+          echo "sha256=$(sha256sum "release/overtake-$VERSION.tar.gz.sigstore.json" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: release/overtake-${{ env.VERSION }}.tar.gz.sigstore.json
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: Verify and smoke test
+    needs: [build, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write      # create the release and upload its assets
-      id-token: write      # the short-lived Sigstore certificate for this run
-      attestations: write  # store the attestation in the repository
+      contents: read
     env:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
@@ -88,33 +142,74 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
 
+      # By name: another artifact of this run cannot slip in.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-tarball
-          path: dist/release
-
-      - name: Attest build provenance
-        id: attest
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          subject-path: dist/release/overtake-${{ env.VERSION }}.tar.gz
-
-      - name: Save the Sigstore bundle as a release asset
-        env:
-          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
-        run: jq -c . "$BUNDLE" | head -n 1 > "dist/release/overtake-$VERSION.tar.gz.sigstore.json"
+          name: release-bundle
+          path: release
 
       # Runtime dependencies only (the sigstore verifier), exactly as locked, no install scripts.
       - run: npm ci --omit=dev --ignore-scripts
 
       - name: Verify as the updater will
-        run: node scripts/verify-release.mjs "$VERSION" "dist/release/overtake-$VERSION.tar.gz" "dist/release/overtake-$VERSION.tar.gz.sigstore.json"
+        run: node scripts/verify-release.mjs "$VERSION" "release/overtake-$VERSION.tar.gz" "release/overtake-$VERSION.tar.gz.sigstore.json"
+
+      - name: Install current Google Chrome stable
+        run: |
+          arch="$(dpkg --print-architecture)"
+          case "$arch" in amd64|arm64) ;; *) echo "no Google Chrome .deb for $arch"; exit 1 ;; esac
+          curl --fail --location --silent --show-error --retry 3 "https://dl.google.com/linux/direct/google-chrome-stable_current_${arch}.deb" -o "$RUNNER_TEMP/chrome.deb"
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/chrome.deb"
+          google-chrome-stable --version
+
+      - name: Load the release in headless Chrome
+        run: node scripts/smoke-release.mjs "release/overtake-$VERSION.tar.gz"
+
+  publish:
+    name: Publish
+    needs: [build, attest, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write      # create the release and upload its assets
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      # By name: another artifact of this run cannot slip in.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-tarball
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: release
+
+      # The verify job ran the release and its dependencies: whatever it could have uploaded,
+      # only the files that build made and attest signed are published.
+      - name: Check the files are the ones built and attested
+        env:
+          TARBALL_SHA256: ${{ needs.build.outputs.sha256 }}
+          BUNDLE_SHA256: ${{ needs.attest.outputs.bundle_sha256 }}
+        run: |
+          case "$TARBALL_SHA256$BUNDLE_SHA256" in *[!0-9a-f]*|'') echo "missing digests"; exit 1 ;; esac
+          [ "${#TARBALL_SHA256}" = 64 ] && [ "${#BUNDLE_SHA256}" = 64 ] || { echo "missing digests"; exit 1; }
+          printf '%s  %s\n%s  %s\n' \
+            "$TARBALL_SHA256" "release/overtake-$VERSION.tar.gz" \
+            "$BUNDLE_SHA256" "release/overtake-$VERSION.tar.gz.sigstore.json" | sha256sum -c -
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release create "$TAG" --verify-tag --title "Overtake $VERSION" --generate-notes \
-            "dist/release/overtake-$VERSION.tar.gz" "dist/release/overtake-$VERSION.tar.gz.sigstore.json"
+          gh release create "$TAG" --repo "$REPO" --verify-tag --title "Overtake $VERSION" --generate-notes \
+            "release/overtake-$VERSION.tar.gz" "release/overtake-$VERSION.tar.gz.sigstore.json"

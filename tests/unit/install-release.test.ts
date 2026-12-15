@@ -258,3 +258,85 @@ test('a new broker that cannot get the socket still confirms the switch when the
     await new Promise<void>((r) => other.close(() => r()));
   }
 });
+
+test('after a crash mid-switch, the launcher and the broker put the extension folder back, and a polite kill stops a watchdog only between switches', async () => {
+  const { home, run } = checkout();
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false, gnomeFocusGuard: false }));
+  assert.equal(run().status, 0);
+  const v = OVERTAKE_VERSION;
+  const { renameSync } = await import('node:fs');
+  const ext = join(home, 'extension');
+  const crash = () => renameSync(ext, join(home, 'extension.tmp-abcdefabcdef'));
+  // The launcher's recovery script. Also there: a newer copy of the same version whose removal
+  // was cut short (markers kept, background.js gone), which must not be the one put back.
+  crash();
+  const { utimesSync } = await import('node:fs');
+  const partial = join(home, 'extension.tmp-000000000000');
+  mkdirSync(partial);
+  writeFileSync(join(partial, 'manifest.json'), readFileSync(join(home, 'extension.tmp-abcdefabcdef', 'manifest.json')));
+  writeFileSync(join(partial, 'release.json'), JSON.stringify({ version: v }) + '\n');
+  const later = new Date(Date.now() + 3600_000);
+  utimesSync(partial, later, later);
+  let r = spawnSync(join(home, 'bin', 'overtake-broker'), [], { input: '', encoding: 'utf8', timeout: 20_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(readFileSync(join(ext, 'release.json'), 'utf8')).version, v);
+  assert.ok(existsSync(join(ext, 'background.js')), 'the complete copy was put back');
+  rmSync(partial, { recursive: true, force: true });
+  const brokerLog = () => { try { return readFileSync(join(home, 'logs', 'broker.log'), 'utf8'); } catch { return ''; } };
+  assert.doesNotMatch(brokerLog(), /restored the extension folder/, 'bin/recover.mjs did it, before the broker');
+  // The broker itself, started without the launcher.
+  crash();
+  r = spawnSync(process.execPath, [join(home, 'current', 'broker.mjs')], { input: '', encoding: 'utf8', timeout: 20_000, env: { ...process.env, OVERTAKE_HOME: home } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(existsSync(join(ext, 'manifest.json')));
+  assert.match(readFileSync(join(home, 'logs', 'broker.log'), 'utf8'), /restored the extension folder/);
+
+  // A watchdog that gets SIGTERM while it waits (as recover.mjs's spawnSync timeout sends):
+  // its own handler ends it, so the signal can only take effect between event-loop turns, never
+  // inside a switch; nothing is half done, and the launcher is not held up.
+  const { writeVersion, activate } = await import('../../bridge/layout.ts');
+  const { releaseFiles } = await import('./release-fixture.ts');
+  const { loadState, saveState } = await import('../../bridge/updater.ts');
+  const { spawn } = await import('node:child_process');
+  writeVersion(home, '99.0.0', releaseFiles('99.0.0'));
+  activate(home, '99.0.0');
+  saveState(home, { ...loadState(home), status: 'switching', switch: { from: v, to: '99.0.0', at: Date.now() - 50_000, phase: 'switched' } });
+  const w = spawn(process.execPath, [join(home, 'versions', v, 'broker.mjs'), '--update-watchdog'], { stdio: 'ignore', env: { ...process.env, OVERTAKE_HOME: home } });
+  await new Promise((res) => setTimeout(res, 500));
+  w.kill('SIGTERM');
+  const [code, signal] = await new Promise<[number | null, string | null]>((res) => w.once('exit', (c, s) => res([c, s])));
+  assert.deepEqual([code, signal], [1, null], 'ended by its own handler, not by the signal\'s default action');
+  assert.equal(readlinkSync(join(home, 'current')), join('versions', '99.0.0'), 'not rolled back yet');
+  assert.equal(JSON.parse(readFileSync(join(ext, 'release.json'), 'utf8')).version, '99.0.0', 'the extension folder is whole');
+  assert.equal(loadState(home).switch?.phase, 'switched', 'the switch record stays, for the next start');
+  // The next start (the record is now overdue) finishes the rollback.
+  saveState(home, { ...loadState(home), switch: { from: v, to: '99.0.0', at: Date.now() - 300_000, phase: 'switched' } });
+  r = spawnSync(join(home, 'bin', 'overtake-broker'), [], { input: '', encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readlinkSync(join(home, 'current')), join('versions', v), 'the rollback finished');
+  assert.equal(JSON.parse(readFileSync(join(ext, 'release.json'), 'utf8')).version, v);
+});
+
+test('the release\'s own broker.mjs bundle verifies a real recorded attestation with its bundled verifier', () => {
+  const { home, run } = checkout();
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false }));
+  assert.equal(run().status, 0);
+  const broker = join(home, 'versions', OVERTAKE_VERSION, 'broker.mjs');
+  const fixture = join(root, 'tests', 'fixtures', 'sigstore', 'gh-2.107.0-provenance.sigstore.json');
+  const policy = (o: Record<string, string> = {}) => {
+    const p = join(home, `policy-${Object.keys(o).join('-') || 'ok'}.json`);
+    writeFileSync(p, JSON.stringify({
+      repo: 'cli/cli', repoId: '212613049', ownerId: '59704711', workflow: '.github/workflows/deployment.yml', ref: 'refs/heads/trunk',
+      subjectName: 'gh_2.107.0_linux_amd64.tar.gz', sha256: '3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270', ...o,
+    }));
+    return p;
+  };
+  const ok = spawnSync(process.execPath, [broker, '--verify-attestation', fixture, policy()], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout, 'ok\n');
+  const wrong = spawnSync(process.execPath, [broker, '--verify-attestation', fixture, policy({ repo: 'morunai/overtake' })], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stderr, /FAILED WRONG_SIGNER/);
+});

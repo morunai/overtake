@@ -45,20 +45,28 @@ itself. `--user-data-dir` (isolated mode, the e2e harness) always uses the devel
 
 The release workflow, `.github/workflows/release.yml`, runs on a pushed tag `vX.Y.Z` that equals
 the version in `package.json` (and `extension/manifest.json`, `shared/version.ts`; a unit test
-keeps the three equal). It has two jobs:
+keeps the three equal). It has four jobs, so that no npm code runs where anything can be signed
+or published:
 
-- **build** (permissions: `contents: read` only): `npm ci --ignore-scripts`, typecheck, unit
-  tests, `node scripts/build-release.mjs --out dist/release` (writes `overtake-X.Y.Z.tar.gz`,
+- **build** (`contents: read`): `npm ci --ignore-scripts`, typecheck, unit tests,
+  `node scripts/build-release.mjs --out dist/release` (writes `overtake-X.Y.Z.tar.gz`,
   reproducible on one machine: fixed order and mtime, paths relative to the checkout), and
-  uploads the tarball as a workflow artifact. It cannot sign or publish.
-- **publish** (`contents: write`, `id-token: write`, `attestations: write`): downloads the
-  tarball, attests it with `actions/attest-build-provenance` (pinned by SHA; a SLSA build
-  provenance statement signed keylessly through Sigstore: a Fulcio certificate for the workflow
-  run, an entry in the Rekor transparency log, no signing key anywhere), saves the Sigstore
-  bundle as `overtake-X.Y.Z.tar.gz.sigstore.json`, checks both with
-  `node scripts/verify-release.mjs` exactly as the updater will, and publishes the release with
-  `gh release create`. It runs no tests and no build, and installs only the runtime
-  dependencies the verifier needs, from the lockfile, with `npm ci --omit=dev --ignore-scripts`.
+  uploads the tarball as a workflow artifact.
+- **attest** (`id-token: write`, `attestations: write`): attests the tarball with
+  `actions/attest-build-provenance` (pinned by SHA; a SLSA build provenance statement signed
+  keylessly through Sigstore: a Fulcio certificate for the workflow run, an entry in the Rekor
+  transparency log, no signing key anywhere) and saves the Sigstore bundle as
+  `overtake-X.Y.Z.tar.gz.sigstore.json`. No checkout, no Node, no npm.
+- **verify** (`contents: read`): checks both with `node scripts/verify-release.mjs` exactly as the
+  updater will (runtime dependencies only, from the lockfile, `--omit=dev --ignore-scripts`), then
+  `node scripts/smoke-release.mjs` unpacks the tarball, registers its `broker.mjs` as the native
+  host of a throwaway profile, loads its extension in headless Chrome and waits until the
+  extension's service worker has started and reported ready to that broker. A release whose
+  extension cannot start is never published.
+- **publish** (`contents: write`): creates the release with both files (`gh release create`).
+  No checkout, no npm.
+
+`setup-node` runs with `package-manager-cache: false`: a release uses no dependency cache.
 
 ### Asset names
 
@@ -187,7 +195,13 @@ checked. Every installed broker, socket or not, confirms a switch to its own ver
    still fails, the watchdog exits with an error and the launcher's `bin/recover.mjs` runs it
    again at the next broker start. That script also covers a watchdog that died (a crash, the
    machine asleep): before every start it rolls back a switch whose record is over 200 s old and
-   still unconfirmed. The broker that meets an extension of the other version after a rollback
+   still unconfirmed. The watchdog handles SIGTERM and SIGHUP itself: it exits, but only between
+   event-loop turns, and a switch (both renames) runs within one turn, so neither that script's
+   time limit nor a signal to its process group stops it between the two renames of a switch.
+   A rollback stopped this way is redone at the next start. If a crash does fall between them (no `extension/`, only its copies
+   `extension.tmp-*`), the recovery script and every broker start put back the copy that matches
+   `current` (or else the newest), taking only a copy whose extension files all match that
+   version's manifest, and pruning keeps those copies while `extension/` is missing. The broker that meets an extension of the other version after a rollback
    asks it to reload, once no agent holds a Space; a rolled-back broker that is still connected
    notices at its next scheduled round. A declined reload is asked again; one without effect
    after two minutes, at most three times. A version that a live MCP server runs from is kept on
@@ -243,10 +257,15 @@ their own. So:
   this repository, or change `release.yml` on such a tag, can ship an update: the same trust as
   `git pull` today. Protect `v*` tags and the default branch, and keep `release.yml` pinned by SHA.
 - The updater, the watchdog, a new broker and the installer take a short lock
-  (`run/update.lock`, a folder holding its owner's pid and a random nonce). A leftover lock (its
-  process gone, or older than 30 s) is taken over by renaming it to `update.lock.stale-<nonce>`,
-  which fails for a second waiter that judged the same leftover, so two can never both hold it.
-  The lock exists so a confirmation and a rollback, or a manual install and a switch, cannot
+  (`run/update.lock`, a folder holding its owner's pid and a random nonce). It is created whole
+  (the owner file is written into a temporary folder that is then renamed into place), taken
+  over only when its holder process is gone or it is older than 10 minutes, and both a takeover
+  and a release rename it to `update.lock.stale-<holder nonce>` (dated at that rename and
+  removed 10 minutes later), so a waiter that judged a holder stale fails its rename instead of
+  taking the next holder's lock. A waiter gives up after about 40 s. Holders keep the lock for
+  seconds; the 10-minute limit is there for a pid that was reused, and the one case it does not
+  cover is a holder stopped for longer than that in the middle of its work. (0.2.0's own lock code takes over a lock older than 30 s; an update from 0.2.0 still
+  meets it once, in its watchdog.) The lock exists so a confirmation and a rollback, or a manual install and a switch, cannot
   both happen. A manual install also marks a switch in progress as superseded, so its watchdog
   stands down instead of undoing the install. Each reads the state from disk under the lock; a broker never writes back an
   older copy (for example after a rollback by the watchdog, which it then reports to the
@@ -274,9 +293,12 @@ releases signed under the new key verify only on installs whose trust root has i
 
 - An update reloads the extension: Space windows are adopted and released, as after any
   extension reload. Updates wait for no agent to hold a Space, so this does not interrupt work.
-- Follow-ups not in 0.2.0: a release smoke test in the workflow that loads the built extension
-  in headless Chrome and checks it reports ready; a notice in MCP tool results when verification
-  keeps failing (doctor and the overview already show it).
+- Follow-up: a notice in MCP tool results when verification keeps failing (doctor and the
+  overview already show it).
+- If Chrome starts while a crash has left `extension/` missing (before any broker or recovery
+  script ran), Chrome cannot load the extension and so starts no broker. Running
+  `node ~/.overtake/bin/recover.mjs` (or `npm run install:host`) and reloading Overtake in
+  `chrome://extensions` repairs it.
 
 ## Migration from 0.1.x
 
