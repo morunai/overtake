@@ -47,9 +47,16 @@ export const WEIGHTS = {
   'results.test.ts': 61,
 };
 
-/** The e2e test files, by file name, sorted. */
+/**
+ * The e2e test files, by file name, sorted. A name with anything but letters, digits, dots,
+ * dashes and underscores is refused: `node --test` would read glob characters as a pattern
+ * (and could run other files or none), and the CI log would print control characters as is.
+ */
 export function e2eFiles(dir = E2E_DIR) {
-  return readdirSync(dir).filter((f) => f.endsWith('.test.ts')).sort();
+  const files = readdirSync(dir).filter((f) => f.endsWith('.test.ts')).sort();
+  const bad = files.filter((f) => !/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(f));
+  if (bad.length) throw new Error(`e2e file names may use only letters, digits, '.', '-' and '_': ${bad.map((f) => JSON.stringify(f)).join(', ')}`);
+  return files;
 }
 
 /** 32-bit FNV-1a: a stable hash that does not depend on the Node version. */

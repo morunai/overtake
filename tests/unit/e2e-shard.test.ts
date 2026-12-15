@@ -4,11 +4,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WEIGHTS, assignShards, e2eFiles, parseShard, shardFiles } from '../../scripts/e2e-shard.mjs';
-import { escapeCommand, failedTests } from '../../scripts/e2e-ci.mjs';
+import { escapeCommand, failedTests, readTap } from '../../scripts/e2e-ci.mjs';
 
 const root = join(import.meta.dirname, '..', '..');
 const dir = mkdtempSync(join(tmpdir(), 'ot-e2e-shard-'));
@@ -42,6 +42,20 @@ test('the weights table names only existing e2e files, and the three CI shards a
   for (const f of Object.keys(WEIGHTS)) assert.ok(files.includes(f), `${f} is in WEIGHTS but not in tests/e2e`);
   const load = assignShards(files, 3).map((s) => s.reduce((n, f) => n + (WEIGHTS[f] ?? 0), 0));
   assert.ok(Math.max(...load) <= 1.1 * Math.min(...load), `unbalanced shards: ${load.join(', ')} s`);
+});
+
+test('e2e file names with glob or control characters are refused, not run as patterns', () => {
+  for (const name of ['input[12].test.ts', 'a*.test.ts', 'two words.test.ts', 'x\n::warning::y.test.ts', '-flag.test.ts']) {
+    const d = mkdtempSync(join(dir, 'names-'));
+    writeFileSync(join(d, 'fine-name_1.test.ts'), '');
+    writeFileSync(join(d, name), '');
+    assert.throws(() => e2eFiles(d), /may use only letters/, JSON.stringify(name));
+  }
+  const d = mkdtempSync(join(dir, 'names-'));
+  writeFileSync(join(d, 'fine-name_1.test.ts'), '');
+  writeFileSync(join(d, 'helper.ts'), '');
+  mkdirSync(join(d, 'fixtures'));
+  assert.deepEqual(e2eFiles(d), ['fine-name_1.test.ts']);
 });
 
 test('shard numbers are whole numbers from 1 to the total', () => {
@@ -84,6 +98,8 @@ test('failed tests are read from the TAP report, without TODO and skipped ones',
     'not ok 4 - name with \\# hash',
   ].join('\n');
   assert.deepEqual(failedTests(tap), ['inner one', 'outer', 'name with # hash']);
+  assert.deepEqual(readTap(`${tap}\n# tests 6\n`), { failed: ['inner one', 'outer', 'name with # hash'], passed: ['inner two'], tests: 6 });
+  assert.equal(readTap(tap).tests, null);
   assert.equal(escapeCommand('50% done\nnext'), '50%25 done%0Anext');
 });
 
@@ -130,4 +146,31 @@ test('a file that fails once and then passes is reported as flaky; a file that f
   assert.match(bad.summary, /: failed in /);
   assert.match(bad.summary, /#### Failed\n\n- `[^`]*broken\.test\.mjs` \/ first: always fails \/ retry: always fails/);
   assert.match(bad.summary, /pass\.test\.mjs` \| passed/, 'the files after a failure still run');
+});
+
+test('a retry does not clear a failure by skipping the test, and a file that runs no tests fails', () => {
+  const skipsOnRetry = join(dir, 'skips-on-retry.test.mjs');
+  writeFileSync(skipsOnRetry, [
+    `import { test } from 'node:test';`,
+    `import { existsSync, writeFileSync } from 'node:fs';`,
+    `const marker = process.env.FLAKY_MARKER + '-skip';`,
+    `const retry = existsSync(marker);`,
+    `writeFileSync(marker, '');`,
+    `test('steady', () => {});`,
+    `test('probe-dependent', { skip: retry && 'probe failed' }, () => { throw new Error('real failure'); });`,
+  ].join('\n'));
+  const r = runShard([skipsOnRetry]);
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.summary, /#### Failed\n\n- `[^`]*skips-on-retry\.test\.mjs` \/ first: probe-dependent \/ retry: did not pass on retry \(skipped or not run\): probe-dependent/);
+  assert.doesNotMatch(r.summary, /Flaky/);
+
+  // A path Node reads as a pattern that matches nothing: it exits 0 having run no tests.
+  const e = runShard([join(dir, 'nothing[12].test.mjs')]);
+  assert.equal(e.status, 1, e.out);
+  assert.match(e.summary, /nothing\[12\]\.test\.mjs` \/ first: no tests ran \/ retry: no tests ran/);
+
+  const allSkipped = join(dir, 'all-skipped.test.mjs');
+  writeFileSync(allSkipped, `import { test } from 'node:test';\ntest('needs GNOME', { skip: 'not GNOME' }, () => {});\n`);
+  const s = runShard([allSkipped]);
+  assert.equal(s.status, 0, s.out);
 });

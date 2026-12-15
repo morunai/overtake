@@ -16,16 +16,30 @@ import { parseShard, shardFiles } from './e2e-shard.mjs';
 
 const ROOT = join(import.meta.dirname, '..');
 
+/**
+ * Reads a TAP report: the names of the tests that failed and of those that passed (skipped and
+ * TODO tests are in neither), without duplicates, and the number of tests it counted (null when
+ * the report has no count, as when the run died before the end).
+ */
+export function readTap(tap) {
+  const failed = [];
+  const passed = [];
+  let tests = null;
+  for (const line of tap.split('\n')) {
+    const count = /^# tests (\d+)$/.exec(line);
+    if (count) tests = Number(count[1]);
+    const m = /^\s*(not ok|ok) \d+ - (.*?)(\s+# (?:SKIP|TODO)\b.*)?$/.exec(line);
+    if (!m || m[3]) continue;
+    const name = m[2].replace(/\\#/g, '#').replace(/\\\\/g, '\\');
+    const list = m[1] === 'ok' ? passed : failed;
+    if (!list.includes(name)) list.push(name);
+  }
+  return { failed, passed, tests };
+}
+
 /** Names of the failed tests in a TAP report, outermost first, without duplicates. */
 export function failedTests(tap) {
-  const names = [];
-  for (const line of tap.split('\n')) {
-    const m = /^\s*not ok \d+ - (.*?)(\s+# (?:SKIP|TODO)\b.*)?$/.exec(line);
-    if (!m || m[2]) continue;
-    const name = m[1].replace(/\\#/g, '#').replace(/\\\\/g, '\\');
-    if (!names.includes(name)) names.push(name);
-  }
-  return names;
+  return readTap(tap).failed;
 }
 
 /** Escapes a workflow command's message (::warning:: and ::error::). */
@@ -59,7 +73,11 @@ async function runFile(file, attempt, dir) {
   child = null;
   let report = '';
   try { report = readFileSync(tap, 'utf8'); } catch { /* the run did not get as far as the report */ }
-  return { ok: status === 0, status, failed: failedTests(report), seconds: Math.round((Date.now() - started) / 1000) };
+  const { failed, passed, tests } = readTap(report);
+  // A run that exits 0 without running a single test (the file matched nothing, or the report is
+  // missing) is not a pass.
+  const problem = status !== 0 ? null : tests === null ? 'no test report' : tests === 0 ? 'no tests ran' : null;
+  return { ok: status === 0 && !problem, status, problem, failed, passed, seconds: Math.round((Date.now() - started) / 1000) };
 }
 
 /**
@@ -82,6 +100,13 @@ export async function runFiles(files, title) {
       const names = describe(first);
       console.log(`\n=== ${file} failed (${names}). The output above is the first attempt. Running the file once more. ===`);
       result.retry = await runFile(file, 2, dir);
+      // The retry counts only if every test that failed the first time ran and passed: a test
+      // that is skipped on the retry (a probe that fails, say) does not clear its failure.
+      const missing = first.failed.filter((t) => !result.retry.passed.includes(t));
+      if (result.retry.ok && missing.length) {
+        result.retry.ok = false;
+        result.retry.problem = `did not pass on retry (skipped or not run): ${missing.join('; ')}`;
+      }
       if (result.retry.ok) {
         console.log(`\n=== ${file} passed on retry: flaky ===`);
         console.log(`::warning file=${escapeProperty(file)},title=${escapeProperty('Flaky e2e file (passed on retry)')}::${escapeCommand(`Flaky (passed on retry): ${file} / ${names}`)}`);
@@ -123,7 +148,11 @@ export async function runFiles(files, title) {
 
 /** The failed tests of one attempt, for the log and the summary. */
 function describe(r) {
-  return r.failed.length ? r.failed.join('; ') : `no test reported a failure; exit status ${r.status}`;
+  const parts = [];
+  if (r.failed.length) parts.push(r.failed.join('; '));
+  if (r.problem) parts.push(r.problem);
+  if (!parts.length) parts.push(`no test reported a failure; exit status ${r.status}`);
+  return parts.join('; ');
 }
 
 async function main() {
