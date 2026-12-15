@@ -215,10 +215,11 @@ const EVENTS = new Set([
   'Debugger.paused', 'Debugger.resumed', 'Fetch.requestPaused', 'Input.dragIntercepted', 'Log.entryAdded',
   'Network.loadingFailed', 'Network.loadingFinished', 'Network.requestServedFromCache', 'Network.requestWillBeSent',
   'Network.responseReceived', 'Page.downloadWillBegin', 'Page.fileChooserOpened', 'Page.frameNavigated',
-  'Page.frameRequestedNavigation', 'Page.frameStartedLoading', 'Page.javascriptDialogClosed', 'Page.javascriptDialogOpening',
+  'Page.frameRequestedNavigation', 'Page.frameStartedNavigating', 'Page.frameStartedLoading', 'Page.javascriptDialogClosed', 'Page.javascriptDialogOpening',
   'Page.loadEventFired', 'Page.navigatedWithinDocument', 'Page.screencastFrame', 'Runtime.consoleAPICalled',
   'Runtime.exceptionThrown', 'Runtime.executionContextCreated', 'Runtime.executionContextDestroyed',
-  'Runtime.executionContextsCleared', 'Target.attachedToTarget', 'Target.detachedFromTarget', 'Tracing.dataCollected',
+  'Runtime.executionContextsCleared', 'Target.attachedToTarget', 'Target.detachedFromTarget', 'Target.targetCreated',
+  'Target.targetInfoChanged', 'Tracing.dataCollected',
   'Tracing.tracingComplete',
 ]);
 
@@ -254,4 +255,43 @@ test('cdp known methods: every command literal in the engine is in the known lis
     else assert.ok(KNOWN_CDP_METHODS.has(m), `${m} is sent by the engine but missing from cdp-known-methods.ts (or add it to EVENTS if it is an event)`);
   }
   for (const m of engine) if (!EVENTS.has(m)) assert.ok(!DENIED_METHODS.includes(m), `${m} is sent by the engine but denied`);
+});
+
+test('cdp policy: Page.navigate cannot open a local file', () => {
+  for (const url of ['file:///etc/passwd', 'FILE:///tmp/a', 'view-source:file:///tmp/a', 'filesystem:file:///temporary/a']) {
+    assert.throws(() => checkCdpMethod('Page.navigate', { url }), (e: Error & { code: string }) => e.code === 'BAD_REQUEST' && /not allowed/.test(e.message), url);
+  }
+  assert.doesNotThrow(() => checkCdpMethod('Page.navigate', { url: 'about:blank' }));
+  assert.doesNotThrow(() => checkCdpMethod('Page.navigate', { url: TAB }));
+});
+
+test('cdp policy: Tracing.start records only the page\'s own categories', () => {
+  // What browser_trace sends by default, and the capability probe.
+  const ok = [
+    { transferMode: 'ReportEvents', traceConfig: { includedCategories: ['devtools.timeline', 'disabled-by-default-devtools.timeline', 'v8.execute', 'blink.user_timing', 'loading', 'latencyInfo'] } },
+    { transferMode: 'ReturnAsStream', traceConfig: { includedCategories: ['devtools.timeline'] } },
+    { traceConfig: { recordMode: 'recordContinuously', includedCategories: ['-*', 'devtools.timeline,v8'], excludedCategories: ['v8'], enableSampling: true } },
+    { categories: 'devtools.timeline,-*', tracingBackend: 'chrome', streamFormat: 'json' },
+  ];
+  for (const p of ok) assert.doesNotThrow(() => checkCdpMethod('Tracing.start', p), JSON.stringify(p));
+  const wide = [
+    {},
+    { traceConfig: {} },
+    { traceConfig: { includedCategories: ['*'] } },
+    { traceConfig: { includedCategories: ['-*'] } },
+    { traceConfig: { includedCategories: ['devtools.timeline', 'disabled-by-default-memory-infra'] } },
+    { traceConfig: { includedCategories: ['devtools.timeline,navigation'] } },
+    { traceConfig: { includedCategories: ['devtools.timeline'], memoryDumpConfig: { triggers: [] } } },
+    { traceConfig: { includedCategories: ['devtools.timeline'], enableSystrace: true } },
+    { traceConfig: { includedCategories: ['devtools.timeline'], recordMode: 'echoToConsole' } },
+    { traceConfig: { includedCategories: ['devtools.timeline'], includedProcessIds: [1] } },
+    { traceConfig: { includedCategories: ['devtools.timeline'] }, tracingBackend: 'system' },
+    { traceConfig: { includedCategories: ['devtools.timeline'] }, perfettoConfig: 'AAAA' },
+    { traceConfig: { includedCategories: ['devtools.timeline'] }, options: 'record-continuously' },
+    { categories: 'devtools.timeline,ipc' },
+    { traceConfig: 'devtools.timeline' },
+  ];
+  for (const p of wide) assert.throws(() => checkCdpMethod('Tracing.start', p), denied, JSON.stringify(p));
+  assert.throws(() => checkCdpMethod('Tracing.requestMemoryDump', {}), denied);
+  assert.doesNotThrow(() => checkCdpMethod('Tracing.end', {}));
 });

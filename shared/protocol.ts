@@ -36,6 +36,8 @@ export const ErrorCode = {
   DEBUGGER_ATTACH_FAILED: 'DEBUGGER_ATTACH_FAILED',
   DEBUGGER_DETACHED: 'DEBUGGER_DETACHED',
   PROTECTED_PAGE: 'PROTECTED_PAGE',
+  /** The tab shows (or was about to show) a file from this computer's disk: agents may not read it. */
+  LOCAL_FILE: 'LOCAL_FILE',
   CDP_ERROR: 'CDP_ERROR',
   CERT_ERROR: 'CERT_ERROR',
   CDP_METHOD_DENIED: 'CDP_METHOD_DENIED',

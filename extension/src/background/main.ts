@@ -3,7 +3,8 @@
 // message reaches a tab.
 
 import { reclaimFor, mayReclaim, restorableUrl, reopenableUrl, parseCheckpoint, expired, liveMatch, type Reclaim, type SavedSpace, type SpaceCheckpoint } from './space-recovery.ts';
-import { DebuggerManager } from './debugger.ts';
+import { DebuggerManager, localError, type LocalSignal } from './debugger.ts';
+import { isLocalUrl, localPageMessage } from '../../../shared/local-url.ts';
 import { downloadCloseMessage, matchesDownload, type RecentDownload } from './download-close.ts';
 import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
@@ -71,7 +72,7 @@ const dbg = new DebuggerManager(onCdpEvent, onDebuggerDetach, (tabId) => {
   patternFrames.delete(tabId);
   const s = spaceOfTab(tabId);
   if (s?.ctl.owner) emit(s.ctl.owner, { type: 'debugger-attached', tabId });
-}, interceptInFrame);
+}, interceptInFrame, onLocalPage);
 
 /** Request interception the agent has on each tab's own session (Fetch.enable patterns). A
  *  cross-site iframe has its own session, and its requests pause only there: a new one gets
@@ -103,7 +104,7 @@ async function liftFrameInterception(tabId: number) {
   framePatterns.delete(tabId);
   const frames = patternFrames.get(tabId);
   patternFrames.delete(tabId);
-  if (frames && dbg.isAttached(tabId)) await Promise.all([...frames].map((sid) => dbg.send(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
+  if (frames && dbg.isAttached(tabId)) await Promise.all([...frames].map((sid) => dbg.sendOwn(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +316,14 @@ function reopenFor(agentKey: string, proof?: string) {
 // ---------------------------------------------------------------------------
 // Summaries and notifications
 
-function summary(s: Space): SpaceSummary {
+/** The Space as agents (and, with human, the extension's own pages) see it. A tab that shows a
+ *  local file gives agents no title: an HTML file's title is part of the file. */
+function summary(s: Space, human = false): SpaceSummary {
+  const tab = (t: Space['tabs'] extends Map<number, infer T> ? T : never) => {
+    const info = { ...t, ...(tabInfo.get(t.tabId) || {}) };
+    if (!human && (isLocalUrl(info.url) || dbg.localUrl(t.tabId) !== undefined)) info.title = '';
+    return info;
+  };
   return {
     spaceId: s.id,
     name: s.name,
@@ -330,7 +338,7 @@ function summary(s: Space): SpaceSummary {
     statusText: s.statusText,
     actionRequired: s.ctl.actionRequired,
     error: s.error,
-    tabs: [...s.tabs.values()].map((t) => ({ ...t, ...(tabInfo.get(t.tabId) || {}) })) as SpaceTab[],
+    tabs: [...s.tabs.values()].map(tab) as SpaceTab[],
     isolation: 'shared-profile',
     createdAt: s.createdAt,
   };
@@ -342,7 +350,7 @@ function overlayStateFor(s: Space | undefined): OverlayState {
   if (!s) {
     return { shield: false, control: 'NONE', spaceId: null, spaceName: '', ownerName: null, ownerConnected: false, statusText: '', actionRequired: null, userReason: null, inSpace: false, error: null, suppressForeignFrames: false, recording: null };
   }
-  const sum = summary(s);
+  const sum = summary(s, true);
   return {
     shield: shieldActive(s.ctl),
     control: s.ctl.control,
@@ -373,7 +381,7 @@ function emit(agentKey: string | null, event: AgentEvent) {
 const panelHub = new PanelHub({
   space(tabId) {
     const s = spaceOfTab(tabId);
-    return s ? { ...summary(s), recording: s.recording ?? null, recordingAt: s.recordingAt } : null;
+    return s ? { ...summary(s, true), recording: s.recording ?? null, recordingAt: s.recordingAt } : null;
   },
   toAgent(tabId, action) {
     const s = spaceOfTab(tabId);
@@ -410,7 +418,7 @@ function pushUi() {
 function uiSnapshot() {
   return {
     type: 'overtake:spaces',
-    spaces: [...spaces.values()].map((s) => ({ ...summary(s), activityAt: s.activityAt ?? s.createdAt })),
+    spaces: [...spaces.values()].map((s) => ({ ...summary(s, true), activityAt: s.activityAt ?? s.createdAt })),
     agents: [...agents.entries()].map(([agentKey, a]) => ({ agentKey, name: a.name, connected: a.connected })),
     // Saved Spaces show only what the overview needs: no URLs, no reclaim data.
     saved: [...dormant.values()].map((d) => ({ spaceId: d.id, name: d.name, tabCount: d.tabs.length, savedAt: d.dormantSince ?? 0 })),
@@ -824,7 +832,7 @@ function forgetInputRoutes(tabId: number) {
  *  network conditions) in the current debugger session. */
 const emulatedTabs = new Set<number>();
 
-function detachDebugger(tabId: number) {
+function detachDebugger(tabId: number, now = false) {
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
@@ -833,7 +841,7 @@ function detachDebugger(tabId: number) {
   // Brave: the page keeps the device's size, in a corner of its window. Clear it first, once the
   // capture is over, as Take over does.
   const emulated = emulatedTabs.delete(tabId);
-  return dbg.detach(tabId, emulated ? () => dbg.send(tabId, 'Emulation.clearDeviceMetricsOverride', {}).then(() => {}, () => {}) : undefined);
+  return dbg.detach(tabId, emulated ? () => dbg.sendOwn(tabId, 'Emulation.clearDeviceMetricsOverride', {}).then(() => {}, () => {}) : undefined, now);
 }
 
 /** Whether a native drag event at this point would land on a frame owner element. Drag events go
@@ -1362,7 +1370,44 @@ chrome.tabs.onDetached.addListener(lifecycle((tabId, info) => {
 
 const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (tabs.close)
 
-chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
+// Local documents (file: pages and the like). No Space tab may show one to an agent, however the
+// navigation starts: the agent's own command, page script (history.back() into an entry the human
+// opened), a link, or the human. These events come before the document does, and the debugger
+// session pauses its requests (debugger.ts), so the tab is marked before anything of it reaches
+// the agent; onLocalPage then stops it or takes the session off the tab.
+/** Local navigations started in each tab that have not committed or failed yet, by frame. */
+const localPending = new Map<number, Set<number>>();
+chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
+  if (!isLocalUrl(url) || !spaceOfTab(tabId)) return;
+  localPending.set(tabId, (localPending.get(tabId) ?? new Set()).add(frameId));
+  dbg.markLocal(tabId, { url, phase: 'pending' });
+});
+const settleLocal = (tabId: number, frameId: number) => {
+  const pending = localPending.get(tabId);
+  if (pending?.delete(frameId) && !pending.size) localPending.delete(tabId);
+};
+chrome.webNavigation.onErrorOccurred.addListener(({ tabId, frameId }) => {
+  settleLocal(tabId, frameId);
+  // A cancelled local navigation leaves the page it started from: unmark the tab once nothing
+  // local is loading or shown (a failed one shows an error page under the local URL: kept).
+  const mark = dbg.localMark(tabId);
+  if (!mark || localPending.has(tabId)) return;
+  void Promise.all([chrome.tabs.get(tabId), chrome.webNavigation.getAllFrames({ tabId })]).then(([tab, frames]) => {
+    const local = [tab.pendingUrl, tab.url, ...(frames ?? []).map((f) => f.url)].some(isLocalUrl);
+    if (!local && !localPending.has(tabId)) dbg.clearLocal(tabId, mark.epoch);
+  }, () => {});
+});
+
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
+  settleLocal(tabId, frameId);
+  if (isLocalUrl(url)) {
+    if (spaceOfTab(tabId)) dbg.markLocal(tabId, { url, phase: 'committed' });
+  } else if (frameId === 0) {
+    // A new top document, not local: whatever local frame or navigation the tab had is gone.
+    dbg.clearLocal(tabId);
+    localStops.delete(tabId);
+    localPending.delete(tabId);
+  }
   if (frameId !== 0) return;
   freshTabs.delete(tabId);
   forgetInputRoutes(tabId);
@@ -1372,6 +1417,10 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
 
 chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   forgetInputRoutes(tabId);
+  dbg.forgetLocal(tabId);
+  localNotices.delete(tabId);
+  localStops.delete(tabId);
+  localPending.delete(tabId);
   removals.forget(tabId);
   const recipient = removalRecipients.get(tabId);
   removalRecipients.delete(tabId);
@@ -1424,6 +1473,7 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
 
 chrome.tabs.onUpdated.addListener(lifecycle((tabId, change, tab) => {
   if (!spaceOfTab(tabId)) return;
+  if (isLocalUrl(change.url)) dbg.markLocal(tabId, { url: change.url!, phase: 'committed' });
   if (change.url || change.title || change.status) {
     tabInfo.set(tabId, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
     persist();
@@ -1456,6 +1506,57 @@ chrome.windows.onRemoved.addListener(lifecycle((windowId) => {
   const closing = closingSpaces.get(s.id);
   endSpace(s, closing?.code ?? ErrorCode.SPACE_CLOSED, closing?.message ?? `The user closed the window of Space ${s.id}.`);
 }));
+
+// ---------------------------------------------------------------------------
+// Local documents in Space tabs
+
+/** Tabs where a local document was stopped while the agent drove, with its URL: the agent's
+ *  next command on the tab fails once with that, so it learns why the page is blank. */
+const localNotices = new Map<number, string>();
+/** Tabs being sent to about:blank because a local document started in them while the agent
+ *  drove, with when, so the several signals of one navigation send them once. */
+const localStops = new Map<number, number>();
+
+/** A Space tab got to a local document (see DebuggerManager.markLocal; it is marked already).
+ *  While the agent drives, a navigation there is stopped: the tab goes to about:blank, which also
+ *  cancels a request still paused. Otherwise (the human has the page, no agent owns the Space,
+ *  or the tab already showed a local file before, such as one the human opened and the agent
+ *  adopted) the page is left to the human: the debugger leaves the tab first, so the document
+ *  loads with no session on it, and agent commands are refused until the tab shows something
+ *  else. A document that did load loses the session either way: what the agent set up on it
+ *  (scripts for new documents, bindings, breakpoints) goes with it. */
+function onLocalPage(tabId: number, signal: LocalSignal, already: boolean) {
+  const s = spaceOfTab(tabId);
+  const agentDrives = !!s?.ctl.owner && !humanHasPage(s) && !!s.tabs.get(tabId)?.managed;
+  const stop = agentDrives && signal.phase !== 'found' && (!already || localStops.has(tabId));
+  if (!stop || signal.phase === 'committed') void detachDebugger(tabId, true);
+  if (!stop) return;
+  localNotices.set(tabId, signal.url);
+  const last = localStops.get(tabId);
+  if (last === undefined || Date.now() - last > 500) {
+    localStops.set(tabId, Date.now());
+    void chrome.tabs.update(tabId, { url: 'about:blank' }).catch(() => {});
+  }
+  // Once the redirect is on its way, which cancels the request; on its own this would leave an
+  // error page under the local URL.
+  if (signal.paused) void dbg.failLocalRequest(tabId, signal.paused);
+}
+
+/** The tab's history can hold a local page the human opened: its title is part of the file. */
+function withoutLocalTitles(method: string, result: unknown): unknown {
+  if (method !== 'Page.getNavigationHistory') return result;
+  const r = result as { entries?: { url?: string; userTypedURL?: string; title?: string }[] };
+  if (!Array.isArray(r?.entries)) return result;
+  return { ...r, entries: r.entries.map((e) => (isLocalUrl(e.url) || isLocalUrl(e.userTypedURL) ? { ...e, title: '' } : e)) };
+}
+
+/** Fails once if a local document was stopped in the tab since the agent's last command. */
+function takeLocalNotice(tabId: number) {
+  const url = localNotices.get(tabId);
+  if (url === undefined) return;
+  localNotices.delete(tabId);
+  throw new OvertakeError(ErrorCode.LOCAL_FILE, `Tab ${tabId} started to open a local file (${url.slice(0, 200)}), which agents may not read; Overtake stopped it and opened about:blank. Serve the folder over http and open that, or use browser_upload to give a file to a page.`);
+}
 
 // ---------------------------------------------------------------------------
 // Debugger events
@@ -1569,7 +1670,7 @@ async function releaseInterception(s: Space) {
     if (!dbg.isAttached(tabId)) continue;
     // Cross-site iframes and workers have their own sessions, each with its own interception.
     const sessions = [undefined, ...dbg.childSessions(tabId).map((c) => c.sessionId)];
-    await Promise.all(sessions.map((sid) => dbg.send(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
+    await Promise.all(sessions.map((sid) => dbg.sendOwn(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
   }
 }
 
@@ -1619,7 +1720,7 @@ async function liftTabEmulation(s: Space, tabId: number) {
   // emulation again. A late clear would undo that, or leave half of it.
   for (const [method, params] of LIFT) {
     if (!humanHasPage(s) || !s.tabs.has(tabId) || !dbg.isAttached(tabId)) return;
-    await dbg.send(tabId, method, params).catch(() => {});
+    await dbg.sendOwn(tabId, method, params).catch(() => {});
   }
 }
 
@@ -1662,13 +1763,14 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
 
     case 'capabilities': {
       const { space, tabId } = managedTab(agentKey, args.tabId);
-      return gated(space, agentKey, 'probing capabilities', () => probeCapabilities(tabId), { tabId });
+      return gated(space, agentKey, 'probing capabilities', () => { takeLocalNotice(tabId); return probeCapabilities(tabId); }, { tabId });
     }
 
     case 'spaces.list':
-      return { spaces: [...spaces.values()].map(summary), you: agentKey };
+      return { spaces: [...spaces.values()].map((s) => summary(s)), you: agentKey };
 
     case 'spaces.create': {
+      if (isLocalUrl(args.url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(args.url as string));
       const s = await createSpace(String(args.name ?? ''), 'agent', agentKey, typeof args.url === 'string' ? args.url : undefined);
       return summary(s);
     }
@@ -1793,6 +1895,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'tabs.create': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
+      if (isLocalUrl(args.url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(args.url as string));
       return gated(s, agentKey, 'opening a tab', async () => {
         if (s.windowId === null) throw new OvertakeError(ErrorCode.SPACE_CLOSED, 'Space has no window.');
         const tab = await chrome.tabs.create({ windowId: s.windowId, url: typeof args.url === 'string' ? args.url : 'about:blank', active: args.active !== false });
@@ -1849,7 +1952,12 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         space.tabs.get(tabId)!.managed = true;
         persist();
         pushUi();
-        return { adopted: true, openedBy: space.tabs.get(tabId)!.openedBy };
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        const local = dbg.localUrl(tabId) ?? [tab?.pendingUrl, tab?.url].find(isLocalUrl);
+        return {
+          adopted: true, openedBy: space.tabs.get(tabId)!.openedBy,
+          ...(local ? { note: localError(tabId, local).message } : {}),
+        };
       });
     }
 
@@ -1865,10 +1973,12 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         // waiting on, e.g. a paused fetch or breakpoint) but are still ownership-gated.
         const d = gate(space.ctl, agentKey);
         if (!d.run && !d.wait) throw new OvertakeError(d.code, d.message);
+        takeLocalNotice(tabId);
         await dbg.ensureAttached(tabId);
         return dbg.send(tabId, method, params, sessionId);
       }
       return gated(space, agentKey, method, async (_deadlineAt, deadline) => {
+        takeLocalNotice(tabId);
         // Checked against the tab's URL at send time, after any queued navigation ran.
         const sent = policy.scoped ? checkCdpScope(method, params, (await chrome.tabs.get(tabId)).url) : params;
         if (policy.input) {
@@ -1888,7 +1998,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent);
         // Before the tab's own: a frame that starts meanwhile gets no patterns.
         if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
-        const result = await dbg.send(tabId, method, sent, sessionId);
+        const result = withoutLocalTitles(method, await dbg.send(tabId, method, sent, sessionId));
         if (!sessionId && method === 'Fetch.enable') framePatterns.set(tabId, (sent as { patterns?: unknown }).patterns ?? [{ urlPattern: '*' }]);
         return result;
       }, {
@@ -1917,7 +2027,10 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         }
       }
       const label = typeof args.label === 'string' ? args.label.slice(0, 80) : undefined;
-      return gated(space, agentKey, label || 'input', (_deadlineAt, deadline) => runInputBurst(space, agentKey, tabId, steps, deadline, label), { tabId });
+      return gated(space, agentKey, label || 'input', (_deadlineAt, deadline) => {
+        takeLocalNotice(tabId);
+        return runInputBurst(space, agentKey, tabId, steps, deadline, label);
+      }, { tabId });
     }
 
     case 'record.state': {
@@ -1947,6 +2060,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const size: Size | undefined = sz && Number.isSafeInteger(sz.width) && Number.isSafeInteger(sz.height) && (sz.width as number) > 0 && (sz.height as number) > 0
         ? { width: sz.width as number, height: sz.height as number } : undefined;
       return gated(space, agentKey, 'screenshot', async () => {
+        takeLocalNotice(tabId);
         await dbg.ensureAttached(tabId);
         const hide = !includeOverlay && shieldActive(space.ctl);
         if (hide) await sendTopAcked(tabId, { type: 'overtake:hidden', hidden: true });

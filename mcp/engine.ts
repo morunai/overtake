@@ -119,7 +119,7 @@ interface TabState {
   navFrom: number; // when the latest action started its input: navigations after it are its doing
   mainFrameId: string | null;
   chooserWaiters: Set<(p: { backendNodeId: number; mode: string; sessionId?: string }) => void>;
-  tracing: { chunks: string[]; done: ((stream?: string) => void) | null } | null;
+  tracing: { chunks: string[]; done: ((stream?: string) => void) | null; lost?: boolean } | null;
   /** The emulation browser_emulate (or browser_cdp) set on this tab: the last parameters of each
    *  EMULATION_METHODS command. The extension lifts it while the human has control; it is applied
    *  again when the agent gets control back. */
@@ -833,6 +833,13 @@ export class Engine {
         const t = this.#tabs.get(e.tabId);
         if (t) {
           t.enabled = false;
+          // A trace lives in the session: a new one has none (browser_trace start works again,
+          // and a stop that waits for it fails).
+          if (t.tracing) {
+            t.tracing.lost = true;
+            t.tracing.done?.();
+            t.tracing = null;
+          }
           t.children.clear();
           t.contexts.clear();
           t.childContexts.clear();
@@ -846,6 +853,13 @@ export class Engine {
           const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
           if (spaceId !== undefined && s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) this.#reapplyEmulation(t, spaceId);
           else t.reapplyOnControl = true;
+        }
+        if (e.type === 'debugger-attached' && t?.intercepts.length) {
+          // Nor the request interception: put it back while the agent has control (otherwise it
+          // comes back with control).
+          const spaceId = this.#tabSpace.get(e.tabId);
+          const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
+          if (s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) void this.#applyFetch(t).catch(() => {});
         }
         if (e.type === 'debugger-attached' && this.#screencasts.has(e.tabId)) {
           // A fresh debugger session has no screencast: start it again for the recording.
@@ -1169,6 +1183,44 @@ export class Engine {
 
   async navigate(tabId: number, url: string, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string } = {}) {
     checkPageUrl(url);
+    try {
+      return await this.#navigate(tabId, url, opts);
+    } catch (e) {
+      // The tab shows a local file, so the extension keeps the debugger off it: leave it through
+      // the tabs API (web pages only), then go on as usual on the new page.
+      if (!(e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) || !/^https?:\/\//i.test(url)) throw e;
+    }
+    const spaceId = await this.spaceOf(tabId);
+    return this.#mutex.run(spaceId, async () => {
+      const timeoutMs = opts.timeoutMs ?? 30_000;
+      const started = Date.now();
+      await this.client.request('tabs.navigate', { tabId, url });
+      if (opts.waitUntil === 'none' && !opts.waitFor) return { url, loaded: false, sameDocument: false };
+      // The debugger answers again once the local document is gone (it may redirect elsewhere).
+      let state: string | undefined;
+      while (Date.now() - started < timeoutMs) {
+        const r = await this.cdp<{ result: { value?: string } }>(tabId, 'Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, undefined, 5000).catch(softFail(null));
+        state = r?.result.value;
+        if (state && (opts.waitUntil === 'commit' || opts.waitUntil === 'none' || state === 'complete')) break;
+        await sleep(150);
+      }
+      if (!state) throw new OvertakeError(ErrorCode.TIMEOUT, `The tab did not leave its local file for ${url} within ${timeoutMs} ms.`);
+      const t = await this.ensureTab(tabId);
+      let found: { found: string; matched?: string } | undefined;
+      if (opts.waitFor) {
+        const left = timeoutMs - (Date.now() - started);
+        if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Navigation used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
+        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+        found = { found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
+      }
+      const info = await this.pageInfo(tabId);
+      this.#saw(t, info);
+      this.#acted({ tabId, kind: 'navigate', at: started, url });
+      return { ...info, loaded: state === 'complete', sameDocument: false, ...found };
+    });
+  }
+
+  async #navigate(tabId: number, url: string, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string }) {
     return this.action(tabId, async (t) => {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       const started = Date.now();
@@ -3237,6 +3289,7 @@ export class Engine {
       });
       await this.cdp(tabId, 'Tracing.end');
       await done;
+      if (tr.lost) throw new OvertakeError(ErrorCode.DEBUGGER_DETACHED, 'The trace ended with its debugger session (the tab left the page, or showed a local file); start a new one.');
       t.tracing = null;
       const events = tr.chunks.map((c) => JSON.parse(c) as { name?: string; dur?: number; cat?: string });
       const metrics = await this.cdp<{ metrics: { name: string; value: number }[] }>(tabId, 'Performance.getMetrics').catch(() => ({ metrics: [] }));
