@@ -1,14 +1,23 @@
 name: CI
 
 # Two tiers. An ordinary pull request runs the jobs `checks` and `e2e`: typecheck and unit
-# tests on Linux x86_64 and macOS (Linux also on the lowest supported Node), and the e2e passes most likely to catch a regression (Linux
-# headless, Linux with a window manager, GNOME on Wayland, macOS headful). The full matrix adds
-# `checks-extra` and `e2e-extra`: Linux arm64, the bare Xvfb pass, and Brave stable on Linux
-# x86_64 (Xvfb + openbox) and macOS arm64 (headful). macOS runs headful only: Overtake drives
-# the user's own headful browser, and Linux covers headless Chrome. The `plan` job decides:
-# the full matrix runs on pushes to main, the
-# nightly schedule and manual runs, and on a pull request that touches platform-sensitive files
-# or carries the label `full-ci` (read when the pull request is opened, reopened or pushed to).
+# tests on Linux x86_64 and macOS (Linux also on the lowest supported Node), and the e2e passes
+# most likely to catch a regression (Linux headless, Linux with a window manager, GNOME on
+# Wayland, macOS headful). The full matrix adds `checks-extra` and `e2e-extra`: Linux arm64,
+# the bare Xvfb pass, and Brave stable on Linux x86_64 (Xvfb + openbox). macOS runs headful
+# only: Overtake drives the user's own headful browser, and Linux covers headless Chrome. The
+# `plan` job decides: the full matrix runs on pushes to main, the nightly schedule and manual
+# runs, and on a pull request that touches platform-sensitive files or carries the label
+# `full-ci` (read when the pull request is opened, reopened or pushed to). Brave on macOS arm64
+# (`e2e-brave-macos`) runs only on the nightly schedule, manual runs and pull requests with the
+# label `full-ci`: not on pushes to main or other pull requests.
+#
+# Each e2e pass is split into 3 shards, separate jobs that run in parallel ("(1/3)" in the job
+# name). scripts/e2e-shard.mjs assigns the files by their measured duration, and a new file by a
+# hash of its name, so every file runs in exactly one shard. In a shard, scripts/e2e-ci.mjs runs
+# each file on its own and a failed file once more: if the retry passes, the job passes, with a
+# `::warning::` annotation and a "Flaky (passed on retry)" section in the job summary naming the
+# file and its failed tests; if it fails again, the job fails. The unit tests are not retried.
 # Changes that only touch docs or the landing page do not run CI.
 on:
   push:
@@ -40,6 +49,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       full: ${{ steps.plan.outputs.full }}
+      brave_macos: ${{ steps.plan.outputs.brave_macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
@@ -55,8 +65,9 @@ jobs:
           LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
         run: |
           # Files whose behaviour differs by platform: the installer, Chrome and host paths, the
-          # native host, the wire protocol, the e2e harness, CI itself and the dependencies.
-          sensitive='^(scripts/install\.mjs|scripts/platform\.mjs|scripts/doctor\.ts|bridge/.*|shared/protocol\.ts|tests/e2e/harness\.ts|\.github/workflows/.*|package\.json|package-lock\.json)$'
+          # native host, the wire protocol, the e2e harness and runner, CI itself and the
+          # dependencies.
+          sensitive='^(scripts/install\.mjs|scripts/platform\.mjs|scripts/e2e-(shard|ci)\.mjs|scripts/doctor\.ts|bridge/.*|shared/protocol\.ts|tests/e2e/harness\.ts|\.github/workflows/.*|package\.json|package-lock\.json)$'
           if [ "$EVENT" != pull_request ]; then
             full=true; reason="event $EVENT"
           elif [ "$LABELED" = true ]; then
@@ -70,6 +81,14 @@ jobs:
           fi
           echo "full=$full ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "full=$full" >> "$GITHUB_OUTPUT"
+          # Brave on macOS: nightly, manual runs and the label full-ci only.
+          case "$EVENT" in
+            schedule|workflow_dispatch) brave_macos=true ;;
+            pull_request) brave_macos="$LABELED" ;;
+            *) brave_macos=false ;;
+          esac
+          echo "brave_macos=$brave_macos" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "brave_macos=$brave_macos" >> "$GITHUB_OUTPUT"
 
   checks:
     name: Typecheck + unit (${{ matrix.label }})
@@ -109,22 +128,28 @@ jobs:
           - { label: Linux arm64, runner: ubuntu-24.04-arm }
     steps: *check-steps
 
-  # One job per e2e pass, all in parallel. `npm run test:e2e` builds dist/extension itself
-  # (the harness runs scripts/install.mjs, which builds before installing the native host).
+  # Three jobs per e2e pass (one per shard), all in parallel. Each shard is a complete run on
+  # its own runner: `npm run test:e2e:ci` (scripts/e2e-ci.mjs) runs the shard's files, and each
+  # file builds dist/extension itself (the harness runs scripts/install.mjs, which builds before
+  # installing the native host). E2E_SHARD_TOTAL must match the `shard` list
+  # (tests/unit/e2e-shard.test.ts checks it).
   e2e:
-    name: E2E ${{ matrix.label }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    name: E2E ${{ matrix.target.label }} (${{ matrix.shard }}/3)
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 20
     env:
-      E2E_BROWSER: ${{ matrix.browser || 'chrome' }}
+      E2E_BROWSER: ${{ matrix.target.browser || 'chrome' }}
+      E2E_SHARD: ${{ matrix.shard }}
+      E2E_SHARD_TOTAL: '3'
     strategy:
       fail-fast: false
       matrix:
-        include:
+        target:
           - { label: 'Linux x86_64: headless', runner: ubuntu-latest, pass: headless }
           - { label: 'Linux x86_64: headful on Xvfb + openbox', runner: ubuntu-latest, pass: openbox }
           - { label: 'Linux x86_64: headful on Wayland (GNOME mutter)', runner: ubuntu-latest, pass: wayland }
           - { label: 'macOS arm64: headful', runner: macos-latest, pass: headful }
+        shard: [1, 2, 3]
     steps: &e2e-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -134,7 +159,7 @@ jobs:
           cache: npm
 
       - name: Install current Google Chrome stable and prepare Xvfb
-        if: runner.os == 'Linux' && matrix.browser != 'brave'
+        if: runner.os == 'Linux' && matrix.target.browser != 'brave'
         run: |
           # The runner image can lag the stable release used on the Debian VM.
           # Google publishes a .deb for amd64 and arm64.
@@ -150,7 +175,7 @@ jobs:
           uptime
 
       - name: Install Brave stable from its official apt repository and prepare Xvfb
-        if: runner.os == 'Linux' && matrix.browser == 'brave'
+        if: runner.os == 'Linux' && matrix.target.browser == 'brave'
         run: |
           # https://brave.com/linux/ (release channel, signed apt repository).
           sudo curl --fail --location --silent --show-error --retry 3 https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg -o /usr/share/keyrings/brave-browser-archive-keyring.gpg
@@ -164,7 +189,7 @@ jobs:
           uptime
 
       - name: Install current Google Chrome stable and ffmpeg
-        if: runner.os == 'macOS' && matrix.browser != 'brave'
+        if: runner.os == 'macOS' && matrix.target.browser != 'brave'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -192,7 +217,7 @@ jobs:
           top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
 
       - name: Install Brave stable and ffmpeg
-        if: runner.os == 'macOS' && matrix.browser == 'brave'
+        if: runner.os == 'macOS' && matrix.target.browser == 'brave'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -209,7 +234,7 @@ jobs:
       # The tests open a 1280x860 window; a smaller screen shrinks it and the test pages wrap
       # and scroll. Switch the main display to the smallest mode of at least 1920x1080.
       - name: Use a 1920x1080 display
-        if: runner.os == 'macOS' && matrix.pass == 'headful'
+        if: runner.os == 'macOS' && matrix.target.pass == 'headful'
         run: |
           cat > "$RUNNER_TEMP/display.swift" <<'EOF'
           import CoreGraphics
@@ -245,19 +270,19 @@ jobs:
           top -l 2 -s 2 -o cpu -n 10 -stats pid,command,cpu | tail -11
 
       - name: E2E (headless browser)
-        if: runner.os == 'Linux' && matrix.pass == 'headless'
-        run: xvfb-run -a npm run test:e2e
+        if: runner.os == 'Linux' && matrix.target.pass == 'headless'
+        run: xvfb-run -a npm run test:e2e:ci
 
       - name: E2E (headful browser on Xvfb)
-        if: matrix.pass == 'xvfb'
+        if: matrix.target.pass == 'xvfb'
         env:
           E2E_HEADFUL: '1'
-        run: xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e:ci
 
       # A desktop session has a window manager: windows get activated, and the X pointer
       # rests over them. Openbox is a small one that behaves that way.
       - name: E2E (headful browser on Xvfb with a window manager)
-        if: matrix.pass == 'openbox'
+        if: matrix.target.pass == 'openbox'
         env:
           E2E_HEADFUL: '1'
         run: |
@@ -265,12 +290,12 @@ jobs:
             openbox &
             for i in $(seq 1 50); do xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id" && break; sleep 0.1; done
             xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" || { echo "openbox did not start"; exit 1; }
-            npm run test:e2e'
+            npm run test:e2e:ci'
 
       # Runs as a GNOME session: the broker's GNOME focus guard is on (tests/e2e/focus-guard.test.ts).
       # Mutter can take over 10 seconds to open its socket on an arm64 runner; wait up to 30.
       - name: E2E (headful browser on Wayland, GNOME's mutter headless)
-        if: matrix.pass == 'wayland'
+        if: matrix.target.pass == 'wayland'
         env:
           E2E_HEADFUL: '1'
           E2E_CHROME_FLAGS: --ozone-platform=wayland
@@ -285,34 +310,56 @@ jobs:
             m=$!
             for i in $(seq 1 300); do [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] && break; sleep 0.1; done
             [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] || { echo "mutter did not start"; exit 1; }
-            WAYLAND_DISPLAY=wayland-ci npm run test:e2e
+            WAYLAND_DISPLAY=wayland-ci npm run test:e2e:ci
             s=$?
             kill $m
             exit $s'
 
       - name: E2E (headful browser)
-        if: runner.os == 'macOS' && matrix.pass == 'headful'
+        if: runner.os == 'macOS' && matrix.target.pass == 'headful'
         env:
           E2E_HEADFUL: '1'
-        run: npm run test:e2e
+        run: npm run test:e2e:ci
 
   e2e-extra:
-    name: E2E ${{ matrix.label }}
+    name: E2E ${{ matrix.target.label }} (${{ matrix.shard }}/3)
     needs: plan
     if: needs.plan.outputs.full == 'true'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 20
     env:
-      E2E_BROWSER: ${{ matrix.browser || 'chrome' }}
+      E2E_BROWSER: ${{ matrix.target.browser || 'chrome' }}
+      E2E_SHARD: ${{ matrix.shard }}
+      E2E_SHARD_TOTAL: '3'
     strategy:
       fail-fast: false
       matrix:
-        include:
+        target:
           - { label: 'Linux x86_64: headful on Xvfb', runner: ubuntu-latest, pass: xvfb }
           - { label: 'Linux arm64: headless', runner: ubuntu-24.04-arm, pass: headless }
           - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb }
           - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox }
           - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland }
           - { label: 'Brave Linux x86_64: headful on Xvfb + openbox', runner: ubuntu-latest, pass: openbox, browser: brave }
+        shard: [1, 2, 3]
+    steps: *e2e-steps
+
+  # Brave on macOS: the nightly schedule, manual runs and pull requests with the label full-ci
+  # (the plan job's brave_macos), not pushes to main or other pull requests.
+  e2e-brave-macos:
+    name: E2E ${{ matrix.target.label }} (${{ matrix.shard }}/3)
+    needs: plan
+    if: needs.plan.outputs.brave_macos == 'true'
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 20
+    env:
+      E2E_BROWSER: ${{ matrix.target.browser || 'chrome' }}
+      E2E_SHARD: ${{ matrix.shard }}
+      E2E_SHARD_TOTAL: '3'
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
           - { label: 'Brave macOS arm64: headful', runner: macos-latest, pass: headful, browser: brave }
+        shard: [1, 2, 3]
     steps: *e2e-steps

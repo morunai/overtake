@@ -1,0 +1,106 @@
+#!/usr/bin/env node
+// Splits the e2e files (tests/e2e/*.test.ts) into CI shards of about the same running time.
+//
+//   node scripts/e2e-shard.mjs <shard> <total>    print the files of shard <shard> (1-based)
+//
+// Files in WEIGHTS are placed by their measured duration: longest first, each on the shard
+// with the least time so far. A file not in WEIGHTS goes to a shard picked by a hash of its
+// name, so it always runs somewhere and adding it does not move the other files. Every file
+// lands in exactly one shard (tests/unit/e2e-shard.test.ts). After adding or changing a slow
+// file, update its weight from a CI log.
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+export const E2E_DIR = join(import.meta.dirname, '..', 'tests', 'e2e');
+
+/**
+ * Seconds per file: the mean over nine CI e2e jobs on main (run 49532760697, 2026-12-15),
+ * measured from the end of the previous file, so a file's start-up time is included.
+ */
+export const WEIGHTS = {
+  'acceptance.test.ts': 157,
+  'agent-field.test.ts': 34,
+  'cdp-scope.test.ts': 9,
+  'close-space.test.ts': 34,
+  'dock-persistence.test.ts': 11,
+  'emulation-hidpi.test.ts': 14,
+  'emulation.test.ts': 51,
+  'files.test.ts': 17,
+  'focus-guard.test.ts': 7,
+  'foreign-extension.test.ts': 7,
+  'human-input-race.test.ts': 39,
+  'iframes.test.ts': 111,
+  'input-blocked.test.ts': 31,
+  'input-deadline.test.ts': 39,
+  'isolation.test.ts': 10,
+  'local-files.test.ts': 17,
+  'navigate-input.test.ts': 16,
+  'overview-theme.test.ts': 16,
+  'overview.test.ts': 15,
+  'panel.test.ts': 12,
+  'preview-capture.test.ts': 38,
+  'record-start-restart.test.ts': 9,
+  'record.test.ts': 25,
+  'release-smoke.test.ts': 53,
+  'report.test.ts': 9,
+  'restore-spaces.test.ts': 32,
+  'results.test.ts': 61,
+};
+
+/** The e2e test files, by file name, sorted. */
+export function e2eFiles(dir = E2E_DIR) {
+  return readdirSync(dir).filter((f) => f.endsWith('.test.ts')).sort();
+}
+
+/** 32-bit FNV-1a: a stable hash that does not depend on the Node version. */
+function fnv1a(s) {
+  let h = 0x811c9dc5;
+  for (const b of Buffer.from(s, 'utf8')) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  return h;
+}
+
+/** Splits `files` into `total` shards: an array of `total` sorted lists of file names. */
+export function assignShards(files, total, weights = WEIGHTS) {
+  if (!Number.isInteger(total) || total < 1) throw new Error(`invalid shard total: ${total}`);
+  const shards = Array.from({ length: total }, () => []);
+  const load = new Array(total).fill(0);
+  const known = files.filter((f) => Object.hasOwn(weights, f));
+  known.sort((a, b) => weights[b] - weights[a] || (a < b ? -1 : a > b ? 1 : 0));
+  for (const f of known) {
+    let i = 0;
+    for (let j = 1; j < total; j++) if (load[j] < load[i]) i = j;
+    shards[i].push(f);
+    load[i] += weights[f];
+  }
+  for (const f of files) if (!Object.hasOwn(weights, f)) shards[fnv1a(f) % total].push(f);
+  for (const s of shards) s.sort();
+  return shards;
+}
+
+/** The file names of shard `shard` (1-based) of `total`. */
+export function shardFiles(shard, total, files = e2eFiles()) {
+  if (!Number.isInteger(total) || total < 1) throw new Error(`invalid shard total: ${total}`);
+  if (!Number.isInteger(shard) || shard < 1 || shard > total) throw new Error(`invalid shard ${shard} of ${total}`);
+  return assignShards(files, total)[shard - 1];
+}
+
+/** Parses `<shard> <total>` given as strings; throws on anything but whole numbers in range. */
+export function parseShard(shardText, totalText) {
+  const num = (s) => (/^[1-9][0-9]*$/.test(String(s ?? '')) ? Number(s) : NaN);
+  const shard = num(shardText);
+  const total = num(totalText);
+  if (!Number.isInteger(total) || !Number.isInteger(shard) || shard > total) {
+    throw new Error(`expected <shard> <total> with 1 <= shard <= total, got ${JSON.stringify(shardText)} ${JSON.stringify(totalText)}`);
+  }
+  return { shard, total };
+}
+
+if (import.meta.main) {
+  try {
+    const { shard, total } = parseShard(process.argv[2], process.argv[3]);
+    for (const f of shardFiles(shard, total)) console.log(join('tests', 'e2e', f));
+  } catch (e) {
+    console.error(`e2e-shard: ${e instanceof Error ? e.message : e}`);
+    process.exit(2);
+  }
+}

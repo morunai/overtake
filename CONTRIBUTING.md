@@ -31,6 +31,24 @@ regressions elsewhere, and CI runs it on every pull request.
 4. Push. CI runs the full suite on every platform it covers (see `.github/workflows/ci.yml`).
    A pull request is merged only with CI green.
 
+### How CI runs the end-to-end suite
+
+- Each e2e pass (a platform and display setup) is split into 3 shards that run in parallel as
+  separate jobs, named for example "E2E Linux x86_64: headless (1/3)". `scripts/e2e-shard.mjs`
+  assigns the files by their duration in CI (the `WEIGHTS` table); a file not in the table goes
+  to a shard picked by a hash of its name, so it still runs. `node scripts/e2e-shard.mjs 2 3`
+  lists the files of shard 2. After adding a slow e2e file, add its time from a CI log to
+  `WEIGHTS`; `tests/unit/e2e-shard.test.ts` checks that every file is in exactly one shard.
+- Retry once, per file: in a shard, `scripts/e2e-ci.mjs` (`npm run test:e2e:ci`) runs each file
+  on its own and a file that fails once more. If the retry passes, the job passes but the file
+  is reported as flaky: a warning annotation and a "Flaky (passed on retry)" section in the
+  job summary name the file and the tests that failed. If the retry fails too, the job fails.
+  Both attempts stay in the log. A flaky file gets an issue; it is not left to the retry. The
+  unit tests are never retried.
+- Brave on macOS runs only on the nightly schedule, manual runs and pull requests with the
+  label `full-ci`, not on pushes to main or other pull requests. Brave on Linux runs with the
+  rest of the full matrix.
+
 Running the full suite locally (`npm run test:e2e`) takes a few minutes and is rarely needed.
 
 ### Things that get in the way
