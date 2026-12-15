@@ -8,6 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OVERTAKE_VERSION } from '../../shared/version.ts';
+import { PROTOCOL_VERSION } from '../../shared/protocol.ts';
 
 const root = join(import.meta.dirname, '..', '..');
 // Short names: the broker's socket path must fit macOS's 104-byte limit under the runner's tmpdir.
@@ -123,7 +124,7 @@ test('the installed broker confirms an update when the new extension connects, a
   const reader = new NativeReader((m) => messages.push(m as never));
   broker.stdout!.on('data', (c: Buffer) => reader.push(c));
   for (let i = 0; i < 100 && !existsSync(join(home, 'run', 'broker.sock')); i++) await new Promise((res) => setTimeout(res, 50));
-  broker.stdin!.write(encodeNative({ t: 'ready', extensionVersion: v, protocol: 1, layout: 'release' }));
+  broker.stdin!.write(encodeNative({ t: 'ready', extensionVersion: v, protocol: PROTOCOL_VERSION, layout: 'release' }));
   for (let i = 0; i < 100 && loadState(home).switch?.phase !== 'applied'; i++) await new Promise((res) => setTimeout(res, 50));
   assert.equal(loadState(home).switch?.phase, 'applied');
   assert.equal(loadState(home).status, 'updated');
@@ -196,10 +197,13 @@ test('right after a switch the new broker waits for the old one to free the sock
   const { loadState, saveState } = await import('../../bridge/updater.ts');
   const net = await import('node:net');
   const { spawn } = await import('node:child_process');
-  // This release drops protocol 1 (as a security release could).
+  // The manifest raises the lowest protocol above the broker's own default (as a security
+  // release could). The default already drops the one before, so only a minimum above the
+  // current protocol shows that the manifest is read.
+  const raised = PROTOCOL_VERSION + 1;
   const manifestPath = join(home, 'versions', v, 'manifest.json');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  writeFileSync(manifestPath, JSON.stringify({ ...manifest, protocol: { min: 2, max: 2 } }));
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, protocol: { min: raised, max: raised } }));
   saveState(home, { ...loadState(home), status: 'switching', switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
   // The old broker still holds the socket for a moment.
   mkdirSync(join(home, 'run'), { recursive: true });
@@ -215,15 +219,15 @@ test('right after a switch the new broker waits for the old one to free the sock
     for (let i = 0; i < 300 && !/listening on|another broker/.test(log()); i++) await new Promise((r) => setTimeout(r, 50));
     assert.match(log(), /listening on/);
     assert.doesNotMatch(log(), /another broker already owns/);
-    // A client speaking protocol 1 is refused.
+    // A client speaking the current protocol is refused.
     const token = readFileSync(join(home, 'token'), 'utf8').trim();
     const s = net.connect(sock);
     await new Promise((r) => s.on('connect', r));
-    s.write(JSON.stringify({ t: 'hello', protocol: 1, token, agentKey: 'proto_one_x', agentName: 'p' }) + '\n');
+    s.write(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token, agentKey: 'proto_cur_x', agentName: 'p' }) + '\n');
     const reply = JSON.parse(await new Promise<string>((r) => s.once('data', (d) => r(String(d)))));
     s.destroy();
     assert.equal(reply.t, 'bye');
-    assert.match(reply.error.message, /Protocol 1 unsupported/);
+    assert.match(reply.error.message, new RegExp(`Protocol ${PROTOCOL_VERSION} unsupported`));
   } finally {
     broker.stdin!.end();
     await new Promise((r) => broker.once('exit', r));
@@ -249,7 +253,7 @@ test('a new broker that cannot get the socket still confirms the switch when the
     const log = () => { try { return readFileSync(join(home, 'logs', 'broker.log'), 'utf8'); } catch { return ''; } };
     for (let i = 0; i < 200 && !/another broker already owns/.test(log()); i++) await new Promise((r) => setTimeout(r, 50));
     assert.match(log(), /another broker already owns/);
-    broker.stdin!.write(encodeNative({ t: 'ready', extensionVersion: v, protocol: 1, layout: 'release' }));
+    broker.stdin!.write(encodeNative({ t: 'ready', extensionVersion: v, protocol: PROTOCOL_VERSION, layout: 'release' }));
     for (let i = 0; i < 100 && loadState(home).switch?.phase !== 'applied'; i++) await new Promise((r) => setTimeout(r, 50));
     assert.equal(loadState(home).switch?.phase, 'applied');
   } finally {

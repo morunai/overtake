@@ -201,7 +201,10 @@ checked. Every installed broker, socket or not, confirms a switch to its own ver
    A rollback stopped this way is redone at the next start. If a crash does fall between them (no `extension/`, only its copies
    `extension.tmp-*`), the recovery script and every broker start put back the copy that matches
    `current` (or else the newest), taking only a copy whose extension files all match that
-   version's manifest, and pruning keeps those copies while `extension/` is missing. The broker that meets an extension of the other version after a rollback
+   version's manifest, and pruning keeps those copies while `extension/` is missing. (The
+   recovery script is the one the installer wrote, since updates do not replace
+   `bin/recover.mjs`: an install that began on 0.2.0 keeps 0.2.0's script, which does not put
+   back `extension/`. See [Known limits](#known-limits).) The broker that meets an extension of the other version after a rollback
    asks it to reload, once no agent holds a Space; a rolled-back broker that is still connected
    notices at its next scheduled round. A declined reload is asked again; one without effect
    after two minutes, at most three times. A version that a live MCP server runs from is kept on
@@ -227,6 +230,12 @@ their own. So:
   The release's `manifest.json` carries `protocol.min`, which the installed broker honours: a
   release can drop the previous protocol (say, for a security fix) by raising it.
   A client with any other protocol is refused with a message that asks for an agent restart.
+- 0.3.0 is such a release: it speaks protocol 2 and accepts only 2 (`MIN_PROTOCOL_VERSION`, and
+  `protocol.min` in its manifest), because a 0.2.0 server has neither the `browser_run` sandbox
+  nor the host path rules of 0.3.0. After the update to 0.3.0, every agent session that was
+  running must be restarted: until then, each Overtake tool call of a 0.2.0 server fails at
+  once with "Protocol 1 unsupported; broker 0.3.0 speaks 2. Restart the agent session." The
+  restarted session runs the 0.3.0 server from `current`.
 - The broker's welcome carries its version. When an MCP server sees a broker newer than itself,
   it adds one line to its next tool result: "Overtake was updated to X; restart this agent
   session to use the new tools." It never stops working on its own.
@@ -296,9 +305,14 @@ releases signed under the new key verify only on installs whose trust root has i
 - Follow-up: a notice in MCP tool results when verification keeps failing (doctor and the
   overview already show it).
 - If Chrome starts while a crash has left `extension/` missing (before any broker or recovery
-  script ran), Chrome cannot load the extension and so starts no broker. Running
-  `node ~/.overtake/bin/recover.mjs` (or `npm run install:host`) and reloading Overtake in
-  `chrome://extensions` repairs it.
+  script ran), Chrome cannot load the extension and so starts no broker. On an install made
+  with 0.3.0 or later, running `node ~/.overtake/bin/recover.mjs` and reloading Overtake in
+  `chrome://extensions` repairs it. `bin/recover.mjs` is written only by the installer (release
+  tarballs do not carry it, and updates do not replace it), so an install that began on 0.2.0
+  still has 0.2.0's script, which cannot put `extension/` back. For those installs the repair is
+  `npm run install:host` from a checkout (`git pull && npm install && npm run install:host`),
+  then reloading Overtake in `chrome://extensions`; that also installs the current
+  `bin/recover.mjs`.
 
 ## Migration from 0.1.x
 

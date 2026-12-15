@@ -194,9 +194,18 @@ test('cdp known methods: every denied method stays denied', () => {
     'Target.getBrowserContexts', 'Target.sendMessageToTarget', 'Target.setRemoteLocations', 'Network.enableDeviceBoundSessions',
     'Network.deleteDeviceBoundSession', 'Memory.getBrowserSamplingProfile', 'Cast.startDesktopMirroring',
     'Browser.addPrivacySandboxEnrollmentOverride', 'Browser.addPrivacySandboxCoordinatorKeyConfig', 'Network.setIPProtectionProxyBypassEnabled',
-    'Network.setRequestInterception']) {
+    'Network.setRequestInterception', 'Security.setIgnoreCertificateErrors', 'Security.setOverrideCertificateErrors',
+    'Security.handleCertificateError']) {
     assert.ok(DENIED_METHODS.includes(m), m);
   }
+});
+
+test('cdp policy: certificate overrides are denied; the user decides on Chrome\'s warning page', () => {
+  for (const [m, p] of [['Security.setIgnoreCertificateErrors', { ignore: true }], ['Security.setOverrideCertificateErrors', { override: true }],
+    ['Security.handleCertificateError', { eventId: 1, action: 'continue' }]] as const) {
+    assert.throws(() => run(m, p), (e: Error & { code: string }) => denied(e) && /certificate/.test(e.message), m);
+  }
+  assert.doesNotThrow(() => run('Security.enable', {}));
 });
 
 test('cdp known methods: methods of older supported Chrome versions stay known', () => {

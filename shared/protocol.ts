@@ -4,10 +4,13 @@
 
 import type { HeldFocusState } from './focus.ts';
 
-export const PROTOCOL_VERSION = 1;
-/** The broker also accepts the protocol of the release before, so an MCP server started before
- *  an update keeps working with the updated broker until its agent session restarts. */
-export const MIN_PROTOCOL_VERSION = Math.max(1, PROTOCOL_VERSION - 1);
+export const PROTOCOL_VERSION = 2;
+/** Usually the broker also accepts the protocol of the release before (PROTOCOL_VERSION - 1), so
+ *  an MCP server started before an update keeps working with the updated broker until its agent
+ *  session restarts. Protocol 2 does not: servers of 0.2.0 and earlier speak protocol 1 and lack
+ *  the browser_run sandbox and the host path rules of this release, so the broker refuses them
+ *  and they ask for an agent restart. The next protocol goes back to PROTOCOL_VERSION - 1. */
+export const MIN_PROTOCOL_VERSION = 2;
 /** `min`: the lowest protocol to accept at all. An installed broker takes it from its release's
  *  manifest.json (protocol.min), so a release can drop the previous protocol, say for a
  *  security fix, by raising it. */

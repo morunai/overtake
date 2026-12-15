@@ -2,7 +2,9 @@
 // screenshot and trace paths, report export, script files). The agent runs with the user's
 // rights, so the tools refuse the places where one written or read file changes what the user's
 // account does: shell and tool config in home dot-folders, ~/Library, and Overtake's own state
-// (token, socket, install). The opt-out is the user's MCP config, never a tool parameter.
+// (token, socket, install). Writes are also refused into any "." file or folder deeper under the
+// home folder (project settings that tools run). The opt-out is the user's MCP config, never a
+// tool parameter.
 import { lstatSync, mkdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -183,12 +185,52 @@ export function checkHostPath(path: string, mode: PathMode, opts: PathGuardOptio
   if (first === fold('Library')) {
     if (!(rel[1] && LIBRARY_DOCUMENTS.has(rel[1].toLowerCase()))) refuse(path, '~/Library holds launch agents, keychains and app data', OPT_OUT);
   }
+  // Deeper down, a file or folder that starts with "." is mostly settings that a tool loads and
+  // runs (a project's .git/config hooks, .envrc, .vscode/tasks.json, .mcp.json): writing one
+  // runs code as the user later. Reading them stays allowed.
+  if (mode === 'write') {
+    const dot = rel.find((s) => s.startsWith('.'));
+    if (dot) refuse(path, `files and folders that start with "." hold settings that tools load and run, such as .git/config, .envrc, .vscode/tasks.json and .mcp.json (${dot})`, `Write it to a folder with no "." name in its path. ${OPT_OUT}`);
+  }
 }
 
 /** Throws BAD_REQUEST when url would open a local file as a page (see isLocalUrl). The extension
  *  refuses these too, and also stops a Space tab that gets to one another way. */
 export function checkPageUrl(url: unknown): void {
   if (isLocalUrl(url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(url as string));
+}
+
+const exists = (e: unknown, path: string): never => {
+  if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${path} already exists; pass overwrite: true to replace it.`);
+  throw e;
+};
+
+/** Throws BAD_REQUEST when the agent may not write path, or when something is already there
+ *  (a file, a folder, or a symlink, dangling or not) and overwrite is not set. */
+export function checkHostWrite(path: string, overwrite = false, opts: PathGuardOptions = {}): void {
+  checkHostPath(path, 'write', opts);
+  if (overwrite) return;
+  try {
+    lstatSync(path);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    throw e;
+  }
+  exists({ code: 'EEXIST' }, path);
+}
+
+/** Write bytes to a path the agent chose (screenshot, trace), owner-only, after the path rules.
+ *  Never over an existing file unless overwrite is set: the check and the write are one step
+ *  (O_EXCL), so a file that appears in between is not replaced either. */
+export function writeHostFile(path: string, data: string | Uint8Array, overwrite = false, opts: PathGuardOptions = {}): void {
+  checkHostPath(path, 'write', opts);
+  mkdirSync(dirname(path), { recursive: true });
+  try {
+    writeFileSync(path, data, { mode: 0o600, flag: overwrite ? 'w' : 'wx' });
+  } catch (e) {
+    exists(e, path);
+  }
 }
 
 /** Write bytes for a capture (screenshot, trace) that has no user-given path: under the Overtake

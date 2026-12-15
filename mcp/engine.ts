@@ -3,10 +3,10 @@
 // control state and the input gate. The engine never fakes DOM events: input is
 // CDP Input.* only, and unsupported operations surface as errors.
 
-import { writeFile, mkdir, stat, copyFile } from 'node:fs/promises';
+import { mkdir, stat, copyFile } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { checkHostPath, checkPageUrl, writeCaptureFile } from './path-guard.ts';
+import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { buildSnapshot, frameKey, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
@@ -2826,8 +2826,10 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Screenshots
 
-  async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; includeOverlay?: boolean; hiDpi?: boolean }) {
+  async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }) {
     return this.action(tabId, async (t) => {
+      // Refused before the capture, so a bad path costs nothing; the write checks again.
+      if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
       const format = opts.format || 'png';
       const params: Json = { format, ...(format !== 'png' && opts.quality ? { quality: opts.quality } : {}) };
       let clip: { x: number; y: number; width: number; height: number } | null = null;
@@ -2924,9 +2926,7 @@ export class Engine {
       let savedTo: string | undefined;
       if (opts.path || bytes.length > 4_500_000) {
         if (opts.path && isAbsolute(opts.path)) {
-          checkHostPath(opts.path, 'write');
-          await mkdir(dirname(opts.path), { recursive: true });
-          await writeFile(opts.path, bytes, { mode: 0o600 });
+          writeHostFile(opts.path, bytes, !!opts.overwrite);
           savedTo = opts.path;
         } else {
           savedTo = writeCaptureFile(`overtake-${tabId}-${Date.now()}.${format}`, bytes);
@@ -3277,11 +3277,11 @@ export class Engine {
     });
   }
 
-  async traceStop(tabId: number, path?: string) {
+  async traceStop(tabId: number, path?: string, overwrite = false) {
     return this.action(tabId, async (t) => {
       if (!t.tracing) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'No trace is running for this tab.');
-      // Before the trace ends, so a refused path leaves it running for a retry.
-      if (path && isAbsolute(path)) checkHostPath(path, 'write');
+      // Before the trace ends, so a refused path (or an existing file) leaves it running for a retry.
+      if (path && isAbsolute(path)) checkHostWrite(path, overwrite);
       const tr = t.tracing;
       const done = new Promise<void>((resolve) => {
         tr.done = () => resolve();
@@ -3296,10 +3296,8 @@ export class Engine {
       const body = JSON.stringify({ traceEvents: events });
       let out: string;
       if (path && isAbsolute(path)) {
-        checkHostPath(path, 'write');
+        writeHostFile(path, body, overwrite);
         out = path;
-        await mkdir(dirname(out), { recursive: true });
-        await writeFile(out, body, { mode: 0o600 });
       } else {
         out = writeCaptureFile(`overtake-trace-${tabId}-${Date.now()}.json`, body);
       }
