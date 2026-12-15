@@ -4,7 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Server } from 'node:http';
 import { Harness, envPort, sleep, startSite, type Agent } from './harness.ts';
 
@@ -159,6 +159,9 @@ test('host path rules: saves, uploads, raw CDP file commands and report export r
   await assert.rejects(A.call('browser_upload', { tabId, target: '#direct', files: [join(fakeHome, '.config', 'secret')] }), /not allowed/);
   await assert.rejects(A.call('browser_cdp', { tabId, method: 'DOM.setFileInputFiles', params: { files: [token], backendNodeId: 1 } }), /not allowed/);
   await assert.rejects(A.call('browser_cdp', { tabId, method: 'Input.dispatchDragEvent', params: { type: 'drop', x: 1, y: 1, data: { items: [], files: [token], dragOperationsMask: 1 } } }), /not allowed/);
+  // A folder gives the page every file below it: not one that holds the home or the state folder.
+  await assert.rejects(A.call('browser_cdp', { tabId, method: 'DOM.setFileInputFiles', params: { files: [fakeHome], backendNodeId: 1 } }), /holds the home folder/);
+  await assert.rejects(A.call('browser_cdp', { tabId, method: 'Input.dispatchDragEvent', params: { type: 'drop', x: 1, y: 1, data: { items: [], files: [dirname(h.home)], dragOperationsMask: 1 } } }), /holds the Overtake state folder/);
   // Report export into a dot-folder is refused.
   await A.call('browser_report', { tabId, action: 'start', title: 'guard' });
   await assert.rejects(A.call('browser_report', { tabId, action: 'export', dir: join(fakeHome, '.config') }), /not allowed/);

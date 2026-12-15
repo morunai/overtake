@@ -3,7 +3,7 @@
 // rights, so the tools refuse the places where one written or read file changes what the user's
 // account does: shell and tool config in home dot-folders, ~/Library, and Overtake's own state
 // (token, socket, install). The opt-out is the user's MCP config, never a tool parameter.
-import { lstatSync, mkdirSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { overtakeHome } from '../bridge/paths.ts';
@@ -28,8 +28,14 @@ const fold = (s: string) => (process.platform === 'darwin' || process.platform =
 /** The real path of p, also when p does not exist yet: the nearest existing ancestor resolved,
  *  plus the remaining names. A dangling symlink is followed, so writing through it is seen. */
 function realish(p: string, depth = 0): string {
+  if (depth > 32) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Too many symbolic links to resolve: ${p}`);
+  // ".." after a symlink means the parent of the link's target, so it is taken physically
+  // (the part before it resolved first), never by name. Agent paths have none (refused before
+  // this); a symlink's target can.
+  const parts = p.split(/[\\/]/);
+  const up = parts.indexOf('..');
+  if (up >= 0) return realish(dirname(realish(parts.slice(0, up).join(sep) || sep, depth + 1)) + sep + parts.slice(up + 1).join(sep), depth + 1);
   const abs = resolve(p);
-  if (depth > 16) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Too many symbolic links to resolve: ${p}`);
   const rest: string[] = [];
   let cur = abs;
   for (;;) {
@@ -46,13 +52,31 @@ function realish(p: string, depth = 0): string {
     } catch {
       // Not there at all.
     }
-    if (link !== null) return join(realish(resolve(realish(dirname(cur), depth + 1), link), depth + 1), ...rest);
-    const up = dirname(cur);
-    if (up === cur) return abs;
-    rest.unshift(cur.slice(up.length).replace(/^[\\/]+/, ''));
-    cur = up;
+    if (link !== null) return join(realish(isAbsolute(link) ? link : realish(dirname(cur), depth + 1) + sep + link, depth + 1), ...rest);
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    rest.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ''));
+    cur = parent;
   }
 }
+
+type FileId = { dev: bigint; ino: bigint };
+function fileId(p: string): FileId | null {
+  try {
+    const s = statSync(p, { bigint: true, throwIfNoEntry: false });
+    return s ? { dev: s.dev, ino: s.ino } : null;
+  } catch {
+    return null;
+  }
+}
+function isFolder(p: string): boolean {
+  try {
+    return statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch {
+    return false;
+  }
+}
+const sameFile = (a: FileId | null, b: FileId | null) => !!a && !!b && a.dev === b.dev && a.ino === b.ino;
 
 /** Path segments of child under root (folded for case), or null when it is not inside. */
 function under(root: string, child: string): string[] | null {
@@ -60,6 +84,44 @@ function under(root: string, child: string): string[] | null {
   if (c === r) return [];
   const prefix = r.endsWith(sep) ? r : r + sep;
   return c.startsWith(prefix) ? c.slice(prefix.length).split(sep).filter(Boolean) : null;
+}
+
+/** Like under, but also when child reaches root under another name: one folder can have two
+ *  real paths (macOS /System/Volumes/Data/Users/... is /Users/..., a Linux bind mount), so the
+ *  ancestors of child are compared with root by file identity too. */
+function within(root: string, child: string): string[] | null {
+  const named = under(root, child);
+  if (named) return named;
+  const id = fileId(root);
+  if (!id) return null;
+  const rest: string[] = [];
+  for (let cur = child; ;) {
+    if (sameFile(fileId(cur), id)) return rest;
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    rest.unshift(fold(cur.slice(parent.length).replace(/^[\\/]+/, '')));
+    cur = parent;
+  }
+}
+
+/** The macOS data volume, where /Users and the rest of the writable system also live. */
+const DATA_VOLUME = '/System/Volumes/Data';
+
+/** Whether the folder dir has root inside it (or is root). Reading a folder (a folder upload, a
+ *  dropped folder) gives the page every file below it, hidden ones included. */
+function holds(dir: string, root: string): boolean {
+  if (under(dir, root)) return true;
+  const id = fileId(dir);
+  if (!id) return false;
+  const paths = [root];
+  if (process.platform === 'darwin' && !under(DATA_VOLUME, root)) paths.push(DATA_VOLUME + root);
+  for (const p of paths) {
+    for (let cur = p; ; cur = dirname(cur)) {
+      if (sameFile(fileId(cur), id)) return true;
+      if (dirname(cur) === cur) break;
+    }
+  }
+  return false;
 }
 
 function allowRoots(opts: PathGuardOptions): string[] {
@@ -79,23 +141,32 @@ export function checkHostPath(path: string, mode: PathMode, opts: PathGuardOptio
   // "a/../b" means something else once a/ is a symlink; resolving it by name would check the wrong file.
   if (path.split(/[\\/]/).includes('..')) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Path must not contain "..": ${path}`);
   const real = realish(path);
+  const state = realish(opts.overtakeHome ?? overtakeHome());
+  const home = realish(opts.home ?? homedir());
+  const allowed = () => allowRoots(opts).some((root) => within(root, real));
+
+  // A folder handed to the page (raw file lists) gives it everything below, hidden files too.
+  if (mode === 'read' && isFolder(real)) {
+    if (holds(real, state)) refuse(path, 'this folder holds the Overtake state folder', 'Pick a folder inside it that holds only what the page needs.');
+    if (holds(real, home) && !allowed()) refuse(path, 'this folder holds the home folder (with its dot-folders and ~/Library)', `Pick a folder inside it that holds only what the page needs. ${OPT_OUT}`);
+  }
 
   // Overtake's own state: never writable; readable only where it holds output. The allow list
   // does not lift this (the token, the socket and the install files live here).
-  const own = under(realish(opts.overtakeHome ?? overtakeHome()), real);
+  const own = within(state, real);
   if (own) {
     if (mode === 'write') refuse(path, 'writing into the Overtake state folder', 'Reports, recordings and captures are written by Overtake itself.');
     if (!own.length || !READABLE_OUTPUT.has(own[0]!)) refuse(path, 'the Overtake state folder holds the token and install files', 'Only reports, recordings and captures can be read from it.');
     return;
   }
 
-  const rel = under(realish(opts.home ?? homedir()), real);
+  const rel = within(home, real);
   if (!rel?.length) return;
-  if (allowRoots(opts).some((root) => under(root, real))) return;
+  if (allowed()) return;
   const first = rel[0]!;
   if (first.startsWith('.')) refuse(path, `home folders that start with "." hold shell, SSH, cloud and tool settings (${first})`, OPT_OUT);
   if (first === fold('Library')) {
-    if (!(rel[1] && LIBRARY_DOCUMENTS.has(fold(rel[1])))) refuse(path, '~/Library holds launch agents, keychains and app data', OPT_OUT);
+    if (!(rel[1] && LIBRARY_DOCUMENTS.has(rel[1].toLowerCase()))) refuse(path, '~/Library holds launch agents, keychains and app data', OPT_OUT);
   }
 }
 

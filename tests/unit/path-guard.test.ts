@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, realpathSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkHostPath, writeCaptureFile } from '../../mcp/path-guard.ts';
@@ -56,6 +56,43 @@ test('a path with ".." is refused, since it would be resolved around a symlink',
   symlinkSync(join(home, '.ssh'), join(home, 'Documents', 'hop'));
   no(`${home}/Documents/hop/../x`, 'read');
   no(`${home}/Documents/../Documents/a.pdf`, 'read');
+});
+
+test('a dangling symlink whose target goes up through another symlink is resolved physically', () => {
+  mk(home, '.ssh', 'deep');
+  symlinkSync(join(home, '.ssh', 'deep'), join(home, 'Documents', 'hop2'));
+  // The OS reads hop2/.. as the parent of hop2's target (~/.ssh), not as ~/Documents.
+  symlinkSync('hop2/../new_key', join(home, 'Documents', 'up'));
+  no(join(home, 'Documents', 'up'), 'write');
+});
+
+test('a folder that holds the home or the state folder cannot be handed to a page', () => {
+  no(home, 'read');
+  no(root, 'read');
+  no('/', 'read');
+  ok(join(home, 'Documents'), 'read');
+  ok(join(home, 'Desktop', 'proj'), 'read');
+  ok(join(oh, 'reports'), 'read');
+  // The state folder outside the home: its parents are refused too, even with an allow list.
+  const state = mk(root, 'elsewhere-state');
+  const x = { home, overtakeHome: state, allow: [root] };
+  no(root, 'read', x);
+  no(home, 'read', { ...x, allow: [] });
+  ok(join(home, 'Documents'), 'read', x);
+  // The allow list can hand over the home folder itself when the state folder is not in it.
+  ok(home, 'read', x);
+});
+
+const dataAlias = (p: string) => '/System/Volumes/Data' + p;
+test('the same folder under its macOS data-volume name is held to the same rules', { skip: !(darwin && existsSync(dataAlias(home))) && 'no macOS data volume' }, () => {
+  no(dataAlias(join(home, '.ssh', 'id_ed25519')), 'read');
+  no(dataAlias(join(home, 'Library', 'LaunchAgents', 'x.plist')), 'write');
+  no(dataAlias(join(oh, 'token')), 'read');
+  no(dataAlias(join(oh, 'reports', 'x', 'new.txt')), 'write');
+  ok(dataAlias(join(oh, 'reports', 'x')), 'read');
+  ok(dataAlias(join(home, 'Documents', 'a.pdf')), 'write');
+  no('/System/Volumes/Data', 'read');
+  no(dataAlias(home), 'read');
 });
 
 test('case variants are caught on case-insensitive systems', { skip: !darwin && 'case-sensitive file system' }, () => {
