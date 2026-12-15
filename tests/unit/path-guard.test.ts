@@ -95,6 +95,40 @@ test('the same folder under its macOS data-volume name is held to the same rules
   no(dataAlias(home), 'read');
 });
 
+// A path the guard cannot place: refused, either by rule or because it cannot be resolved.
+const unplaced = (p: string, m: 'read' | 'write') => assert.throws(() => checkHostPath(p, m, o), /not allowed|Cannot resolve/, p);
+const volPath = (p: string) => { const s = statSync(p); return `/.vol/${s.dev}/${s.ino}`; };
+test('a macOS /.vol path (a folder named by device and inode) is refused', { skip: !(darwin && existsSync('/.vol')) && 'no /.vol' }, () => {
+  // realpath fails on these, and the folders above them by name are /.vol/<device> and /.vol.
+  const ssh = volPath(join(home, '.ssh'));
+  for (const m of ['read', 'write'] as const) {
+    unplaced(`${ssh}/id_ed25519`, m);
+    unplaced(`${ssh}/new_key`, m);
+    unplaced(ssh, m);
+  }
+  unplaced(`${volPath(oh)}/token`, 'read');
+  // Not only by its name: a link that leads there is refused because the path cannot be placed.
+  symlinkSync(ssh, join(home, 'Documents', 'vol'));
+  unplaced(join(home, 'Documents', 'vol', 'authorized_keys'), 'write');
+  // Even a folder that is not protected: where it is cannot be established.
+  unplaced(`${volPath(join(home, 'Documents'))}/a.pdf`, 'write');
+});
+
+test('paths that name an open file or a process by number are refused', () => {
+  for (const m of ['read', 'write'] as const) {
+    unplaced('/dev/fd/1', m);
+    unplaced('/dev/stdout', m);
+  }
+  symlinkSync('/dev/fd/1', join(home, 'Documents', 'out'));
+  unplaced(join(home, 'Documents', 'out'), 'write');
+  if (process.platform === 'linux') {
+    unplaced('/proc/self/environ', 'read');
+    unplaced('/proc/self/fd/1', 'write');
+    symlinkSync('/proc/self/fd/1', join(home, 'Documents', 'pfd'));
+    unplaced(join(home, 'Documents', 'pfd'), 'write');
+  }
+});
+
 test('case variants are caught on case-insensitive systems', { skip: !darwin && 'case-sensitive file system' }, () => {
   no(join(home, 'LIBRARY', 'LaunchAgents', 'x.plist'));
   no(join(home, '.SSH', 'x'));

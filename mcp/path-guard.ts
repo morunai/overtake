@@ -47,11 +47,17 @@ function realish(p: string, depth = 0): string {
       if (code !== 'ENOENT' && code !== 'ENOTDIR') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Cannot resolve ${p}: ${code ?? (e as Error).message}`);
     }
     let link: string | null = null;
+    let exists = false;
     try {
-      if (lstatSync(cur).isSymbolicLink()) link = readlinkSync(cur);
+      const st = lstatSync(cur);
+      exists = true;
+      if (st.isSymbolicLink()) link = readlinkSync(cur);
     } catch {
       // Not there at all.
     }
+    // There, not a link, and still not resolvable (macOS /.vol/<device>/<inode> names a folder
+    // by number): its real place, and so which rule applies, is unknown.
+    if (exists && link === null) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Cannot resolve ${p}: it exists but has no real path`);
     if (link !== null) return join(realish(isAbsolute(link) ? link : realish(dirname(cur), depth + 1) + sep + link, depth + 1), ...rest);
     const parent = dirname(cur);
     if (parent === cur) return abs;
@@ -104,6 +110,11 @@ function within(root: string, child: string): string[] | null {
   }
 }
 
+/** Folders whose entries name a file by number (device and inode, an open file descriptor, a
+ *  process) rather than by place, so the folders above the file cannot be checked: macOS /.vol,
+ *  /dev/fd (and /dev/stdin and the like, links into it), and Linux /proc. */
+const BY_NUMBER = ['/.vol', '/dev/fd', '/proc'];
+
 /** The macOS data volume, where /Users and the rest of the writable system also live. */
 const DATA_VOLUME = '/System/Volumes/Data';
 
@@ -140,7 +151,10 @@ export function checkHostPath(path: string, mode: PathMode, opts: PathGuardOptio
   if (!isAbsolute(path)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Path must be absolute: ${path}`);
   // "a/../b" means something else once a/ is a symlink; resolving it by name would check the wrong file.
   if (path.split(/[\\/]/).includes('..')) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Path must not contain "..": ${path}`);
+  const byNumber = (p: string) => BY_NUMBER.some((root) => under(root, p));
+  if (byNumber(path)) refuse(path, 'it names a file by number, not by its place', 'Use the path of the file itself.');
   const real = realish(path);
+  if (byNumber(real)) refuse(path, 'it leads to a file named by number, not by its place', 'Use the path of the file itself.');
   const state = realish(opts.overtakeHome ?? overtakeHome());
   const home = realish(opts.home ?? homedir());
   const allowed = () => allowRoots(opts).some((root) => within(root, real));
