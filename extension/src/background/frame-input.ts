@@ -24,6 +24,8 @@ const PERMIT_MS = 1500;
 const ACK_WAIT_MS = 3000;
 /** Time a permit must still have left when the step is dispatched. */
 const DISPATCH_MARGIN_MS = 100;
+/** How long a wheel step waits for the page to handle it (see afterWheel). */
+const WHEEL_WAIT_MS = 500;
 /** The lifetime the overlay gives a cleanup permit (see overlay.ts, 'overtake:route-input'). */
 const CLEANUP_PERMIT_MS = 500;
 
@@ -209,6 +211,23 @@ export class FrameInput {
    *  twice when no time is given. The frame answers within the frame timeout either way. */
   async afterPaint(route: FrameRoute, since?: number): Promise<void> {
     await askFrame(this.#tabId, route.target, { type: 'overtake:paint', since });
+  }
+
+  /** After a wheel step: wait until the destination admitted the wheel (sent since `since`), then
+   *  until the top document painted. Chrome can answer Input.dispatchMouseEvent for a wheel before
+   *  the wheel reached the page (on the acknowledgment of the previous wheel's end). It scrolls
+   *  only when the page has handled the wheel, and drops that scroll when it ignores input again by
+   *  then. And the next step's route, found by hit-testing its point, must see the page where this
+   *  wheel scrolled it: the wheel would otherwise land in a document the permit is not in, which
+   *  cancels it. Bounded: a wheel Chrome merged with the one before never arrives on its own. */
+  async afterWheel(route: FrameRoute, since: number, deadline: number): Promise<void> {
+    const end = Math.min(Date.now() + WHEEL_WAIT_MS, deadline - DISPATCH_MARGIN_MS);
+    const ask = (target: Target, msg: OverlayMessage) => {
+      const left = end - Date.now();
+      return left > 0 ? withFrameTimeout(chrome.tabs.sendMessage(this.#tabId, msg, target).catch(() => undefined), left) : undefined;
+    };
+    await ask(route.target, { type: 'overtake:paint', since, timeoutMs: Math.max(0, end - Date.now()) });
+    await ask(TOP, { type: 'overtake:paint' });
   }
 
   /** Dragstart fires in the press document, even when the triggering move leaves it. */

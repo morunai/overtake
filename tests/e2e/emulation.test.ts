@@ -172,6 +172,41 @@ test('switching from a phone to a plain size or a desktop preset drops touch and
   await A.call('spaces_close', { spaceId: s.spaceId });
 });
 
+// Each tick of a scroll is one wheel step with its own route: the document under its point gets
+// the permit. Chrome can answer a wheel before the page handled it, and scrolls for it only then.
+// So the next step must wait for it: found by hit-testing a page not yet scrolled, its route would
+// point into another document than the one the wheel lands in, whose shield cancels the wheel,
+// and Chrome drops a scroll that comes while it ignores input again. A slow page (CPU throttled)
+// and a cross-site frame the point moves into and out of make each of these happen: of the three
+// ticks of 200 pixels, the first and the third go to the page, the second to the frame.
+test('every wheel tick scrolls when the point crosses an iframe on a slow page', async () => {
+  const s = await open('wheel');
+  const frame = `http://localhost:${new URL(SITE).port}/frame.html`;
+  await A.call('browser_evaluate', { tabId: s.tabId, expression: `new Promise((loaded) => {
+    const at = Math.round(document.documentElement.clientHeight / 2);
+    document.body.style.margin = document.body.style.padding = '0';
+    document.body.innerHTML = '<div style="height:' + (at + 100) + 'px"></div><iframe style="display:block;width:100%;height:200px;border:0"></iframe><div style="height:5000px"></div>';
+    const f = document.querySelector('iframe');
+    f.onload = loaded;
+    f.src = ${JSON.stringify(frame)};
+  })` });
+  await h.eval(s.human, `(() => { window.wheels = []; addEventListener('wheel', (e) => wheels.push(Math.round(scrollY)), { passive: true }); })()`);
+  await A.call('browser_cdp', { tabId: s.tabId, method: 'Emulation.setCPUThrottlingRate', params: { rate: 4 } });
+  try {
+    for (let i = 1; i <= 3; i++) {
+      await h.eval(s.human, 'scrollTo(0, 0); wheels.length = 0');
+      await A.call('browser_scroll', { tabId: s.tabId, dy: 600 });
+      let y = 0;
+      for (let k = 0; k < 20 && y < 600; k++) (await sleep(100), y = await h.eval<number>(s.human, 'Math.round(scrollY)'));
+      assert.equal(y, 600, `scroll ${i}: the page scrolled by every wheel tick`);
+      assert.deepEqual(await h.eval(s.human, 'wheels'), [0, 400], `scroll ${i}: the page got the first and the third tick (the frame the second)`);
+    }
+  } finally {
+    await A.call('browser_cdp', { tabId: s.tabId, method: 'Emulation.setCPUThrottlingRate', params: { rate: 1 } }).catch(() => {});
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
 /**
  * Watches the extension's captures of a tab from its service worker: `capture.started` resolves
  * when Chrome gets one, and `capture.seen` lists, in order, each human action the worker received

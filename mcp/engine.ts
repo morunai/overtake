@@ -2847,7 +2847,10 @@ export class Engine {
       let rescale: number | undefined;
       if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
         const vv = m.cssVisualViewport;
-        const viewport = { x: vv.pageX, y: vv.pageY, width: typeof innerW === 'number' && innerW >= vv.clientWidth ? innerW : vv.clientWidth, height: typeof innerH === 'number' && innerH >= vv.clientHeight ? innerH : vv.clientHeight };
+        // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
+        // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
+        const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
+        const viewport = { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) };
         if (emulated) params.clip = { ...viewport, scale: screen / dpr };
         if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
         clip = viewport;
@@ -2855,7 +2858,11 @@ export class Engine {
       const from = Date.now();
       let r: { data: string; rescaled?: boolean };
       try {
-        r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale } : {}) }, 60_000);
+        // The image's size in CSS pixels is the view's (innerWidth x innerHeight). The page reports
+        // those rounded down, while the device pixels times the factor can end in a fraction (719
+        // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
+        const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
+        r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}) }, 60_000);
       } finally {
         if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
       }

@@ -108,6 +108,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       if (!source?.firesTouchEvents) return false;
     }
     if (!matchesPoint(e, permit)) return false;
+    if (permit.wheel && e instanceof WheelEvent && (Math.sign(e.deltaX) !== permit.wheel.x || Math.sign(e.deltaY) !== permit.wheel.y)) return false;
     if (permit.key !== undefined && e instanceof KeyboardEvent && e.key !== permit.key && e.key.toLowerCase() !== permit.key.toLowerCase()) return false;
     if (e.type === 'drop') {
       // Native drag events reach the page even while Chrome ignores input: a drop passes
@@ -120,6 +121,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       }
       permit = { ...permit, types: permit.types.filter((t) => t !== 'drop'), drop: undefined }; // one drop per permit
     }
+    // In place: the permit stays the same one for what it tells about input that reached here.
+    if (permit.once) permit.types = permit.types.filter((t) => t !== e.type);
     return true;
   }
 
@@ -885,7 +888,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       clearTimeout(timer);
       sendResponse('ack');
     };
-    const check = () => { if (permittedAt >= since) finish(); };
+    // Answered once the event's dispatch is over: Chrome takes the page's answer for the event
+    // (whether it was cancelled) at its end, and acts on it (a scroll for a wheel) then.
+    const check = () => { if (permittedAt >= since) setTimeout(finish, 0); };
     const timer = setTimeout(finish, timeout);
     permittedWaiters.add(check);
     check();
@@ -929,7 +934,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       case 'overtake:paint':
-        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, 350);
+        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, typeof msg.timeoutMs === 'number' ? Math.min(Math.max(msg.timeoutMs, 0), 2000) : 350);
         return ackAfterPaint(sendResponse, 50);
       case 'overtake:mouse-capture':
         sendResponse(capturedPointers.has(msg.pointerType));
