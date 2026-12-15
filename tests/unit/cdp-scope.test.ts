@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkCdpMethod, checkCdpScope } from '../../extension/src/background/cdp-policy.ts';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { checkCdpMethod, checkCdpScope, DENIED_METHODS, DENIED_DOMAINS } from '../../extension/src/background/cdp-policy.ts';
+import { KNOWN_CDP_METHODS } from '../../extension/src/background/cdp-known-methods.ts';
 
 const TAB = 'http://localhost:8790/checkout?x=1';
 const OTHER = 'http://127.0.0.1:8790';
@@ -171,4 +174,59 @@ test('cdp scope: Network.loadNetworkResource may only load the tab\'s own origin
   assert.throws(() => checkCdpScope('Network.loadNetworkResource', { url: 'http://localhost:8790/a', options: opts }, 'chrome://newtab/'), denied, 'a non-web tab has no site');
   assert.doesNotThrow(() => run('Network.loadNetworkResource', { url: 'http://localhost:8790/app.js.map', options: opts }));
   assert.doesNotThrow(() => run('Network.loadNetworkResource', { frameId: 'F', url: 'http://localhost:8790/?q=1#h', options: opts }));
+});
+
+test('cdp known methods: a method this version has not reviewed is denied', () => {
+  assert.throws(() => run('Network.futureProfileWipe', {}), denied);
+  assert.throws(() => run('Browser.futureThing', {}), denied);
+  assert.throws(() => run('Runtime.futureThing', {}), (e: Error & { code: string }) => denied(e) && /not known to this Overtake version/.test(e.message));
+  for (const m of ['Runtime.evaluate', 'Debugger.enable', 'Network.getResponseBody', 'Emulation.setDeviceMetricsOverride', 'Profiler.start', 'HeapProfiler.enable', 'Page.captureScreenshot']) {
+    assert.doesNotThrow(() => run(m, {}), m);
+  }
+});
+
+test('cdp known methods: every denied method stays denied', () => {
+  assert.ok(DENIED_METHODS.length > 20);
+  for (const m of DENIED_METHODS) assert.throws(() => run(m, {}), denied, m);
+  for (const d of DENIED_DOMAINS) assert.throws(() => run(`${d}.anything`, {}), denied, d);
+  for (const m of ['Browser.executeBrowserCommand', 'Target.createBrowserContext', 'Cast.startDesktopMirroring']) {
+    assert.ok(DENIED_METHODS.includes(m), m);
+  }
+});
+
+/** CDP events the engine listens for: not commands, so not in the known set. */
+const EVENTS = new Set([
+  'Debugger.paused', 'Debugger.resumed', 'Fetch.requestPaused', 'Input.dragIntercepted', 'Log.entryAdded',
+  'Network.loadingFailed', 'Network.loadingFinished', 'Network.requestServedFromCache', 'Network.requestWillBeSent',
+  'Network.responseReceived', 'Page.downloadWillBegin', 'Page.fileChooserOpened', 'Page.frameNavigated',
+  'Page.frameRequestedNavigation', 'Page.frameStartedLoading', 'Page.javascriptDialogClosed', 'Page.javascriptDialogOpening',
+  'Page.loadEventFired', 'Page.navigatedWithinDocument', 'Page.screencastFrame', 'Runtime.consoleAPICalled',
+  'Runtime.exceptionThrown', 'Runtime.executionContextCreated', 'Runtime.executionContextDestroyed',
+  'Runtime.executionContextsCleared', 'Target.attachedToTarget', 'Target.detachedFromTarget', 'Tracing.dataCollected',
+  'Tracing.tracingComplete',
+]);
+
+function sourceFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = join(dir, e.name);
+    return e.isDirectory() ? sourceFiles(p) : p.endsWith('.ts') ? [p] : [];
+  });
+}
+
+test('cdp known methods: every method the engine itself sends passes the gate', () => {
+  const root = join(import.meta.dirname, '..', '..');
+  const domains = new Set([...KNOWN_CDP_METHODS].map((m) => m.split('.')[0]));
+  const files = [...sourceFiles(join(root, 'extension', 'src')), ...sourceFiles(join(root, 'mcp')), ...sourceFiles(join(root, 'shared'))]
+    .filter((f) => !/cdp-known-methods\.ts$|cdp-policy\.ts$/.test(f));
+  const seen = new Set<string>();
+  for (const f of files) {
+    for (const m of readFileSync(f, 'utf8').matchAll(/['"`]([A-Z][A-Za-z]+\.[a-z][A-Za-z]+)['"`]/g)) {
+      if (domains.has(m[1].split('.')[0])) seen.add(m[1]);
+    }
+  }
+  assert.ok(seen.size > 60, `found ${seen.size} CDP method literals`);
+  for (const m of seen) {
+    if (EVENTS.has(m)) assert.ok(!KNOWN_CDP_METHODS.has(m), `${m} is an event, not a command`);
+    else assert.ok(KNOWN_CDP_METHODS.has(m), `${m} is sent by the engine but missing from cdp-known-methods.ts (or add it to EVENTS if it is an event)`);
+  }
 });
