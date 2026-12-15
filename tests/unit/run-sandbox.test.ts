@@ -235,6 +235,46 @@ test('an escaped script cannot signal other processes', async () => {
   assert.deepEqual(r.end?.value, ['ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED']);
 });
 
+test('an escaped script cannot signal through the handle of a ChildProcess it made', async () => {
+  // Nothing is spawned, so the permission model never sees it; the native handle's kill would
+  // signal whatever pid it holds. Signal 0 only checks, so the test is harmless without the fix.
+  const r = await runInChild(`${HOST}
+    const { ChildProcess } = process.getBuiltinModule('node:child_process');
+    const c = new ChildProcess();
+    const h = c._handle;
+    const out = [];
+    for (const f of [() => h.kill(0), () => Object.getPrototypeOf(h).kill.call(h, 0), () => c.kill(0), () => ChildProcess.prototype.kill.call(c, 0)]) {
+      try { f(); out.push('ran'); } catch (e) { out.push(e.code); }
+    }
+    return out;`);
+  assert.deepEqual(r.end?.value, ['ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED']);
+});
+
+test('an escaped script cannot create socket files or ask for heap snapshots', async () => {
+  // Node 24 lets both through under the permission model: a pipe bound at a path creates a
+  // file there, and a heap snapshot near the heap limit is written to the working folder.
+  const dir = mkdtempSync(join(tmpdir(), 'ovt-sbx-sock-'));
+  try {
+    const r = await runInChild(`${HOST}
+      const out = [];
+      const Pipe = process.stdout._handle.constructor;
+      try { out.push(new Pipe(0).bind(${JSON.stringify(join(dir, 'a.sock'))})); } catch (e) { out.push(e.code); }
+      out.push(await new Promise((res) => {
+        try {
+          const s = process.getBuiltinModule('node:net').createServer();
+          s.on('error', (e) => res(e.code));
+          s.listen(${JSON.stringify(join(dir, 'b.sock'))}, () => { s.close(); res('listening'); });
+        } catch (e) { res(e.code); }
+      }));
+      try { process.getBuiltinModule('node:v8').setHeapSnapshotNearHeapLimit(1); out.push('set'); } catch (e) { out.push(e.code); }
+      return out;`, { cwd: dir });
+    assert.deepEqual(r.end?.value, ['ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED']);
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('an escaped script cannot open the inspector of another process', async () => {
   // SIGUSR1 opens the inspector of a Node process and ends most other programs: a sleep here.
   const victim = spawn('sleep', ['30'], { stdio: 'ignore' });

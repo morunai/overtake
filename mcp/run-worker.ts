@@ -32,12 +32,19 @@ if (!sandboxed()) {
 // What the permission model does not cover, switched off before any script runs:
 // - signals: an escaped script could signal any process of the user (the MCP server, the
 //   browser) or lower its priority. _debugProcess sends SIGUSR1, which opens the inspector of
-//   any Node process (the server included) and ends most other programs.
+//   any Node process (the server included) and ends most other programs. A ChildProcess made
+//   without spawning anything has a native process handle whose kill() signals whatever pid the
+//   handle holds (on some builds an uninitialized one), so that kill is replaced too, on the
+//   native handle prototype as well as on ChildProcess.
 // - V8 flags: logging and tracing flags make V8 write files wherever the script says. The server
 //   also starts this process with --freeze-flags-after-init, so any other way of setting one
 //   stops the process instead.
+// - heap snapshots near the heap limit: on Node 24 the setting is accepted under the permission
+//   model and the snapshot is written to the working folder.
 // - diagnostic reports: their settings choose a folder and file name that Node writes to on a
 //   fatal error, without asking the permission model.
+// - Unix socket files: on Node 24 the native pipe handle (reachable from process.stdout) binds a
+//   socket at any path, which creates a file there. The script process never listens.
 {
   const denied = () => {
     const e = new Error('Access to this API has been restricted') as Error & { code: string };
@@ -46,7 +53,25 @@ if (!sandboxed()) {
   };
   const os = process.getBuiltinModule('node:os');
   const v8 = process.getBuiltinModule('node:v8');
-  for (const [obj, key] of [[process, 'kill'], [process, '_kill'], [process, '_debugProcess'], [os, 'setPriority'], [v8, 'setFlagsFromString']] as const) {
+  const { ChildProcess } = process.getBuiltinModule('node:child_process');
+  const processHandle = Object.getPrototypeOf((new ChildProcess() as unknown as { _handle: object })._handle) as object;
+  const guards: [object, string][] = [
+    [process, 'kill'],
+    [process, '_kill'],
+    [process, '_debugProcess'],
+    [os, 'setPriority'],
+    [v8, 'setFlagsFromString'],
+    [v8, 'setHeapSnapshotNearHeapLimit'],
+    [ChildProcess.prototype, 'kill'],
+    [processHandle, 'kill'],
+  ];
+  // stdin and stdout are pipes from the server; their handles share the pipe prototype.
+  for (const stream of [process.stdin, process.stdout, process.stderr]) {
+    const handle = (stream as unknown as { _handle?: object })._handle;
+    if (handle?.constructor?.name === 'Pipe') guards.push([Object.getPrototypeOf(handle), 'bind'], [Object.getPrototypeOf(handle), 'fchmod']);
+  }
+  for (const [obj, key] of guards) {
+    if (Object.getOwnPropertyDescriptor(obj, key)?.value === denied) continue; // the stdio pipes share one prototype
     Object.defineProperty(obj, key, { value: denied, writable: false, configurable: false });
   }
   Object.defineProperty(process, 'report', { value: Object.freeze({ getReport: denied, writeReport: denied }), writable: false, configurable: false, enumerable: true });
