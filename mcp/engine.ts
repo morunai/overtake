@@ -4,8 +4,9 @@
 // CDP Input.* only, and unsupported operations surface as errors.
 
 import { writeFile, mkdir, stat, copyFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { checkHostPath, checkPageUrl, writeCaptureFile } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { buildSnapshot, frameKey, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
@@ -1167,6 +1168,7 @@ export class Engine {
   // Navigation and waiting
 
   async navigate(tabId: number, url: string, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string } = {}) {
+    checkPageUrl(url);
     return this.action(tabId, async (t) => {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       const started = Date.now();
@@ -2869,10 +2871,14 @@ export class Engine {
       const bytes = Buffer.from(r.data, 'base64');
       let savedTo: string | undefined;
       if (opts.path || bytes.length > 4_500_000) {
-        const p = opts.path && isAbsolute(opts.path) ? opts.path : join(tmpdir(), `overtake-${tabId}-${Date.now()}.${format}`);
-        await mkdir(dirname(p), { recursive: true });
-        await writeFile(p, bytes);
-        savedTo = p;
+        if (opts.path && isAbsolute(opts.path)) {
+          checkHostPath(opts.path, 'write');
+          await mkdir(dirname(opts.path), { recursive: true });
+          await writeFile(opts.path, bytes, { mode: 0o600 });
+          savedTo = opts.path;
+        } else {
+          savedTo = writeCaptureFile(`overtake-${tabId}-${Date.now()}.${format}`, bytes);
+        }
       }
       return {
         data: bytes.length <= 4_500_000 ? r.data : undefined,
@@ -3175,6 +3181,10 @@ export class Engine {
   /** A raw CDP command (browser_cdp). Emulation sent this way is remembered like browser_emulate's:
    *  it is applied again after the human had control, and a raw clear is not undone then. */
   async rawCdp(tabId: number, method: string, params: Json, sessionId?: string): Promise<unknown> {
+    // Local files named in a command are read by the browser for the page: same rule as browser_upload.
+    const named = method === 'DOM.setFileInputFiles' ? params.files : method === 'Input.dispatchDragEvent' ? (params.data as { files?: unknown } | undefined)?.files : undefined;
+    if (Array.isArray(named)) for (const f of named) if (typeof f === 'string') checkHostPath(f, 'read');
+    if (method === 'Page.navigate') checkPageUrl(params.url);
     const own = !sessionId && (method === 'Emulation.clearDeviceMetricsOverride' || EMULATION_METHODS.includes(EMULATION_ALIASES[method] ?? method));
     const t = own ? this.#tab(tabId) : undefined;
     if (t && method === METRICS) await this.#measureScreen(t);
@@ -3218,6 +3228,8 @@ export class Engine {
   async traceStop(tabId: number, path?: string) {
     return this.action(tabId, async (t) => {
       if (!t.tracing) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'No trace is running for this tab.');
+      // Before the trace ends, so a refused path leaves it running for a retry.
+      if (path && isAbsolute(path)) checkHostPath(path, 'write');
       const tr = t.tracing;
       const done = new Promise<void>((resolve) => {
         tr.done = () => resolve();
@@ -3228,9 +3240,16 @@ export class Engine {
       t.tracing = null;
       const events = tr.chunks.map((c) => JSON.parse(c) as { name?: string; dur?: number; cat?: string });
       const metrics = await this.cdp<{ metrics: { name: string; value: number }[] }>(tabId, 'Performance.getMetrics').catch(() => ({ metrics: [] }));
-      const out = path && isAbsolute(path) ? path : join(tmpdir(), `overtake-trace-${tabId}-${Date.now()}.json`);
-      await mkdir(dirname(out), { recursive: true });
-      await writeFile(out, JSON.stringify({ traceEvents: events }));
+      const body = JSON.stringify({ traceEvents: events });
+      let out: string;
+      if (path && isAbsolute(path)) {
+        checkHostPath(path, 'write');
+        out = path;
+        await mkdir(dirname(out), { recursive: true });
+        await writeFile(out, body, { mode: 0o600 });
+      } else {
+        out = writeCaptureFile(`overtake-trace-${tabId}-${Date.now()}.json`, body);
+      }
       const longTasks = events.filter((e) => e.name === 'RunTask' && (e.dur ?? 0) > 50_000).length;
       const pick = ['JSHeapUsedSize', 'Nodes', 'LayoutCount', 'RecalcStyleCount', 'ScriptDuration', 'TaskDuration'];
       return { savedTo: out, eventCount: events.length, longTasksOver50ms: longTasks, metrics: Object.fromEntries(metrics.metrics.filter((m) => pick.includes(m.name)).map((m) => [m.name, m.value])), note: 'Open the file in Chrome DevTools > Performance > Load profile.' };
@@ -3373,6 +3392,7 @@ export class Engine {
     if (!files.length) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Give at least one file.');
     for (const f of files) {
       if (!isAbsolute(f)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `File paths must be absolute: ${f}`);
+      checkHostPath(f, 'read');
       const st = await stat(f).catch(() => null);
       if (!st?.isFile()) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Not a readable file: ${f}`);
     }
@@ -3424,7 +3444,7 @@ export class Engine {
    * that is profile-wide and denied). wait: until the given (or newest recent) download finishes.
    * save: copy a finished download to an absolute path.
    */
-  async downloads(spaceId: number, opts: { action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs?: number; path?: string }) {
+  async downloads(spaceId: number, opts: { action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs?: number; path?: string; overwrite?: boolean }) {
     type D = { downloadId: number; url: string; filename: string; state: string; startTime: string; error?: string; bytesReceived: number; totalBytes: number };
     const list = async () => (await this.client.request<{ downloads: D[] }>('downloads.list', { spaceId })).downloads;
     if (opts.action === 'list') return { downloads: await list() };
@@ -3434,8 +3454,12 @@ export class Engine {
       const d = (await list()).find((x) => x.downloadId === opts.downloadId);
       if (!d) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${opts.downloadId} is not one of this Space's downloads.`);
       if (d.state !== 'complete') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${d.downloadId} is ${d.state}; wait for it first.`);
+      checkHostPath(opts.path, 'write');
       await mkdir(dirname(opts.path), { recursive: true });
-      await copyFile(d.filename, opts.path);
+      await copyFile(d.filename, opts.path, opts.overwrite ? 0 : fsConstants.COPYFILE_EXCL).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === 'EEXIST') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${opts.path} already exists; pass overwrite: true to replace it.`);
+        throw e;
+      });
       return { saved: opts.path, from: d.filename, bytes: d.totalBytes || d.bytesReceived };
     }
     const since = opts.sinceMs ?? Date.now() - 15_000;

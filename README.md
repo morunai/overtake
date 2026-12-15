@@ -377,6 +377,22 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   `focus-new-windows` for about a second while a Space window opens
   ([Linux](#linux-experimental)). Only the extension can ask for it, agents cannot, and nothing in
   the request reaches the command line.
+- **Host file rules.** The file tools (upload, saving downloads, screenshot and trace paths,
+  report export, script files) refuse home folders that start with `.` (`~/.ssh`, `~/.config`),
+  `~/Library` (except iCloud Drive and `CloudStorage`), and the Overtake state folder
+  (`~/.overtake`: nothing can be written there, and only `reports`, `recordings` and `captures`
+  can be read). Saving a download never replaces an existing file unless `overwrite` is true.
+  Screenshots and traces without a path go to `~/.overtake/captures`, owner-only. The same
+  rule applies to file paths in raw `DOM.setFileInputFiles` and `Input.dispatchDragEvent`
+  commands, and a folder there may not hold the home or state folder (the page would get every
+  file below it). Paths are compared after symlinks, and also by file identity, so another name
+  for the same folder (such as `/System/Volumes/Data/Users/...` on macOS) is held to the same
+  rule. `browser_navigate`, `browser_tabs` new, `spaces_create` and raw `Page.navigate` refuse
+  `file:` URLs (and `view-source:` of them): a local file opened as a page can open any other
+  file, so serve a local folder over http instead. To allow a project that lives under a
+  dot-folder, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
+  separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state folder
+  stays protected even then.
 - **CDP policy.** Profile-wide cookie access, cache clearing, background service data, web app
   and extension management, and browser shutdown are denied. Raw commands that name a site
   (cookies, storage, IndexedDB, Cache Storage, service workers, permissions, credentialed

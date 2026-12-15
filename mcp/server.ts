@@ -9,6 +9,8 @@ import { BrokerClient } from './broker-client.ts';
 import { Engine, DEVICES } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { readScriptFile, runScript, scriptName } from './run.ts';
+import { checkHostPath, checkPageUrl } from './path-guard.ts';
+import { isAbsolute } from 'node:path';
 import { Reports } from './report.ts';
 import { Recorder } from './recorder.ts';
 import { OvertakeError, toWireError } from '../shared/protocol.ts';
@@ -227,6 +229,7 @@ server.registerTool('spaces_create', {
   description: 'Create an agent Space: a dedicated Chrome window (opened without stealing focus) owned by you, with one tab. Returns spaceId and tabId. Note: Spaces share the Chrome profile (cookies/logins).',
   inputSchema: { name: z.string().min(1).max(80).describe('Unique, descriptive goal name.'), url: z.string().optional().describe('Initial URL (default about:blank).') },
 }, wrap(async ({ name, url }: { name: string; url?: string }) => {
+  checkPageUrl(url);
   const s = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>('spaces.create', { name, url });
   return { ...s, tabId: s.tabs[0]?.tabId };
 }));
@@ -278,7 +281,9 @@ server.registerTool('browser_tabs', {
   };
   switch (a.action) {
     case 'list': return client.request('tabs.list', { spaceId: need(a.spaceId, 'spaceId') });
-    case 'new': return client.request('tabs.create', { spaceId: need(a.spaceId, 'spaceId'), url: a.url });
+    case 'new':
+      checkPageUrl(a.url);
+      return client.request('tabs.create', { spaceId: need(a.spaceId, 'spaceId'), url: a.url });
     case 'close': return client.request('tabs.close', { tabId: need(a.tabId, 'tabId') });
     case 'select': return client.request('tabs.activate', { tabId: need(a.tabId, 'tabId') });
     case 'adopt': return client.request('tabs.adopt', { tabId: need(a.tabId, 'tabId') });
@@ -333,7 +338,7 @@ server.registerTool('browser_snapshot', {
 }));
 
 server.registerTool('browser_screenshot', {
-  description: 'Screenshot via CDP Page.captureScreenshot: viewport (default), fullPage, or one element. For visual checks; to read data use browser_evaluate or browser_run. The image is in CSS pixels, the units click coordinates use (pass hiDpi for device pixels; a pinch-zoomed viewport is captured as it is; scale in the result is image pixels per CSS pixel). The Overtake overlay is hidden from the capture unless includeOverlay. Optionally saves to an absolute path.',
+  description: 'Screenshot via CDP Page.captureScreenshot: viewport (default), fullPage, or one element. For visual checks; to read data use browser_evaluate or browser_run. The image is in CSS pixels, the units click coordinates use (pass hiDpi for device pixels; a pinch-zoomed viewport is captured as it is; scale in the result is image pixels per CSS pixel). The Overtake overlay is hidden from the capture unless includeOverlay. Optionally saves to an absolute path (owner-only file; not into home dot-folders, ~/Library or the Overtake state folder). Without a path a large image is saved under ~/.overtake/captures.',
   inputSchema: {
     tabId, fullPage: z.boolean().default(false), target: target.optional(), format: z.enum(['png', 'jpeg', 'webp']).default('png'), quality: z.number().int().min(1).max(100).optional(),
     path: z.string().optional().describe('Absolute file path to save the image. With a path, the image is not also returned inline unless inline is true (saves context).'),
@@ -356,6 +361,7 @@ server.registerTool('browser_evaluate', {
   },
 }, wrap(async (a: { tabId: number; expression?: string; file?: string; frameId?: string; awaitPromise: boolean; timeoutMs?: number }) => {
   if (!!a.expression === !!a.file) throw new OvertakeError('BAD_REQUEST', 'Pass exactly one of expression or file.');
+  if (a.file && isAbsolute(a.file)) checkHostPath(a.file, 'read');
   return engine.evaluate(a.tabId, a.file ? readScriptFile(a.file) : a.expression!, a);
 }));
 
@@ -380,6 +386,7 @@ server.registerTool('browser_run', {
   },
 }, wrap(async (a: { tabId: number; file?: string; script?: string; args?: unknown; timeoutMs: number; maxSteps: number } & SnapshotOpts) => {
   if (!!a.file === !!a.script) throw new OvertakeError('BAD_REQUEST', 'Pass exactly one of file or script.');
+  if (a.file && isAbsolute(a.file)) checkHostPath(a.file, 'read');
   const code = a.file ? readScriptFile(a.file) : a.script!;
   const r = await runScript(engine, client, {
     tabId: a.tabId, code, filename: a.file || scriptName(), args: a.args, timeoutMs: a.timeoutMs, maxSteps: a.maxSteps,
@@ -440,7 +447,7 @@ server.registerTool('browser_report', {
     'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
     'start: begin on this tab with title (and bugId, environment, preconditions, expected, actual). step: call BEFORE doing each step, with step (a short title) and how (what a person does, in plain words, with the details that matter, e.g. "normal reload, not a hard reload"); without how, the report lists your actions. The previous step is closed with its requests (with requestIds) and a screenshot, and returned.',
     'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step.',
-    'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder; default ~/.overtake/reports).',
+    'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder, not inside home dot-folders, ~/Library or the Overtake state folder; default ~/.overtake/reports).',
     'Refer to requests by requestId; never type request details yourself. The report labels your words as yours and the requests and screenshots as captured.',
   ].join(' '),
   inputSchema: {
@@ -548,18 +555,19 @@ server.registerTool('browser_drag', { description: 'Drag with real mouse input f
   wrap(async (a: { tabId: number; from: string; to: string; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.drag(a.tabId, a.from, a.to, a.label))));
 
 server.registerTool('browser_upload', {
-  description: 'Upload local files: target an <input type=file> directly, or a button/area that opens the file chooser (it is clicked and the chooser is answered). Paths must be absolute.',
+  description: 'Upload local files: target an <input type=file> directly, or a button/area that opens the file chooser (it is clicked and the chooser is answered). Paths must be absolute. Files in home dot-folders (~/.ssh, ~/.config), ~/Library and the Overtake state folder (except its reports, recordings and captures) are refused.',
   inputSchema: { tabId, target, files: z.array(z.string()).min(1).max(20).describe('Absolute file paths.'), label: z.string().max(60).optional() },
 }, wrap(async (a: { tabId: number; target: string; files: string[]; label?: string }) => engine.upload(a.tabId, a.target, a.files, a.label)));
 
 server.registerTool('browser_downloads', {
-  description: 'Downloads started from your Space. list; wait (for downloadId, or the newest download started since sinceMs, default the last 15 s) until it completes; save (copy a completed download to an absolute path). Files land in the user\'s normal download folder first.',
+  description: 'Downloads started from your Space. list; wait (for downloadId, or the newest download started since sinceMs, default the last 15 s) until it completes; save (copy a completed download to an absolute path; refuses an existing file unless overwrite is true, and home dot-folders, ~/Library and the Overtake state folder). Files land in the user\'s normal download folder first.',
   inputSchema: {
     spaceId, action: z.enum(['list', 'wait', 'save']).default('list'), downloadId: z.number().int().optional(),
     sinceMs: z.number().int().optional().describe('Epoch ms; wait picks the newest download started after this.'),
     timeoutMs: z.number().int().min(0).max(600_000).default(30_000), path: z.string().optional().describe('save: absolute destination path.'),
+    overwrite: z.boolean().optional().describe('save: replace an existing file at path. Default false.'),
   },
-}, wrap(async (a: { spaceId: number; action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs: number; path?: string }) => engine.downloads(a.spaceId, a)));
+}, wrap(async (a: { spaceId: number; action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs: number; path?: string; overwrite?: boolean }) => engine.downloads(a.spaceId, a)));
 
 server.registerTool('browser_dialog', { description: 'Accept or dismiss an open JavaScript alert/confirm/prompt.', inputSchema: { tabId, accept: z.boolean(), promptText: z.string().optional() } },
   wrap(async (a: { tabId: number; accept: boolean; promptText?: string }) => engine.dialog(a.tabId, a.accept, a.promptText)));
@@ -578,7 +586,7 @@ server.registerTool('browser_emulate', {
 }, wrap(async (a: { tabId: number } & Record<string, unknown>) => engine.emulate(a.tabId, a as Parameters<Engine['emulate']>[1])));
 
 server.registerTool('browser_trace', {
-  description: 'Performance tracing: start, then stop to save a Chrome trace JSON (loadable in DevTools Performance) with a metrics summary.',
+  description: 'Performance tracing: start, then stop to save a Chrome trace JSON (loadable in DevTools Performance) with a metrics summary. path: absolute file (same location rules as browser_screenshot); default ~/.overtake/captures.',
   inputSchema: { tabId, action: z.enum(['start', 'stop']), categories: z.array(z.string()).optional(), path: z.string().optional() },
 }, wrap(async (a: { tabId: number; action: 'start' | 'stop'; categories?: string[]; path?: string }) => (a.action === 'start' ? engine.traceStart(a.tabId, a.categories) : engine.traceStop(a.tabId, a.path))));
 
