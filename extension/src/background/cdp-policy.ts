@@ -38,6 +38,7 @@ const DENY: Record<string, string> = {
   'Target.createBrowserContext': 'browser contexts are browser-wide; tabs are created inside the owned Space',
   'Target.disposeBrowserContext': 'browser contexts are browser-wide',
   'Target.getBrowserContexts': 'lists browser-wide contexts',
+  'Target.sendMessageToTarget': 'it carries a command inside its params, which would skip every check here; use sessionId',
   'Target.setRemoteLocations': 'changes browser-wide network port forwarding',
   'Network.enableDeviceBoundSessions': 'changes device-bound session handling for the whole user profile',
   'Network.deleteDeviceBoundSession': 'deletes a device-bound session of any site in the user profile',

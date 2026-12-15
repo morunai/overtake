@@ -189,7 +189,7 @@ test('cdp known methods: every denied method stays denied', () => {
   assert.ok(DENIED_METHODS.length > 20);
   for (const m of DENIED_METHODS) assert.throws(() => run(m, {}), denied, m);
   for (const d of DENIED_DOMAINS) assert.throws(() => run(`${d}.anything`, {}), denied, d);
-  for (const m of ['Browser.executeBrowserCommand', 'Target.createBrowserContext', 'Cast.startDesktopMirroring']) {
+  for (const m of ['Browser.executeBrowserCommand', 'Target.createBrowserContext', 'Cast.startDesktopMirroring', 'Target.sendMessageToTarget']) {
     assert.ok(DENIED_METHODS.includes(m), m);
   }
 });
@@ -213,7 +213,7 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-test('cdp known methods: every method the engine itself sends passes the gate', () => {
+test('cdp known methods: every command literal in the engine is in the known list (string literals only)', () => {
   const root = join(import.meta.dirname, '..', '..');
   const domains = new Set([...KNOWN_CDP_METHODS].map((m) => m.split('.')[0]));
   const files = [...sourceFiles(join(root, 'extension', 'src')), ...sourceFiles(join(root, 'mcp')), ...sourceFiles(join(root, 'shared'))]
