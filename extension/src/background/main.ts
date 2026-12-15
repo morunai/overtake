@@ -928,9 +928,13 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     const dispatched = ledger.sent;
     return dragBurst ? { dispatched, nativeDrag: !!drag.data, ...(crossFrame ? { crossFrame } : {}) } : { dispatched };
   };
+  // The error a failed burst reports, once worded (in its catch, before the cleanup).
+  let failure: OvertakeError | undefined;
   // If the command's timer answers first, its answer says what went to Chrome. Once every step
   // was dispatched and confirmed, only restoring the gate is left: that is the action's result.
+  // Once the burst failed, its own error (INPUT_BLOCKED, say) is the answer, whatever cleanup is left.
   deadline.onExpire(() => {
+    if (failure) return { error: failure };
     if (ledger.complete()) return { value: result() };
     return ledger.sent ? { error: ledger.cutOff('deadline', deadline.ms) } : undefined;
   });
@@ -1174,6 +1178,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     ledger.fail();
     // Worded now: what went to the page before this failure, not the cleanup below.
     const reported = ledger.explain(e, deadline.ms);
+    if (reported instanceof OvertakeError) failure = reported;
     // Never leave a native drag or a held button in the page after an aborted burst.
     if (drag.data && !dropped && ownsGate()) {
       await setNativeIgnore(tabId, false).catch(() => {});
@@ -1199,6 +1204,9 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     }
     throw reported;
   } finally {
+    // The path is decided by now, however the burst ended (a failure during the wait for a late
+    // native drag, say): a native drag intercepted from here on is a late one, and is cancelled.
+    drag.settle();
     // Stop intercepting first. Chrome delivers an interception ahead of this reply, so a native
     // drag the page started after the burst decided on its path is known here, and is ended
     // rather than left held in the page. The gate closes again before the shield returns.

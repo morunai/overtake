@@ -42,7 +42,8 @@ async function hookCommands(tabId: number, hook: string) {
     chrome.debugger.sendCommand = async (...args) => {
       if (args[0].tabId !== ${tabId}) return send.apply(chrome.debugger, args);
       if (args[1].startsWith('Input.dispatch')) hooked.sent.push(args[2].type);
-      hooked.commands.push(args[1] === 'Input.setInterceptDrags' ? args[1] + ':' + args[2].enabled : args[1]);
+      hooked.commands.push(args[1] === 'Input.setInterceptDrags' ? args[1] + ':' + args[2].enabled
+        : args[1] === 'Input.setIgnoreInputEvents' ? args[1] + ':' + args[2].ignore : args[1]);
       return (async (args, send) => { ${hook} })(args, (...a) => send.apply(chrome.debugger, a));
     };
   })()`);
@@ -63,7 +64,12 @@ async function unhook(): Promise<Teardown> {
         if (hooked.resumeWait && !hooked.resumed) {
           hooked.resumeWait();
           out.resumed = true;
-          const ended = () => hooked.commands.includes('Input.setInterceptDrags:false');
+          // The burst's end gives the gate back last (setIgnoreInputEvents off), after it turned
+          // interception off and cancelled any late native drag.
+          const ended = () => {
+            const off = hooked.commands.lastIndexOf('Input.setInterceptDrags:false');
+            return off >= 0 && hooked.commands.indexOf('Input.setIgnoreInputEvents:false', off) > off;
+          };
           for (let i = 0; i < 100 && !ended(); i++) await new Promise((r) => hooked.realSetTimeout(r, 20));
           out.ended = ended();
         }
@@ -315,6 +321,39 @@ test('a press whose arrival in the page is not yet checked is not reported as do
     assert.equal(code(outcome.error), 'INPUT_INTERRUPTED', outcome.error.message);
     assert.match(outcome.error.message, /input step had been dispatched/);
     assert.deepEqual(await h.eval(sw, 'hooked.sent'), ['mousePressed']);
+  } finally {
+    await unhook();
+    await client.request('spaces.close', { spaceId }).catch(() => {});
+  }
+});
+
+test('a press found held back keeps its INPUT_BLOCKED answer when the cleanup after it runs over', async () => {
+  const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
+    'spaces.create', { name: 'blocked then slow', url: `${SITE}/?blocked-slow=1` },
+  );
+  try {
+    await loaded(tabId, 'blocked-slow=1');
+    // Chrome answers for the press but it never reaches the page, as when a browser dialog
+    // holds input back: the page says so, and the burst fails with INPUT_BLOCKED. Opening the
+    // gate to release the button it may hold is then held past the deadline.
+    await hookCommands(tabId, `
+      if (args[1] === 'Input.dispatchMouseEvent' && args[2].type === 'mousePressed' && !hooked.dropped) {
+        hooked.dropped = true;
+        return {};
+      }
+      if (args[1] === 'Input.setIgnoreInputEvents' && !args[2].ignore && hooked.dropped && !hooked.done) {
+        await new Promise((resolve) => { hooked.done = resolve; });
+      }
+      return send(...args);`);
+    const pending = client.request('cdp', {
+      tabId, method: 'Input.dispatchMouseEvent',
+      params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
+    });
+    void pending.catch(() => {});
+    await waitFor('!!hooked.done', 'the cleanup after the held-back press', pending);
+    const outcome = await pending.then((value) => ({ value }), (e: Error) => ({ error: e }));
+    assert.ok('error' in outcome, `a press that never reached the page was reported as done: ${JSON.stringify('value' in outcome ? outcome.value : null)}`);
+    assert.equal(code(outcome.error), 'INPUT_BLOCKED', `${code(outcome.error)}: ${outcome.error.message}`);
   } finally {
     await unhook();
     await client.request('spaces.close', { spaceId }).catch(() => {});
