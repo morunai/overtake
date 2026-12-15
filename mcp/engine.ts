@@ -119,7 +119,7 @@ interface TabState {
   navFrom: number; // when the latest action started its input: navigations after it are its doing
   mainFrameId: string | null;
   chooserWaiters: Set<(p: { backendNodeId: number; mode: string; sessionId?: string }) => void>;
-  tracing: { chunks: string[]; done: ((stream?: string) => void) | null } | null;
+  tracing: { chunks: string[]; done: ((stream?: string) => void) | null; lost?: boolean } | null;
   /** The emulation browser_emulate (or browser_cdp) set on this tab: the last parameters of each
    *  EMULATION_METHODS command. The extension lifts it while the human has control; it is applied
    *  again when the agent gets control back. */
@@ -833,9 +833,13 @@ export class Engine {
         const t = this.#tabs.get(e.tabId);
         if (t) {
           t.enabled = false;
-          // A trace lives in the session: a new one has none (browser_trace start works again).
-          t.tracing?.done?.();
-          t.tracing = null;
+          // A trace lives in the session: a new one has none (browser_trace start works again,
+          // and a stop that waits for it fails).
+          if (t.tracing) {
+            t.tracing.lost = true;
+            t.tracing.done?.();
+            t.tracing = null;
+          }
           t.children.clear();
           t.contexts.clear();
           t.childContexts.clear();
@@ -849,6 +853,13 @@ export class Engine {
           const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
           if (spaceId !== undefined && s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) this.#reapplyEmulation(t, spaceId);
           else t.reapplyOnControl = true;
+        }
+        if (e.type === 'debugger-attached' && t?.intercepts.length) {
+          // Nor the request interception: put it back while the agent has control (otherwise it
+          // comes back with control).
+          const spaceId = this.#tabSpace.get(e.tabId);
+          const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
+          if (s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) void this.#applyFetch(t).catch(() => {});
         }
         if (e.type === 'debugger-attached' && this.#screencasts.has(e.tabId)) {
           // A fresh debugger session has no screencast: start it again for the recording.
@@ -3278,6 +3289,7 @@ export class Engine {
       });
       await this.cdp(tabId, 'Tracing.end');
       await done;
+      if (tr.lost) throw new OvertakeError(ErrorCode.DEBUGGER_DETACHED, 'The trace ended with its debugger session (the tab left the page, or showed a local file); start a new one.');
       t.tracing = null;
       const events = tr.chunks.map((c) => JSON.parse(c) as { name?: string; dur?: number; cat?: string });
       const metrics = await this.cdp<{ metrics: { name: string; value: number }[] }>(tabId, 'Performance.getMetrics').catch(() => ({ metrics: [] }));

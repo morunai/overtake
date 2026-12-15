@@ -260,13 +260,14 @@ export class DebuggerManager {
       throw new OvertakeError(ErrorCode.TAB_NOT_FOUND, `Tab ${tabId} does not exist.`);
     }
     const url = tab.pendingUrl || tab.url || '';
-    if (PROTECTED_RE.test(url)) {
-      throw new OvertakeError(ErrorCode.PROTECTED_PAGE, `Chrome does not allow extensions to debug ${url.split('?')[0]}. Navigate the tab to a web page first.`);
-    }
+    // First: view-source: of a local file is protected too, but the agent may leave this one.
     const local = await this.#localDocument(tabId, tab);
     if (local !== undefined) {
       if (!this.#local.has(tabId)) this.markLocal(tabId, { url: local, phase: 'found' });
       throw localError(tabId, local);
+    }
+    if (PROTECTED_RE.test(url)) {
+      throw new OvertakeError(ErrorCode.PROTECTED_PAGE, `Chrome does not allow extensions to debug ${url.split('?')[0]}. Navigate the tab to a web page first.`);
     }
     try {
       await chrome.debugger.attach({ tabId }, '1.3');
@@ -329,9 +330,18 @@ export class DebuggerManager {
   }
 
   /** `before` runs once the captures are over, right before the session goes (bounded: a command
-   *  that gets no answer does not hold the detach). */
-  async detach(tabId: number, before?: () => Promise<void>): Promise<void> {
+   *  that gets no answer does not hold the detach). `now`: neither waits, for a tab that got to a
+   *  local document: what the agent set up on the session must not stay on it meanwhile. */
+  async detach(tabId: number, before?: () => Promise<void>, now = false): Promise<void> {
     if (!this.#attached.has(tabId)) return;
+    if (now) {
+      this.#attached.delete(tabId);
+      this.#forgetSessions(tabId);
+      this.#childSessions.delete(tabId);
+      this.#overlayContexts.delete(tabId);
+      await chrome.debugger.detach({ tabId }).catch(() => {});
+      return;
+    }
     // For a capture Chrome resizes the page's view and puts the size back when the capture ends,
     // but not when the session goes first: the page would stay at the capture's size, in a corner
     // of its window. Let a capture in flight end (it takes well under a second, usually), and start

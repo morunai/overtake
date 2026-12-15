@@ -107,6 +107,7 @@ test('page script cannot take the agent\'s tab back to a local file the human op
   const hist = await A.call('browser_cdp', { tabId, method: 'Page.getNavigationHistory' });
   const entry = hist.entries.find((e: { url: string }) => e.url === page);
   assert.ok(entry, 'the local entry is still in the history');
+  assert.doesNotMatch(JSON.stringify(hist), new RegExp(MARK), 'without its title');
   await A.call('browser_cdp', { tabId, method: 'Page.navigateToHistoryEntry', params: { entryId: entry.id } }).catch(() => {});
   const r = await reads(tabId);
   assert.doesNotMatch(r.text, new RegExp(MARK));
@@ -135,6 +136,13 @@ test('a tab the human opened on a local file stays theirs: adopting it gives the
   const nav = await A.call('browser_navigate', { tabId: humanTab, url: `${SITE}/index.html` });
   assert.equal(nav.url, `${SITE}/index.html`);
   assert.equal((await A.call('browser_evaluate', { tabId: humanTab, expression: 'document.title' })).value, 'Agent Test Page');
+  // The same for the source view of a local file.
+  const source = `view-source:${page}`;
+  const sourceTab = await h.eval<number>(ext, `chrome.tabs.create({ windowId: ${s.windowId}, url: ${JSON.stringify(source)}, active: false }).then(t => t.id)`);
+  for (let end = Date.now() + 5000; Date.now() < end && (await tabUrl(sourceTab)) !== source; await sleep(100));
+  await A.call('browser_tabs', { action: 'adopt', tabId: sourceTab });
+  await assert.rejects(A.call('browser_evaluate', { tabId: sourceTab, expression: 'document.body.innerText' }), /^Error: LOCAL_FILE/);
+  assert.equal((await A.call('browser_navigate', { tabId: sourceTab, url: `${SITE}/index.html` })).url, `${SITE}/index.html`);
   await A.call('spaces_close', { spaceId: s.spaceId });
 });
 

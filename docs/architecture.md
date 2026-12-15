@@ -428,9 +428,11 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   on no event, drops the result of a command that was running when it was marked, and refuses a new
   debugger session, until a top document that is not local commits. Then, while the agent drives, the
   tab goes to `about:blank` (which cancels the paused request) and the agent's next command says why;
-  otherwise (the human has the page) the debugger leaves the tab before the paused request goes on,
-  so nothing the agent set up on the session (scripts for new documents, bindings, breakpoints) runs in
-  the local page.
+  otherwise (the human has the page, or the tab already showed a local file, such as one the agent
+  adopted) the debugger leaves the tab at once, before the paused request goes on, so nothing the agent
+  set up on the session (scripts for new documents, bindings, breakpoints) runs in the local page.
+  Agents get no title for a tab that shows a local file, nor for local entries of
+  `Page.getNavigationHistory` (an HTML file's title is part of the file).
 * Traces: `Tracing.start` accepts only listed categories about the page (`TRACE_CATEGORIES` in
   `cdp-policy.ts`, which covers `browser_trace`'s default) and no option that widens the trace (the
   deprecated `options`, `perfettoConfig`, the system backend, `enableSystrace`, `memoryDumpConfig`,

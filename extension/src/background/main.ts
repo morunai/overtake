@@ -832,7 +832,7 @@ function forgetInputRoutes(tabId: number) {
  *  network conditions) in the current debugger session. */
 const emulatedTabs = new Set<number>();
 
-function detachDebugger(tabId: number) {
+function detachDebugger(tabId: number, now = false) {
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
@@ -841,7 +841,7 @@ function detachDebugger(tabId: number) {
   // Brave: the page keeps the device's size, in a corner of its window. Clear it first, once the
   // capture is over, as Take over does.
   const emulated = emulatedTabs.delete(tabId);
-  return dbg.detach(tabId, emulated ? () => dbg.sendOwn(tabId, 'Emulation.clearDeviceMetricsOverride', {}).then(() => {}, () => {}) : undefined);
+  return dbg.detach(tabId, emulated ? () => dbg.sendOwn(tabId, 'Emulation.clearDeviceMetricsOverride', {}).then(() => {}, () => {}) : undefined, now);
 }
 
 /** Whether a native drag event at this point would land on a frame owner element. Drag events go
@@ -1529,7 +1529,7 @@ function onLocalPage(tabId: number, signal: LocalSignal, already: boolean) {
   const s = spaceOfTab(tabId);
   const agentDrives = !!s?.ctl.owner && !humanHasPage(s) && !!s.tabs.get(tabId)?.managed;
   const stop = agentDrives && signal.phase !== 'found' && (!already || localStops.has(tabId));
-  if (!stop || signal.phase === 'committed') void detachDebugger(tabId);
+  if (!stop || signal.phase === 'committed') void detachDebugger(tabId, true);
   if (!stop) return;
   localNotices.set(tabId, signal.url);
   const last = localStops.get(tabId);
@@ -1540,6 +1540,14 @@ function onLocalPage(tabId: number, signal: LocalSignal, already: boolean) {
   // Once the redirect is on its way, which cancels the request; on its own this would leave an
   // error page under the local URL.
   if (signal.paused) void dbg.failLocalRequest(tabId, signal.paused);
+}
+
+/** The tab's history can hold a local page the human opened: its title is part of the file. */
+function withoutLocalTitles(method: string, result: unknown): unknown {
+  if (method !== 'Page.getNavigationHistory') return result;
+  const r = result as { entries?: { url?: string; userTypedURL?: string; title?: string }[] };
+  if (!Array.isArray(r?.entries)) return result;
+  return { ...r, entries: r.entries.map((e) => (isLocalUrl(e.url) || isLocalUrl(e.userTypedURL) ? { ...e, title: '' } : e)) };
 }
 
 /** Fails once if a local document was stopped in the tab since the agent's last command. */
@@ -1990,7 +1998,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent);
         // Before the tab's own: a frame that starts meanwhile gets no patterns.
         if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
-        const result = await dbg.send(tabId, method, sent, sessionId);
+        const result = withoutLocalTitles(method, await dbg.send(tabId, method, sent, sessionId));
         if (!sessionId && method === 'Fetch.enable') framePatterns.set(tabId, (sent as { patterns?: unknown }).patterns ?? [{ urlPattern: '*' }]);
         return result;
       }, {
