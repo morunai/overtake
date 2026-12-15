@@ -1,6 +1,7 @@
 // Spaces overview: one bordered card per Space in a stable order (preview, who and what,
 // the actions that fit its state), filters for the Spaces that need the user, a New Space
 // tile, and an empty state that walks through setup.
+import { apply, loadChoice, parseChoice, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
 import { human, identityOf, el, activeTab, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
@@ -432,6 +433,33 @@ for (const b of $('filters').querySelectorAll<HTMLElement>('[data-filter]')) {
   });
 }
 agentsBtn.addEventListener('click', () => toggleDetails());
+
+// Theme: Auto follows the system; the choice is kept in chrome.storage.local (theme-init.ts has
+// already applied it before first paint).
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+let themeChoice: Choice = 'auto';
+function showTheme(c: Choice) {
+  themeChoice = c;
+  apply(document.documentElement, c, systemDark.matches);
+  for (const b of $('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')) b.setAttribute('aria-checked', String(b.dataset.themeChoice === c));
+}
+for (const b of $('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')) {
+  b.addEventListener('click', () => {
+    const c = parseChoice(b.dataset.themeChoice);
+    showTheme(c);
+    writeMirror(c);
+    chrome.storage.local.set({ [STORAGE_KEY]: c }).catch((e) => flash((e as Error).message));
+  });
+}
+systemDark.addEventListener('change', () => showTheme(themeChoice));
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area === 'local' && ch[STORAGE_KEY]) {
+    const c = parseChoice(ch[STORAGE_KEY].newValue);
+    writeMirror(c);
+    showTheme(c);
+  }
+});
+void loadChoice().then(showTheme);
 $('newTop').addEventListener('click', () => void newSpace());
 $('newEmpty').addEventListener('click', () => void newSpace());
 document.addEventListener('click', (e) => {
