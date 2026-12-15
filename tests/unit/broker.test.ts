@@ -9,6 +9,9 @@ import { join } from 'node:path';
 import net from 'node:net';
 import { NativeReader, encodeNative } from '../../bridge/native-io.ts';
 import { BrokerClient } from '../../mcp/broker-client.ts';
+import { identifyBrowser } from '../../bridge/browser.ts';
+import { OVERTAKE_VERSION } from '../../shared/version.ts';
+import { PROTOCOL_VERSION } from '../../shared/protocol.ts';
 
 const home = mkdtempSync(join(tmpdir(), 'overtake-broker-'));
 const TOKEN = 'a'.repeat(64);
@@ -60,9 +63,15 @@ before(async () => {
   toBroker({ t: 'ready', extensionVersion: 'test', protocol: 1 });
 });
 
-after(() => {
+after(async () => {
+  // The broker writes to its home while it shuts down (log lines, the GNOME focus guard's
+  // release), so wait for it to exit before removing the directory.
+  const exited = broker.exitCode !== null || broker.signalCode !== null
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => broker.once('exit', () => resolve()));
   broker.kill();
-  rmSync(home, { recursive: true, force: true });
+  await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
+  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('socket and directories are owner-only', () => {
@@ -89,6 +98,7 @@ test('a raw socket that never authenticates cannot send requests', async () => {
 test('requests are stamped with the connection agentKey and responses routed back', async () => {
   const c = new BrokerClient({ socketPath: sock, token: TOKEN, agentKey: 'agentone_1', agentName: 'one' });
   await c.connect();
+  assert.deepEqual(c.browser, await identifyBrowser(process.platform, process.pid));
   const hello = await nextMsg((m) => m.t === 'agent' && m.agentKey === 'agentone_1');
   assert.equal(hello.connected, true);
   const p = c.request('spaces.list', { agentKey: 'spoofed_999' });
@@ -144,6 +154,7 @@ test('reconnect proof is derived from a private secret and never sent to other c
   await new Promise((r) => raw.on('connect', r));
   raw.write(JSON.stringify({ t: 'hello', protocol: 1, token: TOKEN, agentKey: 'proofagent_1', agentName: 'proof', reconnectSecret: secret, reconnectProof: 'forged' }) + '\n');
   const welcome = await new Promise<string>((r) => raw.once('data', (d) => r(String(d))));
+  assert.deepEqual(JSON.parse(welcome.trim()).browser, await identifyBrowser(process.platform, process.pid));
   const announced = await nextMsg((m) => m.t === 'agent' && m.agentKey === 'proofagent_1' && m.connected === true);
   assert.equal(announced.reconnectProof, createHash('sha256').update(secret).digest('hex'));
   assert.doesNotMatch(JSON.stringify(announced) + welcome, new RegExp(secret));
@@ -158,4 +169,28 @@ test('after ready the broker says whether the GNOME focus guard applies, and ans
   assert.equal(features.focusGuard, false);
   toBroker({ t: 'quiet', id: 7, ms: 1000 });
   assert.deepEqual(await nextMsg((m) => m.t === 'quietDone'), { t: 'quietDone', id: 7, ok: false });
+});
+
+test('the welcome names the broker version, and a client with an unknown protocol is told to restart', async () => {
+  const c = new BrokerClient({ socketPath: sock, token: TOKEN, agentKey: 'versioned_1' });
+  await c.connect();
+  assert.equal(c.brokerVersion, OVERTAKE_VERSION);
+  c.close();
+  for (const protocol of [0, PROTOCOL_VERSION + 1]) {
+    const s = net.connect(sock);
+    await new Promise((r) => s.on('connect', r));
+    s.write(JSON.stringify({ t: 'hello', protocol, token: TOKEN, agentKey: `proto_${protocol}_x`, agentName: 'p' }) + '\n');
+    const reply = JSON.parse(await new Promise<string>((r) => s.once('data', (d) => r(String(d)))));
+    assert.equal(reply.t, 'bye');
+    assert.match(reply.error.message, new RegExp(`Protocol ${protocol} unsupported; broker ${OVERTAKE_VERSION.replaceAll('.', '\\.')} speaks .*Restart the agent session`));
+    s.destroy();
+  }
+});
+
+test('an extension that is not an installed release gets the update state, development mode, no checks', async () => {
+  toBroker({ t: 'ready', extensionVersion: 'test', protocol: 1, layout: 'dev' });
+  const m = await nextMsg((x) => x.t === 'update');
+  const state = m.state as { mode: string; version: string; status: string };
+  assert.equal(state.mode, 'dev', 'the broker runs from the checkout, not from versions/');
+  assert.equal(state.version, OVERTAKE_VERSION);
 });

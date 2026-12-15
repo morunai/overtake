@@ -120,3 +120,28 @@ test('separate spaces run concurrently', async () => {
   await Promise.all([a.ex.submit(A, () => sleep(60)), b.ex.submit(A, () => sleep(60))]);
   assert.ok(Date.now() - t0 < 110, 'two spaces should not serialize each other');
 });
+
+test('exclusive work runs between commands, ahead of the queue, and never beside one', async () => {
+  const h = harness();
+  const log: string[] = [];
+  const work = (name: string) => async () => {
+    log.push(`start ${name}`);
+    await sleep(15);
+    log.push(`end ${name}`);
+  };
+  const first = h.ex.submit(A, work('first'));
+  const second = h.ex.submit(A, work('second'));
+  await h.ex.exclusive(work('own'));
+  await Promise.all([first, second]);
+  assert.deepEqual(log, ['start first', 'end first', 'start own', 'end own', 'start second', 'end second']);
+});
+
+test('exclusive work runs while the agent is paused, and a failure frees the queue', async () => {
+  const h = harness();
+  h.apply({ type: 'HUMAN_PAUSE' });
+  const queued = h.ex.submit(A, async () => 'command');
+  assert.equal(await h.ex.exclusive(async () => 'own'), 'own');
+  await assert.rejects(h.ex.exclusive(async () => { throw new Error('no capture'); }), /no capture/);
+  h.apply({ type: 'HUMAN_RESUME' });
+  assert.equal(await queued, 'command');
+});

@@ -1,7 +1,8 @@
 // Spaces overview: one bordered card per Space in a stable order (preview, who and what,
 // the actions that fit its state), filters for the Spaces that need the user, a New Space
 // tile, and an empty state that walks through setup.
-import { human, identityOf, el, activeTab, type Snapshot, type SpaceV } from './ui.ts';
+import { apply, loadChoice, parseChoice, readMirror, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
+import { human, identityOf, el, activeTab, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
 type Filter = 'all' | 'needs' | 'paused';
@@ -285,7 +286,7 @@ function renameInput(s: SpaceV): HTMLElement {
  *  classes are patched in place (patchCard), so frequent agent updates never rebuild it. */
 function cardKey(s: SpaceV): string {
   const a = actions(s);
-  return [kind(s).key, a.primary.action, a.icons.map((x) => x.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId, !!previews[s.spaceId]].join('|');
+  return [kind(s).key, a.primary.action, a.icons.map((x) => x.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId].join('|');
 }
 
 function setText(root: Element, sel: string, text: string, title = false) {
@@ -392,6 +393,10 @@ function renderPanel() {
   const dl = el('dl');
   dl.append(el('dt', {}, 'broker'), el('dd', {}, snap.brokerConnected ? 'connected' : 'offline'));
   dl.append(el('dt', {}, 'input gate'), el('dd', {}, snap.strictInputGate === false ? 'page-level only' : 'browser-level'));
+  const brokerVersion = snap.update?.version;
+  dl.append(el('dt', {}, 'version'), el('dd', {}, `${snap.version ?? '?'}${brokerVersion && brokerVersion !== snap.version ? ` (broker ${brokerVersion})` : ''}`));
+  const upd = updateSummary(snap.update, (t) => ago(t));
+  dl.append(el('dt', {}, 'updates'), el('dd', { id: 'updateState' }, upd.release ? el('a', { href: upd.release, target: '_blank', rel: 'noreferrer' }, upd.text) : upd.text));
   panel.append(dl, el('h3', {}, `Agents (${snap.agents.length})`));
   for (const a of snap.agents) panel.append(el('div', { class: 'tab' }, `${a.name}${a.connected ? '' : ' (disconnected)'}\n${a.agentKey}`));
 }
@@ -428,6 +433,52 @@ for (const b of $('filters').querySelectorAll<HTMLElement>('[data-filter]')) {
   });
 }
 agentsBtn.addEventListener('click', () => toggleDetails());
+
+// Theme: Auto follows the system; the choice is kept in chrome.storage.local (theme-init.ts has
+// already applied it before first paint).
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+let themeChoice: Choice = 'auto';
+function showTheme(c: Choice) {
+  themeChoice = c;
+  apply(document.documentElement, c, systemDark.matches);
+  for (const b of $('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')) {
+    const on = b.dataset.themeChoice === c;
+    b.setAttribute('aria-checked', String(on));
+    b.tabIndex = on ? 0 : -1;
+  }
+}
+function pickTheme(c: Choice) {
+  const before = themeChoice;
+  showTheme(c);
+  writeMirror(c);
+  // A failed save puts the previous choice (and its local copy) back, so the page never
+  // shows a choice that will not survive a reload.
+  chrome.storage.local.set({ [STORAGE_KEY]: c }).catch((e) => {
+    showTheme(before);
+    writeMirror(before);
+    flash((e as Error).message);
+  });
+}
+const themeButtons = [...$('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')];
+for (const b of themeButtons) b.addEventListener('click', () => pickTheme(parseChoice(b.dataset.themeChoice)));
+$('theme').addEventListener('keydown', (e) => {
+  const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+  if (!step) return;
+  e.preventDefault();
+  const next = themeButtons[(themeButtons.findIndex((b) => b.dataset.themeChoice === themeChoice) + step + themeButtons.length) % themeButtons.length];
+  pickTheme(parseChoice(next.dataset.themeChoice));
+  next.focus();
+});
+systemDark.addEventListener('change', () => showTheme(themeChoice));
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area === 'local' && ch[STORAGE_KEY]) {
+    const c = parseChoice(ch[STORAGE_KEY].newValue);
+    writeMirror(c);
+    showTheme(c);
+  }
+});
+void loadChoice().then((c) => { if (c) showTheme(c); });
+showTheme(readMirror() ?? 'auto');
 $('newTop').addEventListener('click', () => void newSpace());
 $('newEmpty').addEventListener('click', () => void newSpace());
 document.addEventListener('click', (e) => {
@@ -551,7 +602,7 @@ function columns(): number {
 
 document.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement;
-  if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.closest('[role="tablist"]')) return;
+  if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.closest('[role="tablist"], [role="radiogroup"]')) return;
   const list = ordered().filter((s) => matches(s, filter));
   const i = list.findIndex((s) => s.spaceId === selected);
   const move = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: columns(), ArrowUp: -columns() }[e.key];
@@ -598,12 +649,14 @@ port.onMessage.addListener((msg) => {
     if (renaming === null) render();
   } else if (msg.type === 'overtake:previews') {
     Object.assign(previews, msg.previews);
-    // Swap preview images in place: no full re-render, no flicker.
+    // Swap preview images in place, the first one too: no re-render, no flicker.
     for (const [id, p] of Object.entries(msg.previews as Record<string, { dataUrl: string }>)) {
-      const c = grid.querySelector(`.card[data-space="${Number(id)}"]`);
-      const img = c?.querySelector('.view img') as HTMLImageElement | null;
-      if (img) img.src = p.dataUrl;
-      else if (c && renaming === null) render();
+      const view = grid.querySelector(`.card[data-space="${Number(id)}"] .view`);
+      if (!view) continue;
+      const img = view.querySelector('img');
+      if (img) {
+        if (img.src !== p.dataUrl) img.src = p.dataUrl;
+      } else view.replaceChildren(el('img', { src: p.dataUrl, alt: '' }));
     }
   }
 });

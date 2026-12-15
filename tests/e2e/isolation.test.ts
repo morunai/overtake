@@ -3,11 +3,12 @@
 //  * a Space in the optional isolated Chrome (separate process + profile) shares nothing
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Harness, SITE, type Agent } from './harness.ts';
+import { E2E_BROWSER, Harness, SITE, stopProcess, type Agent } from './harness.ts';
+import { isolatedProfileRefusal } from '../../scripts/platform.mjs';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const h = new Harness();
@@ -19,9 +20,16 @@ let I: Agent;
 
 const readStore = (a: Agent, tabId: number) => a.call('browser_evaluate', { tabId, expression: `({ ls: localStorage.getItem('who'), cookie: document.cookie })` }).then((r) => r.value);
 
+// Isolated mode refuses Brave on macOS (its profile would lose Keychain protection); then
+// only the refusal is checked here.
+const refusal = isolatedProfileRefusal(E2E_BROWSER);
+// A skip reason, even an empty one, skips: pass false when isolated mode is supported.
+const needsIsolated = { skip: refusal ? `isolated mode refuses ${E2E_BROWSER} on ${process.platform}` : false };
+
 before(async () => {
   await h.start();
-  iso = spawn(process.execPath, [join(ROOT, 'scripts', 'isolated-chrome.mjs'), 'e2e', '--headless'], { env: { ...process.env, OVERTAKE_ISOLATED_ROOT: isoRoot }, stdio: ['ignore', 'pipe', 'inherit'] });
+  if (refusal) return;
+  iso = spawn(process.execPath, [join(ROOT, 'scripts', 'isolated-chrome.mjs'), 'e2e', '--browser', E2E_BROWSER, '--headless'], { env: { ...process.env, OVERTAKE_ISOLATED_ROOT: isoRoot }, stdio: ['ignore', 'pipe', 'inherit'] });
   isoInfo = await new Promise((resolve, reject) => {
     let out = '';
     iso.stdout!.on('data', (d) => {
@@ -36,16 +44,23 @@ before(async () => {
 });
 
 after(async () => {
-  iso?.kill();
+  // The launcher forwards SIGTERM to Chrome and exits when Chrome does.
+  if (iso) await stopProcess(iso);
   await h.stop();
-  rmSync(isoRoot, { recursive: true, force: true });
+  rmSync(isoRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-test('isolated launcher starts its own broker', () => {
+test('isolated launcher refuses a browser it cannot isolate safely', { skip: refusal ? false : `isolated mode supports ${E2E_BROWSER} on ${process.platform}` }, () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'isolated-chrome.mjs'), 'e2e', '--browser', E2E_BROWSER, '--headless'], { env: { ...process.env, OVERTAKE_ISOLATED_ROOT: isoRoot }, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(r.stderr.trim(), refusal);
+});
+
+test('isolated launcher starts its own broker', needsIsolated, () => {
   assert.equal(isoInfo.ready, true);
 });
 
-test('Spaces in one profile share storage', async () => {
+test('Spaces in one profile share storage', needsIsolated, async () => {
   const s1 = await M.call('spaces_create', { name: 'shared 1', url: `${SITE}/?s=1` });
   const s2 = await M.call('spaces_create', { name: 'shared 2', url: `${SITE}/?s=2` });
   await M.call('browser_wait', { tabId: s1.tabId, load: true });
@@ -56,7 +71,7 @@ test('Spaces in one profile share storage', async () => {
   assert.match(seen.cookie, /who=space-1/);
 });
 
-test('a Space in the isolated Chrome sees none of it', async () => {
+test('a Space in the isolated Chrome sees none of it', needsIsolated, async () => {
   const s = await I.call('spaces_create', { name: 'isolated', url: `${SITE}/?iso=1` });
   await I.call('browser_wait', { tabId: s.tabId, load: true });
   const seen = await readStore(I, s.tabId);

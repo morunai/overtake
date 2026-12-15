@@ -1,0 +1,420 @@
+// The installed layout under ~/.overtake (docs/auto-update.md):
+//
+//   versions/<version>/   broker.mjs, mcp/server.mjs, extension/, manifest.json (one per release)
+//   current -> versions/<version>   switched atomically (a new symlink renamed over the old one)
+//   extension/            the folder Chrome loads unpacked: a stable path, contents replaced
+//   bin/overtake-broker   the native host launcher; runs current/broker.mjs
+//   update.json           the updater's state (last check, bad versions, a switch in progress)
+//
+// Used by scripts/install.mjs and by the broker's updater. Everything here is owner-only:
+// directories 0700, files 0600.
+
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, copyFileSync, statSync, realpathSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { dirname, join, relative, sep } from 'node:path';
+import { parseVersion, compareVersions } from '../shared/version.ts';
+import { safeRelativePath } from './tar.ts';
+import { MANIFEST_NAME, sha256 } from './release.ts';
+import type { ReleaseManifest } from './release.ts';
+
+/** In the extension folder of an installed release: tells the extension it was loaded from
+ *  ~/.overtake/extension (the updater replaces that folder) and not from a development build. */
+export const RELEASE_MARKER = 'release.json';
+/** In versions/ and in each versions/<v>: written by this code. Only folders that carry it (or
+ *  release.json, for the extension folder) are ever replaced or removed, so --home pointed at
+ *  a folder with other things in it (a checkout, say) cannot lose them. */
+export const MANAGED_MARKER = '.overtake-managed';
+
+export class UnmanagedPathError extends Error {}
+
+function refuse(path: string): never {
+  throw new UnmanagedPathError(`Refusing to replace ${path}: Overtake did not create it. Choose another --home, or move it away first.`);
+}
+
+function isDir(p: string): boolean {
+  try {
+    return lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Throws UnmanagedPathError if the home holds extension/, versions/ or current that Overtake
+ *  did not make. Absent entries are fine. */
+export function assertManagedLayout(home: string) {
+  const L = layout(home);
+  if (existsSync(L.extension) && !(isDir(L.extension) && existsSync(join(L.extension, RELEASE_MARKER)))) refuse(L.extension);
+  if (existsSync(L.versions)) {
+    if (!isDir(L.versions)) refuse(L.versions);
+    if (!existsSync(join(L.versions, MANAGED_MARKER)) && readdirSync(L.versions).length) refuse(L.versions);
+  }
+  try {
+    if (!lstatSync(L.current).isSymbolicLink()) refuse(L.current);
+  } catch (e) {
+    if (e instanceof UnmanagedPathError) throw e;
+  }
+}
+
+export function layout(home: string) {
+  return {
+    home,
+    versions: join(home, 'versions'),
+    current: join(home, 'current'),
+    extension: join(home, 'extension'),
+    state: join(home, 'update.json'),
+    lock: join(home, 'run', 'update.lock'),
+    versionDir: (v: string) => join(home, 'versions', v),
+  };
+}
+
+function ownerDir(d: string) {
+  mkdirSync(d, { recursive: true, mode: 0o700 });
+  chmodSync(d, 0o700);
+}
+
+const tmpName = (path: string) => `${path}.tmp-${randomBytes(6).toString('hex')}`;
+
+/** Writes a file atomically (a temporary file renamed into place), owner-only. */
+export function writeFileAtomic(path: string, data: string | Buffer, opts: { durable?: boolean; fsync?: (fd: number) => void } = {}) {
+  const tmp = tmpName(path);
+  if (!opts.durable) {
+    writeFileSync(tmp, data, { mode: 0o600 });
+    renameSync(tmp, path);
+    return;
+  }
+  // Durable: the data reaches the disk before the rename, and the rename before returning, so
+  // a crash or power loss cannot leave an empty or missing file behind.
+  const sync = opts.fsync ?? fsyncSync;
+  const fd = openSync(tmp, 'w', 0o600);
+  try {
+    writeSync(fd, typeof data === 'string' ? Buffer.from(data) : data);
+    sync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, path);
+  const dir = openSync(dirname(path), 'r');
+  try {
+    sync(dir);
+  } finally {
+    closeSync(dir);
+  }
+}
+
+/** The version `current` points at, or null without a release layout. */
+export function currentVersion(home: string): string | null {
+  try {
+    const target = readlinkSync(layout(home).current);
+    const v = target.split(/[\\/]/).filter(Boolean).pop() ?? '';
+    return parseVersion(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Installed versions, oldest first. */
+export function installedVersions(home: string): string[] {
+  try {
+    return readdirSync(layout(home).versions).filter((v) => parseVersion(v) && existsSync(join(layout(home).versionDir(v), MANIFEST_NAME))).sort(compareVersions);
+  } catch {
+    return [];
+  }
+}
+
+/** Writes a release's files to versions/<version>, replacing an earlier copy. The files are
+ *  written to a temporary folder first and renamed into place, so a version folder is either
+ *  complete or absent. */
+export function writeVersion(home: string, version: string, files: Map<string, Buffer>) {
+  if (!parseVersion(version)) throw new Error(`not a release version: ${version}`);
+  const L = layout(home);
+  assertManagedLayout(home);
+  ownerDir(home);
+  ownerDir(L.versions);
+  writeFileSync(join(L.versions, MANAGED_MARKER), '', { mode: 0o600 });
+  const dest = L.versionDir(version);
+  if (existsSync(dest) && !existsSync(join(dest, MANAGED_MARKER))) refuse(dest);
+  const tmp = tmpName(dest);
+  ownerDir(tmp);
+  try {
+    writeFileSync(join(tmp, MANAGED_MARKER), '', { mode: 0o600 });
+    for (const [path, data] of files) {
+      if (!safeRelativePath(path)) throw new Error(`unsafe path: ${path}`);
+      const out = join(tmp, path);
+      // Belt and braces: the path checks above already keep files inside the folder.
+      if (relative(tmp, out).startsWith('..')) throw new Error(`unsafe path: ${path}`);
+      ownerDir(dirname(out));
+      writeFileSync(out, data, { mode: 0o600 });
+      chmodSync(out, 0o600);
+    }
+    if (existsSync(dest)) {
+      const old = tmpName(dest);
+      renameSync(dest, old);
+      renameSync(tmp, dest);
+      rmSync(old, { recursive: true, force: true });
+    } else renameSync(tmp, dest);
+  } catch (e) {
+    rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+/** Checks an unpacked version folder against its manifest (completeness, not authenticity:
+ *  the files were verified before they were written). */
+export function checkVersionFolder(home: string, version: string): ReleaseManifest {
+  const dir = layout(home).versionDir(version);
+  const m = JSON.parse(readFileSync(join(dir, MANIFEST_NAME), 'utf8')) as ReleaseManifest;
+  if (m.version !== version) throw new Error(`versions/${version} holds ${m.version}`);
+  for (const [path, hash] of Object.entries(m.files)) {
+    if (!safeRelativePath(path)) throw new Error(`unsafe path in versions/${version}: ${path}`);
+    if (sha256(readFileSync(join(dir, path))) !== hash) throw new Error(`versions/${version}/${path} does not match its manifest`);
+  }
+  return m;
+}
+
+function copyTree(from: string, to: string) {
+  ownerDir(to);
+  for (const name of readdirSync(from)) {
+    const src = join(from, name);
+    const dst = join(to, name);
+    const st = lstatSync(src);
+    if (st.isDirectory()) copyTree(src, dst);
+    else if (st.isFile()) {
+      copyFileSync(src, dst);
+      chmodSync(dst, 0o600);
+    }
+    // Anything else (a link) is not part of a release and is not copied.
+  }
+}
+
+/** Makes `version` the active one: replaces the contents of the stable extension folder with
+ *  the release's extension, then points `current` at the release. Each step is a rename, so
+ *  a reader sees the old or the new state, never a mix within one folder. */
+export function activate(home: string, version: string) {
+  const L = layout(home);
+  assertManagedLayout(home);
+  const dir = L.versionDir(version);
+  if (!existsSync(join(dir, MANIFEST_NAME))) throw new Error(`versions/${version} is not installed`);
+  // 1. Extension folder: a fresh copy, swapped in by two renames.
+  const next = tmpName(L.extension);
+  copyTree(join(dir, 'extension'), next);
+  writeFileSync(join(next, RELEASE_MARKER), JSON.stringify({ version }) + '\n', { mode: 0o600 });
+  if (existsSync(L.extension)) {
+    const old = tmpName(L.extension);
+    renameSync(L.extension, old);
+    renameSync(next, L.extension);
+    rmSync(old, { recursive: true, force: true });
+  } else renameSync(next, L.extension);
+  chmodSync(L.extension, 0o700);
+  // 2. current -> versions/<version>, relative so the link stays inside the home.
+  const link = tmpName(L.current);
+  symlinkSync(join('versions', version), link);
+  renameSync(link, L.current);
+}
+
+const MCP_MARK = /^mcp-(\d+)\.version$/;
+
+/** An MCP server running from an installed release records its version here while it runs
+ *  (run/mcp-<pid>.version), so pruning keeps that version's folder: its browser_run worker and
+ *  recording template load from there long after the server started. Returns a cleanup. */
+export function markVersionInUse(home: string, file: string): () => void {
+  const versions = (() => {
+    try {
+      return realpathSync(layout(home).versions) + sep;
+    } catch {
+      return null;
+    }
+  })();
+  let real: string;
+  try {
+    real = realpathSync(file);
+  } catch {
+    return () => {};
+  }
+  if (!versions || !real.startsWith(versions)) return () => {};
+  const version = real.slice(versions.length).split(sep)[0];
+  if (!parseVersion(version)) return () => {};
+  const mark = join(home, 'run', `mcp-${process.pid}.version`);
+  try {
+    ownerDir(join(home, 'run'));
+    writeFileSync(mark, version + '\n', { mode: 0o600 });
+  } catch {
+    return () => {};
+  }
+  return () => rmSync(mark, { force: true });
+}
+
+/** Versions that live MCP servers run from. Marks of processes that are gone are removed. */
+export function versionsInUse(home: string): Set<string> {
+  const used = new Set<string>();
+  const run = join(home, 'run');
+  let names: string[] = [];
+  try {
+    names = readdirSync(run);
+  } catch {
+    return used;
+  }
+  for (const name of names) {
+    const m = MCP_MARK.exec(name);
+    if (!m) continue;
+    let alive = false;
+    try {
+      process.kill(Number(m[1]), 0);
+      alive = true;
+    } catch (e) {
+      alive = (e as NodeJS.ErrnoException).code === 'EPERM';
+    }
+    if (!alive) {
+      rmSync(join(run, name), { force: true });
+      continue;
+    }
+    try {
+      const v = readFileSync(join(run, name), 'utf8').trim();
+      if (parseVersion(v)) used.add(v);
+    } catch {
+      /* gone meanwhile */
+    }
+  }
+  return used;
+}
+
+/** Removes versions other than those kept and those live MCP servers run from, and leftovers
+ *  of interrupted writes. */
+export function pruneVersions(home: string, keep: string[]) {
+  const L = layout(home);
+  let names: string[] = [];
+  try {
+    names = readdirSync(L.versions);
+  } catch {
+    return;
+  }
+  const cur = currentVersion(home);
+  const used = versionsInUse(home);
+  if (!existsSync(join(L.versions, MANAGED_MARKER))) return;
+  for (const name of names) {
+    if (keep.includes(name) || name === cur || used.has(name)) continue;
+    // Only what this code wrote: version folders with the marker, and its own temporary folders.
+    const ours = /\.tmp-[0-9a-f]{12}$/.test(name) || existsSync(join(L.versions, name, MANAGED_MARKER));
+    if (!ours) continue;
+    rmSync(join(L.versions, name), { recursive: true, force: true });
+  }
+  for (const name of readdirSync(home)) {
+    if (/^(extension|current|update\.json)\.tmp-[0-9a-f]+$/.test(name)) rmSync(join(home, name), { recursive: true, force: true });
+  }
+}
+
+/** Which layout the launcher starts: the release one (current/broker.mjs) or the development
+ *  one (bin/broker.mjs). A `current` link can outlive a switch to --dev, so it decides nothing. */
+export function installedLayout(home: string): 'release' | 'dev' | null {
+  try {
+    const launcher = readFileSync(join(home, 'bin', 'overtake-broker'), 'utf8');
+    // The paths are shell-quoted in the launcher; their last parts are enough.
+    if (launcher.includes('/current/broker.mjs')) return 'release';
+    if (launcher.includes('/bin/broker.mjs')) return 'dev';
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether `file` (a running script) lives inside this home's versions folder: the broker
+ *  updates itself only when it runs from an installed release. */
+export function runsFromRelease(home: string, file: string | undefined): boolean {
+  if (!file) return false;
+  try {
+    const versions = realpathSync(layout(home).versions) + sep;
+    return realpathSync(file).startsWith(versions);
+  } catch {
+    return false;
+  }
+}
+
+/** A short-lived lock between the updater, the rollback watchdog, a new broker and the
+ *  installer: a directory holding an `owner` file (pid, a random nonce, the time). A lock whose
+ *  holder process is gone, or that is older than 30 s, is a leftover and is taken over, by
+ *  renaming it to `<lock>.stale-<its nonce>`. That rename fails when another waiter already
+ *  took the same leftover over (the target exists and is not empty), so two waiters can never
+ *  both hold the lock. Holders do a few file operations and at most wait for the extension's
+ *  answer (a few seconds) and the watchdog's start (10 s). */
+export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, hooks: { beforeTakeover?: () => Promise<void> } = {}): Promise<T> {
+  const lock = layout(home).lock;
+  ownerDir(dirname(lock));
+  const nonce = randomBytes(8).toString('hex');
+  for (let i = 0; ; i++) {
+    if (tryCreateLock(lock, nonce)) break;
+    const holder = readLockOwner(lock);
+    // A lock without an owner file is being created, or its creator died right away.
+    const orphan = !holder && lockAge(lock) > 30_000;
+    if ((holder && lockIsStale(holder)) || orphan) {
+      await hooks.beforeTakeover?.();
+      try {
+        renameSync(lock, `${lock}.stale-${holder ? holder.nonce : `orphan-${Math.round(statSync(lock).mtimeMs)}`}`);
+      } catch {
+        /* someone else took it over, or it was released */
+      }
+      continue;
+    }
+    if (i > 800) throw new Error('the update lock is held');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  try {
+    return await fn();
+  } finally {
+    // Release only our own lock.
+    if (readLockOwner(lock)?.nonce === nonce) rmSync(lock, { recursive: true, force: true });
+    cleanStaleLocks(lock);
+  }
+}
+
+function tryCreateLock(lock: string, nonce: string): boolean {
+  try {
+    mkdirSync(lock, { mode: 0o700 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw e;
+  }
+  writeFileSync(join(lock, 'owner'), `${process.pid} ${nonce} ${Date.now()}\n`, { mode: 0o600 });
+  return true;
+}
+
+function readLockOwner(lock: string): { pid: number; nonce: string; at: number } | null {
+  try {
+    const [pid, nonce, at] = readFileSync(join(lock, 'owner'), 'utf8').trim().split(' ');
+    if (!/^[0-9a-f]{16}$/.test(nonce)) return null;
+    return { pid: Number(pid), nonce, at: Number(at) };
+  } catch {
+    return null; // being created: not stale yet
+  }
+}
+
+function lockAge(lock: string): number {
+  try {
+    return Date.now() - statSync(lock).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function lockIsStale(holder: { pid: number; at: number }): boolean {
+  if (Date.now() - holder.at > 30_000) return true;
+  try {
+    process.kill(holder.pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+/** Leftovers of taken-over locks, kept a while so a late waiter's rename still fails. */
+function cleanStaleLocks(lock: string) {
+  const dir = dirname(lock);
+  const base = `${lock.slice(dir.length + 1)}.stale-`;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(base)) continue;
+      const p = join(dir, name);
+      if (Date.now() - statSync(p).mtimeMs > 10 * 60_000) rmSync(p, { recursive: true, force: true });
+    }
+  } catch {
+    /* best effort */
+  }
+}

@@ -4,6 +4,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { Harness, SITE, sleep, type Agent } from './harness.ts';
+import { OVERTAKE_VERSION } from '../../shared/version.ts';
 
 const h = new Harness();
 let A: Agent;
@@ -85,4 +86,14 @@ test('a user tab navigating away from the overview is kept when its agent closes
   assert.deepEqual(r.keptUserTabs, [extra]);
   assert.equal(await h.eval(ext, `chrome.tabs.get(${extra}).then(() => 'open', () => 'gone')`), 'open');
   await h.eval(ext, `chrome.tabs.remove(${extra}).then(() => true)`);
+});
+
+test('the details show the version, and that a development install does not update itself', async () => {
+  await h.eval(ext, `document.getElementById('agents').click()`);
+  await sleep(300);
+  const rows: string[] = await h.eval(ext, `[...document.querySelectorAll('#panel dt')].map((dt) => dt.textContent + '=' + dt.nextElementSibling?.textContent)`);
+  await h.eval(ext, `document.getElementById('agents').click()`);
+  assert.ok(rows.includes(`version=${OVERTAKE_VERSION}`), rows.join(' | '));
+  // The harness installs the development layout (--user-data-dir): the broker says so.
+  assert.ok(rows.includes('updates=off: development install'), rows.join(' | '));
 });

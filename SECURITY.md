@@ -33,7 +33,18 @@ Problems in Overtake's own protections, for example:
   being unable to take back control;
 - bypassing the CDP policy (for example profile-wide cookie access or browser shutdown);
 - web page content being able to send commands to the extension, broker or MCP server;
-- the token or other secrets appearing in logs, screenshots or tool results.
+- the token or other secrets appearing in logs, screenshots or tool results;
+- a `browser_run` script reaching files, processes or the environment of the MCP server. Each
+  script runs in its own child Node process started with the Node permission model: no file
+  access, no child processes or workers, no `node:sqlite` (it opens files without asking the
+  permission model), no signals to other processes, no changes to V8 flags or diagnostic report
+  settings (both can make Node write files), an empty environment, and the process refuses to
+  start without those limits. It talks to the server over plain pipes, not a Node IPC
+  channel, and it is killed when the server exits, even by SIGKILL. On Node 25 or later network
+  access is blocked too. On Node 24 the permission model has no network scope, so a script that
+  escapes the vm can still open network connections and local sockets from that process; use
+  Node 26 if that matters to you. Inside its Space a script can do whatever the `browser_*` API
+  allows, which is the point of the tool.
 
 ## Out of scope
 

@@ -168,3 +168,11 @@ export function gate(s: ControlSnapshot, agent: string): GateDecision {
 export function shieldActive(s: ControlSnapshot): boolean {
   return s.control === 'AGENT_CONTROL' || s.control === 'AGENT_PAUSED';
 }
+
+/** Whether an agent holds this Space now or expects it back: in control or paused, waiting on a
+ *  hand-off, or kept from it by a human take-over. A broker update waits until no Space is held. */
+export function agentHolds(s: ControlSnapshot): boolean {
+  if (!s.owner || !s.ownerConnected) return false;
+  if (s.control === 'AGENT_CONTROL' || s.control === 'AGENT_PAUSED') return true;
+  return s.control === 'USER_CONTROL' && (s.userReason === 'handoff' || s.userReason === 'takeover');
+}

@@ -108,6 +108,33 @@ test('a refused or failed step keeps the input from ever counting as complete', 
   assert.equal(failed.complete(), false);
 });
 
+test('a confirmed step whose arrival in the page is still checked keeps the input incomplete', () => {
+  // The release of a click: Chrome confirmed it, the page has not said yet whether the click
+  // happened (or, for a press or a key, whether Chrome held it back).
+  const ledger = new InputLedger(click());
+  run(ledger, 0, 1);
+  ledger.sending(2);
+  ledger.confirm(true);
+  assert.equal(ledger.complete(), false, 'the page has not answered for the release yet');
+  ledger.verified();
+  assert.equal(ledger.complete(), true);
+
+  // A press Chrome held back: confirmed by Chrome, then the burst fails with INPUT_BLOCKED.
+  const blocked = new InputLedger([mouse('mousePressed')]);
+  blocked.sending(0);
+  blocked.confirm(true);
+  assert.equal(blocked.complete(), false);
+  blocked.fail();
+  blocked.verified();
+  assert.equal(blocked.complete(), false, 'a held-back press never counts as done');
+
+  // A step that is not checked counts as soon as Chrome confirmed it.
+  const move = new InputLedger([mouse('mouseMoved')]);
+  move.sending(0);
+  move.confirm();
+  assert.equal(move.complete(), true);
+});
+
 test('a drag is not complete while it still waits to learn whether a native drag started', () => {
   const path: DragPath = { native: false, cancelled: false, deciding: true };
   const ledger = new InputLedger(drag(), () => path);

@@ -259,3 +259,41 @@ test('an extension reload while Chrome runs keeps Space windows instead of openi
     assert.equal(await h.eval<number>(ext, `chrome.windows.getAll().then(w => w.length)`), windowsBefore, 'no copy was opened');
   } finally { await D.close(); }
 });
+
+test('after an extension reload (what an update does), a Space tab loaded before it gets its overlay back: agent clicks land, human input stays blocked', async () => {
+  const E = await h.agent('reload-input');
+  try {
+    const s = await E.call('spaces_create', { name: 'Reload input', url: `${SITE}/?reload=input` });
+    ext = await h.extensionPage('overview.html');
+    await eventually(() => h.eval<any>(ext, `chrome.storage.local.get('spaceCheckpoint').then(v => v.spaceCheckpoint)`), (c) => c.spaces.some((x: any) => x.id === s.spaceId && x.tabs[0]?.url.includes('reload=input')));
+    // A keyboard-driven page (a game, an editor) that takes its keys in a capture listener on
+    // window and stops them there. The overlay injected again after the reload comes after that
+    // listener, so it never sees the key, which still reached the page.
+    const early = await h.humanSession('?reload=input');
+    await h.eval(early, `(addEventListener('keydown', (e) => { if (e.key !== 'w') return; e.preventDefault(); e.stopImmediatePropagation(); window.__w = (window.__w || 0) + 1; }, true), 1)`);
+    // An update ends in chrome.runtime.reload(). An extension loaded through CDP (as here) is
+    // unloaded for good by that call, so the test reloads it the other way Chrome offers:
+    // loading the same folder again. Both invalidate the content scripts of loaded pages and
+    // start the worker with reason 'update'.
+    await h.browser.send('Extensions.loadUnpacked', { path: join(process.cwd(), 'dist', 'extension') });
+    await sleep(2500);
+    ext = await eventually(() => h.extensionPage('overview.html'), Boolean);
+    await eventually(ui, (v) => v?.brokerConnected && v.spaces?.some((x: any) => x.spaceId === s.spaceId));
+    const human = await h.humanSession('?reload=input');
+    assert.equal(await h.eval(human, 'performance.getEntriesByType("navigation").length'), 1, 'the page itself was not reloaded');
+    await eventually(() => E.call('space_claim', { spaceId: s.spaceId }), Boolean);
+    const count = () => h.eval<string>(human, `document.getElementById('count').dataset.count`).then(Number);
+    const before = await count();
+    await E.call('browser_click', { tabId: s.tabId, target: '#btn' });
+    assert.equal(await count(), before + 1, 'the agent click lands');
+    // Not INPUT_BLOCKED: the overlay saw nothing, but the page took the key.
+    await E.call('browser_press', { tabId: s.tabId, keys: 'w' });
+    assert.equal(await h.eval(human, 'window.__w'), 1, 'the page took the key');
+    assert.match(await h.overlayClasses(human, 'wrap'), /\bon\b/, 'the shield is back');
+    assert.ok(await h.overlayButton(human, 'Take over'), 'the dock is back');
+    const box = await h.eval<{ x: number; y: number }>(human, `(() => { const r = document.getElementById('btn').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    await h.humanClick(human, box.x, box.y);
+    await sleep(200);
+    assert.equal(await count(), before + 1, 'a human click is blocked');
+  } finally { await E.close(); }
+});

@@ -28,15 +28,21 @@ interface OverlayState {
   recording?: 'live' | 'clean' | null;
 }
 
-import { childAt, installFrameOwnerLookup, nearPath } from './frame-input.ts';
+import { childAt, installFrameOwnerLookup, nearPath, pressLands, targetAt } from './frame-input.ts';
 import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
 (() => {
-  const w = window as unknown as { __overtakeOverlay?: boolean };
+  const w = window as unknown as { __overtakeOverlay?: boolean; __overtakeLate?: boolean };
   if (w.__overtakeOverlay) return;
   w.__overtakeOverlay = true;
+  // Run into a document that was already loaded (after an extension reload or update, see
+  // reinjectOverlay in the worker, which marks it first), not at document_start before any page
+  // script. The page's own capture listeners on window may then come first and stop an event
+  // (stopImmediatePropagation), so input can reach the page without this document seeing it:
+  // it never tells that no input arrived (see 'overtake:permit'), until a new document replaces it.
+  const late = !!w.__overtakeLate;
   installFrameOwnerLookup();
 
   const isTop = window === window.top;
@@ -58,6 +64,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   // Every document filters trusted input against its own current step.
   let permit: (Permit & { until: number; burstId: string }) | null = null;
+  // Trusted input reaching this document, whether it was let through or not: tells a press or
+  // key that reached the tab from one Chrome held back (see 'overtake:permit').
+  // `reachedDuring`: the permit current when input last arrived; `reachedAt`: when.
+  let reachedDuring: object | null = null;
+  let reachedAt = 0;
+  // Native drag events reach the page even while Chrome ignores input: they prove nothing.
+  const DRAG_EVENTS = ['dragstart', 'drop'];
   const capturedPointers = new Set<PointerKind>();
 
   const onMouseCapture = (event: PointerEvent) => {
@@ -95,6 +108,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       if (!source?.firesTouchEvents) return false;
     }
     if (!matchesPoint(e, permit)) return false;
+    if (permit.wheel && e instanceof WheelEvent && (Math.sign(e.deltaX) !== permit.wheel.x || Math.sign(e.deltaY) !== permit.wheel.y)) return false;
     if (permit.key !== undefined && e instanceof KeyboardEvent && e.key !== permit.key && e.key.toLowerCase() !== permit.key.toLowerCase()) return false;
     if (e.type === 'drop') {
       // Native drag events reach the page even while Chrome ignores input: a drop passes
@@ -107,7 +121,79 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       }
       permit = { ...permit, types: permit.types.filter((t) => t !== 'drop'), drop: undefined }; // one drop per permit
     }
+    // In place: the permit stays the same one for what it tells about input that reached here.
+    if (permit.once) permit.types = permit.types.filter((t) => t !== e.type);
     return true;
+  }
+
+  // Cancelling a mouse pointerdown has no default action to stop: it only makes Chrome hold back
+  // every mouse event until the pointer moves with no button down, whoever sends them. A blocked
+  // press of the human would then take the mousedown out of the agent's next press. The
+  // mousedown that follows is cancelled instead, which is what keeps focus where it is.
+  function cancel(e: Event) {
+    if (e.type === 'pointerdown' && (e as PointerEvent).pointerType !== 'touch') return;
+    e.preventDefault();
+  }
+
+  // Chrome makes a click out of the last press and the release after it, whoever sent them. While
+  // a step is dispatched the human's button events get as far as this listener, so one between
+  // the agent's press and release ends the agent's click, although both were let through. Follow
+  // the agent's left button from press to click, to tell the worker what the page saw.
+  // `burst`: the burst whose permit admitted the release; only its revocation reads the outcome.
+  let agentPress: { down: EventTarget; up?: EventTarget; burst?: string; disturbed: boolean; clicked: boolean } | null = null;
+
+  function followClick(e: Event, admitted: boolean) {
+    if (!agentPress && e.type !== 'mousedown') return;
+    if (e.type === 'dragstart') {
+      // The press became a native drag: its release is not a click any more.
+      if (admitted) agentPress = null;
+      return;
+    }
+    if (e.type === 'click') {
+      // Any click the page saw after the agent's release counts, wherever it went.
+      if (admitted && agentPress?.up) agentPress.clicked = true;
+      return;
+    }
+    if ((e.type !== 'mousedown' && e.type !== 'mouseup') || (e as MouseEvent).button !== 0) return;
+    const target = e.composedPath()[0];
+    if (!admitted) {
+      if (agentPress && !agentPress.up && !agentPress.disturbed) {
+        agentPress.disturbed = true;
+        // Told at once: if this document later cannot answer for the click, the worker knows
+        // the human was in the way, and that the click is in doubt.
+        void chrome.runtime.sendMessage({ type: 'overtake:click-disturbed' }).catch(() => {});
+      }
+    } else if (e.type === 'mousedown') agentPress = { down: target, disturbed: false, clicked: false };
+    else if (agentPress) {
+      agentPress.up = target;
+      agentPress.burst = permit?.burstId;
+    }
+  }
+
+  /** Once a human button event got between the agent's press and release, Chrome may make a click
+   *  of the human's press and the agent's release, on whatever element contains both: it is
+   *  nobody's, and the page does not get it, nor the dblclick that may come with it. Only such a
+   *  mouse activation, before the agent's own click: a keyboard click (detail 0) and the click a
+   *  label passes on to its control after the agent's click are the page's own. */
+  function strayClick(e: Event): boolean {
+    if (e.type !== 'click' && e.type !== 'dblclick') return false;
+    if ((e as MouseEvent).detail === 0 || !agentPress?.disturbed || agentPress.clicked) return false;
+    return e.composedPath()[0] !== agentPress.down;
+  }
+
+  /** What the page saw of the agent's click, asked when the worker revokes the step's permit:
+   *  - 'lost': a human button event got between the agent's press and release, both hit the same
+   *    element, and the page saw no click at all after the release.
+   *  - 'unclear': the same, but the press and release hit different elements, so whether the page
+   *    would have had a click is not known.
+   *  - undefined: no agent release yet, a click was seen, or nothing interfered.
+   *  Once the release was answered for, the press is over. */
+  function clickOutcome(burstId: string): 'lost' | 'unclear' | undefined {
+    // Another burst's revocation (a superseded one, say) leaves this press to its own.
+    if (!agentPress?.up || agentPress.burst !== burstId) return undefined;
+    const p = agentPress;
+    agentPress = null;
+    return !p.disturbed || p.clicked ? undefined : p.down === p.up ? 'lost' : 'unclear';
   }
 
   const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
@@ -117,7 +203,16 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   function onInput(e: Event) {
     if (!alive || !e.isTrusted) return;
-    if (host && e.composedPath().includes(host)) return; // the dock stays usable
+    if (!DRAG_EVENTS.includes(e.type)) {
+      reachedDuring = permit;
+      reachedAt = Date.now();
+    }
+    if (host && e.composedPath().includes(host)) {
+      // The dock stays usable. A press on the shield between two of the agent's steps still
+      // counts: Chrome pairs it with the agent's next release like any other.
+      if (state?.shield) followClick(e, false);
+      return;
+    }
     // Only the top document has a hit-test blocker to lower. A native drop can reach a
     // frame created mid-burst and has its own one-use permit.
     let cleanup = permit?.cleanup && Date.now() <= permit.until ? permit : null;
@@ -137,12 +232,14 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       setTimeout(() => { if (permit === cleanup) permit = null; }, abortedClick ? 0 : 100);
     }
     if (!abortedClick && !state?.shield) return;
-    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e)) {
+    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e) && !strayClick(e)) {
+      followClick(e, true);
       permittedAt = Date.now();
       for (const wake of permittedWaiters) wake();
       return;
     }
-    e.preventDefault();
+    followClick(e, false);
+    cancel(e);
     e.stopImmediatePropagation();
   }
   for (const t of BLOCKED) window.addEventListener(t, onInput, { capture: true, passive: false });
@@ -375,7 +472,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     // Swallow everything that reaches the blocker.
     for (const t of ['pointerdown', 'mousedown', 'click', 'wheel', 'contextmenu', 'dblclick']) {
       el.blocker.addEventListener(t, (e) => {
-        e.preventDefault();
+        cancel(e);
         e.stopPropagation();
       }, { passive: false });
     }
@@ -756,10 +853,30 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (!next.shield) {
       pass = false;
       passBurst = undefined;
+      agentPress = null;
     }
     if (next.control !== 'AGENT_CONTROL' && !permit?.cleanup) permit = null;
     if (next.shield && !wasShield && isTop) raise();
     render();
+  }
+
+  // Elements whose input goes to another document, past this one: frames, plugins (a PDF viewer,
+  // say), <object> documents.
+  const EMBEDDED = ['iframe', 'frame', 'embed', 'object', 'fencedframe', 'portal'];
+  // Controls that open a page popup (the list of a select on Linux and Windows, the date, time
+  // and color pickers): while it is open, keys go to the popup and not to this document.
+  const POPUP_INPUTS = ['date', 'datetime-local', 'month', 'week', 'time', 'color'];
+
+  /** Whether the event a dispatched press or key down must cause (see mustReachPage in the
+   *  worker) is sure to come to this document, given where the permit points or the focus is.
+   *  When it is not sure, the step is not judged here. */
+  function judgeable(p: Permit): boolean {
+    const point = p.points?.[0];
+    const el = targetAt(point);
+    if (!el) return false;
+    if (EMBEDDED.includes(el.localName)) return false;
+    if (!point) return el.localName !== 'select' && !(el instanceof HTMLInputElement && (POPUP_INPUTS.includes(el.type) || el.list));
+    return pressLands(el, point);
   }
 
   function ackAfterPermitted(sendResponse: (response: string) => void, since: number, timeout: number): true {
@@ -771,7 +888,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       clearTimeout(timer);
       sendResponse('ack');
     };
-    const check = () => { if (permittedAt >= since) finish(); };
+    // Answered once the event's dispatch is over: Chrome takes the page's answer for the event
+    // (whether it was cancelled) at its end, and acts on it (a scroll for a wheel) then.
+    const check = () => { if (permittedAt >= since) setTimeout(finish, 0); };
     const timer = setTimeout(finish, timeout);
     permittedWaiters.add(check);
     check();
@@ -815,7 +934,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       case 'overtake:paint':
-        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, 350);
+        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, typeof msg.timeoutMs === 'number' ? Math.min(Math.max(msg.timeoutMs, 0), 2000) : 350);
         return ackAfterPaint(sendResponse, 50);
       case 'overtake:mouse-capture':
         sendResponse(capturedPointers.has(msg.pointerType));
@@ -849,10 +968,25 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse('ack');
         return false;
       }
-      case 'overtake:permit':
+      case 'overtake:permit': {
+        let blocked = false;
         if (msg.permit) permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
-        else if (permit?.burstId === msg.burstId) permit = null;
-        sendResponse('ack');
+        else if (permit?.burstId === msg.burstId) {
+          // Chrome answers a dispatched press or key only once the page has handled it, so by now
+          // this document has seen its events, unless Chrome held them back (a browser dialog
+          // over the tab drops all input for it, and still answers). Any input that arrived
+          // counts, let through or not (late, after a long task, say): it shows the tab takes
+          // input. The worker then asks every document of the tab (see 'overtake:input-seen').
+          blocked = !!msg.expect && !late && !!state?.shield && reachedDuring !== permit && judgeable(permit);
+          permit = null;
+        }
+        const outcome = msg.permit ? undefined : clickOutcome(msg.burstId);
+        sendResponse(blocked ? 'blocked' : outcome ? `click-${outcome}` : 'ack');
+        return false;
+      }
+      case 'overtake:input-seen':
+        // A late document cannot tell that nothing reached it.
+        sendResponse(late || reachedAt >= msg.since);
         return false;
       case 'overtake:hidden':
         hidden = !!msg.hidden;

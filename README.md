@@ -38,7 +38,7 @@ to do it yourself? See [Install by hand](#install-by-hand).
 </p>
 
 > [!NOTE]
-> **Early preview.** Overtake runs on macOS and, as an experiment, Linux, with Google Chrome only (see
+> **Early preview.** Overtake runs on macOS and, as an experiment, Linux, with Chrome and Brave (see
 > [Linux (experimental)](#linux-experimental)). Its tools and UI may still
 > change between versions. Bug reports and feedback are welcome in
 > [Issues](https://github.com/morunai/overtake/issues).
@@ -94,8 +94,10 @@ remote debugging port.
 ## Quick start
 
 Requirements: macOS, or Linux with an X11 or Wayland session or Xvfb ([experimental](#linux-experimental)),
-Google Chrome 125 or later (stable channel),
+Google Chrome 125 or later (stable channel), or current Brave stable,
 Node.js 24 or later.
+Other Chromium browsers need Chromium 125 or later and `chrome.debugger`; see
+[Other Chromium browsers](#other-chromium-browsers).
 
 ### Let your agent set it up
 
@@ -120,15 +122,18 @@ npm install
 npm run install:host
 ```
 
-`install:host` builds the extension into `dist/extension`, registers the local broker with
-Chrome and writes `.mcp.json`.
+`install:host` installs this checkout as a release under `~/.overtake`, registers the local
+broker with Chrome and writes `.mcp.json`. From then on Overtake updates itself from verified
+GitHub releases ([docs/auto-update.md](docs/auto-update.md)); `npm run install:host -- --dev`
+keeps everything in this folder instead, for work on Overtake itself.
 
 1. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and select
-   `dist/extension`.
+   `~/.overtake/extension` (in the folder picker, Cmd+Shift+G on macOS or Ctrl+L on Linux lets
+   you paste the path).
 2. Start Claude Code in this folder and approve the **overtake** MCP server. To use it from any
    folder:
    ```bash
-   claude mcp add --scope user overtake -- node "$PWD/mcp/server.ts"
+   claude mcp add --scope user overtake -- node "$HOME/.overtake/current/mcp/server.mjs"
    ```
 3. Click the Overtake toolbar icon to open the Spaces overview. The header shows whether the
    bridge is connected.
@@ -143,7 +148,8 @@ are in [docs/examples.md](docs/examples.md).
 
 ### What the installer changes
 
-- `~/.overtake/`: the access token (mode 0600), the bundled broker, the socket directory and logs.
+- `~/.overtake/`: the access token (mode 0600), the installed versions (`versions/`, `current`),
+  the extension folder Chrome loads, the socket directory and logs. Everything is owner-only.
 - `dev.overtake.broker.json` in Chrome's native messaging folder:
   `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/` on macOS,
   `~/.config/google-chrome/NativeMessagingHosts/` on Linux.
@@ -151,6 +157,41 @@ are in [docs/examples.md](docs/examples.md).
 
 Run `npm run doctor` at any time to check the install; every failed check says what to do next.
 Run `node scripts/install.mjs --uninstall` to remove the native host registration.
+
+### Other Chromium browsers
+
+CI covers **Chrome and Brave stable** on macOS and Linux. Brave runs headful on Linux x86_64
+with Xvfb and openbox and on macOS arm64 in the nightly/full CI tier. Install for Brave with:
+
+```bash
+npm run install:host -- --browser brave
+```
+
+Load `~/.overtake/extension` in `brave://extensions` with Developer mode and **Load unpacked**.
+On macOS Brave reads native hosts from Google Chrome's folder, so the Brave and Chrome
+registrations there are one file; on Linux Brave has its own folder.
+**Edge and Chromium should work**, but are not tested in CI: use `--browser edge` or
+`--browser chromium` with the same install command, then load the extension in that browser.
+Chrome remains the default (`--browser chrome`). Each registration uses the same fixed extension id
+and local broker. One browser serves agents at a time: the first registered browser started owns
+the broker. `spaces_list` and doctor show which browser serves agents. If several browsers have
+the host registered, install and doctor warn you to unregister the others with
+`node scripts/install.mjs --uninstall --browser <name>`.
+`npm run doctor` checks the versions of registered browsers and the browser serving agents;
+an installed but unregistered browser is informational.
+
+For another Chromium browser, pass its per-user native messaging directory directly:
+
+```bash
+npm run install:host -- --host-dir "/path/to/NativeMessagingHosts"
+npm run doctor -- --host-dir "/path/to/NativeMessagingHosts"
+```
+
+Use the same `--browser` or `--host-dir` option with `node scripts/install.mjs --uninstall`
+to remove that registration. `--host-dir` takes precedence over `--browser` and cannot be combined
+with `--user-data-dir`. The `--home` option still selects Overtake's state directory.
+Chromium installed as a Linux snap usually blocks native messaging; use a native package instead.
+Firefox and Safari cannot work because they lack `chrome.debugger`.
 
 ### Isolated profile (optional)
 
@@ -162,6 +203,11 @@ node scripts/isolated-chrome.mjs research
 ```
 
 It prints the `claude mcp add` command for that instance.
+Pass `--browser brave`, `--browser edge` or `--browser chromium` to select another browser.
+A named profile stays with the browser that created it; use another name for another browser.
+Brave ignores `--user-data-dir` when it looks for native hosts, so on Linux the launcher starts it
+with its per-user folders moved inside the isolated profile. On macOS that would also take the
+profile's cookies and saved passwords out of the Keychain, so isolated mode refuses Brave there.
 
 ## Tools
 
@@ -331,10 +377,37 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   `focus-new-windows` for about a second while a Space window opens
   ([Linux](#linux-experimental)). Only the extension can ask for it, agents cannot, and nothing in
   the request reaches the command line.
+- **Host file rules.** The file tools (upload, saving downloads, screenshot and trace paths,
+  report export, script files) refuse home folders that start with `.` (`~/.ssh`, `~/.config`),
+  `~/Library` (except iCloud Drive and `CloudStorage`), and the Overtake state folder
+  (`~/.overtake`: nothing can be written there, and only `reports`, `recordings` and `captures`
+  can be read). Saving a download never replaces an existing file unless `overwrite` is true.
+  Screenshots and traces without a path go to `~/.overtake/captures`, owner-only. The same
+  rule applies to file paths in raw `DOM.setFileInputFiles` and `Input.dispatchDragEvent`
+  commands, and a folder there may not hold the home or state folder (the page would get every
+  file below it). Paths are compared after symlinks, and also by file identity, so another name
+  for the same folder (such as `/System/Volumes/Data/Users/...` on macOS) is held to the same
+  rule. `browser_navigate`, `browser_tabs` new, `spaces_create` and raw `Page.navigate` refuse
+  `file:` URLs (and `view-source:` of them): a local file opened as a page can open any other
+  file, so serve a local folder over http instead. To allow a project that lives under a
+  dot-folder, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
+  separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state folder
+  stays protected even then.
+- **No local pages for agents.** Whatever opens it (page script, a link, history, the human), a
+  Space tab that shows a local file (`file:`, and `filesystem:` or `blob:` of one) gives the
+  agent nothing: its commands on that tab fail with `LOCAL_FILE`, no event from it is passed on,
+  and nothing the agent set up on the tab's debugger session runs in it. While the agent
+  drives, the navigation is stopped and the tab goes to `about:blank`. While the human has
+  control they may open local files; the agent gets the tab back once it shows a web page again
+  (`browser_navigate` can take it there).
 - **CDP policy.** Profile-wide cookie access, cache clearing, background service data, web app
   and extension management, and browser shutdown are denied. Raw commands that name a site
   (cookies, storage, IndexedDB, Cache Storage, service workers, permissions, credentialed
-  resource loads) may only name the site of the tab the agent controls.
+  resource loads) may only name the site of the tab the agent controls. `Tracing.start` accepts
+  only the page's own trace categories (what `browser_trace` records by default and the rest of
+  DevTools' page timeline) and no option that records more: other processes or the system,
+  memory dumps, or a raw Perfetto config. Older Chrome versions record the browser process too
+  when a tab starts a trace, so a wider trace could hold other tabs' addresses.
 - **Secrets masked in network results.** `browser_network`, `browser_events` and raw
   `browser_cdp` results mask auth headers, cookie values, and token, password and API-key
   fields in URLs and bodies before they reach the agent.
@@ -368,6 +441,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 ## Development
 
 ```bash
+npm run install:host -- --dev   # run the broker, extension (dist/extension) and MCP server from this checkout
 npm run build          # build the extension into dist/extension
 npm run typecheck
 npm test               # unit tests
@@ -465,7 +539,7 @@ built-in agent from this activation, and it marks every event sent through DevTo
 A Chromium build with this change should avoid the problem, but we have not built or tested one,
 and we do not suggest it for daily use: a self-built browser does not update itself, so it must be
 rebuilt for every security release; it does not share your Google Chrome profile and its saved
-sign-ins; and Overtake supports Google Chrome only.
+sign-ins. Chrome and Brave stable are the browsers covered by CI.
 
 ## Limitations
 
@@ -508,11 +582,16 @@ sign-ins; and Overtake supports Google Chrome only.
   local dev server) the agent gets `CERT_ERROR` and hands off; click **Advanced**, then **Proceed**
   once and Chrome remembers it for that site until it restarts. A trusted local certificate
   ([mkcert](https://github.com/FiloSottile/mkcert)) avoids the warning entirely.
+- Chrome holds back all input to a tab while one of its own dialogs covers the page (an HTTP
+  sign-in prompt, a warning that a submitted password appeared in a data breach). The agent then
+  gets `INPUT_BLOCKED` instead of a click or a typed character that did nothing, and hands off so
+  you close the dialog.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
 - macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)
-  with Google Chrome stable on X11, Xvfb, or Wayland under GNOME's mutter. Untested there: other
-  Wayland compositors, Chromium or other Chrome channels, the `*.manual.ts` scripts (some require
+  with Google Chrome stable on X11, Xvfb, or Wayland under GNOME's mutter. Brave stable is covered
+  headful on Ubuntu x86_64 with Xvfb and openbox in full CI. Untested there: other Wayland
+  compositors, Edge, Chromium, non-stable browser channels, the `*.manual.ts` scripts (some require
   macOS screen capture), and real desktop sign-in flows (keyring prompts, password manager
   integration). Window behaviour is tested with openbox on X11 and headless mutter on Wayland, not
   a full GNOME or KDE desktop. On Wayland, Space windows open where the compositor places them.

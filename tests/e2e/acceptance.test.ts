@@ -700,6 +700,210 @@ test('typing, keys, scroll and drag use real input', async () => {
   assert.equal(d.dragged.to.x, 400);
 });
 
+test('browser_type types nothing when the page moves the focus from the target to another field', async () => {
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/?focus-jump=1` });
+  const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);
+  await ev(`(() => {
+    const other = document.createElement('input');
+    other.id = 'other';
+    other.setAttribute('aria-label', 'Other');
+    const label = document.createElement('label');
+    label.id = 'otherLabel';
+    label.htmlFor = 'other';
+    label.textContent = 'Other field';
+    // A custom select: its hidden native input is no field to type into, and a click on it moves
+    // the focus to a field elsewhere on purpose.
+    const pick = document.createElement('div');
+    pick.id = 'pick';
+    pick.tabIndex = 0;
+    pick.textContent = 'Pick one';
+    const hidden = document.createElement('input');
+    hidden.tabIndex = -1;
+    hidden.setAttribute('aria-hidden', 'true');
+    pick.append(hidden);
+    pick.addEventListener('click', () => other.focus());
+    document.getElementById('name').closest('label').after(label, other, pick);
+    // Like a heavy app that re-renders on focus and puts the focus somewhere else.
+    window.jump = () => other.focus();
+    document.getElementById('name').addEventListener('focus', () => window.jump());
+  })()`);
+  for (const slowly of [false, true]) {
+    await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'meant for name', slowly }), (e: Error) => {
+      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+      assert.match(e.message, /the focus is now on textbox "Other", so nothing was typed/);
+      return true;
+    });
+  }
+  assert.deepEqual(await ev(`[document.getElementById('name').value, document.getElementById('other').value]`), ['', '']);
+  // A label puts the focus on its field: that is typed into, and the result says which field.
+  await ev(`window.jump = () => {}`);
+  const r = await A.call('browser_type', { tabId: space.tabId, target: '#otherLabel', text: 'via label' });
+  assert.equal(r.receivedBy, 'textbox "Other"');
+  assert.equal(r.value, 'via label');
+  // A target that is no text field may hand the focus on: the text goes there, and the result says so.
+  assert.equal((await A.call('browser_type', { tabId: space.tabId, target: '#pick', text: '!' })).receivedBy, 'textbox "Other"');
+  assert.equal(await ev(`document.getElementById('other').value`), 'via label!');
+  // The target itself: no receivedBy.
+  const own = await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'own' });
+  assert.equal(own.receivedBy, undefined);
+  assert.equal(await ev(`document.getElementById('name').value`), 'own');
+  // A field that removes itself on click and puts the focus on another field: nothing typed,
+  // and clear does not erase the other field.
+  await ev(`(() => {
+    const gone = document.createElement('input');
+    gone.id = 'gone';
+    gone.setAttribute('aria-label', 'Gone');
+    gone.addEventListener('click', () => { gone.remove(); document.getElementById('other').focus(); });
+    document.getElementById('pick').after(gone);
+  })()`);
+  await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#gone', text: 'meant for gone', clear: true }), (e: Error) => {
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+    assert.match(e.message, /left the page .*the focus is now on textbox "Other".*so nothing was typed/);
+    return true;
+  });
+  assert.equal(await ev(`document.getElementById('other').value`), 'via label!');
+  // The focus moved to an editable without a label: the error names it, never by its text.
+  await ev(`(() => {
+    const note = document.createElement('div');
+    note.id = 'note';
+    note.contentEditable = 'true';
+    note.textContent = 'confidential draft text';
+    document.getElementById('pick').after(note);
+    window.jump = () => note.focus();
+  })()`);
+  await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'x' }), (e: Error) => {
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+    assert.match(e.message, /the focus is now on textbox, so nothing was typed/);
+    assert.doesNotMatch(e.message, /confidential/);
+    return true;
+  });
+  assert.equal(await ev(`document.getElementById('note').textContent`), 'confidential draft text');
+});
+
+test('browser_type types nothing when the page moves the focus after the check, before the text goes out', async () => {
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/?focus-late=1` });
+  const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);
+  await ev(`(() => {
+    const name = document.getElementById('name');
+    const other = document.createElement('input');
+    other.id = 'other';
+    other.setAttribute('aria-label', 'Other');
+    other.value = 'keep';
+    // An input inside a label for another field: the label's field is not where its text goes.
+    const label = document.createElement('label');
+    label.htmlFor = 'other';
+    const wrapped = document.createElement('input');
+    wrapped.id = 'wrapped';
+    wrapped.setAttribute('aria-label', 'Wrapped');
+    wrapped.addEventListener('focus', () => other.focus());
+    label.append(wrapped);
+    name.closest('label').after(other, label);
+    // Like an app whose effect runs a moment after the field took the focus: the focus moves on a
+    // timer, armed by a step the page sees only after the focus check passed (the field's labels
+    // are read to classify it before the input), so the move lands between the check and the input.
+    const labels = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'labels').get;
+    window.late = true;
+    let armed = false;
+    name.addEventListener('focus', () => { armed = window.late; });
+    Object.defineProperty(name, 'labels', { get() { if (armed) { armed = false; setTimeout(() => other.focus()); } return labels.call(this); } });
+    // Selecting the field's text (clear) moves the focus, when asked to.
+    window.selectJump = false;
+    name.addEventListener('select', () => { if (window.selectJump) other.focus(); });
+  })()`);
+  const values = () => ev(`[document.getElementById('name').value, document.getElementById('other').value]`);
+  for (const opts of [{}, { slowly: true }, { clear: true }]) {
+    await ev(`document.getElementById('name').value = 'old'; document.activeElement.blur()`);
+    await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'meant for name', ...opts }), (e: Error) => {
+      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', `${JSON.stringify(opts)}: ${e.message}`);
+      assert.match(e.message, /the focus is now on textbox "Other", so nothing was typed/);
+      return true;
+    });
+    assert.deepEqual(await values(), ['old', 'keep'], JSON.stringify(opts));
+  }
+  // The select handler of clear moves the focus: neither the Backspace nor the text go there.
+  await ev(`window.late = false; window.selectJump = true; document.activeElement.blur()`);
+  await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'meant for name', clear: true }), (e: Error) => {
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+    assert.match(e.message, /the focus is now on textbox "Other", so nothing was typed/);
+    return true;
+  });
+  assert.deepEqual(await values(), ['old', 'keep']);
+  // A text field inside a label for another field: the focus moving to that field is no reason
+  // to type there.
+  await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#wrapped', text: 'meant for wrapped' }), (e: Error) => {
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+    assert.match(e.message, /the focus is now on textbox "Other", so nothing was typed/);
+    return true;
+  });
+  assert.deepEqual(await ev(`[document.getElementById('wrapped').value, document.getElementById('other').value]`), ['', 'keep']);
+  // With the page leaving the focus alone, the same calls type into the target.
+  await ev(`window.selectJump = false; document.activeElement.blur()`);
+  for (const opts of [{}, { slowly: true }]) {
+    await ev(`document.activeElement.blur()`);
+    const r = await A.call('browser_type', { tabId: space.tabId, target: '#name', text: '!', ...opts });
+    assert.equal(r.receivedBy, undefined);
+  }
+  const r = await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'new', clear: true });
+  assert.equal(r.value, 'new');
+  assert.deepEqual(await values(), ['new', 'keep']);
+});
+
+test('browser_type types nothing when the page moves the focus to another field inside the same target', async () => {
+  await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/?focus-inside=1` });
+  const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);
+  await ev(`(() => {
+    // A sign-in widget: clicking it focuses the user field; the password field is in it too.
+    const box = document.createElement('div');
+    box.id = 'creds';
+    box.style.cssText = 'padding: 20px; border: 1px solid #999';
+    const user = document.createElement('input');
+    user.id = 'user';
+    user.setAttribute('aria-label', 'User');
+    const pass = document.createElement('input');
+    pass.id = 'pass';
+    pass.type = 'password';
+    pass.setAttribute('aria-label', 'Pass');
+    box.append(user, pass);
+    box.addEventListener('click', () => user.focus());
+    // Selecting the user field's text (clear) moves the focus to the password, when asked to.
+    window.jump = false;
+    user.addEventListener('select', () => { if (window.jump) pass.focus(); });
+    // The same, in a field of the widget's open shadow root.
+    const host = document.createElement('div');
+    host.id = 'shadowcreds';
+    host.style.cssText = 'padding: 20px; border: 1px solid #999';
+    const root = host.attachShadow({ mode: 'open' });
+    const suser = document.createElement('input');
+    suser.setAttribute('aria-label', 'Shadow user');
+    const spass = document.createElement('input');
+    spass.type = 'password';
+    spass.setAttribute('aria-label', 'Shadow pass');
+    root.append(suser, spass);
+    host.addEventListener('click', () => suser.focus());
+    suser.addEventListener('select', () => { if (window.jump) spass.focus(); });
+    document.getElementById('name').closest('label').after(box, host);
+    window.creds = () => [user.value, pass.value, suser.value, spass.value];
+  })()`);
+  await ev(`document.getElementById('user').value = 'old'; document.getElementById('creds').nextElementSibling.shadowRoot.querySelector('input').value = 'old'; window.jump = true`);
+  for (const target of ['#creds', '#shadowcreds']) {
+    await ev(`document.activeElement.blur()`);
+    await assert.rejects(A.call('browser_type', { tabId: space.tabId, target, text: 'meant for user', clear: true }), (e: Error) => {
+      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', `${target}: ${e.message}`);
+      assert.match(e.message, /the focus is now on textbox "(Shadow p|P)ass", so nothing was typed/, target);
+      return true;
+    });
+  }
+  assert.deepEqual(await ev(`creds()`), ['old', '', 'old', '']);
+  // With the page leaving the focus alone, the text goes into the field that has it.
+  await ev(`window.jump = false; document.activeElement.blur()`);
+  const r = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'new', clear: true });
+  assert.equal(r.receivedBy, 'textbox "User"');
+  await ev(`document.activeElement.blur()`);
+  const s = await A.call('browser_type', { tabId: space.tabId, target: '#shadowcreds', text: 'new', clear: true });
+  assert.equal(s.receivedBy, 'textbox "Shadow user"');
+  assert.deepEqual(await ev(`creds()`), ['new', '', 'new', '']);
+});
+
 test('browser_drag completes native HTML5 drags and still does pointer drags', async () => {
   await A.call('browser_navigate', { tabId: space.tabId, url: `${SITE}/drag.html` });
   const ev = (e: string) => A.call('browser_evaluate', { tabId: space.tabId, expression: e }).then((r: { value: unknown }) => r.value);
@@ -1071,7 +1275,7 @@ test('click receipts: a hash link or history.pushState does not wait for a commi
   for (const target of ['#hashlink', '#pushbtn']) {
     const t0 = Date.now();
     const r = await A.call('browser_click', { tabId: space.tabId, target });
-    assert.equal(r.navigated, false, `${target} is not a document navigation`);
+    assert.equal(r.navigated, 'same-document', target);
     assert.ok(Date.now() - t0 < 2500, `${target} click returned in ${Date.now() - t0} ms`);
   }
   assert.match((await A.call('browser_evaluate', { tabId: space.tabId, expression: 'location.href' })).value, /\/\?route=2$/);

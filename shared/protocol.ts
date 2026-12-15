@@ -2,7 +2,18 @@
 // and the extension service worker. Kept free of runtime dependencies so it can
 // be bundled into the extension and imported directly by Node (type stripping).
 
+import type { HeldFocusState } from './focus.ts';
+
 export const PROTOCOL_VERSION = 1;
+/** The broker also accepts the protocol of the release before, so an MCP server started before
+ *  an update keeps working with the updated broker until its agent session restarts. */
+export const MIN_PROTOCOL_VERSION = Math.max(1, PROTOCOL_VERSION - 1);
+/** `min`: the lowest protocol to accept at all. An installed broker takes it from its release's
+ *  manifest.json (protocol.min), so a release can drop the previous protocol, say for a
+ *  security fix, by raising it. */
+export function protocolSupported(p: unknown, current = PROTOCOL_VERSION, min = MIN_PROTOCOL_VERSION): boolean {
+  return typeof p === 'number' && Number.isInteger(p) && p >= 1 && p >= min && (p === current || p === current - 1);
+}
 export const NATIVE_HOST_NAME = 'dev.overtake.broker';
 
 /** Stable error codes. Every refusal carries one; nothing fails silently. */
@@ -25,6 +36,8 @@ export const ErrorCode = {
   DEBUGGER_ATTACH_FAILED: 'DEBUGGER_ATTACH_FAILED',
   DEBUGGER_DETACHED: 'DEBUGGER_DETACHED',
   PROTECTED_PAGE: 'PROTECTED_PAGE',
+  /** The tab shows (or was about to show) a file from this computer's disk: agents may not read it. */
+  LOCAL_FILE: 'LOCAL_FILE',
   CDP_ERROR: 'CDP_ERROR',
   CERT_ERROR: 'CERT_ERROR',
   CDP_METHOD_DENIED: 'CDP_METHOD_DENIED',
@@ -32,6 +45,8 @@ export const ErrorCode = {
   TIMEOUT: 'TIMEOUT',
   /** Input ended early after some of it reached the page; data.dispatched says how much. */
   INPUT_INTERRUPTED: 'INPUT_INTERRUPTED',
+  /** Chrome did not pass the agent's input to the page (a browser dialog over the tab, say). */
+  INPUT_BLOCKED: 'INPUT_BLOCKED',
   ELEMENT_NOT_FOUND: 'ELEMENT_NOT_FOUND',
   ELEMENT_AMBIGUOUS: 'ELEMENT_AMBIGUOUS',
   ELEMENT_NOT_ACTIONABLE: 'ELEMENT_NOT_ACTIONABLE',
@@ -126,6 +141,39 @@ export interface HelloMessage {
 
 export type ClientMessage = HelloMessage | RequestMessage;
 
+export interface BrowserIdentity {
+  key: string;
+  name: string;
+}
+
+export interface WelcomeMessage {
+  t: 'welcome';
+  agentKey: string;
+  extensionReady: boolean;
+  browser: BrowserIdentity;
+  /** The broker's release version (older brokers send none). */
+  version?: string;
+}
+
+/** What the broker's updater is doing, for the overview (see docs/auto-update.md). */
+export interface UpdateState {
+  /** Version of the running broker. */
+  version: string;
+  /** off: settings.json turns it off; dev: not an installed release (development layout). */
+  mode: 'auto' | 'off' | 'dev';
+  status: 'idle' | 'checking' | 'downloading' | 'waiting' | 'switching' | 'updated' | 'rolled-back' | 'failed';
+  /** Epoch ms of the last completed check. */
+  lastCheck: number | null;
+  /** The version downloaded and verified, waiting for agents to finish. */
+  pending: string | null;
+  /** Set after an update: the version before it. */
+  previous: string | null;
+  /** A short, human-readable reason when status is failed or rolled-back. */
+  message: string | null;
+  /** Why updates are off when that is not the settings switch (an unsupported Node). */
+  offReason?: string;
+}
+
 export interface RequestMessage {
   t: 'req';
   id: number;
@@ -201,16 +249,32 @@ export type BrokerToExtension =
   | { t: 'ping'; n: number }
   // Sent after 'ready': what the host can do for the extension (older brokers send nothing).
   | { t: 'features'; focusGuard: boolean }
-  | { t: 'quietDone'; id: number; ok: boolean };
+  | { t: 'quietDone'; id: number; ok: boolean }
+  // Auto-update (docs/auto-update.md). Older extensions ignore these.
+  | { t: 'update'; state: UpdateState }
+  // Is any Space held by an agent? Answered with 'idle' at once, from the extension's own state.
+  | { t: 'idle?'; id: number }
+  // Get ready for a reload: confirm no Space is held, save the Space checkpoint, and hand no
+  // Space to an agent until 'unreserve' or 30 s. Answered with 'prepared'.
+  | { t: 'prepare'; id: number }
+  | { t: 'unreserve' }
+  // The new release is in place: reload the extension (chrome.runtime.reload), which starts the new broker.
+  | { t: 'reload'; reason: string };
 
 export type ExtensionToBroker =
   | { t: 'res'; id: number; ok: boolean; result?: unknown; error?: WireError }
   | { t: 'evt'; agentKey: string | null; event: AgentEvent } // null = broadcast to every agent
   | { t: 'pong'; n: number }
-  | { t: 'ready'; extensionVersion: string; protocol: number }
+  // layout: 'release' when loaded from ~/.overtake/extension (it holds release.json), the folder
+  // the updater replaces; 'dev' for a development build (older extensions send none).
+  | { t: 'ready'; extensionVersion: string; protocol: number; layout?: 'release' | 'dev' }
   // Keep new windows from taking the focus for `ms` (GNOME focus guard), before opening a Space.
   // `expires` (epoch ms): the extension stops waiting then, so a later start changes nothing.
-  | { t: 'quiet'; id: number; ms: number; expires?: number };
+  | { t: 'quiet'; id: number; ms: number; expires?: number }
+  | { t: 'idle'; id: number; idle: boolean }
+  | { t: 'prepared'; id: number; ok: boolean; reason?: string }
+  // The extension did not reload: an agent holds a Space, or its checkpoint could not be saved.
+  | { t: 'reloadDeclined'; reason: string };
 
 const inputMethods = [
   'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText', 'Input.dispatchDragEvent',
@@ -230,4 +294,11 @@ export interface InputStep {
    *  one, 'pointer' steps are skipped and 'native' steps (Input.dispatchDragEvent, without
    *  data) run with the intercepted drag data. Without a native drag, 'native' steps are skipped. */
   drag?: 'pointer' | 'native';
+  /** Typing (browser_type): right before this step goes out, the target element (in the given
+   *  frame session) must still hold the focus the way the engine saw after its click: `state`
+   *  as FOCUS_STATE_FN (shared/focus.ts) gives it, with the focus still on the element
+   *  `focusedNodeId` (in the same session; FOCUSED_FROM_FN gave it, IS_FOCUSED_FN checks it), so
+   *  not on another field inside the target. Otherwise the burst ends there with
+   *  ELEMENT_NOT_ACTIONABLE and data.focusMoved, and this step and the rest are not sent. */
+  focus?: { backendNodeId: number; sessionId?: string; state: HeldFocusState; focusedNodeId: number };
 }

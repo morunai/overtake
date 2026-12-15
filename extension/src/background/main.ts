@@ -3,18 +3,24 @@
 // message reaches a tab.
 
 import { reclaimFor, mayReclaim, restorableUrl, reopenableUrl, parseCheckpoint, expired, liveMatch, type Reclaim, type SavedSpace, type SpaceCheckpoint } from './space-recovery.ts';
-import { DebuggerManager } from './debugger.ts';
+import { DebuggerManager, localError, type LocalSignal } from './debugger.ts';
+import { isLocalUrl, localPageMessage } from '../../../shared/local-url.ts';
+import { downloadCloseMessage, matchesDownload, type RecentDownload } from './download-close.ts';
+import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
-import { FrameInput, type FrameRoute } from './frame-input.ts';
+import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, DragDecision, InputLedger } from './input-deadline.ts';
+import { inputBlocked, mayHaveActed, mustReachPage } from './input-blocked.ts';
+import { scaledSize, type Size } from './scaled-size.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
-import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
+import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
+import { FOCUS_STATE_FN, HELD_FOCUS_STATES, IS_FOCUSED_FN } from '../../../shared/focus.ts';
 import {
   OvertakeError, ErrorCode, NATIVE_HOST_NAME, PROTOCOL_VERSION, toWireError,
-  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab,
+  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab, type UpdateState,
 } from '../../../shared/protocol.ts';
 
 // ---------------------------------------------------------------------------
@@ -61,9 +67,45 @@ const lastAgentAt = new Map<number, number>(); // spaceId -> last gated agent co
 const spaceDownloads = new Map<number, number[]>(); // spaceId -> chrome.downloads ids
 
 const dbg = new DebuggerManager(onCdpEvent, onDebuggerDetach, (tabId) => {
+  // A new attachment intercepts nothing yet.
+  framePatterns.delete(tabId);
+  patternFrames.delete(tabId);
   const s = spaceOfTab(tabId);
   if (s?.ctl.owner) emit(s.ctl.owner, { type: 'debugger-attached', tabId });
-});
+}, interceptInFrame, onLocalPage);
+
+/** Request interception the agent has on each tab's own session (Fetch.enable patterns). A
+ *  cross-site iframe has its own session, and its requests pause only there: a new one gets
+ *  the same patterns before it starts, so it cannot make a request before they are on. The
+ *  agent's MCP server enables them on it too, but only after a round trip. */
+const framePatterns = new Map<number, unknown>();
+/** The frame sessions of each tab that got framePatterns here. The MCP server may not know
+ *  of a frame yet when it lifts the tab's interception (it started meanwhile): lifting the
+ *  tab's lifts theirs too, or their requests would still pause. */
+const patternFrames = new Map<number, Set<string>>();
+
+async function interceptInFrame(tabId: number, sessionId: string, target: { type: string }) {
+  const patterns = framePatterns.get(tabId);
+  const s = spaceOfTab(tabId);
+  // Only while the agent drives: interception is lifted while the human does.
+  if (target.type !== 'iframe' || patterns === undefined || !s || !s.ctl.ownerConnected || !shieldActive(s.ctl)) return;
+  // Recorded before the command goes out, so a lift that starts meanwhile covers this frame.
+  const live = new Set(dbg.childSessions(tabId).map((c) => c.sessionId));
+  const frames = patternFrames.get(tabId) ?? new Set<string>();
+  for (const sid of frames) if (!live.has(sid)) frames.delete(sid);
+  patternFrames.set(tabId, frames.add(sessionId));
+  await dbg.send(tabId, 'Fetch.enable', { patterns }, sessionId);
+}
+
+/** The tab's own interception is lifted: new frames get none, and the frames that got the
+ *  patterns here lose them (a session's commands run in order, so a Fetch.enable still on its
+ *  way is undone too). */
+async function liftFrameInterception(tabId: number) {
+  framePatterns.delete(tabId);
+  const frames = patternFrames.get(tabId);
+  patternFrames.delete(tabId);
+  if (frames && dbg.isAttached(tabId)) await Promise.all([...frames].map((sid) => dbg.sendOwn(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
+}
 
 // ---------------------------------------------------------------------------
 // Persistence: local holds minimal durable metadata; session binds Chrome ids to
@@ -167,6 +209,11 @@ async function restore() {
           const space = adopt(s);
           spaces.set(space.id, space);
           await reconcileTabs(space).catch(() => {});
+          // After an extension reload (an update, or a reload by hand) the pages that stayed
+          // open keep only the old content script, cut off from this worker, and Chrome
+          // injects the new one into new documents only. Without it a Space tab has no shield,
+          // no dock and no input acknowledgements until it navigates.
+          if (reloaded) for (const tabId of space.tabs.keys()) await reinjectOverlay(tabId);
           pushOverlay(space);
         } else if (s.dormantSince !== undefined || (checkpoint && !sameRun)) {
           // A previous Chrome run (or a window gone during a reload): keep it for the overview,
@@ -191,6 +238,22 @@ async function restore() {
     persist();
     await saving.catch(() => {});
     pushUi();
+  }
+}
+
+/** Runs the overlay content script in every frame of a tab that was loaded before this worker's
+ *  extension instance existed (the manifest's content scripts reach new documents only). */
+async function reinjectOverlay(tabId: number) {
+  const target = { tabId, allFrames: true };
+  try {
+    // First marks the documents as loaded before the overlay (`late` in overlay.ts): the page's
+    // own listeners may run before the overlay's, so it cannot tell that no input reached the page. A
+    // document the overlay already runs in (a frame that loaded since) is not changed by the mark.
+    await chrome.scripting.executeScript({ target, injectImmediately: true, func: () => { (window as { __overtakeLate?: boolean }).__overtakeLate = true; } });
+    await chrome.scripting.executeScript({ target, files: ['overlay.js'], injectImmediately: true });
+  } catch (e) {
+    // A protected page (chrome://, the Web Store) takes no script; it takes no agent input either.
+    console.warn(`overlay not restored in tab ${tabId}`, e);
   }
 }
 
@@ -253,7 +316,14 @@ function reopenFor(agentKey: string, proof?: string) {
 // ---------------------------------------------------------------------------
 // Summaries and notifications
 
-function summary(s: Space): SpaceSummary {
+/** The Space as agents (and, with human, the extension's own pages) see it. A tab that shows a
+ *  local file gives agents no title: an HTML file's title is part of the file. */
+function summary(s: Space, human = false): SpaceSummary {
+  const tab = (t: Space['tabs'] extends Map<number, infer T> ? T : never) => {
+    const info = { ...t, ...(tabInfo.get(t.tabId) || {}) };
+    if (!human && (isLocalUrl(info.url) || dbg.localUrl(t.tabId) !== undefined)) info.title = '';
+    return info;
+  };
   return {
     spaceId: s.id,
     name: s.name,
@@ -268,7 +338,7 @@ function summary(s: Space): SpaceSummary {
     statusText: s.statusText,
     actionRequired: s.ctl.actionRequired,
     error: s.error,
-    tabs: [...s.tabs.values()].map((t) => ({ ...t, ...(tabInfo.get(t.tabId) || {}) })) as SpaceTab[],
+    tabs: [...s.tabs.values()].map(tab) as SpaceTab[],
     isolation: 'shared-profile',
     createdAt: s.createdAt,
   };
@@ -280,7 +350,7 @@ function overlayStateFor(s: Space | undefined): OverlayState {
   if (!s) {
     return { shield: false, control: 'NONE', spaceId: null, spaceName: '', ownerName: null, ownerConnected: false, statusText: '', actionRequired: null, userReason: null, inSpace: false, error: null, suppressForeignFrames: false, recording: null };
   }
-  const sum = summary(s);
+  const sum = summary(s, true);
   return {
     shield: shieldActive(s.ctl),
     control: s.ctl.control,
@@ -311,7 +381,7 @@ function emit(agentKey: string | null, event: AgentEvent) {
 const panelHub = new PanelHub({
   space(tabId) {
     const s = spaceOfTab(tabId);
-    return s ? { ...summary(s), recording: s.recording ?? null, recordingAt: s.recordingAt } : null;
+    return s ? { ...summary(s, true), recording: s.recording ?? null, recordingAt: s.recordingAt } : null;
   },
   toAgent(tabId, action) {
     const s = spaceOfTab(tabId);
@@ -348,12 +418,15 @@ function pushUi() {
 function uiSnapshot() {
   return {
     type: 'overtake:spaces',
-    spaces: [...spaces.values()].map((s) => ({ ...summary(s), activityAt: s.activityAt ?? s.createdAt })),
+    spaces: [...spaces.values()].map((s) => ({ ...summary(s, true), activityAt: s.activityAt ?? s.createdAt })),
     agents: [...agents.entries()].map(([agentKey, a]) => ({ agentKey, name: a.name, connected: a.connected })),
     // Saved Spaces show only what the overview needs: no URLs, no reclaim data.
     saved: [...dormant.values()].map((d) => ({ spaceId: d.id, name: d.name, tabCount: d.tabs.length, savedAt: d.dormantSince ?? 0 })),
     brokerConnected: brokerPort !== null,
     strictInputGate,
+    version: chrome.runtime.getManifest().version,
+    // The broker's updater (docs/auto-update.md); null until a broker that has one says so.
+    update: updateState,
   };
 }
 
@@ -434,14 +507,119 @@ function addTab(s: Space, entry: Parameters<Space['tabs']['set']>[1]) {
   goneTabs.delete(entry.tabId);
   s.tabs.set(entry.tabId, entry);
 }
-// The reason for a close the extension starts itself, read by windows.onRemoved, which can
-// fire before chrome.windows.remove() resolves.
+// The reason for a close the extension starts itself, read by tabs.onRemoved and
+// windows.onRemoved, which can fire before chrome.windows.remove() resolves. Only while the
+// close runs: if the window stays open, nothing is recorded as gone.
 const closingSpaces = new Map<number, { code: string; message: string }>();
-async function closeSpaceWindow(s: Space, code: string, message: string) {
-  closingSpaces.set(s.id, { code, message });
-  rememberSpaceGone(s, code, message);
-  if (s.windowId !== null) await chrome.windows.remove(s.windowId).catch(() => {});
-  endSpace(s, code, message);
+/** Closes in progress, so a second one (the human's, say) waits for the first. */
+const closesRunning = new Map<number, Promise<unknown>>();
+/** Every removal of a Space tab (closeSpace, tabs.close) is asked through this, so no path
+ *  sends a second request that would answer "Leave site?" for the person. */
+const removals = new RemovalRequests();
+/** The agent that owned a Space when the person's close stopped it: it still gets the
+ *  tab-closed events of that close, so its reports and recordings end. */
+const formerOwners = new Map<number, string>();
+/** The same, per tab whose removal the person's close asked for: if the person answers
+ *  "Leave site?" with Leave after that close returned, the agent still hears of it. Kept until
+ *  the tab goes or loads another document. */
+const removalRecipients = new Map<number, string>();
+/** Who hears about a Space's tabs closing. */
+const tabOwner = (s: Space) => s.ctl.owner ?? formerOwners.get(s.id) ?? null;
+/** Tabs a running close removed one by one. Whether they went with their Space or only as
+ *  tabs is known once the close ends, so their reason is recorded then. */
+const closedWhileClosing = new Map<number, number[]>();
+
+/** Overtake's own pages (the overview, for one) hold nothing of the user's. A tab navigating
+ *  away still reports the extension URL until the navigation commits, with its destination in
+ *  pendingUrl. */
+function isOwnPage(t: chrome.tabs.Tab): boolean {
+  const own = chrome.runtime.getURL('');
+  return (t.url ?? '').startsWith(own) && (!t.pendingUrl || t.pendingUrl.startsWith(own));
+}
+
+/** Close a Space's window for its agent or for the human, tab by tab (see close-window.ts).
+ *  The Space ends only once the window is gone; otherwise it stays as it is and the outcome
+ *  says which tabs are still open. */
+async function closeSpace(s: Space, by: { agent: string } | 'human', message: string): Promise<CloseOutcome> {
+  // The person wants the agent out whether or not the window closes, and before anything
+  // waits: a close the agent is running must not answer "Leave site?" for them either.
+  if (by === 'human' && spaces.get(s.id) === s && s.ctl.owner && s.ctl.control !== 'STOPPED') {
+    formerOwners.set(s.id, s.ctl.owner);
+    await stopAgent(s);
+  }
+  while (closesRunning.has(s.id)) await closesRunning.get(s.id);
+  const ended = () => spaces.get(s.id) !== s;
+  const gone: CloseOutcome = { gone: true, kept: [], left: [] };
+  if (ended()) return gone;
+  if (by !== 'human') requireOwner(s, by.agent); // it may have been stopped while this waited
+  const windowId = s.windowId;
+  if (windowId === null) {
+    endSpace(s, ErrorCode.SPACE_CLOSED, message);
+    return gone;
+  }
+  const startControl = s.ctl.control;
+  const mayContinue = () => by === 'human' || !ended() && s.ctl.owner === by.agent && (s.ctl.control === startControl || s.ctl.control === 'AGENT_CONTROL');
+  const asked = new Set<number>();
+  let wentAway = false;
+  const host: CloseHost = {
+    tabs: async () => {
+      const w = await chrome.windows.get(windowId, { populate: true }).catch(() => null);
+      // The person closing their Space closes all of it, as a window close would.
+      return w && (w.tabs ?? []).flatMap((t) => t.id === undefined ? [] : [{ id: t.id, mine: by === 'human' || s.tabs.get(t.id)?.openedBy === 'agent' || isOwnPage(t) }]);
+    },
+    removeTab: (id) => {
+      asked.add(id);
+      agentClosingTabs.add(id);
+      const former = by === 'human' ? formerOwners.get(s.id) : undefined;
+      if (former) removalRecipients.set(id, former);
+      return removals.request(id, (tab) => chrome.tabs.remove(tab));
+    },
+    wasAsked: (id) => removals.asked(id),
+    mayContinue,
+    // Only the agent's own work is dropped without asking. Once a human drives, or closes the
+    // Space, the page's "Leave site?" is theirs to answer.
+    mayForce: () => by !== 'human' && mayContinue() && s.ctl.control === 'AGENT_CONTROL',
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
+  const close = async (): Promise<CloseOutcome> => {
+    const now = await host.tabs();
+    if (!now) return gone;
+    const before: CloseOutcome = { gone: false, kept: now.filter((t) => !t.mine).map((t) => t.id), left: now.filter((t) => t.mine).map((t) => t.id) };
+    if (by !== 'human' && before.kept.length) {
+      // Human tabs are protected: close only the agent's tabs (and Overtake pages).
+      executorFor(s).cancelQueued(ErrorCode.SPACE_CLOSED, 'The space is being closed.');
+      return closeTabs(host);
+    }
+    closingSpaces.set(s.id, { code: ErrorCode.SPACE_CLOSED, message });
+    return closeTabs(host);
+  };
+  const running = close();
+  closesRunning.set(s.id, running.catch(() => {}));
+  try {
+    const r = await running;
+    if (r.gone || ended()) {
+      wentAway = true;
+      endSpace(s, ErrorCode.SPACE_CLOSED, message);
+      return gone;
+    }
+    return r;
+  } finally {
+    closesRunning.delete(s.id);
+    closingSpaces.delete(s.id);
+    for (const id of closedWhileClosing.get(s.id) ?? []) {
+      // Each tab is reported as closed either way (reports and recordings end on that); the
+      // reason says whether its Space went with it.
+      if (wentAway) rememberGone(id, ErrorCode.SPACE_CLOSED, message);
+      else rememberGone(id, ErrorCode.TAB_CLOSED, `Tab ${id} was closed while Space ${s.id} was being closed; the Space stayed open.`);
+      const g = goneTabs.get(id)!;
+      const owner = tabOwner(s);
+      if (owner) emit(owner, { type: 'tab-closed', tabId: id, spaceId: s.id, code: g.code, reason: g.message });
+    }
+    closedWhileClosing.delete(s.id);
+    if (by === 'human') formerOwners.delete(s.id);
+    // A tab that stayed open and is closed later was not closed by this.
+    for (const id of asked) if (s.tabs.has(id)) agentClosingTabs.delete(id);
+  }
 }
 
 function notInSpace(tabId: number): OvertakeError {
@@ -655,10 +833,20 @@ function forgetInputRoutes(tabId: number) {
   activeMousePresses.delete(tabId);
 }
 
-function detachDebugger(tabId: number) {
+/** Tabs where an agent sent emulation commands (device metrics, touch, user agent, media,
+ *  network conditions) in the current debugger session. */
+const emulatedTabs = new Set<number>();
+
+function detachDebugger(tabId: number, now = false) {
+  clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
-  return dbg.detach(tabId);
+  // Chrome drops a session's emulation with the session. But a device size dropped that way right
+  // after a capture of the emulated page (Stop while a screenshot runs) can stay on the page in
+  // Brave: the page keeps the device's size, in a corner of its window. Clear it first, once the
+  // capture is over, as Take over does.
+  const emulated = emulatedTabs.delete(tabId);
+  return dbg.detach(tabId, emulated ? () => dbg.sendOwn(tabId, 'Emulation.clearDeviceMetricsOverride', {}).then(() => {}, () => {}) : undefined, now);
 }
 
 /** Whether a native drag event at this point would land on a frame owner element. Drag events go
@@ -675,12 +863,52 @@ async function overRemoteFrame(tabId: number, x: number, y: number): Promise<boo
   }
 }
 
+/** When a page last saw a human button event get between the agent's press and release, by tab
+ *  (the page says so at once, in case it cannot answer for the click later). */
+const clickDisturbedAt = new Map<number, number>();
+
 /** Native drags the page started during a drag burst (Input.dragIntercepted), by tab. */
 const dragWatch = new Map<number, (data: unknown) => void>();
+
+/** What the agent is told when its press and release went to the page but the document cannot
+ *  vouch for the click: a human button event between them cost it ('lost'), they ended on
+ *  different elements ('unclear'), or the document did not answer ('unknown'). The page got the
+ *  press and the release either way, and its handlers may have reacted to them. */
+function clickInterrupted(outcome: 'lost' | 'unclear' | 'unknown', step: InputStep, dispatched: number, steps: number): OvertakeError {
+  const count = typeof step.params.clickCount === 'number' ? step.params.clickCount : 1;
+  const which = count > 1 ? `click ${count} of this ${count === 2 ? 'double' : 'multiple'} click` : 'this click';
+  const earlier = count > 1 ? ` The earlier ${count === 2 ? 'click' : 'clicks'} of it went through.` : '';
+  const what = outcome === 'lost'
+    ? `No click event reached the page for ${which}: the user pressed the mouse in the page at the same moment, so Chrome made no click of the agent's press and release.`
+    : outcome === 'unclear'
+      ? `The user pressed the mouse in the page at the same moment as ${which}, and the agent's press and release ended on different elements, so whether the page got a click is not known.`
+      : `Whether ${which} reached the page could not be confirmed: the page did not answer in time.`;
+  return new OvertakeError(ErrorCode.INPUT_INTERRUPTED,
+    `${what}${earlier} The page did get the press and the release and may have reacted to them. Check the page before you retry. ${dispatched} of ${steps} input steps had been dispatched.`,
+    { dispatched, steps, clickReached: outcome === 'lost' ? false : 'unknown' });
+}
+
+/** Whether a browser_type target still holds the focus the way the engine saw it, with the
+ *  focus on the same element (not another field inside the target). False when the check fails
+ *  (the frame went away, say): the caller then sends nothing. */
+async function focusStillOn(tabId: number, f: NonNullable<InputStep['focus']>): Promise<boolean> {
+  const call = async (backendNodeId: number, functionDeclaration: string) => {
+    const node = await dbg.send<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId }, f.sessionId).catch(() => null);
+    if (!node) return null;
+    const r = await dbg.send<{ result: { value?: unknown } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId: node.object.objectId, returnByValue: true, functionDeclaration,
+    }, f.sessionId).catch(() => null);
+    void dbg.send(tabId, 'Runtime.releaseObject', { objectId: node.object.objectId }, f.sessionId).catch(() => {});
+    return r?.result.value;
+  };
+  const [where, focused] = await Promise.all([call(f.backendNodeId, FOCUS_STATE_FN), call(f.focusedNodeId, IS_FOCUSED_FN)]);
+  return (where as { state?: string } | null | undefined)?.state === f.state && focused === true;
+}
 
 async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: CommandDeadline, label?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean }> {
   if (deadline.passed()) throw new InputLedger(steps).cutOff('deadline');
   const burstId = crypto.randomUUID();
+  const burstStartedAt = Date.now();
   activeInputBursts.set(tabId, burstId);
   inputBurstsStarted++;
   // A drag burst intercepts native HTML5 drags only for its own duration: left on, the
@@ -706,6 +934,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     if (ledger.complete()) return { value: result() };
     return ledger.sent ? { error: ledger.cutOff('deadline', deadline.ms) } : undefined;
   });
+  // A step of this burst that may have changed the page already went out (see inputBlocked).
+  let actedBefore = false;
   if (label) {
     s.statusText = label;
     s.activityAt = Date.now();
@@ -718,20 +948,21 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   let pressRoute: FrameRoute | undefined;
   const stillManaged = () => spaceOfTab(tabId) === s && s.tabs.get(tabId)?.managed;
   const ownsGate = () => stillManaged() && activeInputBursts.get(tabId) === burstId;
-  // Before every step in full. Between steps (`between`), once every step on the drag's path went
-  // out and was confirmed, time running out or a reset debugger session no longer matter: no
-  // more input follows. A step that does follow is checked in full before it is sent.
-  const checkControl = (between = false) => {
+  // Before every step in full. `relaxed`: no more input follows, so time running out or a reset
+  // debugger session no longer matter. The human's control is checked either way.
+  const checkControl = (relaxed = false) => {
     if (!stillManaged()) throw new OvertakeError(ErrorCode.TAB_CLOSED, 'The tab left the Space during input.');
-    const settled = between && ledger.complete();
-    if (!settled && deadline.passed()) throw ledger.cutOff('deadline', deadline.ms);
-    if (!settled && activeInputBursts.get(tabId) !== burstId) throw ledger.cutOff('session');
+    if (!relaxed && deadline.passed()) throw ledger.cutOff('deadline', deadline.ms);
+    if (!relaxed && activeInputBursts.get(tabId) !== burstId) throw ledger.cutOff('session');
     const decision = gate(s.ctl, agentKey);
     if (!decision.run) {
       throw new OvertakeError(decision.wait ? ErrorCode.USER_IN_CONTROL : decision.code,
         decision.wait ? 'The human paused the agent mid-action.' : decision.message);
     }
   };
+  // Between steps: relaxed once every step on the drag's path went out and was confirmed. A
+  // step that does follow (a native drag that started late) is checked in full before it is sent.
+  const checkBetween = () => checkControl(ledger.complete());
   const watcher = (data: unknown) => drag.intercepted(data);
   const secret = crypto.randomUUID();
   try {
@@ -752,7 +983,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       checkControl();
     }
     if (shield) {
-      routing = new FrameInput(tabId, dbg, burstId);
+      routing = new FrameInput(tabId, dbg, burstId, () => !!ownsGate());
       await routing.begin(dbg.childSessions(tabId).some((c) => c.type === 'iframe'));
     }
     for (let index = 0; index < steps.length; index++) {
@@ -764,7 +995,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         if (!nativeWaited) {
           nativeWaited = true;
           for (let i = 0; i < 10 && !drag.data; i++) {
-            checkControl(true);
+            checkBetween();
             await new Promise((r) => setTimeout(r, 15));
           }
           drag.settle();
@@ -806,6 +1037,11 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       const activeTouch = touch?.sessionId === step.sessionId ? touch : undefined;
       let route: FrameRoute | undefined;
       let stopRenewing: (() => void) | undefined;
+      let click: ClickOutcome;
+      // The step went out and Chrome answered for it.
+      let answered = false;
+      // From here on, any input a document of the tab sees shows that the tab takes input.
+      const armedAt = Date.now();
       const synthetic = isSyntheticGesture(step);
       try {
         if (shield && step.method === 'Input.dispatchDragEvent') {
@@ -827,12 +1063,12 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             scale = zoom * cssVisualViewport.scale;
           }
           route = await routing.arm(locationFor(step, activeTouch?.points, scale), permit, {
-            sessionId: step.sessionId, captured, deadline: deadline.at,
+            sessionId: step.sessionId, captured, deadline: deadline.at, check: () => checkControl(),
           });
           if (permit.loose?.includes('dragstart')) {
             const press = activeMousePresses.get(tabId);
             if (press && press.step.sessionId === step.sessionId) {
-              await routing.armDragStart(press.route, route, deadline.at);
+              await routing.armDragStart(press.route, route, deadline.at, () => checkControl());
             }
           }
         }
@@ -845,9 +1081,16 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             step = { ...step, params: { ...step.params, type: 'dragCancel', x: pressed?.params.x ?? p.x, y: pressed?.params.y ?? p.y } };
           }
         }
+        // Typing: the page may have moved the focus since the engine checked it. Checked last,
+        // so that as little as possible runs between this and the step.
+        if (step.focus && !(await focusStillOn(tabId, step.focus))) {
+          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page moved the focus off the target before the input went out.', { focusMoved: true });
+        }
         checkControl();
         await setNativeIgnore(tabId, false);
         checkControl();
+        // Opening the gate can stall too: the permits must still be live as the step goes out.
+        routing?.assertLive();
         if (synthetic) stopRenewing = routing?.renewUntil(deadline.at, () => !!ownsGate() && !deadline.passed() && gate(s.ctl, agentKey).run);
         const mouseDispatch = step.method === 'Input.dispatchMouseEvent' ? route?.dispatch : undefined;
         const sentAt = Date.now();
@@ -862,6 +1105,9 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           if (e instanceof OvertakeError && e.code === ErrorCode.CDP_ERROR) ledger.refused();
           throw e;
         }
+        answered = true;
+        // Before Chrome ignores input again and before the next step finds its route (see afterWheel).
+        if (step.method === 'Input.dispatchMouseEvent' && step.params.type === 'mouseWheel' && route) await routing?.afterWheel(route, sentAt, deadline.at);
         // The legacy CDP method returns before its compositor callback forwards the event, and
         // Chrome drops it if native input is ignored again by then: wait until it arrived.
         if (step.method === 'Input.emulateTouchFromMouseEvent' && route) {
@@ -871,8 +1117,13 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             (p.type === 'mouseMoved' && ((p.buttons ?? 0) > 0 || (p.button !== undefined && p.button !== 'none')));
           await routing?.afterPaint(route, touches ? sentAt : undefined);
         }
-        // Chrome confirmed the step (for the legacy touch method: the event arrived).
-        ledger.confirm();
+        // Chrome confirmed the step (for the legacy touch method: the event arrived). A press or a
+        // key that must reach the page, and a click's release, still wait for the page's word
+        // (routing.clear below): Chrome may have held the step back (INPUT_BLOCKED), or a human
+        // press may have cost the click. Until then the input is not complete.
+        const judged = !!routing && (mustReachPage(step)
+          || (step.method === 'Input.dispatchMouseEvent' && step.params.type === 'mouseReleased' && step.drag !== 'pointer'));
+        ledger.confirm(judged);
         if (step.method === 'Input.dispatchDragEvent' && step.params.type === 'dragCancel') drag.cancelConfirmed();
         if (step.method === 'Input.dispatchMouseEvent') {
           if (step.params.type === 'mousePressed') {
@@ -892,12 +1143,31 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         }
       } finally {
         stopRenewing?.();
-        if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
-        if (ownsGate()) await routing?.clear();
+        // Not when the human got the page meanwhile (Take over lets input through already): the
+        // burst gives the gate back in its end anyway.
+        if (ownsGate() && !humanHasPage(s)) await setNativeIgnore(tabId, true).catch(() => {});
+        if (ownsGate()) click = await routing?.clear(answered && mustReachPage(step) ? { since: armedAt } : undefined);
         if (ownsGate() && shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null, burstId }).catch(() => 0);
       }
+      // A pointer drag's release needs no click. Otherwise control comes first: a pause or a
+      // take-over is reported as such, not as a lost click.
+      // A document that does not answer for the release leaves the click in doubt only when the
+      // human was in the way during this burst: a slow answer alone (a click that starts a
+      // download, say) is not a lost click.
+      if (click === 'unknown' && !((clickDisturbedAt.get(tabId) ?? 0) >= burstStartedAt)) click = undefined;
+      if (click === 'blocked') {
+        checkControl(index === steps.length - 1);
+        throw inputBlocked(step, ledger.sent, steps.length, actedBefore);
+      }
+      if (click && step.drag !== 'pointer' && step.params.type === 'mouseReleased') {
+        checkControl(index === steps.length - 1);
+        throw clickInterrupted(click, step, ledger.sent, steps.length);
+      }
       if (isDrop) dropped = true;
-      checkControl(true);
+      if (answered && mayHaveActed(step)) actedBefore = true;
+      // Arrived as far as the page can tell: the step counts as confirmed only now.
+      ledger.verified();
+      checkBetween();
     }
   } catch (e) {
     // A failed burst never counts as complete, even if the timer fires during the cleanup below.
@@ -918,6 +1188,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         });
         if (!ownsGate()) return;
         await setNativeIgnore(tabId, false);
+        routing?.assertLive();
         const dispatch = route?.dispatch;
         await dbg.send(tabId, release.method, dispatch ? { ...release.params, ...dispatch.point } : release.params,
           dispatch?.sessionId ?? release.sessionId);
@@ -1031,7 +1302,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
 }
 
 function endSpace(s: Space, code: string, message: string) {
-  if (spaces.get(s.id) !== s) return; // already ended (window close events race with closeSpaceWindow)
+  if (spaces.get(s.id) !== s) return; // already ended (window close events race with closeSpace)
   closingSpaces.delete(s.id);
   rememberSpaceGone(s, code, message);
   executors.get(s.id)?.cancelQueued(code, message);
@@ -1049,6 +1320,14 @@ function endSpace(s: Space, code: string, message: string) {
   updateBadge();
 }
 
+async function stopAgent(s: Space) {
+  applyControl(s, { type: 'HUMAN_STOP' });
+  executorFor(s).cancelQueued(ErrorCode.STOPPED, 'The human stopped the agent.');
+  s.statusText = 'Stopped';
+  await detachSpaceDebuggers(s);
+  pushOverlay(s);
+}
+
 async function detachSpaceDebuggers(s: Space) {
   for (const tabId of s.tabs.keys()) await detachDebugger(tabId);
 }
@@ -1064,6 +1343,7 @@ chrome.tabs.onCreated.addListener(lifecycle((tab) => {
   const byAgent = pendingAgentTabs.has(tab.id) || agentPopup;
   addTab(s, { tabId: tab.id, openedBy: byAgent ? 'agent' : 'user', managed: byAgent });
   tabInfo.set(tab.id, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
+  freshTabs.add(tab.id);
   void ensureGroup(s, [tab.id]);
   refreshTabs(s);
   persist();
@@ -1071,10 +1351,31 @@ chrome.tabs.onCreated.addListener(lifecycle((tab) => {
   pushUi();
 }));
 
+let recentDownloads: RecentDownload[] = [];
+// Tabs that have not committed a document since they opened. Chrome closes a tab by itself only
+// when its first navigation became a download, so only these can have closed that way: a tab
+// that showed a page (the same file's URL, say) and closed was closed by someone.
+const freshTabs = new Set<number>();
+const recentCloses = new Map<number, { url: string; spaceId: number; at: number; owner?: string }>();
+const userClosed = (tabId: number, spaceId: number) => `The user closed tab ${tabId} in Space ${spaceId}.`;
+
 // Downloads: chrome.downloads items carry no tab id, so attribute each new download to the
 // Space whose tab is its referrer, or else to a Space whose agent acted in the last 8 s.
 chrome.downloads.onCreated.addListener((item) => {
   const now = Date.now();
+  const download = { url: item.url, finalUrl: item.finalUrl, at: now };
+  recentDownloads = recentDownloads.filter((d) => now - d.at <= 30_000).slice(-19);
+  recentDownloads.push(download);
+  // Correct only the default close reason, keeping the original event's recipient.
+  for (const [tabId, { url, spaceId, at, owner }] of recentCloses) {
+    if (now - at > 3000) { recentCloses.delete(tabId); continue; }
+    if (!matchesDownload(url, at, download)) continue;
+    recentCloses.delete(tabId);
+    const gone = goneTabs.get(tabId);
+    if (gone?.code !== ErrorCode.TAB_CLOSED || gone.message !== userClosed(tabId, spaceId)) continue;
+    gone.message = downloadCloseMessage(tabId);
+    if (owner) emit(owner, { type: 'tab-closed', tabId, spaceId, code: gone.code, reason: gone.message });
+  }
   const all = [...spaces.values()];
   const byReferrer = item.referrer ? all.find((s) => [...s.tabs.keys()].some((id) => tabInfo.get(id)?.url === item.referrer)) : undefined;
   const byRecent = all.filter((s) => now - (lastAgentAt.get(s.id) ?? 0) < 8000).sort((a, b) => (lastAgentAt.get(b.id) ?? 0) - (lastAgentAt.get(a.id) ?? 0))[0];
@@ -1109,12 +1410,62 @@ chrome.tabs.onDetached.addListener(lifecycle((tabId, info) => {
 
 const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (tabs.close)
 
-chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
-  if (frameId === 0) forgetInputRoutes(tabId);
+// Local documents (file: pages and the like). No Space tab may show one to an agent, however the
+// navigation starts: the agent's own command, page script (history.back() into an entry the human
+// opened), a link, or the human. These events come before the document does, and the debugger
+// session pauses its requests (debugger.ts), so the tab is marked before anything of it reaches
+// the agent; onLocalPage then stops it or takes the session off the tab.
+/** Local navigations started in each tab that have not committed or failed yet, by frame. */
+const localPending = new Map<number, Set<number>>();
+chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
+  if (!isLocalUrl(url) || !spaceOfTab(tabId)) return;
+  localPending.set(tabId, (localPending.get(tabId) ?? new Set()).add(frameId));
+  dbg.markLocal(tabId, { url, phase: 'pending' });
+});
+const settleLocal = (tabId: number, frameId: number) => {
+  const pending = localPending.get(tabId);
+  if (pending?.delete(frameId) && !pending.size) localPending.delete(tabId);
+};
+chrome.webNavigation.onErrorOccurred.addListener(({ tabId, frameId }) => {
+  settleLocal(tabId, frameId);
+  // A cancelled local navigation leaves the page it started from: unmark the tab once nothing
+  // local is loading or shown (a failed one shows an error page under the local URL: kept).
+  const mark = dbg.localMark(tabId);
+  if (!mark || localPending.has(tabId)) return;
+  void Promise.all([chrome.tabs.get(tabId), chrome.webNavigation.getAllFrames({ tabId })]).then(([tab, frames]) => {
+    const local = [tab.pendingUrl, tab.url, ...(frames ?? []).map((f) => f.url)].some(isLocalUrl);
+    if (!local && !localPending.has(tabId)) dbg.clearLocal(tabId, mark.epoch);
+  }, () => {});
+});
+
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
+  settleLocal(tabId, frameId);
+  if (isLocalUrl(url)) {
+    if (spaceOfTab(tabId)) dbg.markLocal(tabId, { url, phase: 'committed' });
+  } else if (frameId === 0) {
+    // A new top document, not local: whatever local frame or navigation the tab had is gone.
+    dbg.clearLocal(tabId);
+    localStops.delete(tabId);
+    localPending.delete(tabId);
+  }
+  if (frameId !== 0) return;
+  freshTabs.delete(tabId);
+  forgetInputRoutes(tabId);
+  removals.forget(tabId); // a new document: the question of the old one is over
+  removalRecipients.delete(tabId);
 });
 
 chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   forgetInputRoutes(tabId);
+  dbg.forgetLocal(tabId);
+  localNotices.delete(tabId);
+  localStops.delete(tabId);
+  localPending.delete(tabId);
+  removals.forget(tabId);
+  const recipient = removalRecipients.get(tabId);
+  removalRecipients.delete(tabId);
+  const url = tabInfo.get(tabId)?.url;
+  const fresh = freshTabs.delete(tabId);
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
   const s = spaceOfTab(tabId);
@@ -1125,13 +1476,32 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   // The human closed the Space's last agent tab (tab ✕, "Close group", ...): that is a
   // close of the Space. Leave any remaining window/tabs to the user as a normal window.
   const endsSpace = wasManaged && !byAgent && !info.isWindowClosing && ![...s.tabs.values()].some((t) => t.managed);
-  // Tabs go before their window does, so a window close is recorded here, per tab. Closes
-  // the extension starts itself record their own reason first (rememberSpaceGone).
-  if (info.isWindowClosing) rememberGone(tabId, closingSpaces.get(s.id)?.code ?? ErrorCode.SPACE_CLOSED, closingSpaces.get(s.id)?.message ?? `The user closed the window of Space ${s.id}.`);
+  // Tabs go before their window does, so a window close is recorded here, per tab, with the
+  // reason of a close the extension started itself (closingSpaces).
+  const closing = closingSpaces.get(s.id);
+  if (byAgent && closing && !info.isWindowClosing) {
+    // Closed one by one by closeSpace, which records the reason once it knows the outcome.
+    closedWhileClosing.set(s.id, [...closedWhileClosing.get(s.id) ?? [], tabId]);
+    refreshTabs(s);
+    persist();
+    pushUi();
+    return;
+  }
+  const owner = tabOwner(s) ?? recipient;
+  if (info.isWindowClosing) rememberGone(tabId, closing?.code ?? ErrorCode.SPACE_CLOSED, closing?.message ?? `The user closed the window of Space ${s.id}.`);
   else if (endsSpace) rememberGone(tabId, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);
-  else rememberGone(tabId, ErrorCode.TAB_CLOSED, byAgent ? `Tab ${tabId} was closed by the agent.` : `The user closed tab ${tabId} in Space ${s.id}.`);
+  else if (byAgent) rememberGone(tabId, ErrorCode.TAB_CLOSED, `Tab ${tabId} was closed by the agent.`);
+  else {
+    const at = Date.now();
+    const download = fresh && url && recentDownloads.some((d) => matchesDownload(url, at, d));
+    rememberGone(tabId, ErrorCode.TAB_CLOSED, download ? downloadCloseMessage(tabId) : userClosed(tabId, s.id));
+    if (fresh && url && !download) {
+      recentCloses.set(tabId, { url, spaceId: s.id, at, owner });
+      if (recentCloses.size > 20) recentCloses.delete(recentCloses.keys().next().value!);
+    }
+  }
   const gone = goneTabs.get(tabId)!;
-  if (s.ctl.owner) emit(s.ctl.owner, { type: 'tab-closed', tabId, spaceId: s.id, code: gone.code, reason: gone.message });
+  if (owner) emit(owner, { type: 'tab-closed', tabId, spaceId: s.id, code: gone.code, reason: gone.message });
   if (endsSpace) {
     endSpace(s, ErrorCode.SPACE_CLOSED, `The user closed the last tab of Space ${s.id}.`);
     return;
@@ -1143,6 +1513,7 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
 
 chrome.tabs.onUpdated.addListener(lifecycle((tabId, change, tab) => {
   if (!spaceOfTab(tabId)) return;
+  if (isLocalUrl(change.url)) dbg.markLocal(tabId, { url: change.url!, phase: 'committed' });
   if (change.url || change.title || change.status) {
     tabInfo.set(tabId, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
     persist();
@@ -1177,6 +1548,57 @@ chrome.windows.onRemoved.addListener(lifecycle((windowId) => {
 }));
 
 // ---------------------------------------------------------------------------
+// Local documents in Space tabs
+
+/** Tabs where a local document was stopped while the agent drove, with its URL: the agent's
+ *  next command on the tab fails once with that, so it learns why the page is blank. */
+const localNotices = new Map<number, string>();
+/** Tabs being sent to about:blank because a local document started in them while the agent
+ *  drove, with when, so the several signals of one navigation send them once. */
+const localStops = new Map<number, number>();
+
+/** A Space tab got to a local document (see DebuggerManager.markLocal; it is marked already).
+ *  While the agent drives, a navigation there is stopped: the tab goes to about:blank, which also
+ *  cancels a request still paused. Otherwise (the human has the page, no agent owns the Space,
+ *  or the tab already showed a local file before, such as one the human opened and the agent
+ *  adopted) the page is left to the human: the debugger leaves the tab first, so the document
+ *  loads with no session on it, and agent commands are refused until the tab shows something
+ *  else. A document that did load loses the session either way: what the agent set up on it
+ *  (scripts for new documents, bindings, breakpoints) goes with it. */
+function onLocalPage(tabId: number, signal: LocalSignal, already: boolean) {
+  const s = spaceOfTab(tabId);
+  const agentDrives = !!s?.ctl.owner && !humanHasPage(s) && !!s.tabs.get(tabId)?.managed;
+  const stop = agentDrives && signal.phase !== 'found' && (!already || localStops.has(tabId));
+  if (!stop || signal.phase === 'committed') void detachDebugger(tabId, true);
+  if (!stop) return;
+  localNotices.set(tabId, signal.url);
+  const last = localStops.get(tabId);
+  if (last === undefined || Date.now() - last > 500) {
+    localStops.set(tabId, Date.now());
+    void chrome.tabs.update(tabId, { url: 'about:blank' }).catch(() => {});
+  }
+  // Once the redirect is on its way, which cancels the request; on its own this would leave an
+  // error page under the local URL.
+  if (signal.paused) void dbg.failLocalRequest(tabId, signal.paused);
+}
+
+/** The tab's history can hold a local page the human opened: its title is part of the file. */
+function withoutLocalTitles(method: string, result: unknown): unknown {
+  if (method !== 'Page.getNavigationHistory') return result;
+  const r = result as { entries?: { url?: string; userTypedURL?: string; title?: string }[] };
+  if (!Array.isArray(r?.entries)) return result;
+  return { ...r, entries: r.entries.map((e) => (isLocalUrl(e.url) || isLocalUrl(e.userTypedURL) ? { ...e, title: '' } : e)) };
+}
+
+/** Fails once if a local document was stopped in the tab since the agent's last command. */
+function takeLocalNotice(tabId: number) {
+  const url = localNotices.get(tabId);
+  if (url === undefined) return;
+  localNotices.delete(tabId);
+  throw new OvertakeError(ErrorCode.LOCAL_FILE, `Tab ${tabId} started to open a local file (${url.slice(0, 200)}), which agents may not read; Overtake stopped it and opened about:blank. Serve the folder over http and open that, or use browser_upload to give a file to a page.`);
+}
+
+// ---------------------------------------------------------------------------
 // Debugger events
 
 function onCdpEvent(tabId: number, sessionId: string | undefined, method: string, params: unknown) {
@@ -1195,6 +1617,7 @@ const healing = new Map<number, number>(); // tabId -> recent auto re-attach cou
 function onDebuggerDetach(tabId: number, reason: string) {
   activeInputBursts.delete(tabId);
   forgetInputRoutes(tabId);
+  emulatedTabs.delete(tabId);
   const s = spaceOfTab(tabId);
   if (!s) return;
   if (s.ctl.owner) emit(s.ctl.owner, { type: 'debugger-detached', tabId, reason });
@@ -1226,8 +1649,9 @@ const PROBES: [string, Record<string, unknown>][] = [
   ['Network.enable', {}],
   ['Fetch.enable', { patterns: [{ urlPattern: '*__overtake_probe_never__*' }] }],
   ['Fetch.disable', {}],
-  ['Emulation.setDeviceMetricsOverride', { width: 400, height: 300, deviceScaleFactor: 1, mobile: true }],
-  ['Emulation.clearDeviceMetricsOverride', {}],
+  // Asks without changing anything: setting and clearing metrics resized the page, and cleared
+  // the agent's own emulation.
+  ['Emulation.canEmulate', {}],
   ['Performance.enable', {}],
   ['Performance.getMetrics', {}],
   ['Tracing.getCategories', {}],
@@ -1247,6 +1671,11 @@ async function probeCapabilities(tabId: number) {
   await dbg.ensureAttached(tabId);
   const results: Record<string, string> = {};
   for (const [m, p] of PROBES) {
+    // A capture of an emulated device resizes the page's view in its window while it runs.
+    if (m === 'Page.captureScreenshot' && emulatedTabs.has(tabId)) {
+      results[m] = 'ok (not tried: the tab emulates a device)';
+      continue;
+    }
     try {
       await dbg.send(tabId, m, p);
       results[m] = 'ok';
@@ -1276,7 +1705,85 @@ const IMMEDIATE = new Set([
 /** Stop agent-installed request interception so no request hangs while the human drives. */
 async function releaseInterception(s: Space) {
   for (const tabId of s.tabs.keys()) {
-    if (dbg.isAttached(tabId)) await dbg.send(tabId, 'Fetch.disable', {}).catch(() => {});
+    framePatterns.delete(tabId);
+    patternFrames.delete(tabId);
+    if (!dbg.isAttached(tabId)) continue;
+    // Cross-site iframes and workers have their own sessions, each with its own interception.
+    const sessions = [undefined, ...dbg.childSessions(tabId).map((c) => c.sessionId)];
+    await Promise.all(sessions.map((sid) => dbg.sendOwn(tabId, 'Fetch.disable', {}, sid).catch(() => {})));
+  }
+}
+
+function emulates(method: string) {
+  return method.startsWith('Emulation.') || method === 'Network.emulateNetworkConditions' || method === 'Network.setUserAgentOverride';
+}
+
+/** Whether the human has the page now (hand-off, take over, stop), or is about to. A pause leaves
+ *  the page to the agent: its action in flight goes on when the human resumes. */
+function humanHasPage(s: Space) {
+  return !shieldActive(s.ctl);
+}
+
+/** Page.captureScreenshot on the tab's own session. At the end of a capture Chrome puts back the
+ *  emulation it started with: lift it again when the human got the page meanwhile. */
+async function captureTab<T>(s: Space, tabId: number, params: Record<string, unknown>): Promise<T> {
+  try {
+    return await dbg.send<T>(tabId, 'Page.captureScreenshot', params);
+  } finally {
+    if (humanHasPage(s)) await liftTabEmulation(s, tabId);
+  }
+}
+
+/** Give the human the real page: no device size, touch, user agent, media or network
+ *  emulation. The agent's engine applies its emulation again when it gets control back. */
+async function liftEmulation(s: Space) {
+  for (const tabId of [...s.tabs.keys()]) await liftTabEmulation(s, tabId);
+}
+
+const LIFT: [string, Record<string, unknown>][] = [
+  ['Emulation.clearDeviceMetricsOverride', {}],
+  ['Emulation.setTouchEmulationEnabled', { enabled: false }],
+  ['Emulation.setUserAgentOverride', { userAgent: '' }],
+  ['Emulation.setEmulatedMedia', { media: '', features: [] }],
+  ['Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }],
+];
+
+async function liftTabEmulation(s: Space, tabId: number) {
+  if (!emulatedTabs.has(tabId)) return;
+  // A capture of an emulated device resizes the page's view and, when it ends, puts back the view
+  // size and the emulation it started with. A clear in between is lost for the view: the next one
+  // finds no emulated size to undo, and the page stays at the device's size in its window. Clear
+  // once the capture is over (it is usually a matter of milliseconds).
+  await dbg.capturesSettled(tabId);
+  // Each step checks again that the human still has the page: control may have come back to the
+  // agent meanwhile (Take over then Give back, or a reconnect), and its engine then applies the
+  // emulation again. A late clear would undo that, or leave half of it.
+  for (const [method, params] of LIFT) {
+    if (!humanHasPage(s) || !s.tabs.has(tabId) || !dbg.isAttached(tabId)) return;
+    await dbg.sendOwn(tabId, method, params).catch(() => {});
+  }
+}
+
+/** A screenshot image scaled by `factor` (to CSS pixels), in the same format, at the view's `size`
+ *  when given (see scaledSize). */
+async function scaleImage(data: string, factor: number, format: string, quality?: number, size?: Size): Promise<string> {
+  const type = `image/${format === 'jpeg' || format === 'webp' ? format : 'png'}`;
+  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  const bitmap = await createImageBitmap(new Blob([bytes], { type }));
+  try {
+    const { width: w, height: h } = scaledSize(bitmap.width, bitmap.height, factor, size);
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('no 2d context');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    const blob = await canvas.convertToBlob({ type, ...(type !== 'image/png' && quality ? { quality: quality / 100 } : {}) });
+    const out = new Uint8Array(await blob.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < out.length; i += 0x8000) bin += String.fromCharCode(...out.subarray(i, i + 0x8000));
+    return btoa(bin);
+  } finally {
+    bitmap.close();
   }
 }
 
@@ -1296,13 +1803,14 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
 
     case 'capabilities': {
       const { space, tabId } = managedTab(agentKey, args.tabId);
-      return gated(space, agentKey, 'probing capabilities', () => probeCapabilities(tabId), { tabId });
+      return gated(space, agentKey, 'probing capabilities', () => { takeLocalNotice(tabId); return probeCapabilities(tabId); }, { tabId });
     }
 
     case 'spaces.list':
-      return { spaces: [...spaces.values()].map(summary), you: agentKey };
+      return { spaces: [...spaces.values()].map((s) => summary(s)), you: agentKey };
 
     case 'spaces.create': {
+      if (isLocalUrl(args.url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(args.url as string));
       const s = await createSpace(String(args.name ?? ''), 'agent', agentKey, typeof args.url === 'string' ? args.url : undefined);
       return summary(s);
     }
@@ -1310,32 +1818,23 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'spaces.close': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
-      // Overtake's own pages (the overview, for one) hold nothing of the user's: they do not
-      // keep a Space from closing. Read the tab live: one navigating away still reports the
-      // extension URL until the navigation commits, with its destination in pendingUrl.
-      const own = chrome.runtime.getURL('');
-      const ownTabs = new Set<number>();
-      for (const t of s.tabs.values()) {
-        if (t.openedBy !== 'user') continue;
-        const live = await chrome.tabs.get(t.tabId).catch(() => null);
-        if (live && (live.url ?? '').startsWith(own) && (!live.pendingUrl || live.pendingUrl.startsWith(own))) ownTabs.add(t.tabId);
-      }
-      const ownPage = (id: number) => ownTabs.has(id);
-      const userTabs = [...s.tabs.values()].filter((t) => t.openedBy === 'user' && !ownPage(t.tabId));
-      if (userTabs.length && s.windowId !== null) {
-        // Human tabs are protected: close only the agent's tabs (and Overtake pages) and release the space.
-        const agentTabs = [...s.tabs.values()].filter((t) => t.openedBy === 'agent' || ownPage(t.tabId)).map((t) => t.tabId);
-        executorFor(s).cancelQueued(ErrorCode.SPACE_CLOSED, 'The space is being closed.');
-        for (const id of agentTabs) {
-          agentClosingTabs.add(id);
-          await chrome.tabs.remove(id).catch(() => {});
-        }
+      const r = await closeSpace(s, { agent: agentKey }, `Space ${s.id} was closed by its agent.`);
+      if (r.gone) return { closed: true };
+      requireOwner(s, agentKey); // stopped or reassigned meanwhile
+      if (r.kept.length) {
         applyControl(s, { type: 'AGENT_RELEASE', agent: agentKey });
         await detachSpaceDebuggers(s);
-        return { closed: false, released: true, keptUserTabs: userTabs.map((t) => t.tabId), note: 'User-opened tabs are protected, so the Space was released instead of closed.' };
+        return {
+          closed: false, released: true, keptUserTabs: r.kept, ...(r.left.length ? { openTabs: r.left } : {}),
+          note: r.left.length
+            ? 'User-opened tabs are protected, so the Space was released instead of closed. The openTabs of yours did not close: the browser may be asking in that window. Tell the user.'
+            : 'User-opened tabs are protected, so the Space was released instead of closed.',
+        };
       }
-      await closeSpaceWindow(s, ErrorCode.SPACE_CLOSED, `Space ${s.id} was closed by its agent.`);
-      return { closed: true };
+      return {
+        closed: false, released: false, openTabs: r.left,
+        note: 'The window is still open and the Space is still yours. The browser may be asking a question in it, such as "Leave site?" for unsaved changes. Ask the user to answer it or close the window, then check spaces_list.',
+      };
     }
 
     case 'spaces.switch': {
@@ -1379,6 +1878,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       executorFor(s).cancelQueued(ErrorCode.USER_IN_CONTROL, 'Control was handed to the user.');
       await releaseInterception(s);
+      await liftEmulation(s);
       return summary(s);
     }
 
@@ -1435,6 +1935,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'tabs.create': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
+      if (isLocalUrl(args.url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(args.url as string));
       return gated(s, agentKey, 'opening a tab', async () => {
         if (s.windowId === null) throw new OvertakeError(ErrorCode.SPACE_CLOSED, 'Space has no window.');
         const tab = await chrome.tabs.create({ windowId: s.windowId, url: typeof args.url === 'string' ? args.url : 'about:blank', active: args.active !== false });
@@ -1456,7 +1957,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       return gated(space, agentKey, 'closing a tab', async () => {
         agentClosingTabs.add(tabId);
         await detachDebugger(tabId);
-        await chrome.tabs.remove(tabId);
+        await removals.request(tabId, (tab) => chrome.tabs.remove(tab));
         return { closed: true };
       }, { tabId });
     }
@@ -1491,7 +1992,12 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         space.tabs.get(tabId)!.managed = true;
         persist();
         pushUi();
-        return { adopted: true, openedBy: space.tabs.get(tabId)!.openedBy };
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        const local = dbg.localUrl(tabId) ?? [tab?.pendingUrl, tab?.url].find(isLocalUrl);
+        return {
+          adopted: true, openedBy: space.tabs.get(tabId)!.openedBy,
+          ...(local ? { note: localError(tabId, local).message } : {}),
+        };
       });
     }
 
@@ -1507,10 +2013,12 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         // waiting on, e.g. a paused fetch or breakpoint) but are still ownership-gated.
         const d = gate(space.ctl, agentKey);
         if (!d.run && !d.wait) throw new OvertakeError(d.code, d.message);
+        takeLocalNotice(tabId);
         await dbg.ensureAttached(tabId);
         return dbg.send(tabId, method, params, sessionId);
       }
       return gated(space, agentKey, method, async (_deadlineAt, deadline) => {
+        takeLocalNotice(tabId);
         // Checked against the tab's URL at send time, after any queued navigation ran.
         const sent = policy.scoped ? checkCdpScope(method, params, (await chrome.tabs.get(tabId)).url) : params;
         if (policy.input) {
@@ -1519,7 +2027,21 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           return {};
         }
         await dbg.ensureAttached(tabId);
-        return dbg.send(tabId, method, sent, sessionId);
+        if (!sessionId && emulates(method)) {
+          // The human may have got the page while the debugger attached: the lift found nothing
+          // to lift then, and this emulation would stay on the human's page.
+          if (humanHasPage(space)) {
+            const d = gate(space.ctl, agentKey);
+            throw d.run || d.wait ? new OvertakeError(ErrorCode.USER_IN_CONTROL, 'The human has control of this space.') : new OvertakeError(d.code, d.message);
+          }
+          emulatedTabs.add(tabId);
+        }
+        if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent);
+        // Before the tab's own: a frame that starts meanwhile gets no patterns.
+        if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
+        const result = withoutLocalTitles(method, await dbg.send(tabId, method, sent, sessionId));
+        if (!sessionId && method === 'Fetch.enable') framePatterns.set(tabId, (sent as { patterns?: unknown }).patterns ?? [{ urlPattern: '*' }]);
+        return result;
       }, {
         tabId,
         pausedTimeoutMs: typeof args.pausedTimeoutMs === 'number' ? args.pausedTimeoutMs : undefined,
@@ -1534,13 +2056,22 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       for (const st of steps) {
         const pol = checkCdpMethod(st?.method, st?.params ?? {});
         if (!pol.input) throw new OvertakeError(ErrorCode.BAD_REQUEST, `${st.method} is not an input method.`);
+        if (st.focus !== undefined) {
+          const f = st.focus;
+          const ok = !!f && typeof f === 'object' && Number.isSafeInteger(f.backendNodeId) && Number.isSafeInteger(f.focusedNodeId) && (f.sessionId === undefined || typeof f.sessionId === 'string')
+            && (HELD_FOCUS_STATES as readonly string[]).includes(f.state) && (st.method === 'Input.insertText' || st.method === 'Input.dispatchKeyEvent');
+          if (!ok) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'focus checks go on key or text steps, with a backendNodeId, a focus state and a focusedNodeId.');
+        }
         if (st.drag !== undefined) {
           const ok = (st.drag === 'pointer' && st.method === 'Input.dispatchMouseEvent') || (st.drag === 'native' && st.method === 'Input.dispatchDragEvent');
           if (!ok || st.sessionId) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'drag steps are mouse events (pointer) or drag events (native) in the top frame.');
         }
       }
       const label = typeof args.label === 'string' ? args.label.slice(0, 80) : undefined;
-      return gated(space, agentKey, label || 'input', (_deadlineAt, deadline) => runInputBurst(space, agentKey, tabId, steps, deadline, label), { tabId });
+      return gated(space, agentKey, label || 'input', (_deadlineAt, deadline) => {
+        takeLocalNotice(tabId);
+        return runInputBurst(space, agentKey, tabId, steps, deadline, label);
+      }, { tabId });
     }
 
     case 'record.state': {
@@ -1564,15 +2095,26 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const { space, tabId } = managedTab(agentKey, args.tabId);
       const params = (args.params as Record<string, unknown> | undefined) || {};
       const includeOverlay = args.includeOverlay === true;
+      // Above 1 at a browser zoom below 100%, where the page's pixels are smaller than CSS pixels.
+      const rescale = typeof args.rescale === 'number' && args.rescale > 0 && args.rescale <= 4 && Math.abs(args.rescale - 1) > 0.001 ? args.rescale : undefined;
+      const sz = args.size as { width?: unknown; height?: unknown } | undefined;
+      const size: Size | undefined = sz && Number.isSafeInteger(sz.width) && Number.isSafeInteger(sz.height) && (sz.width as number) > 0 && (sz.height as number) > 0
+        ? { width: sz.width as number, height: sz.height as number } : undefined;
       return gated(space, agentKey, 'screenshot', async () => {
+        takeLocalNotice(tabId);
         await dbg.ensureAttached(tabId);
         const hide = !includeOverlay && shieldActive(space.ctl);
         if (hide) await sendTopAcked(tabId, { type: 'overtake:hidden', hidden: true });
+        let shot: { data: string };
         try {
-          return await dbg.send(tabId, 'Page.captureScreenshot', params);
+          shot = await captureTab<{ data: string }>(space, tabId, params);
         } finally {
           if (hide) sendTop(tabId, { type: 'overtake:hidden', hidden: false });
         }
+        if (!rescale) return shot;
+        const format = typeof params.format === 'string' ? params.format : 'png';
+        const data = await scaleImage(shot.data, rescale, format, typeof params.quality === 'number' ? params.quality : undefined, size).catch(() => null);
+        return data ? { data, rescaled: true } : shot;
       }, { tabId });
     }
   }
@@ -1616,6 +2158,7 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
       executorFor(s).cancelQueued(ErrorCode.USER_IN_CONTROL, 'The human took over this space.');
       for (const tabId of s.tabs.keys()) if (dbg.isAttached(tabId)) await setNativeIgnore(tabId, false).catch(() => {});
       await releaseInterception(s);
+      await liftEmulation(s);
       return summary(s);
     }
     case 'giveback': {
@@ -1634,20 +2177,18 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
       return summary(s);
     }
     case 'stop': {
-      applyControl(s, { type: 'HUMAN_STOP' });
-      executorFor(s).cancelQueued(ErrorCode.STOPPED, 'The human stopped the agent.');
-      s.statusText = 'Stopped';
-      await detachSpaceDebuggers(s);
-      pushOverlay(s);
+      await stopAgent(s);
       return summary(s);
     }
     case 'close': {
-      await closeSpaceWindow(s, ErrorCode.SPACE_CLOSED, `Space ${s.id} was closed by the user.`);
-      return { closed: true };
+      const r = await closeSpace(s, 'human', `Space ${s.id} was closed by the user.`);
+      if (r.gone) return { closed: true };
+      throw new OvertakeError(ErrorCode.TIMEOUT, 'The window is still open: the browser may be asking a question in it. Answer it there, or close the window yourself. The agent was stopped.');
     }
     case 'rename':
       return renameSpace(s, String(extra.name ?? ''));
     case 'assign': {
+      if (updateReserved()) throw new OvertakeError(ErrorCode.UNSUPPORTED, 'Overtake is installing an update. Try again in a few seconds.');
       const agentKey = String(extra.agentKey ?? '');
       if (!agents.get(agentKey)?.connected) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'That agent is not connected.');
       const r = applyControl(s, { type: 'HUMAN_ASSIGN', agent: agentKey });
@@ -1701,6 +2242,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       void chrome.storage.local.set({ [key]: p }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
       return true;
     }
+    return false;
+  }
+  if (msg.type === 'overtake:click-disturbed' && sender.id === chrome.runtime.id && tabId !== undefined && !fromExtensionPage) {
+    clickDisturbedAt.set(tabId, Date.now());
     return false;
   }
   if (msg.type === 'overtake:document-id' && sender.id === chrome.runtime.id && tabId !== undefined && !fromExtensionPage && sender.documentLifecycle === 'active') {
@@ -1763,33 +2308,69 @@ let previewLoop: ReturnType<typeof setInterval> | null = null;
 const overviewPorts = new Set<chrome.runtime.Port>();
 
 async function capturePreview(s: Space): Promise<void> {
+  if (s.windowId === null) return;
+  // A copy of what the window shows, not CDP's Page.captureScreenshot: while Chrome captures a
+  // page through CDP it changes how the page takes input (with an emulated device, coordinates
+  // are divided by its pixel ratio, so an agent click lands elsewhere) and at the end it puts
+  // back the device emulation it started with, undoing a reset made meanwhile. This copy runs
+  // beside agent commands without touching the page. When Chrome refuses the copy, the card keeps
+  // its last preview.
+  // The first copy of a window can take seconds (seen on a fresh macOS machine): it is kept and
+  // shown whenever it comes, while the loop goes on after 2.5 s.
+  const copy = chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).then((dataUrl) => {
+    if (!dataUrl) return false;
+    previews.set(s.id, { dataUrl, at: Date.now() });
+    postPreviews();
+    return true;
+  }, () => false);
+  const copied = await Promise.race([copy, new Promise<false>((res) => setTimeout(() => res(false), 2500))]);
+  if (copied || previews.has(s.id)) return;
+  // No copy and no preview yet: a window Chrome has never drawn gives no copy at all (seen under
+  // openbox for a Space opened behind another window). Take one CDP capture for its first
+  // preview, between the Space's commands, so it never runs beside an agent action.
   const active = [...s.tabs.keys()].find((id) => tabInfo.get(id)?.active) ?? [...s.tabs.keys()][0];
   if (active === undefined) return;
-  let dataUrl: string | null = null;
-  if (dbg.isAttached(active)) {
-    const r = await Promise.race([
-      dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 }).catch(() => null),
-      new Promise<null>((res) => setTimeout(() => res(null), 2500)),
-    ]);
-    if (r?.data) dataUrl = 'data:image/jpeg;base64,' + r.data;
+  // A tab the agent manages is attached for its commands anyway, so a Space the agent has not
+  // acted in yet is attached here, as its first command would. A user's tab never is.
+  if (!dbg.isAttached(active) && !(s.ctl.owner && s.tabs.get(active)?.managed)) return;
+  const shot = await executorFor(s).exclusive(() => Promise.race([
+    dbg.ensureAttached(active).then(() => dbg.send<{ data: string }>(active, 'Page.captureScreenshot', { format: 'jpeg', quality: 62 })).catch(() => null),
+    new Promise<null>((res) => setTimeout(() => res(null), 2500)),
+  ]));
+  if (shot?.data && !previews.has(s.id)) {
+    previews.set(s.id, { dataUrl: 'data:image/jpeg;base64,' + shot.data, at: Date.now() });
+    postPreviews();
   }
-  if (!dataUrl && s.windowId !== null) {
-    dataUrl = await chrome.tabs.captureVisibleTab(s.windowId, { format: 'jpeg', quality: 62 }).catch(() => null);
+}
+
+function postPreviews() {
+  const msg = { type: 'overtake:previews', previews: Object.fromEntries([...previews].map(([k, v]) => [k, v])) };
+  for (const p of overviewPorts) {
+    try {
+      p.postMessage(msg);
+    } catch {
+      overviewPorts.delete(p);
+    }
   }
-  if (dataUrl) previews.set(s.id, { dataUrl, at: Date.now() });
 }
 
 function startPreviews() {
   if (previewLoop) return;
+  let ticking = false;
   const tick = async () => {
-    for (const s of spaces.values()) await capturePreview(s);
-    const msg = { type: 'overtake:previews', previews: Object.fromEntries([...previews].map(([k, v]) => [k, v])) };
-    for (const p of overviewPorts) {
-      try {
-        p.postMessage(msg);
-      } catch {
-        overviewPorts.delete(p);
-      }
+    if (ticking) return;
+    ticking = true;
+    try {
+      await capturePreviews();
+    } finally {
+      ticking = false;
+    }
+  };
+  const capturePreviews = async () => {
+    // Chrome allows two window copies a second per extension.
+    for (const s of spaces.values()) {
+      await capturePreview(s);
+      await new Promise((r) => setTimeout(r, 500));
     }
   };
   void tick();
@@ -1828,6 +2409,23 @@ chrome.runtime.onConnect.addListener((port) => {
 
 let brokerPort: chrome.runtime.Port | null = null;
 let brokerBackoff = 1000;
+let updateState: UpdateState | null = null;
+// Set while the broker switches to an update (it asked 'idle?' with reserve): no Space is
+// handed to an agent until the switch ends, so the reload cannot interrupt one.
+let updateReservedUntil = 0;
+const updateReserved = () => Date.now() < updateReservedUntil;
+// Loaded from ~/.overtake/extension, the folder the updater replaces (it holds release.json),
+// or from a development build. Checked once: the folder does not change under a running worker.
+let extensionLayoutCheck: Promise<'release' | 'dev'> | null = null;
+function extensionLayout(): Promise<'release' | 'dev'> {
+  try {
+    extensionLayoutCheck ??= fetch(chrome.runtime.getURL('release.json'))
+      .then((r) => (r.ok ? 'release' as const : 'dev' as const), () => 'dev' as const);
+  } catch {
+    extensionLayoutCheck = Promise.resolve('dev');
+  }
+  return extensionLayoutCheck;
+}
 // GNOME focus guard (see bridge/focus-guard.ts): the broker says whether it applies.
 let focusGuard = false;
 let nextQuietId = 1;
@@ -1875,6 +2473,13 @@ function connectBroker() {
     if (msg.t === 'ping') brokerSend({ t: 'pong', n: msg.n });
     else if (msg.t === 'features') focusGuard = msg.focusGuard === true;
     else if (msg.t === 'quietDone') quietWaiters.get(msg.id)?.();
+    else if (msg.t === 'update') {
+      updateState = msg.state;
+      pushUi();
+    } else if (msg.t === 'idle?') brokerSend({ t: 'idle', id: msg.id, idle: ![...spaces.values()].some((s) => agentHolds(s.ctl)) });
+    else if (msg.t === 'prepare') void prepareForReload().then((r) => brokerSend({ t: 'prepared', id: msg.id, ...r }));
+    else if (msg.t === 'unreserve') updateReservedUntil = 0;
+    else if (msg.t === 'reload') void reloadForBroker(msg.reason);
     else if (msg.t === 'agent') onAgent(msg.agentKey, msg.agentName, msg.connected, msg.reconnectProof);
     else if (msg.t === 'req') {
       void (reopening.get(msg.agentKey) ?? Promise.resolve()).then(() => handleRequest(msg.agentKey, msg.op, msg.args || {})).then(async (result) => {
@@ -1891,8 +2496,47 @@ function connectBroker() {
     pushUi();
     scheduleReconnect();
   });
-  brokerSend({ t: 'ready', extensionVersion: chrome.runtime.getManifest().version, protocol: PROTOCOL_VERSION });
+  void extensionLayout().then((layout) => {
+    if (brokerPort === port) brokerSend({ t: 'ready', extensionVersion: chrome.runtime.getManifest().version, protocol: PROTOCOL_VERSION, layout });
+  });
   pushUi();
+}
+
+/** Before the broker switches files: agree only with no Space held by an agent and a freshly
+ *  saved Space checkpoint, and from then on hand no Space to an agent until the switch ends. */
+async function prepareForReload(): Promise<{ ok: boolean; reason?: string }> {
+  if ([...spaces.values()].some((s) => agentHolds(s.ctl))) return { ok: false, reason: 'an agent holds a Space' };
+  updateReservedUntil = Date.now() + 30_000;
+  lastCheckpoint = ''; // write the checkpoint now, even if it looks unchanged
+  persist();
+  try {
+    await saving;
+  } catch {
+    updateReservedUntil = 0;
+    return { ok: false, reason: 'the Space checkpoint could not be saved' };
+  }
+  // Reserved since before the write: nothing could have been handed over meanwhile.
+  return { ok: true };
+}
+
+/** The broker switched to a new release (or back): load its files. Only with a current Space
+ *  checkpoint (the reloaded worker adopts the windows from it, released) and no Space held by
+ *  an agent; otherwise the broker hears why and puts its version back. */
+async function reloadForBroker(reason: string) {
+  const decline = (why: string) => {
+    updateReservedUntil = 0;
+    brokerSend({ t: 'reloadDeclined', reason: why });
+  };
+  if ([...spaces.values()].some((s) => agentHolds(s.ctl))) return decline('an agent holds a Space');
+  lastCheckpoint = ''; // write the checkpoint now, even if it looks unchanged
+  persist();
+  try {
+    await saving;
+  } catch {
+    return decline('the Space checkpoint could not be saved');
+  }
+  console.info('Overtake: reloading for', reason);
+  chrome.runtime.reload();
 }
 
 function scheduleReconnect() {
@@ -1909,7 +2553,7 @@ function onAgent(agentKey: string, name: string, connected: boolean, reconnectPr
     if (!connected) {
       applyControl(s, { type: 'AGENT_DISCONNECTED', agent: agentKey });
       executors.get(s.id)?.cancelQueued(ErrorCode.USER_IN_CONTROL, 'The owning agent disconnected.');
-      void releaseInterception(s);
+      void releaseInterception(s).then(() => liftEmulation(s));
     } else {
       applyControl(s, { type: 'AGENT_RECONNECTED', agent: agentKey });
     }

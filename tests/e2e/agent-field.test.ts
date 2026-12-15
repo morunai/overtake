@@ -38,7 +38,9 @@ for (const renderer of ['webgl', 'canvas', 'shader-failure'] as const) {
     const { sessionId } = await h.browser.send('Target.attachToTarget', { targetId, flatten: true });
     try {
       await h.browser.send('Emulation.setDeviceMetricsOverride', { width: 800, height: 500, deviceScaleFactor: 1, mobile: false }, sessionId);
-      await h.eval(sessionId, `new Promise(resolve => document.readyState === 'complete' ? resolve(true) : addEventListener('load', () => resolve(true), {once:true}))`);
+      // A new tab starts with an empty document that is already 'complete': wait for the page itself.
+      const loaded = `location.href.startsWith(${JSON.stringify(SITE)}) && document.readyState === 'complete'`;
+      for (let i = 0; i < 100 && !(await h.eval(sessionId, loaded).catch(() => false)); i++) await sleep(50);
       // Keep the probe entirely in this test page. Intercept the renderer boundary
       // to read the framebuffer immediately after each draw (WebGL clears later).
       await h.eval(sessionId, `(() => {

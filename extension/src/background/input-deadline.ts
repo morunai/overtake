@@ -131,6 +131,8 @@ export class InputLedger {
   #next = 0;
   /** A step was refused or failed: the input as planned did not happen. */
   #failed = false;
+  /** Chrome confirmed the last step, but whether it reached the page is still being checked. */
+  #checking = false;
 
   constructor(steps: InputStep[], path: () => DragPath = () => ({ native: false, cancelled: false })) {
     this.#steps = steps;
@@ -162,16 +164,25 @@ export class InputLedger {
     this.#failed = true;
   }
 
-  /** Chrome confirmed the step. */
-  confirm() {
+  /** Chrome confirmed the step. `check`: whether it reached the page is still to be checked
+   *  (Chrome may hold input back, a human press may cost a click), so the input is not complete
+   *  until `verified()`. */
+  confirm(check = false) {
     this.confirmed++;
+    this.#checking = check;
   }
 
-  /** Every step on the settled path went out and was confirmed, and none was refused or
-   *  failed: only cleanup is left. While the burst still decides between the pointer and the
-   *  native tail of a drag, a native step ahead keeps the input incomplete. */
+  /** The page's check of the last confirmed step found nothing wrong. */
+  verified() {
+    this.#checking = false;
+  }
+
+  /** Every step on the settled path went out and was confirmed (and found in the page where
+   *  that is checked), and none was refused or failed: only cleanup is left. While the burst
+   *  still decides between the pointer and the native tail of a drag, a native step ahead keeps
+   *  the input incomplete. */
   complete(): boolean {
-    if (this.#failed || this.confirmed !== this.sent || this.total !== this.sent) return false;
+    if (this.#failed || this.#checking || this.confirmed !== this.sent || this.total !== this.sent) return false;
     if (!this.#path().deciding) return true;
     for (let i = this.#next; i < this.#steps.length; i++) if (this.#steps[i].drag === 'native') return false;
     return true;
@@ -206,7 +217,7 @@ export class InputLedger {
   explain(e: unknown, ms?: number): unknown {
     if (this.sent === 0) return e;
     const err = e instanceof OvertakeError ? e : new OvertakeError(ErrorCode.INTERNAL, e instanceof Error ? e.message : String(e));
-    if (err.code === ErrorCode.INPUT_INTERRUPTED) return err;
+    if (err.code === ErrorCode.INPUT_INTERRUPTED || err.code === ErrorCode.INPUT_BLOCKED) return err;
     if (err.code === ErrorCode.TIMEOUT) return this.cutOff('deadline', ms);
     const data = err.data && typeof err.data === 'object' ? err.data : {};
     return new OvertakeError(err.code, `${err.message} ${this.#count()}.`, { ...data, dispatched: this.sent, steps: this.total });

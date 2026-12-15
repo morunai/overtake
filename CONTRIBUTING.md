@@ -15,7 +15,7 @@ regressions elsewhere, and CI runs it on every pull request.
 
    | You changed | Run |
    |---|---|
-   | Input, the input gate, clicks, typing, drags, control (pause, take over, resume) | `acceptance.test.ts`, `navigate-input.test.ts` |
+   | Input, the input gate, clicks, typing, drags, control (pause, take over, resume) | `acceptance.test.ts`, `navigate-input.test.ts`, `human-input-race.test.ts` |
    | Selectors, waits, snapshots, iframes, shadow roots | `iframes.test.ts`, `results.test.ts` |
    | Raw CDP policy and site scope | `cdp-scope.test.ts`, `isolation.test.ts` |
    | Uploads, downloads, popups | `files.test.ts` |
@@ -23,6 +23,7 @@ regressions elsewhere, and CI runs it on every pull request.
    | Overview, dock, the on-page overlay | `overview.test.ts`, `dock-persistence.test.ts`, `agent-field.test.ts` |
    | Space restore after a restart | `restore-spaces.test.ts` |
    | Broker, protocol, native host | `tests/unit/broker.test.ts`, then any end-to-end file above |
+   | Auto-update, install layout, release build | `tests/unit/updater.test.ts`, `update-verify.test.ts`, `update-reload.test.ts`, `tar.test.ts`, `install-release.test.ts`, `install.test.ts`, `broker-bundle.test.ts`, `build.test.ts`, then `restore-spaces.test.ts` |
    | GNOME focus guard | `tests/unit/focus-guard.test.ts`; `focus-guard.test.ts` needs a GNOME Wayland session |
 
 3. A new test must fail without your change: revert the fix once, run the test, and put it
@@ -38,8 +39,12 @@ Running the full suite locally (`npm run test:e2e`) takes a few minutes and is r
   Something else on those ports makes the tests fail at once.
 - A Linux VM that forwards its ports to the host (Lima does) can hold 8765 while its own tests
   run. Do not run tests in the VM and on the host at the same time.
-- After a change to the broker or the protocol, run `npm run install:host` before trying it in
-  your own Chrome: Chrome starts the installed copy of the broker, not the one in the repo.
+- After a change to the broker or the protocol, run `npm run install:host -- --dev` before trying
+  it in your own Chrome: Chrome starts the installed copy of the broker, not the one in the repo.
+  `--dev` keeps the development layout (extension from `dist/extension`, MCP server from `mcp/`,
+  no auto-update); without it the checkout is installed as a release (docs/auto-update.md).
+- A release is published by pushing the tag `vX.Y.Z` that matches `package.json`;
+  `.github/workflows/release.yml` builds, attests and uploads it.
 - Window and focus behaviour on Linux depends on the window manager. CI covers openbox (X11)
   and headless mutter (Wayland); a real desktop can behave differently.
 

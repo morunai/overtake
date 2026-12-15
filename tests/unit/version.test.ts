@@ -1,0 +1,82 @@
+// One version for the whole release, the protocol window an updated broker accepts, the notice
+// an older MCP server gives after an update, and when an update counts as safe to apply.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { OVERTAKE_VERSION, compareVersions, parseVersion } from '../../shared/version.ts';
+import { PROTOCOL_VERSION, protocolSupported } from '../../shared/protocol.ts';
+import { agentHolds, initialControl, transition, type ControlSnapshot } from '../../shared/control.ts';
+import { updateNotice } from '../../mcp/update-notice.ts';
+import { updateSummary } from '../../extension/src/overview/ui.ts';
+
+const root = join(import.meta.dirname, '..', '..');
+
+test('package.json, the extension manifest and shared/version.ts carry the same version', () => {
+  assert.equal(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version, OVERTAKE_VERSION);
+  assert.equal(JSON.parse(readFileSync(join(root, 'extension', 'manifest.json'), 'utf8')).version, OVERTAKE_VERSION);
+  assert.ok(parseVersion(OVERTAKE_VERSION));
+});
+
+test('versions compare numerically; anything but X.Y.Z is not a release version', () => {
+  assert.ok(compareVersions('0.10.0', '0.9.9') > 0);
+  assert.ok(compareVersions('1.0.0', '0.99.99') > 0);
+  assert.equal(compareVersions('0.2.0', '0.2.0'), 0);
+  assert.ok(compareVersions('0.2.0', '0.2.1') < 0);
+  for (const v of ['v0.2.0', '0.2', '0.2.0-rc.1', '0.2.0+b', '01.2.3', ' 0.2.0', '', null, 2]) assert.equal(parseVersion(v), null, String(v));
+});
+
+test('a broker accepts its protocol and the one before it, nothing else', () => {
+  assert.ok(protocolSupported(PROTOCOL_VERSION));
+  assert.ok(!protocolSupported(PROTOCOL_VERSION + 1));
+  assert.ok(!protocolSupported(0));
+  assert.ok(!protocolSupported('1'));
+  // The rule for a later protocol: current and previous.
+  assert.ok(protocolSupported(3, 4) && protocolSupported(4, 4));
+  assert.ok(!protocolSupported(2, 4) && !protocolSupported(5, 4) && !protocolSupported(3.5, 4));
+  // A release can drop the previous protocol through its manifest's protocol.min.
+  assert.ok(!protocolSupported(3, 4, 4) && protocolSupported(4, 4, 4));
+});
+
+test('an MCP server tells its agent once that a newer broker runs, and never otherwise', () => {
+  const notice = updateNotice('0.2.0');
+  assert.equal(notice(null), null, 'a broker before 0.2.0 sends no version');
+  assert.equal(notice('0.2.0'), null);
+  assert.equal(notice('0.1.9'), null, 'an older broker (after a rollback) is not news');
+  assert.equal(notice('0.3.0'), 'Overtake was updated to 0.3.0; restart this agent session to use the new tools.');
+  assert.equal(notice('0.3.0'), null, 'once');
+  assert.match(notice('0.3.1') ?? '', /0\.3\.1/);
+});
+
+test('an update waits while an agent holds a Space, also during a hand-off or a take-over', () => {
+  const a = 'agent_key_1';
+  const held: ControlSnapshot = initialControl(a);
+  assert.ok(agentHolds(held));
+  const step = (s: ControlSnapshot, e: Parameters<typeof transition>[1]) => {
+    const r = transition(s, e);
+    assert.ok(r.ok);
+    return r.state;
+  };
+  assert.ok(agentHolds(step(held, { type: 'HUMAN_PAUSE' })));
+  assert.ok(agentHolds(step(held, { type: 'AGENT_HANDOFF', agent: a })));
+  assert.ok(agentHolds(step(held, { type: 'HUMAN_TAKEOVER' })));
+  assert.ok(!agentHolds(step(held, { type: 'AGENT_RELEASE', agent: a })));
+  assert.ok(!agentHolds(step(held, { type: 'HUMAN_STOP' })));
+  assert.ok(!agentHolds(step(held, { type: 'AGENT_DISCONNECTED', agent: a })));
+  assert.ok(!agentHolds(initialControl(null)));
+});
+
+test('the overview says plainly what the updater does', () => {
+  const ago = () => '2h ago';
+  const base = { version: '0.2.0', mode: 'auto' as const, status: 'idle', lastCheck: 1, pending: null, previous: null, message: null };
+  assert.deepEqual(updateSummary(base, ago), { text: 'up to date, checked 2h ago', release: null });
+  assert.equal(updateSummary({ ...base, mode: 'off' }, ago).text, 'off (autoUpdate in ~/.overtake/settings.json)');
+  assert.equal(updateSummary({ ...base, mode: 'dev' }, ago).text, 'off: development install');
+  assert.equal(updateSummary({ ...base, mode: 'off', offReason: 'Node 24.1.0 is too old for update verification' }, ago).text, 'off (Node 24.1.0 is too old for update verification)');
+  assert.deepEqual(updateSummary({ ...base, status: 'waiting', pending: '0.3.0' }, ago),
+    { text: '0.3.0 is ready; it installs once no agent holds a Space', release: 'https://github.com/morunai/overtake/releases/tag/v0.3.0' });
+  assert.deepEqual(updateSummary({ ...base, version: '0.3.0', status: 'updated', previous: '0.2.0' }, ago),
+    { text: "updated to 0.3.0 (from 0.2.0). What's new", release: 'https://github.com/morunai/overtake/releases/tag/v0.3.0' });
+  assert.equal(updateSummary({ ...base, status: 'failed', message: 'Update failed verification: x' }, ago).text, 'Update failed verification: x');
+  assert.equal(updateSummary(null, ago).text, 'unknown until the bridge connects');
+});

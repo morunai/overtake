@@ -91,9 +91,13 @@ test('browser_type clears and reports the focused field inside iframes, with sma
 });
 
 test('snapshots include table rows inside iframes, in the viewport scope too', async () => {
+  // Run our own query so rows from the selector test cannot satisfy the wait.
+  await inFeature(`document.getElementById('search').value = 'snapshot'`);
+  await inFeature(`document.getElementById('run').click()`);
+  await A.call('browser_wait', { tabId, text: 'row 1 for snapshot' });
   for (const scope of ['viewport', 'full_page']) {
     const s = await A.call('browser_snapshot', { tabId, scope });
-    assert.match(s, /row 1 for/, `${scope}:\n${s}`);
+    assert.match(s, /row 1 for snapshot/, `${scope}:\n${s}`);
     assert.match(s, /Run remote query/, `${scope}:\n${s}`);
   }
 });
@@ -154,8 +158,10 @@ test('screenshots are in CSS pixels by default on a HiDPI page; hiDpi gives devi
       return { size: pngSize(r.content.find((c) => c.type === 'image').data), meta: JSON.parse(r.content.find((c) => c.type === 'text').text) };
     };
     const css = await shot();
-    assert.equal(css.size.width, css.meta.viewport.width);
-    assert.equal(css.size.height, css.meta.viewport.height);
+    // The whole view, with its scrollbars (meta.viewport leaves out classic ones), as clip says.
+    const view = (await A.call('browser_evaluate', { tabId, expression: '[innerWidth, innerHeight]' })).value;
+    assert.deepEqual([css.size.width, css.size.height], view);
+    assert.deepEqual([css.meta.clip.width, css.meta.clip.height], view);
     assert.equal(css.meta.scale, 1);
     const dev = await shot({ hiDpi: true });
     assert.equal(dev.meta.scale, 2);
@@ -328,10 +334,20 @@ test('every frame level is checked, scaled frames map per axis, and top-page mat
   await A.call('browser_wait', { tabId, selector: '#run' });
   await A.call('browser_click', { tabId, target: 'text=Run query' });
   assert.equal(await inFeature('runs'), 1);
-  // Many matches inside a frame do not slow down a match in the top document.
-  await A.call('browser_evaluate', { tabId, expression: `(() => { const d = document.getElementById('feature').contentDocument; for (let i = 0; i < 3000; i++) { const b = d.createElement('button'); b.textContent = 'Top button'; d.body.append(b); } return 1; })()` });
-  const r = await A.call('browser_click', { tabId, target: 'text=Top button' });
-  assert.ok(r.timingMs.resolve < 150, JSON.stringify(r.timingMs));
+  // Many matches inside a frame do not slow down a match in the top document: a match there
+  // ends the search before any frame is scanned. Counted, not timed, so a slow machine does not
+  // fail it: the text search reads a document's elements with querySelectorAll('body *').
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    const d = document.getElementById('feature').contentDocument;
+    for (let i = 0; i < 3000; i++) { const b = d.createElement('button'); b.textContent = 'Top button'; d.body.append(b); }
+    window.__frameScans = 0;
+    const all = d.querySelectorAll.bind(d);
+    d.querySelectorAll = (sel) => { if (sel === 'body *') window.__frameScans++; return all(sel); };
+    return 1;
+  })()` });
+  await A.call('browser_click', { tabId, target: 'text=Top button' });
+  const scans = await A.call('browser_evaluate', { tabId, expression: 'window.__frameScans' });
+  assert.equal(scans.value, 0, 'the frame with 3000 matches was not searched');
 });
 
 test('rotated frames are not clicked unchecked; hidden copies do not get in the way', async () => {
@@ -709,5 +725,103 @@ test('transferring and adopting a tab discards its previous touch route', async 
     await next.call('spaces_close', { spaceId: dest.spaceId }).catch(() => {});
     await A.call('spaces_close', { spaceId: source.spaceId }).catch(() => {});
     await h.browser.send('Target.detachFromTarget', { sessionId: ext });
+  }
+});
+
+test('browser_intercept rules apply inside a cross-site iframe, and are lifted there while the human drives', async () => {
+  const s = await A.call('spaces_create', { name: 'iframes intercept', url: `${SITE}/iframe-app.html` });
+  const ext = await h.extensionPage('overview.html', { background: true });
+  const frameId = async () => {
+    await A.call('browser_wait', { tabId: s.tabId, selector: 'text=Run remote query', timeoutMs: 15_000 });
+    return (await A.call('browser_frames', { tabId: s.tabId })).frames.find((f: { outOfProcess: boolean; sessionId?: string }) => f.outOfProcess && f.sessionId).frameId;
+  };
+  const fetchIn = async (fid: string) => (await A.call('browser_evaluate', { tabId: s.tabId, frameId: fid, expression: `fetch('/api/data?oopif=1').then((r) => r.text())` })).value;
+  const mocked = JSON.stringify({ message: 'mocked in the cross-site frame' });
+  try {
+    // A rule added while the frame's session exists.
+    let fid = await frameId();
+    await A.call('browser_intercept', { tabId: s.tabId, action: 'add', urlPattern: '*/api/data?oopif=*', body: mocked });
+    assert.equal(await fetchIn(fid), mocked);
+    // A frame that attaches after the rule was added.
+    await A.call('browser_navigate', { tabId: s.tabId, url: `${SITE}/iframe-app.html?again=1` });
+    fid = await frameId();
+    assert.equal(await fetchIn(fid), mocked);
+    const listed = await A.call('browser_intercept', { tabId: s.tabId, action: 'list' });
+    assert.ok(listed.rules[0].hits >= 2, JSON.stringify(listed));
+    // A new frame that makes its request as soon as it starts (a widget loading its config):
+    // the rule must be on it before then.
+    await A.call('browser_evaluate', { tabId: s.tabId, expression: `(() => { window.earlies = {}; addEventListener('message', (e) => { if (e.data && 'early' in e.data) earlies[e.data.n] = e.data.early; }); })()` });
+    for (let i = 0; i < 3; i++) {
+      await A.call('browser_evaluate', { tabId: s.tabId, expression: `(() => { const f = document.createElement('iframe'); f.src = '${REMOTE_SITE}/iframe-app-inner.html?remote=1&earlyfetch=1&n=${i}'; document.body.append(f); })()` });
+      let early: unknown = null;
+      for (let j = 0; j < 50 && early === null; j++) {
+        early = (await A.call('browser_evaluate', { tabId: s.tabId, expression: `window.earlies[${i}] ?? null` })).value;
+        if (early === null) await sleep(100);
+      }
+      assert.equal(early, mocked, `frame ${i}`);
+    }
+
+    // While the human has control, a request in the frame goes to the server instead of
+    // hanging on a rule the agent may not answer.
+    await h.humanAction(ext, 'takeover', s.spaceId);
+    const { targetInfos } = await h.browser.send<{ targetInfos: { targetId: string; type: string; url: string }[] }>('Target.getTargets');
+    // The frame of this Space (an out-of-process frame's id is its target id), not a frame with
+    // the same page in another tab.
+    const frame = targetInfos.find((x) => x.type === 'iframe' && x.targetId === fid);
+    assert.ok(frame, JSON.stringify(targetInfos.map((x) => [x.type, x.url])));
+    const { sessionId } = await h.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId: frame!.targetId, flatten: true });
+    try {
+      const got = await h.eval<string>(sessionId, `Promise.race([fetch('/api/data?oopif=1').then((r) => r.text()), new Promise((r) => setTimeout(() => r('hung'), 3000))])`);
+      assert.match(got, /hello from api/);
+    } finally {
+      await h.browser.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    }
+
+    // Given back: the rules are on the frame again; clear lifts them there too.
+    await h.humanAction(ext, 'giveback', s.spaceId);
+    let again = '';
+    for (let i = 0; i < 30 && again !== mocked; i++) {
+      again = await fetchIn(fid);
+      if (again !== mocked) await sleep(100);
+    }
+    assert.equal(again, mocked);
+    await A.call('browser_intercept', { tabId: s.tabId, action: 'clear' });
+    assert.match(await fetchIn(fid), /hello from api/);
+  } finally {
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+    await h.browser.send('Target.detachFromTarget', { sessionId: ext }).catch(() => {});
+  }
+});
+
+test('browser_intercept clear lifts the rules from a cross-site iframe that attaches while it runs', async () => {
+  const s = await A.call('spaces_create', { name: 'iframes intercept clear', url: `${SITE}/iframe-app.html` });
+  try {
+    await A.call('browser_wait', { tabId: s.tabId, selector: 'text=Run remote query', timeoutMs: 15_000 });
+    await A.call('browser_intercept', { tabId: s.tabId, action: 'add', urlPattern: '*/api/data?oopif=*', body: '{}' });
+    // A slow command holds the tab's queue, so clear waits behind it; meanwhile the page adds a
+    // cross-site frame. The frame starts with the rules the tab had, and the MCP server, which
+    // already dropped them, does not know it has them.
+    const busy = A.call('browser_cdp', { tabId: s.tabId, method: 'Runtime.evaluate', params: { awaitPromise: true, expression: `new Promise((r) => {
+      setTimeout(() => { const f = document.createElement('iframe'); f.src = '${REMOTE_SITE}/iframe-app-inner.html?remote=1&late=1'; document.body.append(f); }, 300);
+      setTimeout(r, 2500);
+    })` } });
+    await sleep(100);
+    const cleared = await A.call('browser_intercept', { tabId: s.tabId, action: 'clear' });
+    await busy;
+    assert.deepEqual(cleared.rules, []);
+    let late: { frameId: string; sessionId: string } | undefined;
+    for (let i = 0; i < 50 && !late; i++) {
+      late = (await A.call('browser_frames', { tabId: s.tabId })).frames.find((f: { url: string; sessionId?: string }) => f.sessionId && f.url.includes('late=1'));
+      if (!late) await sleep(100);
+    }
+    assert.ok(late, 'the late frame attached');
+    const { latestSeq } = await A.call('browser_events', { tabId: s.tabId, limit: 1 });
+    const got = (await A.call('browser_evaluate', { tabId: s.tabId, frameId: late!.frameId, expression: `fetch('/api/data?oopif=late').then((r) => r.text())` })).value;
+    assert.match(got, /hello from api/);
+    // Nothing paused there: no rule is left on the frame.
+    const { events } = await A.call('browser_events', { tabId: s.tabId, methodPrefix: 'Fetch.requestPaused', sinceSeq: latestSeq });
+    assert.deepEqual(events.map((e: { sessionId?: string }) => e.sessionId), []);
+  } finally {
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
   }
 });
