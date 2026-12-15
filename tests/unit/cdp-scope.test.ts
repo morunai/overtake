@@ -216,6 +216,10 @@ function sourceFiles(dir: string): string[] {
 test('cdp known methods: every command literal in the engine is in the known list (string literals only)', () => {
   const root = join(import.meta.dirname, '..', '..');
   const domains = new Set([...KNOWN_CDP_METHODS].map((m) => m.split('.')[0]));
+  // The filter comes from the list itself, so pin the domains the engine depends on.
+  for (const d of ['Runtime', 'Debugger', 'Profiler', 'HeapProfiler', 'Page', 'Network', 'Input', 'DOM', 'Emulation', 'Performance', 'Target', 'Fetch']) {
+    assert.ok(domains.has(d), `${d} is missing from the known list`);
+  }
   const files = [...sourceFiles(join(root, 'extension', 'src')), ...sourceFiles(join(root, 'mcp')), ...sourceFiles(join(root, 'shared'))]
     .filter((f) => !/cdp-known-methods\.ts$|cdp-policy\.ts$/.test(f));
   const seen = new Set<string>();
