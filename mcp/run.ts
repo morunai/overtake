@@ -1,9 +1,10 @@
 // browser_run: run a whole flow from one script, so the agent is in the loop only at the start
 // and the end. The script runs in a child Node process (run-worker.ts) started under the Node
 // permission model (no file, child process or worker access, empty environment, and no network
-// on Node 25 or later); each API call comes back here over JSON IPC and goes through the same
-// Engine methods as the tools (real input, top-hit checks, settle). The child's stdout is never
-// the MCP transport: it is a pipe that is drained and dropped.
+// on Node 25 or later); each API call comes back here as a line of JSON on the child's stdout
+// and goes through the same Engine methods as the tools (real input, top-hit checks, settle).
+// There is no Node IPC channel: Node acts on some IPC messages itself, before any check here.
+// Values cross as JSON: a property set to undefined arrives absent, and NaN or Infinity as null.
 //
 // Stops:
 // - A hard stop (USER_IN_CONTROL, STOPPED, SPACE_CLOSED, ...) kills the child at once,
@@ -15,7 +16,7 @@
 //   without awaiting its calls still has them run before success is reported.
 // - Other errors are thrown into the script, which may catch them; if it does not, the run
 //   fails with the step, the script line and a snapshot of the page.
-import { fork, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { openSync, fstatSync, readSync, closeSync, realpathSync, constants } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -93,11 +94,36 @@ export interface RunOutcome {
   lastActionAt?: number;
 }
 
-// Children that are alive; killed when the server exits so none outlives it.
+// Script processes (and their watchdogs) that are alive; killed when the server exits.
 const liveChildren = new Set<ChildProcess>();
 process.on('exit', () => {
   for (const c of liveChildren) c.kill('SIGKILL');
 });
+
+// Flags of the script process. node:sqlite opens files without asking the permission model, so
+// it is switched off; trace files (written to the working folder on some Node 24 releases) go
+// nowhere.
+export const SANDBOX_FLAGS = ['--permission', '--no-experimental-sqlite', '--trace-event-file-pattern=/dev/null', '--max-old-space-size=256'];
+// A message from the script process longer than this fails the run (it would otherwise be held
+// in the server's memory however large it grows).
+const MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
+
+/** Kills `pid` when this server dies, even by SIGKILL. A script stuck in a synchronous loop
+ *  never runs its own exit-on-disconnect code, so the kill has to come from outside: a shell
+ *  waits on a pipe that only this process holds open, and its read ends when this process is
+ *  gone. The server kills the watchdog itself when the run ends. */
+function watchdog(pid: number): ChildProcess | null {
+  try {
+    const w = spawn('/bin/sh', ['-c', 'read _; kill -9 "$1" 2>/dev/null', 'overtake-run-watchdog', String(pid)], { stdio: ['pipe', 'ignore', 'ignore'], env: {} });
+    w.on('error', () => liveChildren.delete(w));
+    w.stdin?.on('error', () => {});
+    liveChildren.add(w);
+    w.once('exit', () => liveChildren.delete(w));
+    return w;
+  } catch {
+    return null;
+  }
+}
 
 const MAX_LOGS = 200;
 const MAX_TRAIL = 40;
@@ -113,7 +139,7 @@ function short(v: unknown, n = 60): string {
 }
 
 type Opts = Record<string, unknown> | undefined;
-type Call = { id: number; op: string; args?: unknown[]; line?: number };
+type Call = { id: number; op: string; args?: unknown[]; undef?: number[]; line?: number };
 type Where = { step?: number; op?: string; line?: number };
 
 export async function runScript(engine: Engine, client: BrokerClient, o: RunOptions): Promise<RunOutcome> {
@@ -210,12 +236,11 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
   let worker: ChildProcess;
   try {
     const workerPath = realpathSync(fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './run-worker.ts' : './run-worker.mjs', import.meta.url)));
-    worker = fork(workerPath, [], {
-      execPath: process.execPath,
-      execArgv: ['--permission', '--max-old-space-size=256'],
-      env: {},
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      serialization: 'json',
+    worker = spawn(process.execPath, [...SANDBOX_FLAGS, workerPath], {
+      // Empty, and NODE_V8_COVERAGE set to undefined: Node copies that one variable from this
+      // process into a child's environment unless the environment names it.
+      env: { NODE_V8_COVERAGE: undefined },
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (e) {
     unsubscribe();
@@ -224,10 +249,16 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
   liveChildren.add(worker);
   worker.once('exit', () => liveChildren.delete(worker));
   worker.once('error', () => liveChildren.delete(worker));
-  worker.stdout?.resume(); // drained and dropped, never parsed
-  worker.stderr?.resume();
+  const guard = worker.pid ? watchdog(worker.pid) : null;
+  // Only the start of stderr is kept, to explain a process that could not start.
+  let stderr = '';
+  worker.stderr!.setEncoding('utf8');
+  worker.stderr!.on('data', (d: string) => {
+    if (stderr.length < 2000) stderr += d;
+  });
+  worker.stdin!.on('error', () => {}); // the process died: its exit fails the run
   const send = (m: object) => {
-    if (worker.connected) worker.send(m, () => {});
+    if (worker.stdin!.writable) worker.stdin!.write(`${JSON.stringify(m)}\n`);
   };
   status('Running a script', true);
 
@@ -246,6 +277,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       clearTimeout(timer);
       unsubscribe();
       worker.kill('SIGKILL');
+      guard?.kill('SIGKILL');
       resolve({ ...r, steps, ms: Date.now() - t0, logs, trail: trail.slice(-MAX_TRAIL), lastActionAt });
     };
     const hardStop = (code: string, message: string, where: Where = active ?? {}) =>
@@ -260,8 +292,9 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     const runOne = async (m: Call) => {
       const n = ++steps;
       if (n > o.maxSteps) return fail({ code: 'STEP_LIMIT', message: `The script went over maxSteps (${o.maxSteps}).`, step: n, op: m.op, line: m.line });
-      // JSON carries undefined as null: give the ops the undefined they were written for.
-      const args = (Array.isArray(m.args) ? m.args : []).map((a) => (a === null ? undefined : a));
+      // JSON carries an undefined argument as null; the child lists which ones were undefined.
+      const args = Array.isArray(m.args) ? [...m.args] : [];
+      for (const i of m.undef ?? []) args[i] = undefined;
       const detail = args.length ? short(args.filter((a) => a !== undefined && a !== null).slice(0, 2).map((a) => short(a, 40)).join(' ')) : undefined;
       const where: Where = { step: n, op: m.op, line: m.line };
       active = { ...where, started: Date.now() };
@@ -295,18 +328,20 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     };
 
     // The child runs script code: treat every message as untrusted and check its shape.
-    worker.on('message', (m: unknown) => {
+    const onMessage = (m: unknown) => {
       if (ended) return;
       try {
-        const msg = (m ?? {}) as Record<string, unknown>;
+        const msg = (m !== null && typeof m === 'object' ? m : {}) as Record<string, unknown>;
         if (msg.type === 'log') {
           if (logs.length < MAX_LOGS) logs.push(String(msg.text).slice(0, 2000));
           else if (logs.length === MAX_LOGS) logs.push('(more logs dropped)');
         } else if (msg.type === 'call') {
-          if (!Number.isSafeInteger(msg.id) || typeof msg.op !== 'string' || (msg.args !== undefined && !Array.isArray(msg.args)) || (msg.line !== undefined && typeof msg.line !== 'number')) {
+          const nArgs = Array.isArray(msg.args) ? msg.args.length : 0;
+          const undefOk = msg.undef === undefined || (Array.isArray(msg.undef) && msg.undef.every((i) => Number.isSafeInteger(i) && i >= 0 && i < nArgs));
+          if (!Number.isSafeInteger(msg.id) || typeof msg.op !== 'string' || (msg.args !== undefined && !Array.isArray(msg.args)) || !undefOk || (msg.line !== undefined && typeof msg.line !== 'number')) {
             return fail({ code: ErrorCode.INTERNAL, message: 'The script process sent a malformed call.' });
           }
-          queue.push({ id: msg.id as number, op: msg.op, args: msg.args as unknown[] | undefined, line: msg.line as number | undefined });
+          queue.push({ id: msg.id as number, op: msg.op, args: msg.args as unknown[] | undefined, undef: msg.undef as number[] | undefined, line: msg.line as number | undefined });
           // A burst may exceed maxSteps (the first calls still run, the rest are dropped at the limit);
           // this only bounds memory against a flood.
           if (queue.length > o.maxSteps + 1000) return fail({ code: 'STEP_LIMIT', message: `The script went over maxSteps (${o.maxSteps}).`, step: steps + queue.length, op: msg.op });
@@ -332,9 +367,38 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       } catch (e) {
         fail({ code: ErrorCode.INTERNAL, message: (e as Error).message });
       }
+    };
+    // One JSON message per line on the child's stdout.
+    let parts: string[] = [];
+    let partial = 0;
+    worker.stdout!.setEncoding('utf8');
+    worker.stdout!.on('data', (chunk: string) => {
+      let from = 0;
+      for (let i = chunk.indexOf('\n'); i >= 0 && !ended; i = chunk.indexOf('\n', from)) {
+        parts.push(chunk.slice(from, i));
+        const line = parts.join('');
+        parts = [];
+        partial = 0;
+        from = i + 1;
+        let m: unknown;
+        try {
+          m = JSON.parse(line);
+        } catch {
+          return fail({ code: ErrorCode.INTERNAL, message: 'The script process sent a message that is not JSON.' });
+        }
+        onMessage(m);
+      }
+      if (ended || from === chunk.length) return;
+      parts.push(chunk.slice(from));
+      partial += chunk.length - from;
+      if (partial > MAX_MESSAGE_CHARS) fail({ code: ErrorCode.INTERNAL, message: `The script process sent a message over ${MAX_MESSAGE_CHARS} characters.` });
     });
     worker.on('error', (e: Error) => fail({ code: 'SCRIPT_ERROR', message: e.message, ...(active ?? { step: steps }) }));
-    worker.on('exit', (code, signal) => fail({ code: 'SCRIPT_ERROR', message: `The script process exited (${code ?? signal}).`, ...(active ?? { step: steps }) }));
+    // On close, not exit: by then every line the child wrote has been read.
+    worker.on('close', (code, signal) => {
+      const why = /SANDBOX_UNAVAILABLE[^\n]*|bad option[^\n]*/.exec(stderr)?.[0];
+      fail({ code: why ? 'SANDBOX_UNAVAILABLE' : 'SCRIPT_ERROR', message: `The script process exited (${code ?? signal})${why ? `: ${why}` : ''}.`, ...(active ?? { step: steps }) });
+    });
     send({ type: 'start', code: o.code, filename: o.filename, args: o.args ?? null });
   });
 

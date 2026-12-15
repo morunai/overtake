@@ -1,50 +1,72 @@
-// browser_run scripts run in a child process under the Node permission model. These tests fork
+// browser_run scripts run in a child process under the Node permission model. These tests start
 // run-worker.ts with a fake parent and check what a script can and cannot reach.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
-import { mkdtempSync, writeFileSync, symlinkSync, mkdirSync, copyFileSync, rmSync, realpathSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, writeFileSync, symlinkSync, mkdirSync, copyFileSync, rmSync, realpathSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runScript } from '../../mcp/run.ts';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runScript, SANDBOX_FLAGS } from '../../mcp/run.ts';
 
 const WORKER = realpathSync(fileURLToPath(new URL('../../mcp/run-worker.ts', import.meta.url)));
+const RUN_TS = fileURLToPath(new URL('../../mcp/run.ts', import.meta.url));
 const nodeMajor = Number(process.versions.node.split('.')[0]);
 
 type Msg = Record<string, any>;
 
 /** Start the worker like run.ts does, run `code`, answer calls with `reply`, return the end message. */
-function runInChild(code: string, opts: { path?: string; flags?: string[]; reply?: (m: Msg) => unknown } = {}) {
+function runInChild(code: string, opts: { path?: string; flags?: string[]; cwd?: string; reply?: (m: Msg) => unknown } = {}) {
   return new Promise<{ end?: Msg; logs: string[]; exit?: number | null; stderr: string }>((resolve) => {
-    const child = fork(opts.path ?? WORKER, [], {
-      execPath: process.execPath,
-      execArgv: opts.flags ?? ['--permission', '--max-old-space-size=256'],
-      env: {},
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      serialization: 'json',
-    });
+    const child = spawn(process.execPath, [...(opts.flags ?? SANDBOX_FLAGS), opts.path ?? WORKER], { env: {}, cwd: opts.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const send = (m: object) => child.stdin.write(`${JSON.stringify(m)}\n`);
+    child.stdin.on('error', () => {});
     const logs: string[] = [];
     let stderr = '';
+    let out = '';
     let end: Msg | undefined;
-    child.stderr!.on('data', (d) => (stderr += d));
-    child.stdout!.resume();
+    child.stderr.on('data', (d) => (stderr += d));
     const timer = setTimeout(() => child.kill('SIGKILL'), 20000);
-    child.on('message', (m: Msg) => {
-      if (m.type === 'log') logs.push(m.text);
-      else if (m.type === 'call') child.send({ type: 'reply', id: m.id, ok: true, value: opts.reply ? opts.reply(m) : null });
-      else if (m.type === 'done' || m.type === 'fail') {
-        end = m;
-        child.kill('SIGKILL');
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d: string) => {
+      out += d;
+      for (let i = out.indexOf('\n'); i >= 0; i = out.indexOf('\n')) {
+        const m = JSON.parse(out.slice(0, i)) as Msg;
+        out = out.slice(i + 1);
+        if (m.type === 'log') logs.push(m.text);
+        else if (m.type === 'call') send({ type: 'reply', id: m.id, ok: true, value: opts.reply ? opts.reply(m) : null });
+        else if (m.type === 'done' || m.type === 'fail') {
+          end = m;
+          child.kill('SIGKILL');
+        }
       }
     });
-    child.on('exit', (exit) => {
+    child.on('close', (exit) => {
       clearTimeout(timer);
       resolve({ end, logs, exit, stderr });
     });
-    child.send({ type: 'start', code, filename: 'test.js', args: null });
+    send({ type: 'start', code, filename: 'test.js', args: null });
   });
 }
+
+const fakeEngine = (extra: Record<string, unknown> = {}): any => ({
+  spaceOf: async () => 1,
+  subscribe: () => () => {},
+  listSpaces: async () => [],
+  controlLost: () => null,
+  pageInfo: async () => ({ url: 'https://x.test/' }),
+  ...extra,
+});
+const fakeClient: any = { request: async () => ({}) };
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 // A script that escapes the vm: log is a host function, so its constructor is the host Function.
 const HOST = `const process = log.constructor('return process')();`;
@@ -75,11 +97,13 @@ test('arguments that JSON would change are rejected before they are sent', async
   assert.deepEqual(r.end?.value, ['BAD_REQUEST', 'BAD_REQUEST', 'BAD_REQUEST']);
 });
 
-test('the worker refuses to run without the permission model', async () => {
-  const r = await runInChild(`return 1;`, { flags: [] });
-  assert.equal(r.end, undefined);
-  assert.notEqual(r.exit, 0);
-  assert.match(r.stderr, /SANDBOX_UNAVAILABLE/);
+test('the worker refuses to run without the permission model, or with node:sqlite on', async () => {
+  for (const flags of [[], ['--permission']]) {
+    const r = await runInChild(`return 1;`, { flags });
+    assert.equal(r.end, undefined, flags.join(' '));
+    assert.notEqual(r.exit, 0);
+    assert.match(r.stderr, /SANDBOX_UNAVAILABLE/);
+  }
 });
 
 test('an escaped script cannot read files', async () => {
@@ -139,14 +163,8 @@ test('the worker starts through a symlinked folder once the path is resolved', a
 });
 
 test('runScript runs a script through the child and an escape attempt gets no access', async () => {
-  const engine: any = {
-    spaceOf: async () => 1,
-    subscribe: () => () => {},
-    listSpaces: async () => [],
-    controlLost: () => null,
-    pageInfo: async () => ({ url: 'https://x.test/' }),
-  };
-  const client: any = { request: async () => ({}) };
+  const engine = fakeEngine();
+  const client = fakeClient;
   const dir = mkdtempSync(join(tmpdir(), 'ovt-sbx-'));
   const secret = join(dir, 's.txt');
   writeFileSync(secret, 'TOPSECRET');
@@ -168,4 +186,143 @@ test('runScript fails the run when the script floods calls past maxSteps', async
   const r = await runScript(engine, client, { tabId: 1, code: `for (let i = 0; i < 100; i++) url(); await sleep(1);`, filename: 'a.js', timeoutMs: 20000, maxSteps: 5 });
   assert.equal(r.ok, false);
   assert.equal(r.error?.code, 'STEP_LIMIT');
+});
+
+test('an escaped script cannot open files through node:sqlite', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ovt-sbx-'));
+  try {
+    const db = join(dir, 'made.db');
+    const r = await runInChild(`${HOST}
+      try { new (process.getBuiltinModule('node:sqlite').DatabaseSync)(${JSON.stringify(db)}); return 'opened'; } catch (e) { return e.code || e.message; }`);
+    assert.equal(r.end?.type, 'done');
+    assert.notEqual(r.end?.value, 'opened');
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an escaped script cannot write trace files', async () => {
+  // Some Node 24 releases let trace_events run under the permission model; the files would
+  // land in the working folder.
+  const dir = mkdtempSync(join(tmpdir(), 'ovt-sbx-'));
+  try {
+    const r = await runInChild(`${HOST}
+      try {
+        const t = process.getBuiltinModule('node:trace_events').createTracing({ categories: ['node.perf'] });
+        t.enable();
+        process.getBuiltinModule('node:perf_hooks').performance.mark('m');
+        await new Promise((r) => process.getBuiltinModule('node:timers').setTimeout(r, 200));
+        t.disable();
+      } catch {}
+      return 1;`, { cwd: dir });
+    assert.equal(r.end?.value, 1);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an escaped script cannot signal other processes', async () => {
+  const r = await runInChild(`${HOST}
+    const os = process.getBuiltinModule('node:os');
+    const out = [];
+    for (const f of [() => process.kill(process.ppid, 0), () => process._kill(process.ppid, 0), () => os.setPriority(process.ppid, 19)]) {
+      try { f(); out.push('ran'); } catch (e) { out.push(e.code); }
+    }
+    return out;`);
+  assert.deepEqual(r.end?.value, ['ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED']);
+});
+
+test('arguments keep null and undefined apart', async () => {
+  const seen: unknown[] = [];
+  const engine = fakeEngine({
+    type: async (_tab: number, o: { target?: string; text: string }) => (seen.push(o.text), { typed: true }),
+    navigate: async (_tab: number, _url: string, opts: unknown) => (seen.push(opts), {}),
+  });
+  const r = await runScript(engine, fakeClient, { tabId: 1, code: `await fill('#a', null); await fill('#a', undefined); await navigate('u', null); await navigate('u');`, filename: 'a.js', timeoutMs: 20000, maxSteps: 50 });
+  assert.equal(r.ok, true, JSON.stringify(r.error));
+  // fill passes String(text) on, as it did when null arrived as null; navigate gets {} for both.
+  assert.deepEqual(seen, ['null', 'undefined', {}, {}]);
+});
+
+test('the script process does not inherit NODE_V8_COVERAGE', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ovt-sbx-cov-'));
+  const before = process.env.NODE_V8_COVERAGE;
+  process.env.NODE_V8_COVERAGE = dir;
+  try {
+    const r = await runScript(fakeEngine(), fakeClient, { tabId: 1, code: `${HOST} return Object.keys(process.env);`, filename: 'a.js', timeoutMs: 20000, maxSteps: 50 });
+    assert.equal(r.ok, true, JSON.stringify(r.error));
+    assert.ok(!(r.result as string[]).includes('NODE_V8_COVERAGE'));
+  } finally {
+    if (before === undefined) delete process.env.NODE_V8_COVERAGE;
+    else process.env.NODE_V8_COVERAGE = before;
+  }
+  // The child was killed, so it wrote no coverage; give a late writer a moment anyway.
+  await new Promise((r) => setTimeout(r, 200));
+  try {
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('messages Node would act on itself are just bad messages, and the server keeps running', async () => {
+  // With a Node IPC channel, this message made the parent throw an internal assertion.
+  const code = `${HOST}
+    try { process.send?.({ cmd: 'NODE_HANDLE_ACK' }); } catch {}
+    process.stdout.write(JSON.stringify({ cmd: 'NODE_HANDLE_ACK' }) + '\\n');
+    await url();`;
+  const r = await runScript(fakeEngine(), fakeClient, { tabId: 1, code, filename: 'a.js', timeoutMs: 20000, maxSteps: 50 });
+  assert.equal(r.ok, false);
+  assert.equal(r.error?.code, 'INTERNAL');
+  assert.match(r.error!.message, /unknown message/);
+});
+
+test('a message that never ends fails the run instead of filling the server memory', async () => {
+  const code = `${HOST}
+    const chunk = 'x'.repeat(1 << 20);
+    for (let i = 0; i < 80; i++) process.stdout.write(chunk);
+    await new Promise(() => {});`;
+  const r = await runScript(fakeEngine(), fakeClient, { tabId: 1, code, filename: 'a.js', timeoutMs: 5000, maxSteps: 50 });
+  assert.equal(r.ok, false);
+  assert.equal(r.error?.code, 'INTERNAL');
+  assert.match(r.error!.message, /over \d+ characters/);
+});
+
+test('a script stuck in a loop dies with a server that is killed hard', async () => {
+  // A server process that starts a run whose script reports its pid, then loops forever.
+  const server = `
+    import { runScript } from ${JSON.stringify(pathToFileURL(RUN_TS).href)};
+    const engine = { spaceOf: async () => 1, subscribe: () => () => {}, listSpaces: async () => [], controlLost: () => null };
+    await runScript(engine, { request: async () => ({}) }, {
+      tabId: 1, filename: 'a.js', timeoutMs: 600000, maxSteps: 50,
+      code: "const p = log.constructor('return process')(); await step(String(p.pid)); for (;;) {}",
+      onStep: async (title) => { process.stdout.write('PID ' + title + '\\\\n'); return {}; },
+    });`;
+  const parent = spawn(process.execPath, ['--input-type=module', '-e', server], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let pid = 0;
+  try {
+    pid = await new Promise<number>((resolve, reject) => {
+      let out = '';
+      parent.stdout.on('data', (d) => {
+        out += d;
+        const m = /PID (\d+)/.exec(out);
+        if (m) resolve(Number(m[1]));
+      });
+      parent.on('exit', () => reject(new Error(`server exited early: ${out}`)));
+      setTimeout(() => reject(new Error('no pid')), 15000).unref();
+    });
+    // Let the script enter its loop, then kill the server the way a client does.
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(alive(pid), 'the script process runs');
+    parent.kill('SIGKILL');
+    const until = Date.now() + 5000;
+    while (alive(pid) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(!alive(pid), 'the script process outlived the server');
+  } finally {
+    parent.kill('SIGKILL');
+    if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+  }
 });

@@ -1,22 +1,26 @@
 // Child-process side of browser_run. The script runs here, in a vm context that holds only the
-// script API; every API call is sent over IPC to the MCP server, which runs it through the same
-// Engine paths the tools use. The server kills this process at any time (hard stop, timeout,
-// step limit), so a script cannot keep running after the human takes over.
+// script API; every API call is sent to the MCP server, which runs it through the same Engine
+// paths the tools use. The server kills this process at any time (hard stop, timeout, step
+// limit), so a script cannot keep running after the human takes over.
 // The vm context only scopes what the script sees; it is not a security boundary (a script can
 // reach the process object through the API functions). The boundary is the process itself: the
 // server starts it with --permission, so it has no file, child process or worker access and an
 // empty environment (and no network on Node 25 or later). It refuses to run without that.
+//
+// Messages are one JSON object per line: the server writes to our stdin, we write to stdout.
+// There is no Node IPC channel, so nothing here can send the server Node's internal messages.
 import vm from 'node:vm';
 
 type Start = { type: 'start'; code: string; filename: string; args: unknown };
 type Reply = { type: 'reply'; id: number; ok: boolean; value?: unknown; error?: { code: string; message: string; step?: number; op?: string; line?: number } };
 
 // Fail closed: without the permission model, a script that escapes the vm would have the
-// server's full access.
+// server's full access. node:sqlite opens files without asking the permission model, so it
+// must be switched off (--no-experimental-sqlite) as well.
 function sandboxed(): boolean {
   try {
     const perm = process.permission;
-    return !!perm && !perm.has('fs.read') && !perm.has('fs.write') && !perm.has('child');
+    return !!perm && !perm.has('fs.read') && !perm.has('fs.write') && !perm.has('child') && !perm.has('worker') && process.getBuiltinModule('node:sqlite') === undefined;
   } catch {
     return false;
   }
@@ -25,10 +29,25 @@ if (!sandboxed()) {
   process.stderr.write('SANDBOX_UNAVAILABLE: the script process was not started with the permission model.\n');
   process.exit(3);
 }
+// The permission model does not cover signals: without this, an escaped script could signal any
+// process of the user (the MCP server, the browser) or lower its priority.
+{
+  const denied = () => {
+    const e = new Error('Access to this API has been restricted') as Error & { code: string };
+    e.code = 'ERR_ACCESS_DENIED';
+    throw e;
+  };
+  const os = process.getBuiltinModule('node:os');
+  for (const [obj, key] of [[process, 'kill'], [process, '_kill'], [os, 'setPriority']] as const) {
+    Object.defineProperty(obj, key, { value: denied, writable: false, configurable: false });
+  }
+}
 const send = (m: object) => {
-  if (process.connected) process.send!(m);
+  process.stdout.write(`${JSON.stringify(m)}\n`);
 };
-process.on('disconnect', () => process.exit(0));
+// The server is gone (or closed our input): nothing more to do.
+process.stdout.on('error', () => process.exit(0));
+process.stdin.on('end', () => process.exit(0));
 const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void; line?: number }>();
 let seq = 0;
 let filename = 'script.js';
@@ -60,7 +79,9 @@ function lineOf(stack: string | undefined): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
-/** Reject what JSON would silently change or drop: functions, symbols, BigInt, cycles. */
+/** Reject what JSON cannot carry at all: functions, symbols, BigInt, cycles. Other differences
+ *  are accepted: an undefined argument is sent as such (see call), an undefined property is
+ *  dropped (the same as an absent option), and NaN or Infinity become null. */
 function checkSendable(v: unknown, seen = new Set<object>()): void {
   const t = typeof v;
   if (t === 'function' || t === 'symbol' || t === 'bigint') throw new Error(`a ${t} cannot be sent`);
@@ -77,7 +98,9 @@ function call(op: string, ...args: unknown[]): Promise<unknown> {
   return new Promise((resolve, reject) => {
     try {
       checkSendable(args);
-      send({ type: 'call', id, op, args, line });
+      // JSON turns an undefined argument into null: say which ones were undefined.
+      const undef = args.flatMap((a, i) => (a === undefined ? [i] : []));
+      send({ type: 'call', id, op, args, line, ...(undef.length ? { undef } : {}) });
     } catch (e) {
       // Not JSON (a function in the options, say): fail this call, nothing is pending.
       const err = new Error(`Bad arguments to ${op}: ${(e as Error).message}`) as Error & { code: string; line?: number };
@@ -186,7 +209,7 @@ function fail(e: unknown) {
   });
 }
 
-process.on('message', (m: Start | Reply) => {
+function onMessage(m: Start | Reply) {
   if (m.type === 'start') return start(m);
   if (m.type === 'reply') {
     const p = pending.get(m.id);
@@ -203,4 +226,19 @@ process.on('message', (m: Start | Reply) => {
       p.reject(e);
     }
   }
+}
+
+// Only the server writes to stdin.
+let parts: string[] = [];
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk: string) => {
+  let from = 0;
+  for (let i = chunk.indexOf('\n'); i >= 0; i = chunk.indexOf('\n', from)) {
+    parts.push(chunk.slice(from, i));
+    const line = parts.join('');
+    parts = [];
+    from = i + 1;
+    if (line) onMessage(JSON.parse(line) as Start | Reply);
+  }
+  if (from < chunk.length) parts.push(chunk.slice(from));
 });
