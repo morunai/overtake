@@ -36,12 +36,12 @@ export function writeMirror(choice: Choice) {
   } catch { /* storage may be unavailable; the stored choice still applies on the next async read */ }
 }
 
-/** Read the stored choice; a failed read is Auto. */
-export async function loadChoice(): Promise<Choice> {
+/** Read the stored choice: Auto when none is stored, null when the read fails (keep what is shown). */
+export async function loadChoice(): Promise<Choice | null> {
   try {
     const r = await chrome.storage.local.get(STORAGE_KEY);
     return parseChoice(r[STORAGE_KEY]);
   } catch {
-    return 'auto';
+    return null;
   }
 }

@@ -90,3 +90,26 @@ test('an unknown stored value is treated as Auto', async () => {
   await reload();
   assert.deepEqual(await theme(), { theme: 'dark', choice: 'auto', bg: DARK_BG, checked: 'auto' });
 });
+
+test('arrow keys move the choice inside the group', async () => {
+  await store(null);
+  await system('dark');
+  await reload();
+  await h.eval(ext, `document.querySelector('[data-theme-choice=auto]').focus()`);
+  await h.browser.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 }, ext);
+  await h.browser.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 }, ext);
+  await sleep(300);
+  assert.equal((await theme()).choice, 'light');
+  assert.equal(await h.eval(ext, `document.activeElement?.dataset.themeChoice`), 'light');
+});
+
+test('a failed save puts the previous choice back', async () => {
+  await store('dark');
+  await system('light');
+  await reload();
+  await h.eval(ext, `chrome.storage.local.set = () => Promise.reject(new Error('quota'))`);
+  await h.eval(ext, `document.querySelector('[data-theme-choice=light]').click()`);
+  await sleep(300);
+  assert.equal((await theme()).choice, 'dark', 'reverted');
+  assert.equal(await h.eval(ext, `localStorage.getItem('overviewTheme')`), 'dark', 'the local copy matches the stored choice');
+});

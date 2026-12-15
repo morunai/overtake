@@ -1,7 +1,7 @@
 // Spaces overview: one bordered card per Space in a stable order (preview, who and what,
 // the actions that fit its state), filters for the Spaces that need the user, a New Space
 // tile, and an empty state that walks through setup.
-import { apply, loadChoice, parseChoice, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
+import { apply, loadChoice, parseChoice, readMirror, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
 import { human, identityOf, el, activeTab, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
@@ -441,16 +441,34 @@ let themeChoice: Choice = 'auto';
 function showTheme(c: Choice) {
   themeChoice = c;
   apply(document.documentElement, c, systemDark.matches);
-  for (const b of $('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')) b.setAttribute('aria-checked', String(b.dataset.themeChoice === c));
+  for (const b of $('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')) {
+    const on = b.dataset.themeChoice === c;
+    b.setAttribute('aria-checked', String(on));
+    b.tabIndex = on ? 0 : -1;
+  }
 }
-for (const b of $('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')) {
-  b.addEventListener('click', () => {
-    const c = parseChoice(b.dataset.themeChoice);
-    showTheme(c);
-    writeMirror(c);
-    chrome.storage.local.set({ [STORAGE_KEY]: c }).catch((e) => flash((e as Error).message));
+function pickTheme(c: Choice) {
+  const before = themeChoice;
+  showTheme(c);
+  writeMirror(c);
+  // A failed save puts the previous choice (and its local copy) back, so the page never
+  // shows a choice that will not survive a reload.
+  chrome.storage.local.set({ [STORAGE_KEY]: c }).catch((e) => {
+    showTheme(before);
+    writeMirror(before);
+    flash((e as Error).message);
   });
 }
+const themeButtons = [...$('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')];
+for (const b of themeButtons) b.addEventListener('click', () => pickTheme(parseChoice(b.dataset.themeChoice)));
+$('theme').addEventListener('keydown', (e) => {
+  const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+  if (!step) return;
+  e.preventDefault();
+  const next = themeButtons[(themeButtons.findIndex((b) => b.dataset.themeChoice === themeChoice) + step + themeButtons.length) % themeButtons.length];
+  pickTheme(parseChoice(next.dataset.themeChoice));
+  next.focus();
+});
 systemDark.addEventListener('change', () => showTheme(themeChoice));
 chrome.storage.onChanged.addListener((ch, area) => {
   if (area === 'local' && ch[STORAGE_KEY]) {
@@ -459,7 +477,8 @@ chrome.storage.onChanged.addListener((ch, area) => {
     showTheme(c);
   }
 });
-void loadChoice().then(showTheme);
+void loadChoice().then((c) => { if (c) showTheme(c); });
+showTheme(readMirror() ?? 'auto');
 $('newTop').addEventListener('click', () => void newSpace());
 $('newEmpty').addEventListener('click', () => void newSpace());
 document.addEventListener('click', (e) => {
@@ -583,7 +602,7 @@ function columns(): number {
 
 document.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement;
-  if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.closest('[role="tablist"]')) return;
+  if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.closest('[role="tablist"], [role="radiogroup"]')) return;
   const list = ordered().filter((s) => matches(s, filter));
   const i = list.findIndex((s) => s.spaceId === selected);
   const move = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: columns(), ArrowUp: -columns() }[e.key];

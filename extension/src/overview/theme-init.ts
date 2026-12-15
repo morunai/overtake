@@ -1,6 +1,7 @@
 // Classic script in <head>: sets the theme before first paint. A copy of the stored choice in
-// localStorage applies synchronously. Without one (first run), the page stays hidden until
-// chrome.storage.local answers, so a stored Light choice never flashes dark.
+// localStorage applies synchronously. Without one (first run, or cleared site data) the page
+// is hidden until chrome.storage.local answers; meanwhile it uses the system theme, which is
+// right for everyone on Auto.
 import { apply, loadChoice, readMirror, writeMirror } from './theme.ts';
 
 const root = document.documentElement;
@@ -10,10 +11,12 @@ apply(root, mirror ?? 'auto', dark.matches);
 if (mirror === null) {
   root.classList.add('theme-pending');
   const done = () => root.classList.remove('theme-pending');
-  setTimeout(done, 500);
+  setTimeout(done, 2000);
   void loadChoice().then((c) => {
-    apply(root, c, dark.matches);
-    writeMirror(c);
+    if (c) {
+      apply(root, c, dark.matches);
+      writeMirror(c);
+    }
     done();
   });
 }
