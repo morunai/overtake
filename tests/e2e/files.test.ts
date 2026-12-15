@@ -2,7 +2,8 @@
 // and popups opened by agent clicks.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
 import { Harness, envPort, sleep, startSite, type Agent } from './harness.ts';
@@ -18,23 +19,31 @@ let A: Agent;
 let spaceId: number;
 let tabId: number;
 let dir: string;
+let fakeHome: string;
 
 before(async () => {
   server = await startSite(PORT, 'E2E_FILES_PORT');
   await h.start();
-  dir = join(h.home, 'files');
+  // Not under the Overtake home: files there are the state folder, which agents cannot read or write.
+  dir = mkdtempSync(join(tmpdir(), 'overtake-files-'));
+  fakeHome = mkdtempSync(join(tmpdir(), 'overtake-fakehome-'));
+  mkdirSync(join(fakeHome, '.config'), { recursive: true });
+  writeFileSync(join(fakeHome, '.config', 'secret'), 's');
   mkdirSync(join(dir, 'dl'), { recursive: true });
   writeFileSync(join(dir, 'a.txt'), 'alpha\n');
   writeFileSync(join(dir, 'b.txt'), 'bravo\n');
   // The harness plays the user's browser settings: downloads go to a throwaway folder,
   // never the real ~/Downloads. (Agents cannot change this; the policy denies it.)
   await h.browser.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: join(dir, 'dl') });
-  A = await h.agent('files');
+  // HOME is a throwaway folder, so the host path rules see a home with a dot-folder in it.
+  A = await h.agent('files', h.home, { HOME: fakeHome });
   ({ spaceId, tabId } = await A.call('spaces_create', { name: 'files', url: `${SITE}/files.html` }));
   await A.call('browser_wait', { tabId, selector: '#choose' });
 });
 after(async () => {
   await h.stop();
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(fakeHome, { recursive: true, force: true });
   server?.close();
 });
 
@@ -128,4 +137,30 @@ test('a target=_blank click reports the popup and the new tab belongs to the age
   await A.call('browser_wait', { tabId: popup.tabId, urlIncludes: 'popup=1', load: true });
   const v = await A.call('browser_evaluate', { tabId: popup.tabId, expression: 'location.search' });
   assert.equal(v.value, '?popup=1');
+});
+
+test('host path rules: saves, uploads, raw CDP file commands and report export refuse protected places', async () => {
+  const since = Date.now();
+  await A.call('browser_click', { tabId, target: '#download' });
+  const w = await A.call('browser_downloads', { spaceId, action: 'wait', sinceMs: since, timeoutMs: 15000 });
+  const id = w.download.downloadId;
+  // Saves: a home dot-file is refused; an existing file is kept unless overwrite is true.
+  await assert.rejects(A.call('browser_downloads', { spaceId, action: 'save', downloadId: id, path: join(fakeHome, '.bashrc') }), /not allowed/);
+  assert.equal(existsSync(join(fakeHome, '.bashrc')), false);
+  const keep = join(dir, 'keep.txt');
+  writeFileSync(keep, 'mine\n');
+  await assert.rejects(A.call('browser_downloads', { spaceId, action: 'save', downloadId: id, path: keep }), /already exists/);
+  assert.equal(readFileSync(keep, 'utf8'), 'mine\n');
+  await A.call('browser_downloads', { spaceId, action: 'save', downloadId: id, path: keep, overwrite: true });
+  assert.equal(readFileSync(keep, 'utf8'), 'report generated for agent\n');
+  // Uploads and raw CDP file commands cannot read the token or home dot-folders.
+  const token = join(h.home, 'token');
+  await assert.rejects(A.call('browser_upload', { tabId, target: '#direct', files: [token] }), /not allowed/);
+  await assert.rejects(A.call('browser_upload', { tabId, target: '#direct', files: [join(fakeHome, '.config', 'secret')] }), /not allowed/);
+  await assert.rejects(A.call('browser_cdp', { tabId, method: 'DOM.setFileInputFiles', params: { files: [token], backendNodeId: 1 } }), /not allowed/);
+  await assert.rejects(A.call('browser_cdp', { tabId, method: 'Input.dispatchDragEvent', params: { type: 'drop', x: 1, y: 1, data: { items: [], files: [token], dragOperationsMask: 1 } } }), /not allowed/);
+  // Report export into a dot-folder is refused.
+  await A.call('browser_report', { tabId, action: 'start', title: 'guard' });
+  await assert.rejects(A.call('browser_report', { tabId, action: 'export', dir: join(fakeHome, '.config') }), /not allowed/);
+  await assert.rejects(A.call('browser_screenshot', { tabId, path: join(h.home, 'token') }), /not allowed/);
 });

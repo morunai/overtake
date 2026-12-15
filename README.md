@@ -377,6 +377,16 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   `focus-new-windows` for about a second while a Space window opens
   ([Linux](#linux-experimental)). Only the extension can ask for it, agents cannot, and nothing in
   the request reaches the command line.
+- **Host file rules.** The file tools (upload, saving downloads, screenshot and trace paths,
+  report export, script files) refuse home folders that start with `.` (`~/.ssh`, `~/.config`),
+  `~/Library` (except iCloud Drive and `CloudStorage`), and the Overtake state folder
+  (`~/.overtake`: nothing can be written there, and only `reports`, `recordings` and `captures`
+  can be read). Saving a download never replaces an existing file unless `overwrite` is true.
+  Screenshots and traces without a path go to `~/.overtake/captures`, owner-only. The same
+  rule applies to file paths in raw `DOM.setFileInputFiles` commands. To allow a project that
+  lives under a dot-folder, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute
+  folders separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state
+  folder stays protected even then.
 - **CDP policy.** Profile-wide cookie access, cache clearing, background service data, web app
   and extension management, and browser shutdown are denied. Raw commands that name a site
   (cookies, storage, IndexedDB, Cache Storage, service workers, permissions, credentialed
