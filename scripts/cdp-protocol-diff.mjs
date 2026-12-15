@@ -7,7 +7,8 @@
 //   node scripts/cdp-protocol-diff.mjs --history <dir> every revision from the oldest one in the file
 //                                                      to the pinned (or --ref) one, read from a
 //                                                      local clone of ChromeDevTools/devtools-protocol
-//   add --write to any of these to also rewrite the file
+//   add --write to also rewrite the file; moving to a new revision needs --history, so the
+//   revisions in between (and the Chrome versions built from them) are covered too
 //
 // Methods are only ever added: an older Chrome still has what a later protocol dropped. The
 // oldest revision predates the extension's minimum_chrome_version, so --history covers every
@@ -43,10 +44,13 @@ let ref = argOf('--ref');
 if (ref === undefined && args.includes('--latest')) ref = (await (await get(`https://api.github.com/repos/${REPO}/commits/master`)).json()).sha;
 ref ??= pinned;
 if (!SHA.test(ref ?? '')) throw new Error('need a 40-character revision (--ref <sha>, or a pinned one in the file)');
+const history = argOf('--history');
+// One revision alone misses methods that came and went since the pinned one, which the Chrome
+// versions in between still have.
+if (write && !history && ref !== pinned) throw new Error('--write to a new revision needs --history <clone>, to cover the revisions in between');
 
 const fresh = new Set();
 const addDoc = (doc) => { for (const d of doc.domains) for (const c of d.commands ?? []) fresh.add(`${d.domain}.${c.name}`); };
-const history = argOf('--history');
 let revisions = 1;
 if (history) {
   const git = (...a) => execFileSync('git', ['-C', history, ...a], { encoding: 'utf8', maxBuffer: 1 << 28 });

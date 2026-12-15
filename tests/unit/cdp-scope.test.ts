@@ -189,8 +189,12 @@ test('cdp known methods: every denied method stays denied', () => {
   assert.ok(DENIED_METHODS.length > 20);
   for (const m of DENIED_METHODS) assert.throws(() => run(m, {}), denied, m);
   for (const d of DENIED_DOMAINS) assert.throws(() => run(`${d}.anything`, {}), denied, d);
-  for (const m of ['Browser.executeBrowserCommand', 'Target.createBrowserContext', 'Cast.startDesktopMirroring', 'Target.sendMessageToTarget',
-    'Browser.addPrivacySandboxEnrollmentOverride', 'Network.setRequestInterception']) {
+  // Each one reaches beyond the tab: taking one out of the deny list must fail here.
+  for (const m of ['Browser.executeBrowserCommand', 'Browser.getBrowserCommandLine', 'Target.createBrowserContext', 'Target.disposeBrowserContext',
+    'Target.getBrowserContexts', 'Target.sendMessageToTarget', 'Target.setRemoteLocations', 'Network.enableDeviceBoundSessions',
+    'Network.deleteDeviceBoundSession', 'Memory.getBrowserSamplingProfile', 'Cast.startDesktopMirroring',
+    'Browser.addPrivacySandboxEnrollmentOverride', 'Browser.addPrivacySandboxCoordinatorKeyConfig', 'Network.setIPProtectionProxyBypassEnabled',
+    'Network.setRequestInterception']) {
     assert.ok(DENIED_METHODS.includes(m), m);
   }
 });
