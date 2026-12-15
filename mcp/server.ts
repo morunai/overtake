@@ -9,6 +9,8 @@ import { BrokerClient } from './broker-client.ts';
 import { Engine, DEVICES } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { readScriptFile, runScript, scriptName } from './run.ts';
+import { checkHostPath, checkPageUrl } from './path-guard.ts';
+import { isAbsolute } from 'node:path';
 import { Reports } from './report.ts';
 import { Recorder } from './recorder.ts';
 import { OvertakeError, toWireError } from '../shared/protocol.ts';
@@ -23,22 +25,24 @@ import { join } from 'node:path';
 type Content = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
 type ToolResult = { content: Content[]; isError?: boolean };
 
+const textSelectors = 'text=File matches any element whose text contains "file", in any case (when several do and one says just "File", that one); text="File" matches the whole text exactly, case-sensitive.';
 const INSTRUCTIONS = `Overtake drives the user's real Google Chrome through agent Spaces (dedicated windows), with explicit human/agent control.
 Rules:
 - Work inside a Space you own. Create one per user goal (spaces_create) and keep using its spaceId; it starts with one tab.
 - Prefer browser_snapshot (accessibility tree with @refs) to choose targets, then act with browser_click/browser_type using @refs. Use screenshots for visual checks and canvas-like pages. To read data from a page (table rows, values), use browser_evaluate or browser_run rather than screenshots.
-- Selectors (CSS, text=, xpath=) and snapshots reach into iframes: the top document is searched first, then iframes.
+- Selectors (CSS, text=, xpath=) and snapshots reach into iframes: the top document is searched first, then iframes. ${textSelectors}
 - Pages often keep changing after load. To wait for an element, pass waitFor to browser_navigate or use browser_wait with a selector; do not guess with fixed delays.
-- SPACE_CLOSED or TAB_CLOSED means the Space or tab is gone (the message says who closed it). Do not retry on it; tell the user or create a new Space.
+- SPACE_CLOSED or TAB_CLOSED means the Space or tab is gone (the message says who closed it). Do not retry on it; tell the user or create a new Space. A tab that closed itself after starting a download says so: get the file with browser_downloads.
 - For many steps or repeated flows (test suites, filling many forms, checking many pages, or a multi-step task in a heavy web app), write a script file once and run it with browser_run instead of one tool call per step; it returns only what the script returns. Re-run the same file after fixing it.
 - Use browser_select for native <select> dropdowns, not browser_evaluate.
 - Pass snapshot: true to browser_click, browser_type, browser_select, browser_press, browser_drag, browser_navigate or browser_wait when you need to see the page after the action, instead of a separate browser_snapshot call. On big pages, pass root to browser_snapshot (the panel or iframe you work in) to keep it small; refs keep their numbers across snapshots.
 - To wait for something to finish when you do not know the final wording, use browser_wait with textGone (e.g. "Running...").
-- To confirm an action worked, pass waitForText (for example "Saved") to browser_click, browser_type, browser_select, browser_press or browser_drag: it waits for that text to appear because of the action, not text already on the page. Their results also list the requests the page made (method, URL, status). Action results include url and title only when they changed since you last saw them.
+- To confirm an action worked, pass waitForText (for example "Saved") to browser_click, browser_type, browser_select, browser_press or browser_drag: it waits for that text to appear because of the action, not text already on the page. Their results also list the requests the page made (method, URL, status; analytics and telemetry only as a count, and requests: false leaves the list out), an HTML modal the action opened (modal: its name and buttons), and navigated: "same-document" when an app changed its route without loading a new page. Action results include url and title only when they changed since you last saw them.
 - A USER_IN_CONTROL error is a hard stop: the human took over. Do not retry or route around it. Tell the user, and resume only after they give control back (space_wait_for_control can wait for that).
 - A TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none of its input reached the page, so retrying is safe, unless the message says "The action ran": then only its waitForText timed out, the action happened, and repeating it would do it twice; check the page instead. INPUT_INTERRUPTED means some of the input reached the page (the message says how much): check the page before you act again.
 - When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume.
 - A CERT_ERROR (untrusted certificate, Chrome's "Privacy error" page) cannot be bypassed from the extension: hand off so the user clicks "Proceed" once, then navigate again.
+- INPUT_BLOCKED means Chrome held the input back and the page did not get it, most likely because a browser dialog covers the tab (an HTTP sign-in prompt, a password breach warning), which page screenshots do not show. Hand off so the user closes it. Then retry if the message says to; when it says earlier input of the action went out first (or may have), check the page and do only what is missing.
 - To show a person how to reproduce a bug (QC, another developer), build a report while you reproduce it: browser_report start, then step before each step (in plain words a person can follow), note the key requests by requestId (what the API does, expected vs actual), then export. It writes report.md with screenshots and cURL.
 - To show it as a video too, browser_record start before the first step and stop after the last; export html gives a player page with the steps and requests as captions (mp4 or gif need ffmpeg: if it is missing, ask the user before installing anything).
 - Use browser_cdp for anything the higher-level tools do not cover. Profile-wide cookie/cache operations are denied by design.
@@ -150,20 +154,25 @@ async function afterAction(tabId: number, r: unknown, o: SnapshotOpts, since?: n
   }
 }
 
-const target = z.string().describe('Element: snapshot ref "@12", "text=Sign in", "xpath=//button", a CSS selector, or viewport coordinates "x,y".');
+const target = z.string().describe(`Element: snapshot ref "@12", "text=Sign in", "xpath=//button", a CSS selector, or viewport coordinates "x,y". ${textSelectors}`);
 
 const actionOpts = {
   waitForText: z.string().min(1).max(200).optional().describe('Text this action should make appear, such as "Saved". Waits until it shows up through a page change after the action (text already on the page does not count). TIMEOUT if it does not appear.'),
   waitTimeoutMs: z.number().int().min(100).max(60_000).default(10_000).describe('How long waitForText may wait.'),
+  requests: z.boolean().default(true).describe('false: leave the list of requests the page made out of the result.'),
 };
-type ActionOpts = { waitForText?: string; waitTimeoutMs?: number };
+type ActionOpts = { waitForText?: string; waitTimeoutMs?: number; requests?: boolean };
 
-/** Input actions with waitForText run one at a time per tab, so one action's text or requests
+/** Input actions run one at a time per tab, so one action's text, modal or requests
  *  are never credited to another queued behind it. */
 const actChains = new Map<number, Promise<unknown>>();
 
-/** Run an input action: watch for waitForText from before it starts, then add what it caused
- *  to the receipt (the text appearing, and the requests the page made) and the snapshot. */
+/** How long after an action a modal may still open (a timer, an animation frame) and count. */
+const MODAL_SETTLE_MS = 100;
+
+/** Run an input action: watch for waitForText and note the open modals from before it starts,
+ *  then add what it caused to the receipt (the text appearing, the requests the page made, a
+ *  modal it opened) and the snapshot. */
 async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => Promise<unknown>): Promise<ToolResult> {
   const prev = actChains.get(a.tabId) ?? Promise.resolve();
   const mine = prev.catch(() => {}).then(async () => {
@@ -171,14 +180,31 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
     // The watch outlives the action plus the wait by a margin, then stops itself.
     const watch = a.waitForText ? await engine.watchText(a.tabId, a.waitForText, (a.waitTimeoutMs ?? 10_000) + 60_000) : undefined;
     let r: Record<string, unknown>;
+    let token: string | undefined;
+    let started = 0;
     try {
+      token = await engine.markModals(a.tabId);
+      started = Date.now();
       r = (await run()) as Record<string, unknown>;
       if (watch) r = { ...r, ...(await engine.awaitText(a.tabId, watch, a.waitForText!, a.waitTimeoutMs ?? 10_000)) };
     } finally {
       if (watch) await engine.unwatchText(a.tabId, watch);
     }
-    const requests = await engine.requestsSince(a.tabId, t0, 1000, reports.active(a.tabId)).catch(() => []);
-    if (requests.length) r = { ...r, requests };
+    const ran = Date.now();
+    // The wait for requests in flight runs even when the list is left out: it is also what
+    // gives a modal opened after a fetch time to show, so requests: false misses none.
+    const net = await engine.requestsSince(a.tabId, t0, 1000, reports.active(a.tabId)).catch(() => null);
+    if (a.requests !== false) {
+      if (net?.requests.length) r.requests = net.requests;
+      if (net?.telemetry) r.telemetry = net.telemetry;
+    }
+    // The receipt was taken right after the input; the waits since can have seen the page
+    // navigate or change its route (a fetch, then pushState).
+    Object.assign(r, await engine.lateNavigation(a.tabId, started, r.navigated).catch(() => ({})));
+    if (token && r.navigated !== true) {
+      const modal = await engine.openedModal(a.tabId, token, ran + MODAL_SETTLE_MS);
+      if (modal) r.modal = modal;
+    }
     return { r, t0 };
   });
   actChains.set(a.tabId, mine);
@@ -203,6 +229,7 @@ server.registerTool('spaces_create', {
   description: 'Create an agent Space: a dedicated Chrome window (opened without stealing focus) owned by you, with one tab. Returns spaceId and tabId. Note: Spaces share the Chrome profile (cookies/logins).',
   inputSchema: { name: z.string().min(1).max(80).describe('Unique, descriptive goal name.'), url: z.string().optional().describe('Initial URL (default about:blank).') },
 }, wrap(async ({ name, url }: { name: string; url?: string }) => {
+  checkPageUrl(url);
   const s = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>('spaces.create', { name, url });
   return { ...s, tabId: s.tabs[0]?.tabId };
 }));
@@ -254,7 +281,9 @@ server.registerTool('browser_tabs', {
   };
   switch (a.action) {
     case 'list': return client.request('tabs.list', { spaceId: need(a.spaceId, 'spaceId') });
-    case 'new': return client.request('tabs.create', { spaceId: need(a.spaceId, 'spaceId'), url: a.url });
+    case 'new':
+      checkPageUrl(a.url);
+      return client.request('tabs.create', { spaceId: need(a.spaceId, 'spaceId'), url: a.url });
     case 'close': return client.request('tabs.close', { tabId: need(a.tabId, 'tabId') });
     case 'select': return client.request('tabs.activate', { tabId: need(a.tabId, 'tabId') });
     case 'adopt': return client.request('tabs.adopt', { tabId: need(a.tabId, 'tabId') });
@@ -268,7 +297,7 @@ server.registerTool('browser_navigate', {
     reload: z.boolean().optional().describe('Reload the current page instead of opening url, like the reload button.'),
     ignoreCache: z.boolean().optional().describe('reload: bypass the cache (a hard reload).'),
     waitUntil: z.enum(['load', 'commit', 'none']).default('load'), timeoutMs: z.number().int().max(120_000).default(30_000),
-    waitFor: z.string().optional().describe('Selector or "text=..." that must be visible before this returns, e.g. "#add-card-btn". Fails with TIMEOUT if it does not appear within timeoutMs.'),
+    waitFor: z.string().optional().describe(`Selector or "text=..." that must be visible before this returns, e.g. "#add-card-btn"; the result says what it matched. Fails with TIMEOUT if it does not appear within timeoutMs. ${textSelectors}`),
     ...snapshotOpts,
   },
 }, wrap(async (a: { tabId: number; url?: string; reload?: boolean; ignoreCache?: boolean; waitUntil: 'load' | 'commit' | 'none'; timeoutMs: number; waitFor?: string } & SnapshotOpts) => {
@@ -284,7 +313,8 @@ server.registerTool('browser_navigate', {
 server.registerTool('browser_wait', {
   description: 'Wait until all given conditions hold: selector state, page text appearing (text) or disappearing (textGone), URL substring, JS predicate, network idle, or load complete. Use delayMs for a plain pause (do not use page timers for delays). Fails immediately with USER_IN_CONTROL if the human takes over.',
   inputSchema: {
-    tabId, delayMs: z.number().int().min(0).max(120_000).optional().describe('Plain pause in ms, measured outside the page.'), selector: z.string().optional(), state: z.enum(['visible', 'attached', 'hidden']).optional(), text: z.string().optional(),
+    tabId, delayMs: z.number().int().min(0).max(120_000).optional().describe('Plain pause in ms, measured outside the page.'),
+    selector: z.string().optional().describe(`CSS, "xpath=..." or "text=..."; the result says what it matched. ${textSelectors}`), state: z.enum(['visible', 'attached', 'hidden']).optional(), text: z.string().optional(),
     textGone: z.string().optional().describe('Text that must no longer show anywhere on the page (including iframes), e.g. "Loading..." or "Running...", for when you do not know what will replace it.'), urlIncludes: z.string().optional(),
     function: z.string().optional().describe('JS expression evaluated in the page, truthy = done (may be async).'), networkIdleMs: z.number().int().optional(), load: z.boolean().optional(),
     timeoutMs: z.number().int().max(120_000).default(10_000), ...snapshotOpts,
@@ -308,7 +338,7 @@ server.registerTool('browser_snapshot', {
 }));
 
 server.registerTool('browser_screenshot', {
-  description: 'Screenshot via CDP Page.captureScreenshot: viewport (default), fullPage, or one element. For visual checks; to read data use browser_evaluate or browser_run. The image is in CSS pixels, the units click coordinates use (pass hiDpi for device pixels; a pinch-zoomed viewport is captured as it is; scale in the result is image pixels per CSS pixel). The Overtake overlay is hidden from the capture unless includeOverlay. Optionally saves to an absolute path.',
+  description: 'Screenshot via CDP Page.captureScreenshot: viewport (default), fullPage, or one element. For visual checks; to read data use browser_evaluate or browser_run. The image is in CSS pixels, the units click coordinates use (pass hiDpi for device pixels; a pinch-zoomed viewport is captured as it is; scale in the result is image pixels per CSS pixel). The Overtake overlay is hidden from the capture unless includeOverlay. Optionally saves to an absolute path (owner-only file; not into home dot-folders, ~/Library or the Overtake state folder). Without a path a large image is saved under ~/.overtake/captures.',
   inputSchema: {
     tabId, fullPage: z.boolean().default(false), target: target.optional(), format: z.enum(['png', 'jpeg', 'webp']).default('png'), quality: z.number().int().min(1).max(100).optional(),
     path: z.string().optional().describe('Absolute file path to save the image. With a path, the image is not also returned inline unless inline is true (saves context).'),
@@ -331,6 +361,7 @@ server.registerTool('browser_evaluate', {
   },
 }, wrap(async (a: { tabId: number; expression?: string; file?: string; frameId?: string; awaitPromise: boolean; timeoutMs?: number }) => {
   if (!!a.expression === !!a.file) throw new OvertakeError('BAD_REQUEST', 'Pass exactly one of expression or file.');
+  if (a.file && isAbsolute(a.file)) checkHostPath(a.file, 'read');
   return engine.evaluate(a.tabId, a.file ? readScriptFile(a.file) : a.expression!, a);
 }));
 
@@ -355,6 +386,7 @@ server.registerTool('browser_run', {
   },
 }, wrap(async (a: { tabId: number; file?: string; script?: string; args?: unknown; timeoutMs: number; maxSteps: number } & SnapshotOpts) => {
   if (!!a.file === !!a.script) throw new OvertakeError('BAD_REQUEST', 'Pass exactly one of file or script.');
+  if (a.file && isAbsolute(a.file)) checkHostPath(a.file, 'read');
   const code = a.file ? readScriptFile(a.file) : a.script!;
   const r = await runScript(engine, client, {
     tabId: a.tabId, code, filename: a.file || scriptName(), args: a.args, timeoutMs: a.timeoutMs, maxSteps: a.maxSteps,
@@ -415,7 +447,7 @@ server.registerTool('browser_report', {
     'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
     'start: begin on this tab with title (and bugId, environment, preconditions, expected, actual). step: call BEFORE doing each step, with step (a short title) and how (what a person does, in plain words, with the details that matter, e.g. "normal reload, not a hard reload"); without how, the report lists your actions. The previous step is closed with its requests (with requestIds) and a screenshot, and returned.',
     'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step.',
-    'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder; default ~/.overtake/reports).',
+    'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder, not inside home dot-folders, ~/Library or the Overtake state folder; default ~/.overtake/reports).',
     'Refer to requests by requestId; never type request details yourself. The report labels your words as yours and the requests and screenshots as captured.',
   ].join(' '),
   inputSchema: {
@@ -505,7 +537,7 @@ server.registerTool('browser_select', {
 }, wrap(async (a: { tabId: number; target: string; values: string | string[]; force: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.select(a.tabId, a.target, a.values, a))));
 
 server.registerTool('browser_type', {
-  description: 'Type text. With target, clicks it first. clear replaces existing text; submit presses Enter; slowly sends per-key events instead of a single insertText. Returns the focused field\'s value afterwards (also inside iframes; null when focus is not on an editable field; long values are cut).',
+  description: 'Type text. With target, clicks it first; when the target is a text field and the page then moves the focus elsewhere or removes the field, nothing is typed and the error names what has the focus (retrying is safe). receivedBy names the element that took the text when it is not the target itself (the field a label is for, a field inside the target). clear replaces existing text; submit presses Enter; slowly sends per-key events instead of a single insertText; use it for canvas-based editors (spreadsheets, some code editors), which often ignore bulk text insertion. Returns the focused field\'s value afterwards (also inside iframes; null when focus is not on an editable field; long values are cut).',
   inputSchema: { tabId, text: z.string(), target: target.optional(), clear: z.boolean().default(false), submit: z.boolean().default(false), slowly: z.boolean().default(false), label: z.string().max(60).optional(), ...actionOpts, ...snapshotOpts },
 }, wrap(async (a: { tabId: number; text: string; target?: string; clear: boolean; submit: boolean; slowly: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.type(a.tabId, a))));
 
@@ -523,18 +555,19 @@ server.registerTool('browser_drag', { description: 'Drag with real mouse input f
   wrap(async (a: { tabId: number; from: string; to: string; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.drag(a.tabId, a.from, a.to, a.label))));
 
 server.registerTool('browser_upload', {
-  description: 'Upload local files: target an <input type=file> directly, or a button/area that opens the file chooser (it is clicked and the chooser is answered). Paths must be absolute.',
+  description: 'Upload local files: target an <input type=file> directly, or a button/area that opens the file chooser (it is clicked and the chooser is answered). Paths must be absolute. Files in home dot-folders (~/.ssh, ~/.config), ~/Library and the Overtake state folder (except its reports, recordings and captures) are refused.',
   inputSchema: { tabId, target, files: z.array(z.string()).min(1).max(20).describe('Absolute file paths.'), label: z.string().max(60).optional() },
 }, wrap(async (a: { tabId: number; target: string; files: string[]; label?: string }) => engine.upload(a.tabId, a.target, a.files, a.label)));
 
 server.registerTool('browser_downloads', {
-  description: 'Downloads started from your Space. list; wait (for downloadId, or the newest download started since sinceMs, default the last 15 s) until it completes; save (copy a completed download to an absolute path). Files land in the user\'s normal download folder first.',
+  description: 'Downloads started from your Space. list; wait (for downloadId, or the newest download started since sinceMs, default the last 15 s) until it completes; save (copy a completed download to an absolute path; refuses an existing file unless overwrite is true, and home dot-folders, ~/Library and the Overtake state folder). Files land in the user\'s normal download folder first.',
   inputSchema: {
     spaceId, action: z.enum(['list', 'wait', 'save']).default('list'), downloadId: z.number().int().optional(),
     sinceMs: z.number().int().optional().describe('Epoch ms; wait picks the newest download started after this.'),
     timeoutMs: z.number().int().min(0).max(600_000).default(30_000), path: z.string().optional().describe('save: absolute destination path.'),
+    overwrite: z.boolean().optional().describe('save: replace an existing file at path. Default false.'),
   },
-}, wrap(async (a: { spaceId: number; action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs: number; path?: string }) => engine.downloads(a.spaceId, a)));
+}, wrap(async (a: { spaceId: number; action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs: number; path?: string; overwrite?: boolean }) => engine.downloads(a.spaceId, a)));
 
 server.registerTool('browser_dialog', { description: 'Accept or dismiss an open JavaScript alert/confirm/prompt.', inputSchema: { tabId, accept: z.boolean(), promptText: z.string().optional() } },
   wrap(async (a: { tabId: number; accept: boolean; promptText?: string }) => engine.dialog(a.tabId, a.accept, a.promptText)));
@@ -543,18 +576,22 @@ server.registerTool('browser_dialog', { description: 'Accept or dismiss an open 
 // Advanced CDP
 
 server.registerTool('browser_intercept', {
-  description: 'Intercept network requests in a tab (CDP Fetch): add a rule that fulfills (mock) or blocks matching URLs (glob with *), remove/clear rules, or list them. Interception is lifted automatically while the human has control.',
+  description: 'Intercept network requests in a tab (CDP Fetch): add a rule that fulfills (mock) or blocks matching URLs (glob with *), remove/clear rules, or list them. Rules also apply to requests made inside the tab\'s cross-site iframes. Interception is lifted automatically while the human has control.',
   inputSchema: { tabId, action: z.enum(['add', 'remove', 'list', 'clear']), urlPattern: z.string().optional(), block: z.boolean().optional(), status: z.number().int().optional(), body: z.string().optional(), contentType: z.string().optional(), headers: z.record(z.string(), z.string()).optional(), ruleId: z.number().int().optional() },
 }, wrap(async (a: { tabId: number; action: 'add' | 'remove' | 'list' | 'clear' } & Record<string, unknown>) => engine.intercept(a.tabId, a as Parameters<Engine['intercept']>[1])));
 
 server.registerTool('browser_emulate', {
-  description: `Device/viewport emulation. Presets: ${Object.keys(DEVICES).join(', ')}. Or set width/height/deviceScaleFactor/mobile, userAgent, touch, colorScheme, offline. reset clears all.`,
+  description: `Device/viewport emulation. Presets: ${Object.keys(DEVICES).join(', ')}. Or set width/height/deviceScaleFactor/mobile, userAgent, touch, colorScheme, offline. New width/height without touch set touch from mobile; a device without a user agent restores the browser's own. reset clears all. The emulation is lifted while the user has control of the Space (hand-off, take over) and applied again when you get control back.`,
   inputSchema: { tabId, device: z.string().optional(), width: z.number().int().optional(), height: z.number().int().optional(), deviceScaleFactor: z.number().optional(), mobile: z.boolean().optional(), userAgent: z.string().optional(), touch: z.boolean().optional(), colorScheme: z.enum(['light', 'dark']).optional(), offline: z.boolean().optional(), reset: z.boolean().optional() },
 }, wrap(async (a: { tabId: number } & Record<string, unknown>) => engine.emulate(a.tabId, a as Parameters<Engine['emulate']>[1])));
 
 server.registerTool('browser_trace', {
-  description: 'Performance tracing: start, then stop to save a Chrome trace JSON (loadable in DevTools Performance) with a metrics summary.',
-  inputSchema: { tabId, action: z.enum(['start', 'stop']), categories: z.array(z.string()).optional(), path: z.string().optional() },
+  description: 'Performance tracing: start, then stop to save a Chrome trace JSON (loadable in DevTools Performance) with a metrics summary. path: absolute file (same location rules as browser_screenshot); default ~/.overtake/captures.',
+  inputSchema: {
+    tabId, action: z.enum(['start', 'stop']),
+    categories: z.array(z.string()).optional().describe('Trace categories (default: the page timeline). Only categories about the page itself are accepted: devtools.timeline, disabled-by-default-devtools.timeline, disabled-by-default-devtools.timeline.frame, disabled-by-default-devtools.timeline.stack, disabled-by-default-v8.cpu_profiler, v8.execute, v8, blink.user_timing, blink.console, loading, latencyInfo.'),
+    path: z.string().optional(),
+  },
 }, wrap(async (a: { tabId: number; action: 'start' | 'stop'; categories?: string[]; path?: string }) => (a.action === 'start' ? engine.traceStart(a.tabId, a.categories) : engine.traceStop(a.tabId, a.path))));
 
 server.registerTool('browser_debug', {
@@ -568,7 +605,7 @@ server.registerTool('browser_cdp', {
 }, wrap(async (a: { tabId: number; method: string; params: Record<string, unknown>; sessionId?: string }) => {
   if (a.method.startsWith('Network.') || a.method.startsWith('Runtime.') || a.method.startsWith('Page.')) await engine.ensureTab(a.tabId);
   // Raw results can carry credentials (headers, cookies, bodies); mask them like browser_network does.
-  return redactCdp(await client.request('cdp', { tabId: a.tabId, method: a.method, params: a.params, sessionId: a.sessionId }));
+  return redactCdp(await engine.rawCdp(a.tabId, a.method, a.params, a.sessionId));
 }));
 
 server.registerTool('browser_capabilities', { description: 'Probe which CDP domains work on this tab through the extension-owned debugger, and whether the browser-level input gate is available.', inputSchema: { tabId } },

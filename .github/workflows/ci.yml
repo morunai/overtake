@@ -1,7 +1,7 @@
 name: CI
 
 # Two tiers. An ordinary pull request runs the jobs `checks` and `e2e`: typecheck and unit
-# tests on Linux x86_64 and macOS, and the e2e passes most likely to catch a regression (Linux
+# tests on Linux x86_64 and macOS (Linux also on the lowest supported Node), and the e2e passes most likely to catch a regression (Linux
 # headless, Linux with a window manager, GNOME on Wayland, macOS headful). The full matrix adds
 # `checks-extra` and `e2e-extra`: Linux arm64, the bare Xvfb pass, and Brave stable on Linux
 # x86_64 (Xvfb + openbox) and macOS arm64 (headful). macOS runs headful only: Overtake drives
@@ -81,12 +81,15 @@ jobs:
         include:
           - { label: Linux x86_64, runner: ubuntu-latest }
           - { label: macOS arm64, runner: macos-latest }
+          # The lowest Node that package.json accepts: the browser_run sandbox tests check what
+          # its permission model lets through.
+          - { label: 'Linux x86_64, Node 24.15.0', runner: ubuntu-latest, node: 24.15.0 }
     steps: &check-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: ${{ matrix.node || 24 }}
           cache: npm
 
       - run: npm ci

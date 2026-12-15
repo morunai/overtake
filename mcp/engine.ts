@@ -4,8 +4,9 @@
 // CDP Input.* only, and unsupported operations surface as errors.
 
 import { writeFile, mkdir, stat, copyFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { checkHostPath, checkPageUrl, writeCaptureFile } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { buildSnapshot, frameKey, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
@@ -13,6 +14,7 @@ import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSu
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
 import { inputFailure } from './input-error.ts';
+import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
 type Json = Record<string, unknown>;
 
@@ -114,10 +116,29 @@ interface TabState {
   sameDocAt: number; // main-frame same-document navigation (hash link, history.pushState): it never commits
   lastLoadAt: number; // main-frame load event
   downloadAt: number; // a navigation turned into a download
+  navFrom: number; // when the latest action started its input: navigations after it are its doing
   mainFrameId: string | null;
   chooserWaiters: Set<(p: { backendNodeId: number; mode: string; sessionId?: string }) => void>;
-  tracing: { chunks: string[]; done: ((stream?: string) => void) | null } | null;
+  tracing: { chunks: string[]; done: ((stream?: string) => void) | null; lost?: boolean } | null;
+  /** The emulation browser_emulate (or browser_cdp) set on this tab: the last parameters of each
+   *  EMULATION_METHODS command. The extension lifts it while the human has control; it is applied
+   *  again when the agent gets control back. */
+  emulation: Map<string, Json> | null;
+  /** The screen's device pixel ratio, measured before the first metrics were set (see screenshot). */
+  screenDpr: number | null;
+  /** A re-application of the emulation is queued (one is enough). */
+  reapplying: boolean;
+  /** A new debugger session started (without the emulation) while the agent did not have
+   *  control, a pause included: apply the emulation again when it has. */
+  reapplyOnControl: boolean;
 }
+
+/** The commands of an emulation the extension lifts while the human has control, in the order
+ *  they are applied again. */
+const METRICS = 'Emulation.setDeviceMetricsOverride';
+const EMULATION_METHODS = [METRICS, 'Emulation.setUserAgentOverride', 'Emulation.setTouchEmulationEnabled', 'Emulation.setEmulatedMedia', 'Network.emulateNetworkConditions'];
+/** Other names Chrome has for the same settings. */
+const EMULATION_ALIASES: Record<string, string> = { 'Network.setUserAgentOverride': 'Emulation.setUserAgentOverride' };
 
 const MAX_NET = 400;
 const MAX_CONSOLE = 400;
@@ -229,15 +250,48 @@ const FRAME_DOCS = (function frameDocs() {
       return docs;
     }).toString();
 
-/** Page-side finder shared by actions and browser_wait, over `docs` (FRAME_DOCS): returns the
- *  single match, or { count } when there are none or several. Visible matches in the top
- *  document come first, then visible ones in iframes, then hidden ones anywhere. With `all`,
- *  returns every match in every document. */
 // A target the page removed or replaced. Chrome may or may not still resolve its node,
 // so every path that finds it gone reports it the same way.
 const STALE_ELEMENT = 'The element is no longer in the page (it was removed or re-rendered, so this ref is stale). Take a new browser_snapshot.';
 
-const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, docs: Document[] | (() => Document[]), visibleOnly = false) {
+/** Page-side finder shared by actions and browser_wait, over `docs` (FRAME_DOCS). For an
+ *  action: the single match, or { count } when there are none or several. Visible matches in
+ *  the top document come first, then visible ones in iframes, then hidden ones anywhere. A loose
+ *  text= that matches several elements, one of which has exactly that text (or aria-label),
+ *  picks that one. With `probe` (browser_wait): every match in every document counted,
+ *  { n, vis, m }, where m is the text of the match an action would pick, capped. */
+export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boolean, docs: Document[] | (() => Document[]), visibleOnly = false) {
+      const exact = kind === 'text' && /^".*"$/.test(sel);
+      const norm = (s: string) => exact ? s.trim() : s.replace(/\s+/g, ' ').trim().toLowerCase();
+      const want = exact ? sel.slice(1, -1) : kind === 'text' ? norm(sel) : '';
+      const text = (e: Element) => (e as HTMLElement).innerText ?? e.textContent ?? '';
+      // What text= searches besides the text: its aria-label, or a field's value (an <li> or
+      // <progress> has a numeric one: not text).
+      const name = (e: Element) => { const v = (e as HTMLInputElement).value; return e.getAttribute('aria-label') || (typeof v === 'string' ? v : ''); };
+      // The name it shows: its aria-label, or the value of a button-like <input> (its caption).
+      // Never another field's value: a password, a hidden token, or a checkbox's "on".
+      const label = (e: Element) => e.getAttribute('aria-label') || (e.localName === 'input' && /^(button|submit|reset)$/i.test((e as HTMLInputElement).type) ? (e as HTMLInputElement).value : '');
+      // A control a click on its inner text would activate.
+      const control = (e: Element) => /^(button|a|summary|select|input|textarea)$/.test(e.localName) || /^(button|link|menuitem|menuitemcheckbox|menuitemradio|tab|option|checkbox|radio|switch|treeitem)$/.test(e.getAttribute('role') || '');
+      const pick = (matches: Element[]) => {
+        if (matches.length === 1) return matches[0];
+        if (kind === 'text' && !exact) {
+          // A match whose whole text or label is the query; or, for a match inside it, the
+          // nearest control around it, when that control is named exactly that (<button
+          // aria-label="New"><span>New document</span></button>) and holds no other match. Not
+          // a landmark or a region: a click at its centre lands on whatever is there.
+          const named = (e: Element) => {
+            for (let x = e.parentElement; x; x = x.parentElement) {
+              if (!control(x)) continue;
+              return norm(x.getAttribute('aria-label') || '') === want && matches.filter((o) => x!.contains(o)).length === 1 ? x : null;
+            }
+            return null;
+          };
+          const whole = new Set(matches.map((e) => norm(text(e)) === want || norm(label(e)) === want ? e : named(e)).filter((e) => e));
+          if (whole.size === 1) return [...whole][0];
+        }
+        return null;
+      };
       const deepAll = (root: Document | ShadowRoot, css: string): Element[] => {
         const out = [...root.querySelectorAll(css)];
         for (const e of root.querySelectorAll('*')) if (e.shadowRoot) out.push(...deepAll(e.shadowRoot, css));
@@ -250,13 +304,10 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
           const r = doc.evaluate(sel, doc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
           for (let i = 0; i < r.snapshotLength; i++) { const n = r.snapshotItem(i); if (n && n.nodeType === 1) m.push(n as Element); }
         } else {
-          const exact = /^".*"$/.test(sel);
-          const want = exact ? sel.slice(1, -1) : sel.replace(/\s+/g, ' ').trim().toLowerCase();
-          const norm = (s: string) => (exact ? s.trim() : s.replace(/\s+/g, ' ').trim().toLowerCase());
           const cands = [...doc.querySelectorAll('body *')].filter((e) => e.localName !== 'overtake-overlay' && e.localName !== 'script' && e.localName !== 'style');
           const hit = cands.filter((e) => {
-            const txt = norm((e as HTMLElement).innerText ?? e.textContent ?? '');
-            const aria = norm(e.getAttribute('aria-label') || (e as HTMLInputElement).value || '');
+            const txt = norm(text(e));
+            const aria = norm(name(e));
             return exact ? txt === want || aria === want : txt.includes(want) || aria.includes(want);
           });
           m = hit.filter((e) => !hit.some((o) => o !== e && e.contains(o)));
@@ -264,7 +315,6 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
         return m;
       };
       const documents = () => typeof docs === 'function' ? docs() : docs;
-      if (all) return documents().flatMap(inDoc);
       // Visible, and so is every iframe it sits in (as far up as this document can see).
       const shown = (e: Element) => {
         if (!((e as HTMLElement).checkVisibility?.({ visibilityProperty: true }) ?? true)) return false;
@@ -281,12 +331,20 @@ const FIND_ELEMENT = (function find(sel: string, kind: string, all: boolean, doc
       // The top document first: frames are searched only when it has no visible match.
       const top = inDoc(document);
       const topVis = top.filter(shown);
-      if (topVis.length) return topVis.length === 1 ? topVis[0] : { count: topVis.length };
+      if (probe) {
+        // Every match counts; m names the one an action would pick, among the same matches.
+        const inFrames = documents().slice(1).flatMap(inDoc);
+        const frameVis = inFrames.filter(shown);
+        const matches = topVis.length ? topVis : frameVis.length ? frameVis : [...top, ...inFrames];
+        const e = matches.length ? pick(matches) ?? matches[0] : null;
+        const m = e ? (text(e).trim() || label(e)).replace(/\s+/g, ' ').trim() : '';
+        return { n: top.length + inFrames.length, vis: topVis.length + frameVis.length, m: m.length > 80 ? m.slice(0, 79) + '…' : m || null };
+      }
+      if (topVis.length) return pick(topVis) ?? { count: topVis.length };
       const inFrames = documents().slice(1).flatMap(inDoc);
       const frameVis = inFrames.filter(shown);
-      const pick = frameVis.length ? frameVis : visibleOnly ? [] : [...top, ...inFrames];
-      if (pick.length === 1) return pick[0];
-      return { count: pick.length };
+      const matches = frameVis.length ? frameVis : visibleOnly ? [] : [...top, ...inFrames];
+      return pick(matches) ?? { count: matches.length };
     }).toString();
 
 /** Page-side function: the element is visible, and so is every iframe it sits in (as far up as
@@ -336,8 +394,10 @@ type OtherDoc = { sid?: string; contextId?: number; guard: boolean; targetId?: s
  *  Returns { remote: true } when focus is inside a frame this document cannot reach
  *  (cross-site), and then `op` runs on the element: 'clear' selects an editable field's
  *  contents (true if it did), 'value' reads an editable field's value (null otherwise, capped,
- *  and only the length for a password), 'secret' classifies the field before input. */
-const FOCUSED_OP = (function focused(op: string) {
+ *  and only the length for a password), 'secret' classifies the field before input,
+ *  'describe' names the focused element (role and visible name, as nameOf gives them; never
+ *  its value), or null when nothing but the page has focus. */
+const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => string) {
       let e: Element | null = document.activeElement;
       for (let i = 0; e && i < 30; i++) {
         const sr = (e as HTMLElement).shadowRoot;
@@ -345,7 +405,7 @@ const FOCUSED_OP = (function focused(op: string) {
         if (e.localName === 'iframe' || e.localName === 'frame') {
           let d: Document | null = null;
           try { d = (e as HTMLIFrameElement).contentDocument; } catch { /* cross-origin */ }
-          if (!d) return { remote: true };
+          if (!d) return op === 'describe' ? { remote: true, result: `an element in the frame <${e.localName}${e.id ? '#' + e.id : ''}>` } : { remote: true };
           e = d.activeElement;
           continue;
         }
@@ -353,6 +413,16 @@ const FOCUSED_OP = (function focused(op: string) {
       }
       if (!e) return { result: op === 'clear' ? false : null };
       const d = e.ownerDocument;
+      if (op === 'describe') {
+        if (e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: null };
+        let name = '';
+        if ((e as HTMLElement).isContentEditable) {
+          // An editable element's text is what was typed into it: name it by its attributes only.
+          const l = (e.getAttribute('aria-label') || e.getAttribute('aria-placeholder') || e.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+          name = (e.getAttribute('role') || 'textbox') + (l ? ` "${l}"` : '');
+        } else try { name = nameOf ? nameOf.call(e) : ''; } catch { /* page overrides */ }
+        return { result: name || `<${e.localName}${e.id ? '#' + e.id : ''}>` };
+      }
       const field = e.localName === 'input' || e.localName === 'textarea';
       const editable = field || (e as HTMLElement).isContentEditable;
       // Not a text field: focus may be past a closed shadow root this document cannot follow
@@ -422,6 +492,33 @@ function draggableNodes(snap: DomSnap): Set<number> {
   return out;
 }
 
+// Hosts that only collect. Not the products' own web apps (analytics.google.com,
+// insights.hotjar.com): an agent working in one needs its requests listed.
+const TELEMETRY_HOSTS = [
+  'google-analytics.com', 'googletagmanager.com', 'doubleclick.net',
+  'ingest.sentry.io', 'api.segment.io', 'cdn.segment.com', 'api.mixpanel.com', 'api-js.mixpanel.com',
+  'api.amplitude.com', 'api2.amplitude.com', 'in.hotjar.com', 'vars.hotjar.com', 'script.hotjar.com',
+  'static.hotjar.com', 'hotjar.io', 'clarity.ms',
+];
+
+/** Recognize first-party collectors by their endpoint, and shared hosts only on telemetry paths. */
+export function isTelemetry(url: string): boolean {
+  try {
+    const { hostname, pathname, searchParams } = new URL(url);
+    const host = hostname.replace(/\.$/, '');
+    const under = (domain: string) => host === domain || host.endsWith('.' + domain);
+    if (TELEMETRY_HOSTS.some(under)) return true;
+    if (under('play.google.com') && /^\/log(?:\/|$)/.test(pathname)) return true;
+    if (/(^|\.)browser-intake-(?:[\w-]+[.-])?datadoghq\.(com|eu)$/.test(host) || /(^|\.)rum\.browser-intake-[\w-]+\./.test(host)) return true;
+    // Sentry's ingest path: on its own hosts, or on any host (self-hosted) with the key the
+    // browser SDK puts in the URL. The path alone could be an app's own API (/api/2/store/).
+    if (/\/api\/\d+\/(envelope|store)\/?$/.test(pathname) && (under('sentry.io') || searchParams.has('sentry_key'))) return true;
+    return /^\/g\/collect\/?$/.test(pathname) && (searchParams.has('tid') || searchParams.get('v') === '2');
+  } catch {
+    return false;
+  }
+}
+
 /** A URL for an action receipt, shown without being asked for: no credentials, no query
  *  values (they can carry OAuth codes or tokens under any name), no fragment. Query names stay,
  *  for context; browser_network has the full (redacted) details. */
@@ -468,6 +565,57 @@ const VISIBLE_TEXT_JS = `
     return n;
   };`;
 
+// act serializes actions per tab, so a single weak set suffices even if an action fails.
+// A fresh document has no mark and cannot report a modal from its initial render.
+// phase: 'mark' notes the dialogs open now (in the page and the iframes it reaches); 'check'
+// reports one opened since, keeping the mark when there is none yet; 'last' always drops it.
+const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last', frameDocs: () => Document[], frameShown: (e: Element) => boolean) {
+  const w = window as Window & { __overtakeModals?: { token: string; open: WeakSet<Element> } };
+  // Shown, as are the iframes around it, and not see-through (a dialog kept at opacity 0 is closed).
+  const visible = (e: Element) => {
+    if (!e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) || !frameShown(e)) return false;
+    const box = e.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  };
+  // In the documents and their open shadow roots (a web component's own <dialog>).
+  const css = '[role=dialog], [role=alertdialog], dialog[open], [aria-modal=true]';
+  const deep = (root: Document | ShadowRoot): Element[] => {
+    const out = [...root.querySelectorAll(css)];
+    for (const e of root.querySelectorAll('*')) if (e.shadowRoot) out.push(...deep(e.shadowRoot));
+    return out;
+  };
+  const dialogs = frameDocs().flatMap(deep);
+  if (phase === 'mark') {
+    w.__overtakeModals = { token, open: new WeakSet(dialogs.filter(visible)) };
+    return token;
+  }
+  const before = w.__overtakeModals;
+  if (before?.token !== token) return;
+  const modal = dialogs.findLast((e) => visible(e) && !before.open.has(e));
+  if (modal || phase === 'last') delete w.__overtakeModals;
+  if (!modal) return;
+  const clean = (s?: string | null) => (s || '').replace(/\s+/g, ' ').trim();
+  // As ARIA names it: aria-labelledby first (when its ids point at text), then aria-label.
+  const label = (e: Element) => {
+    const ids = clean(e.getAttribute('aria-labelledby'));
+    // Ids resolve in the element's own tree: its shadow root, or else its document.
+    const root = ids ? e.getRootNode() as Document | ShadowRoot : null;
+    const by = root ? ids.split(' ').map((id) => clean(root.getElementById(id)?.textContent)).filter(Boolean).join(' ') : '';
+    return by || clean(e.getAttribute('aria-label'));
+  };
+  const cap = (s: string, n: number) => s.length > n ? s.slice(0, n - 1) + '…' : s;
+  const name = label(modal) || clean(modal.querySelector('h1,h2,h3,h4,h5,h6,[role=heading]')?.textContent);
+  const buttons: string[] = [];
+  for (const e of modal.querySelectorAll<HTMLElement>('button, [role=button], input[type=button], input[type=submit]')) {
+    if (!visible(e)) continue;
+    // localName, not instanceof: an iframe's elements come from another realm.
+    const text = label(e) || clean(e.innerText) || (e.localName === 'input' ? clean((e as HTMLInputElement).value) : '');
+    if (text) buttons.push(cap(text, 40));
+    if (buttons.length === 5) break;
+  }
+  return { name: cap(name, 80), buttons };
+}).toString();
+
 function inFlight(e: NetEntry, now: number) {
   if (e.endedAt) return false;
   if (e.respondedAt) return now - e.respondedAt < 150;
@@ -498,7 +646,8 @@ export class Engine {
     if (!t) {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
-        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
+        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
+        emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false,
       };
       this.#tabs.set(tabId, t);
     }
@@ -644,18 +793,23 @@ export class Engine {
 
   #applyEvent(e: AgentEvent) {
     switch (e.type) {
-      case 'control':
+      case 'control': {
+        const before = this.#spaces.get(e.space.spaceId);
         this.#spaces.set(e.space.spaceId, e.space);
         for (const tab of e.space.tabs) this.#joined(tab.tabId, e.space.spaceId);
         if (e.space.control === 'AGENT_CONTROL' && e.space.owner === this.client.agentKey) {
-          // Interception is lifted while the human drives; restore it on return.
+          // Interception and emulation are lifted while the human has control; restore them on return.
+          // A pause lifts neither (the agent's action in flight goes on when it ends).
+          const back = !before || (before.control !== 'AGENT_CONTROL' && before.control !== 'AGENT_PAUSED') || before.owner !== this.client.agentKey;
           for (const tab of e.space.tabs) {
             const t = this.#tabs.get(tab.tabId);
             if (t?.intercepts.length) void this.#applyFetch(t).catch(() => {});
+            if (t?.emulation && (back || t.reapplyOnControl)) this.#reapplyEmulation(t, e.space.spaceId);
           }
         }
         for (const w of this.#controlWaiters) w();
         return;
+      }
       case 'space-closed':
         this.#spaces.delete(e.spaceId);
         for (const [tabId, spaceId] of this.#tabSpace) {
@@ -665,23 +819,49 @@ export class Engine {
         }
         for (const w of this.#controlWaiters) w();
         return;
-      case 'tab-closed':
+      case 'tab-closed': {
         this.#tabSpace.delete(e.tabId);
         // The latest close is the truth for this tab (it may have rejoined a Space since an older reason).
-        this.#gone.set(e.tabId, { code: e.code || ErrorCode.TAB_CLOSED, message: e.reason || `Tab ${e.tabId} was closed.` });
+        let message = e.reason || `Tab ${e.tabId} was closed.`;
+        const at = this.#tabs.get(e.tabId)?.downloadAt;
+        if (at && Date.now() - at <= 10_000 && !/download/i.test(message)) message += ' It had just started a download; use browser_downloads.';
+        this.#gone.set(e.tabId, { code: e.code || ErrorCode.TAB_CLOSED, message });
+      }
       // falls through
       case 'debugger-attached':
       case 'debugger-detached': {
         const t = this.#tabs.get(e.tabId);
         if (t) {
           t.enabled = false;
+          // A trace lives in the session: a new one has none (browser_trace start works again,
+          // and a stop that waits for it fails).
+          if (t.tracing) {
+            t.tracing.lost = true;
+            t.tracing.done?.();
+            t.tracing = null;
+          }
           t.children.clear();
           t.contexts.clear();
           t.childContexts.clear();
           if (e.type === 'tab-closed') this.#tabs.delete(e.tabId);
         }
         if (e.type === 'tab-closed') this.#screencasts.delete(e.tabId);
-        else if (e.type === 'debugger-attached' && this.#screencasts.has(e.tabId)) {
+        if (e.type === 'debugger-attached' && t?.emulation) {
+          // A new debugger session starts without the emulation: apply it again while the agent
+          // has control (otherwise it comes back with control).
+          const spaceId = this.#tabSpace.get(e.tabId);
+          const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
+          if (spaceId !== undefined && s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) this.#reapplyEmulation(t, spaceId);
+          else t.reapplyOnControl = true;
+        }
+        if (e.type === 'debugger-attached' && t?.intercepts.length) {
+          // Nor the request interception: put it back while the agent has control (otherwise it
+          // comes back with control).
+          const spaceId = this.#tabSpace.get(e.tabId);
+          const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
+          if (s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) void this.#applyFetch(t).catch(() => {});
+        }
+        if (e.type === 'debugger-attached' && this.#screencasts.has(e.tabId)) {
           // A fresh debugger session has no screencast: start it again for the recording.
           const params = this.#screencasts.get(e.tabId)!;
           void this.ensureTab(e.tabId).then(() => {
@@ -822,6 +1002,11 @@ export class Engine {
         // Bring OOPIF sessions to parity with the main session.
         const sid = p.sessionId as string;
         for (const m of ['Runtime.enable', 'Network.enable', 'Page.enable']) void this.cdp(tabId, m, {}, sid).catch(() => {});
+        // Interception rules cover the tab's cross-site iframes too. The extension already put
+        // them on the frame before it started (so its first requests are caught); this keeps
+        // them in step. Refused while the human has control; #applyFetch puts the rules back on
+        // every session when control returns.
+        if (info.type === 'iframe' && t.intercepts.length) void this.cdp(tabId, 'Fetch.enable', { patterns: this.#fetchPatterns(t) }, sid).catch(() => {});
         break;
       }
       case 'Target.detachedFromTarget':
@@ -830,6 +1015,10 @@ export class Engine {
         break;
       case 'Page.frameNavigated': {
         const frame = p.frame as Json;
+        // A cross-site frame attaches before it commits (it waits for the extension to set it
+        // up), so its URL is known only from here.
+        const child = sessionId ? t.children.get(sessionId) : undefined;
+        if (child && frame.id === child.targetId) child.url = frame.url as string;
         if (!frame.parentId && !sessionId) {
           t.refs.clear();
           t.refIds.clear();
@@ -993,6 +1182,45 @@ export class Engine {
   // Navigation and waiting
 
   async navigate(tabId: number, url: string, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string } = {}) {
+    checkPageUrl(url);
+    try {
+      return await this.#navigate(tabId, url, opts);
+    } catch (e) {
+      // The tab shows a local file, so the extension keeps the debugger off it: leave it through
+      // the tabs API (web pages only), then go on as usual on the new page.
+      if (!(e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) || !/^https?:\/\//i.test(url)) throw e;
+    }
+    const spaceId = await this.spaceOf(tabId);
+    return this.#mutex.run(spaceId, async () => {
+      const timeoutMs = opts.timeoutMs ?? 30_000;
+      const started = Date.now();
+      await this.client.request('tabs.navigate', { tabId, url });
+      if (opts.waitUntil === 'none' && !opts.waitFor) return { url, loaded: false, sameDocument: false };
+      // The debugger answers again once the local document is gone (it may redirect elsewhere).
+      let state: string | undefined;
+      while (Date.now() - started < timeoutMs) {
+        const r = await this.cdp<{ result: { value?: string } }>(tabId, 'Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, undefined, 5000).catch(softFail(null));
+        state = r?.result.value;
+        if (state && (opts.waitUntil === 'commit' || opts.waitUntil === 'none' || state === 'complete')) break;
+        await sleep(150);
+      }
+      if (!state) throw new OvertakeError(ErrorCode.TIMEOUT, `The tab did not leave its local file for ${url} within ${timeoutMs} ms.`);
+      const t = await this.ensureTab(tabId);
+      let found: { found: string; matched?: string } | undefined;
+      if (opts.waitFor) {
+        const left = timeoutMs - (Date.now() - started);
+        if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Navigation used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
+        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+        found = { found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
+      }
+      const info = await this.pageInfo(tabId);
+      this.#saw(t, info);
+      this.#acted({ tabId, kind: 'navigate', at: started, url });
+      return { ...info, loaded: state === 'complete', sameDocument: false, ...found };
+    });
+  }
+
+  async #navigate(tabId: number, url: string, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string }) {
     return this.action(tabId, async (t) => {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       const started = Date.now();
@@ -1034,7 +1262,7 @@ export class Engine {
         const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
         if (w.url !== undefined) this.#saw(t, { url: w.url, title: w.title ?? '' });
         this.#acted({ tabId, kind: 'navigate', at: started, url });
-        return { url: w.url, title: w.title, readyState: w.readyState, loaded: isLoaded, sameDocument: !r.loaderId, found: opts.waitFor };
+        return { url: w.url, title: w.title, readyState: w.readyState, loaded: isLoaded, sameDocument: !r.loaderId, found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
       }
       const info = await this.pageInfo(tabId);
       this.#saw(t, info);
@@ -1071,15 +1299,16 @@ export class Engine {
           await sleep(200);
         }
       }
+      let matched: string | undefined;
       if (opts.waitFor) {
         const left = deadline - Date.now();
         if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Reload used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
-        await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+        matched = (await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left })).matched;
       }
       const info = await this.pageInfo(tabId);
       this.#saw(t, info);
       this.#acted({ tabId, kind: 'navigate', at: started, url: info.url, reload: true });
-      return { ...info, reloaded: true, loaded, ...(opts.waitFor ? { found: opts.waitFor } : {}) };
+      return { ...info, reloaded: true, loaded, ...(opts.waitFor ? { found: opts.waitFor } : {}), ...(matched ? { matched } : {}) };
     });
   }
 
@@ -1201,18 +1430,56 @@ export class Engine {
     await this.cdp(tabId, 'Runtime.evaluate', { expression: expr }).catch(() => {});
   }
 
+  /** Before an action: note the HTML modals already open in the page (one evaluate). Returns a
+   *  token for openedModal, or nothing when the page could not be asked (a JS dialog is open,
+   *  say); then no modal is reported. */
+  async markModals(tabId: number) {
+    if (this.#tabs.get(tabId)?.dialog) return;
+    const token = crypto.randomUUID();
+    const r = await this.#modals(tabId, token, 'mark');
+    if (r === token) return token;
+  }
+
+  /** After an action: the HTML modal it opened ({ name, buttons }), if any, in the page or the
+   *  iframes it reaches. One that opens a moment later (after a timer or an animation frame) is
+   *  caught too: with none yet, it looks again once `settleUntil` has passed. Nothing after a
+   *  navigation: the new document has no mark. */
+  async openedModal(tabId: number, token: string, settleUntil = 0) {
+    for (;;) {
+      if (this.#tabs.get(tabId)?.dialog) return;
+      const last = Date.now() >= settleUntil;
+      const modal = await this.#modals(tabId, token, last ? 'last' : 'check');
+      if (modal && typeof modal === 'object') return modal;
+      if (last) return;
+      await sleep(settleUntil - Date.now());
+    }
+  }
+
+  async #modals(tabId: number, token: string, phase: 'mark' | 'check' | 'last') {
+    const expression = `(${MODALS})(${JSON.stringify(token)}, ${JSON.stringify(phase)}, ${FRAME_DOCS}, ${FRAME_SHOWN_JS})`;
+    const r = await this.cdp<{ result: { value?: string | { name: string; buttons: string[] } } }>(tabId, 'Runtime.evaluate', { expression, returnByValue: true }, undefined, 1000).catch(() => null);
+    return r?.result?.value;
+  }
+
   /** Requests the page made since `since` (an action's start), skipping static assets. Waits
    *  briefly (at most maxMs) for ones still in flight, so a save the action triggered shows
    *  its status. */
   async requestsSince(tabId: number, since: number, maxMs = 1000, withIds = false) {
     const t = this.#tabs.get(tabId);
-    if (!t) return [];
+    if (!t) return { requests: [], telemetry: 0 };
     const skip = new Set(['Image', 'Font', 'Stylesheet', 'Script', 'Media', 'Manifest', 'Ping', 'CSPViolationReport', 'EventSource', 'WebSocket']);
-    const pick = () => [...t.net.values()].filter((e) => e.startedAt >= since && !skip.has(e.type || '') && !e.url.startsWith('data:'));
+    const pick = () => [...t.net.values()].filter((e) => e.startedAt >= since && !e.url.startsWith('data:'));
     await sleep(30); // a request started by the action's last event may not be reported yet
     const deadline = Date.now() + maxMs;
-    while (Date.now() < deadline && pick().some((e) => inFlight(e, Date.now()))) await sleep(25);
-    return pick().sort((a, b) => a.startedAt - b.startedAt).slice(0, 10).map((e) => ({ ...(withIds ? { requestId: e.requestId } : {}), method: e.method, url: receiptUrl(e.url), status: e.status ?? (e.failed ? `failed: ${e.failed}` : 'pending'), ms: e.endedAt ? e.endedAt - e.startedAt : undefined }));
+    while (Date.now() < deadline && pick().some((e) => !skip.has(e.type || '') && inFlight(e, Date.now()))) await sleep(25);
+    // Count beacons too, even when Chrome classified them as pings or images.
+    let telemetry = 0;
+    const entries = pick().filter((e) => {
+      if (isTelemetry(e.url)) { telemetry++; return false; }
+      return !skip.has(e.type || '');
+    });
+    const requests = entries.sort((a, b) => a.startedAt - b.startedAt).slice(0, 10).map((e) => ({ ...(withIds ? { requestId: e.requestId } : {}), method: e.method, url: receiptUrl(e.url), status: e.status ?? (e.failed ? `failed: ${e.failed}` : 'pending'), ms: e.endedAt ? e.endedAt - e.startedAt : undefined }));
+    return { requests, telemetry };
   }
 
   /** Page URL, title and readyState. timeoutMs bounds the whole call, retries included. */
@@ -1276,7 +1543,7 @@ export class Engine {
       const deadline = Date.now() + timeoutMs;
       // Selector and text are checked in every frame: the page with its same-origin iframes,
       // and each cross-site iframe through its own session. Each reports
-      // { n: matches, vis: visible matches, text: whether the text is in it, gone: whether the
+      // { n: matches, vis: visible matches, m: matched label, text: whether the text is in it, gone: whether the
       // textGone text is (still) in it }.
       let probe: ((ownDocOnly: boolean) => string) | null = null;
       if (cond.selector || cond.text || cond.textGone) {
@@ -1284,7 +1551,7 @@ export class Engine {
         probe = (ownDocOnly) => {
           const docs = ownDocOnly ? '[document]' : `(${FRAME_DOCS})()`;
           // Same selector forms as the action tools (css incl. open shadow roots, text=, xpath=).
-          const matches = cond.selector ? `(${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, true, docs)` : '[]';
+          const matches = cond.selector ? `(${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, true, docs)` : '{ n: 0, vis: 0, m: null }';
           // Text counts only in documents whose iframes are visible.
           // A document's visible text, with the text of its open shadow roots (innerText leaves
           // those out) under visible hosts.
@@ -1357,16 +1624,17 @@ export class Engine {
           // Whitespace compared as rendered: runs collapse to one space, on both sides.
           // gone: a document whose text could only be read in part still counts as showing it.
           const has = (text?: string, gone = false) => text ? `docs.some((d) => { let fe = null; try { fe = d.defaultView.frameElement; } catch {} if (!(d === document || !fe || shown(fe))) return false; const x = textOf(d); return ${gone ? 'x.partial || ' : ''}x.t.replace(/\\s+/g, ' ').includes(${JSON.stringify(text.replace(/\s+/g, ' '))}); })` : 'false';
-          return `(() => { const docs = ${docs}; const a = ${matches}; const shown = ${FRAME_SHOWN_JS}; const textOf = ${docText}; return { n: a.length, vis: a.filter(shown).length, text: ${has(cond.text)}, gone: ${has(cond.textGone, true)} }; })()`;
+          return `(() => { const docs = ${docs}; const shown = ${FRAME_SHOWN_JS}; const textOf = ${docText}; return { ...${matches}, text: ${has(cond.text)}, gone: ${has(cond.textGone, true)} }; })()`;
         };
       }
       const state = cond.state || 'visible';
+      let matched: string | undefined;
       const check = async (): Promise<boolean> => {
         if (probe) {
           const left = deadline - Date.now();
-          type V = { n: number; vis: number; text: boolean; gone: boolean };
+          type V = { n: number; vis: number; m: string | null; text: boolean; gone: boolean };
           type Probe = { result: { value?: V | null }; exceptionDetails?: unknown };
-          const absent: V = { n: 0, vis: 0, text: false, gone: false };
+          const absent: V = { n: 0, vis: 0, m: null, text: false, gone: false };
           // Selector and text are checked in every document: the page with the frames it
           // reaches, then each document it cannot reach, on its own. A probe that fails or times
           // out is unknown: it cannot prove absence (state "hidden"), but a match found elsewhere
@@ -1423,6 +1691,9 @@ export class Engine {
             });
           });
           if (!ok) return false;
+          // What matched, as an action would pick it: a visible match first; for "attached",
+          // a hidden one when nothing is visible.
+          if (cond.selector && state !== 'hidden') matched = (answers.find((a) => a?.v?.vis) ?? (state === 'attached' ? answers.find((a) => a?.v?.n) : undefined))?.v?.m ?? undefined;
         }
         const parts: string[] = [];
         if (cond.urlIncludes) parts.push(`location.href.includes(${JSON.stringify(cond.urlIncludes)})`);
@@ -1457,7 +1728,7 @@ export class Engine {
         await sleep(elapsed < 1000 ? 20 : elapsed < 5000 ? 50 : 100);
       }
       const info = await within(this.pageInfo(tabId, 1000).catch(softFail(null)), 1000, null);
-      return { satisfied: true, ...(info ?? { url: undefined, title: undefined, readyState: undefined }) };
+      return { satisfied: true, ...(info ?? { url: undefined, title: undefined, readyState: undefined }), ...(matched ? { matched } : {}) };
     }
   }
 
@@ -1584,7 +1855,10 @@ export class Engine {
     const { kind, sel } = parseSelector(target);
     type Found = { result: { type: string; subtype?: string; objectId?: string; value?: string }; exceptionDetails?: Json };
     const countOf = (r: Found) => Number(/^count:(\d+)$/.exec(r.result.value ?? '')?.[1] ?? 0);
-    const tooMany = (count: number) => new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique (or use a snapshot @ref).`);
+    // The quoted form can settle what the loose one cannot: it is case-sensitive ("Save" and
+    // "SAVE"), and the matches counted here can come from separate frames, each resolved alone.
+    const hint = kind === 'text' && !/^".*"$/.test(sel) ? `(text="${sel.trim()}" matches only that exact text, case-sensitive; or use more of its text, a CSS selector, or a snapshot @ref)` : '(or use a snapshot @ref)';
+    const tooMany = (count: number) => new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique ${hint}.`);
     // Visible matches first, everywhere: the page and the frames it reaches, then each document
     // it cannot reach (whose enclosing iframes must be visible too). Hidden matches count only
     // when nothing visible matches, so a hidden copy of a widget does not get in the way.
@@ -2035,12 +2309,33 @@ export class Engine {
       }
     }
     const info = t.dialog ? { url: '', title: '' } : await this.pageInfo(t.tabId).catch(() => ({ url: '', title: '' }));
-    // A requested navigation can turn into a download or be cancelled: report only commits.
-    const navigated = t.lastNavAt > navBefore;
+    // A requested navigation can turn into a download or be cancelled: only a commit is true.
+    // An app that changes its route in place (pushState, hash) reports 'same-document'.
+    const navigated = t.lastNavAt > navBefore ? true : t.sameDocAt > navBefore ? 'same-document' as const : false;
     if (t.dialog) return { navigated, dialog: t.dialog };
     // The url and title only when they changed since the agent last saw them: on apps that
     // keep state in the URL, repeating a long one after every click costs many tokens.
     return { navigated, ...this.#changedPage(t, info) };
+  }
+
+  /** For actions that rarely navigate (select, type without submit, drag): the receipt only
+   *  when the page navigated or changed its route since navBefore, so the others pay nothing. */
+  async #navReceiptIf(t: TabState, navBefore: number) {
+    await sleep(0);
+    if (t.lastNavAt <= navBefore && t.navRequestedAt <= navBefore && t.sameDocAt <= navBefore) return {};
+    return this.#receiptAfter(t, navBefore);
+  }
+
+  /** After an action and its waits (waitForText, requests in flight): a navigation or route
+   *  change the receipt could not see yet, as when a click fetches and then calls pushState.
+   *  `since` is when the action was started, so an older action's baseline is never used.
+   *  Returns the fields to update (navigated, url, title), or nothing when the receipt holds. */
+  async lateNavigation(tabId: number, since: number, was: unknown) {
+    const t = this.#tabs.get(tabId);
+    if (!t || t.navFrom < since || was === true) return {};
+    const now = t.lastNavAt > t.navFrom ? true : t.sameDocAt > t.navFrom ? 'same-document' : false;
+    if (now === false || now === was) return {};
+    return this.#receiptAfter(t, t.navFrom);
   }
 
   /** The url (capped) and title, if they differ from what the agent last saw on this tab. */
@@ -2083,7 +2378,7 @@ export class Engine {
       // Checked before the click, as the page had it: a disabled control takes the click
       // without doing anything, and the receipt would otherwise read as a success.
       const disabled = r.node ? await this.#disabled(tabId, r.node) : null;
-      const navBefore = Date.now();
+      const navBefore = t.navFrom = Date.now();
       const before = await this.#tabsBefore(tabId);
       lap('tabs');
       const at = Date.now();
@@ -2103,7 +2398,7 @@ export class Engine {
       lap('receipt');
       // A checkbox, switch, toggle button or disclosure: its state after the click, so the
       // agent does not need another call to see whether it took.
-      const state = r.node && !receipt.navigated ? await this.#controlState(tabId, r.node) : null;
+      const state = r.node && receipt.navigated !== true ? await this.#controlState(tabId, r.node) : null;
       if (r.node?.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }, r.node.sessionId).catch(() => {});
       const popups = await this.#popups(tabId, before).catch(() => []);
       lap('popups');
@@ -2194,6 +2489,7 @@ export class Engine {
         objectId = res.object.objectId;
       }
       const want = (Array.isArray(values) ? values : [values]).map(String);
+      const navBefore = t.navFrom = Date.now();
       type Out = { error?: string; tag?: string; missing?: string[]; available?: string[]; changed?: boolean; selected?: { value: string; label: string }[] };
       const res = await this.cdp<{ result: { value: Out } }>(tabId, 'Runtime.callFunctionOn', {
         objectId,
@@ -2232,8 +2528,10 @@ export class Engine {
       if (v.error === 'disabled') throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${r.desc} is disabled.`);
       if (v.error === 'single') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${r.desc} takes one value (it is not a multiple select).`);
       if (v.error === 'missing') throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, `No enabled option matches ${v.missing!.map((m) => JSON.stringify(m)).join(', ')} in ${r.desc}. Options: ${v.available!.join(', ')}.`);
+      // A change handler can navigate or change the route (a "jump to" dropdown).
+      const receipt = v.changed ? await this.#navReceiptIf(t, navBefore) : {};
       this.#acted({ tabId, kind: 'select', at, desc: named, point: pt, values: (v.selected ?? []).map((o) => o.label || o.value) });
-      return { selectedIn: r.desc, selected: v.selected, changed: v.changed, at: pt };
+      return { selectedIn: r.desc, selected: v.selected, changed: v.changed, at: pt, ...receipt };
     });
   }
 
@@ -2278,6 +2576,38 @@ export class Engine {
           if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || (await this.#onFocused(t, 'secret').catch(() => null)) === null) throw e;
         }
       }
+      // Pages can move the focus on focus or click (a busy app re-rendering, a form jumping to
+      // the next field). Text meant for the target must not land in another field: when the
+      // target is a text field (or labels or holds one) and the focus is not on it, type nothing.
+      // A target the check cannot read (its frame went away, say), or a text field the page
+      // removed, fails closed too: the focus is then wherever the page put it.
+      let receivedBy: string | null = null;
+      let held: HeldFocusState | undefined;
+      const moved = async (what: string) => {
+        receivedBy = ((await this.#onFocused(t, 'describe').catch(() => null)) as string | null) ?? null;
+        return receivedBy ? `the focus is now on ${receivedBy}` : what;
+      };
+      if (field) {
+        const where = await this.#focusOnTarget(tabId, field);
+        if (where?.field && (HELD_FOCUS_STATES as readonly string[]).includes(where.state)) held = where.state as HeldFocusState;
+        if (!where || where.state !== 'self') {
+          const now = await moved('nothing on the page has the focus');
+          if (!where) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but Overtake could not check that it took the focus (${now}), so nothing was typed. Check the page before you retry.`);
+          if (where.state === 'gone' && where.field) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked and then left the page (the page removed or replaced it; ${now}), so nothing was typed. Check the page and pick the field again before you retry.`);
+          if (where.state === 'away' && where.field) {
+            if (!receivedBy) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked but did not take the focus, so nothing was typed. Check the page (it may have moved the focus or replaced the field) before you retry.`);
+            throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but the focus is now on ${receivedBy}, so nothing was typed. The page moved the focus; check the page before you retry.`);
+          }
+        }
+      }
+      // The element that has the focus now, which the field is classified by and receivedBy
+      // names: the last check before the input asks that the focus is still on it, not on
+      // another field inside the target.
+      let focusedNodeId: number | null = null;
+      if (held && field) {
+        focusedNodeId = await this.#focusedFrom(tabId, field);
+        if (focusedNodeId === null) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but Overtake could not check which element took the focus, so nothing was typed. Check the page before you retry.`);
+      }
       // Classify the actual input before typing: submit or page scripts may remove it or
       // move focus, and a password's visible label need not say 'password'. Fail closed.
       const sensitive = await this.#onFocused(t, 'secret').catch(() => null);
@@ -2288,18 +2618,38 @@ export class Engine {
       }
       const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
-      if (opts.clear && (await this.#onFocused(t, 'clear'))) steps.push(...chordSteps('Backspace'));
-      if (opts.slowly) steps.push(...typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })));
-      else if (opts.text) steps.push({ method: 'Input.insertText', params: { text: opts.text } });
+      const clearSteps: InputStep[] = opts.clear && (await this.#onFocused(t, 'clear')) ? chordSteps('Backspace') : [];
+      const textSteps: InputStep[] = opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [];
+      // The page can still move the focus after the check above (on a timer, in an effect after a
+      // re-render, in a select handler): the extension checks again right before the clearing
+      // key and the first text go out. Once the text started in the target, the focus may
+      // follow the page (a code field that moves to the next box after each digit).
+      if (held && field && focusedNodeId !== null) {
+        const focus = { backendNodeId: field.backendNodeId, ...(field.sessionId ? { sessionId: field.sessionId } : {}), state: held, focusedNodeId };
+        for (const list of [clearSteps, textSteps]) if (list[0]) list[0] = { ...list[0], focus };
+      }
+      steps.push(...clearSteps, ...textSteps);
       if (opts.submit) steps.push(...chordSteps('Enter'));
-      const navBefore = Date.now();
-      if (steps.length) await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
+      const navBefore = t.navFrom = Date.now();
+      if (steps.length) {
+        try {
+          await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
+        } catch (e) {
+          if (!(e instanceof OvertakeError) || !(e.data as { focusMoved?: unknown } | undefined)?.focusMoved) throw e;
+          const now = await moved('nothing on the page has the focus any more');
+          const cleared = Number((e.data as { dispatched?: unknown }).dispatched) > 0;
+          if (cleared) throw new OvertakeError(ErrorCode.INPUT_INTERRUPTED, `${desc} was clicked and cleared, but then the page moved the focus (${now}), so the text was not typed. Check the page before you retry.`, e.data);
+          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but ${now}, so nothing was typed. The page moved the focus; check the page before you retry.`, { focusMoved: true, dispatched: 0 });
+        }
+      }
       // The field's value, to check what was typed. Null when focus is not on an editable
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
-      const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : {};
+      const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : await this.#navReceiptIf(t, navBefore);
       this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
-      return { typedInto: desc, value, ...receipt };
+      // The element that took the text, when it is not the target itself (a field inside it, the
+      // field a label is for, or wherever a custom control put the focus).
+      return { typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value, ...receipt };
     });
   }
 
@@ -2322,6 +2672,35 @@ export class Engine {
     return r?.result.value === true;
   }
 
+  /** Where the focus is relative to a type target (FOCUS_STATE_FN). Null when the check fails. */
+  async #focusOnTarget(tabId: number, node: RefTarget & { objectId?: string }): Promise<{ state: FocusState; field: boolean } | null> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
+    const r = await this.cdp<{ result: { value?: { state: FocusState; field: boolean } } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId, returnByValue: true, functionDeclaration: FOCUS_STATE_FN,
+    }, sid).catch(() => null);
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    return r?.result.value ?? null;
+  }
+
+  /** The backend node id of the element that has the focus, seen from a type target
+   *  (FOCUSED_FROM_FN), in the target's session. Null when the check fails. */
+  async #focusedFrom(tabId: number, node: RefTarget & { objectId?: string }): Promise<number | null> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
+    const r = await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: FOCUSED_FROM_FN }, sid).catch(() => null);
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    const focused = r?.result.objectId;
+    if (!focused) return null;
+    const d = await this.cdp<{ node: { backendNodeId: number } }>(tabId, 'DOM.describeNode', { objectId: focused }, sid).catch(() => null);
+    void this.cdp(tabId, 'Runtime.releaseObject', { objectId: focused }, sid).catch(() => {});
+    return d?.node.backendNodeId ?? null;
+  }
+
   /** Whether a node has the focus, or contains the element that has it. False when the check fails. */
   async #holdsFocus(tabId: number, node: RefTarget & { objectId?: string }): Promise<boolean> {
     const sid = node.sessionId;
@@ -2341,10 +2720,11 @@ export class Engine {
 
   /** Run FOCUSED_OP where focus is: the page (with its same-origin iframes), or the cross-site
    *  iframe that has focus. */
-  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret'): Promise<unknown> {
+  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret' | 'describe'): Promise<unknown> {
     type R = { result: { value?: { remote?: boolean; result?: unknown } } };
+    const call = `(${FOCUSED_OP})(${JSON.stringify(op)}${op === 'describe' ? `, ${NAME_FN}` : ''})`;
     const run = (sid?: string, guard = '') => this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-      expression: `(() => { ${guard} return (${FOCUSED_OP})(${JSON.stringify(op)}); })()`, returnByValue: true,
+      expression: `(() => { ${guard} return ${call}; })()`, returnByValue: true,
     }, sid).catch(() => null);
     const top = (await run())?.result.value;
     if (!top?.remote) return top?.result ?? null;
@@ -2354,7 +2734,7 @@ export class Engine {
     // focused frame have focus too, and answer remote.
     for (const o of this.#otherDocs(t)) {
       const r = await this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return (${FOCUSED_OP})(${JSON.stringify(op)}); })()`, returnByValue: true, ...(o.contextId ? { contextId: o.contextId } : {}),
+        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return ${call}; })()`, returnByValue: true, ...(o.contextId ? { contextId: o.contextId } : {}),
       }, o.sid).catch(() => null);
       const v = r?.result.value as { remote?: boolean; result?: unknown; away?: boolean } | undefined;
       if (v && !v.away && !v.remote) return v.result ?? null;
@@ -2366,7 +2746,7 @@ export class Engine {
     return this.action(tabId, async (t) => {
       const steps: InputStep[] = [];
       for (let i = 0; i < Math.min(repeat, 50); i++) steps.push(...chordSteps(keys));
-      const navBefore = Date.now();
+      const navBefore = t.navFrom = Date.now();
       await this.#input({ tabId, steps });
       const receipt = await this.#receiptAfter(t, navBefore);
       this.#acted({ tabId, kind: 'press', at: navBefore, keys, ...(repeat > 1 ? { count: Math.min(repeat, 50) } : {}) });
@@ -2428,6 +2808,7 @@ export class Engine {
       steps.push({ method: 'Input.dispatchDragEvent', params: { type: 'drop', x: pb.x, y: pb.y }, delayMs: 40, drag: 'native' });
       t.cursor = pb;
       const began = Date.now();
+      const navBefore = t.navFrom = began;
       // Native drag events go to the top page's process and cannot reach a cross-site
       // (out-of-process) iframe. The extension hit-tests the press origin and, right before
       // the drop, the drop point; if either is such an iframe it cancels the drag (the source
@@ -2436,8 +2817,9 @@ export class Engine {
       if (r.nativeDrag && r.crossFrame) {
         throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page started a native HTML5 drag, and native drags into or out of a cross-site iframe cannot be completed from here; the drag was cancelled. Try the page\'s own alternative (a menu, buttons or keyboard reordering), or browser_evaluate.');
       }
+      const receipt = await this.#navReceiptIf(t, navBefore);
       this.#acted({ tabId, kind: 'drag', at: began, desc: namedA, to: namedB, point: pb });
-      return { dragged: { from: pa, to: pb }, kind: r.nativeDrag ? 'html5' : 'pointer' };
+      return { dragged: { from: pa, to: pb }, kind: r.nativeDrag ? 'html5' : 'pointer', ...receipt };
     });
   }
 
@@ -2490,8 +2872,10 @@ export class Engine {
       // CSS pixels by default, the units clicks take: on a HiDPI screen, a zoomed page or a
       // pinch-zoomed one, a device-pixel image would need every coordinate divided by the
       // device pixel ratio times the pinch zoom.
-      const dprR = await this.cdp<{ result: { value?: number } }>(tabId, 'Runtime.evaluate', { expression: 'devicePixelRatio', returnByValue: true }).catch(() => null);
-      const dpr = typeof dprR?.result.value === 'number' && dprR.result.value > 0 ? dprR.result.value : 1;
+      // The view's size with its scrollbars (cssVisualViewport leaves out classic ones).
+      const dprR = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
+      const [dprV, innerW, innerH] = Array.isArray(dprR?.result.value) ? dprR.result.value : [];
+      const dpr = typeof dprV === 'number' && dprV > 0 ? dprV : 1;
       const pinch = m.cssVisualViewport.scale && m.cssVisualViewport.scale > 0 ? m.cssVisualViewport.scale : 1;
       const factor = dpr * pinch;
       // A capture with a clip comes out at clip size times devicePixelRatio (pinch zoom does not
@@ -2502,22 +2886,51 @@ export class Engine {
       // reset the zoom, changing what the user sees. Its scale then says how to convert.
       const pinched = !clipped && Math.abs(pinch - 1) > 0.01;
       const cssScale = !opts.hiDpi && !pinched && Math.abs(native - 1) > 0.01;
-      if (cssScale && !clip) clip = { x: m.cssVisualViewport.pageX, y: m.cssVisualViewport.pageY, width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight };
-      if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
+      const emulated = !!t.emulation?.has(METRICS);
+      // Without a known screen ratio, 1: the view then flashes, as before, but the image is right.
+      const screen = emulated ? t.screenDpr ?? 1 : dpr;
+      // For a capture with a clip, or of an emulated device whose pixel ratio is not the screen's
+      // (deviceScaleFactor 1 on a HiDPI screen too), Chrome resizes the page's view in its window
+      // to the size of the image it makes (in screen pixels) and back afterwards: the page flashes
+      // in a corner of the window. A viewport shot therefore keeps the view's size and the
+      // extension scales the image to CSS pixels (up, at a browser zoom below 100%): without a clip
+      // when not emulated, and with a clip at the screen's pixel ratio when emulated (image = clip
+      // x scale x the page's ratio). That clip is the whole view, scrollbars included: one the
+      // width of the view without its scrollbar (a screen with classic scrollbars, a page that is
+      // not emulated as mobile) would still resize the view by the scrollbar's width.
+      let rescale: number | undefined;
+      if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
+        const vv = m.cssVisualViewport;
+        // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
+        // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
+        const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
+        const viewport = { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) };
+        if (emulated) params.clip = { ...viewport, scale: screen / dpr };
+        if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
+        clip = viewport;
+      } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
       const from = Date.now();
-      let r: { data: string };
+      let r: { data: string; rescaled?: boolean };
       try {
-        r = await this.client.request<{ data: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay }, 60_000);
+        // The image's size in CSS pixels is the view's (innerWidth x innerHeight). The page reports
+        // those rounded down, while the device pixels times the factor can end in a fraction (719
+        // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
+        const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
+        r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}) }, 60_000);
       } finally {
         if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
       }
       const bytes = Buffer.from(r.data, 'base64');
       let savedTo: string | undefined;
       if (opts.path || bytes.length > 4_500_000) {
-        const p = opts.path && isAbsolute(opts.path) ? opts.path : join(tmpdir(), `overtake-${tabId}-${Date.now()}.${format}`);
-        await mkdir(dirname(p), { recursive: true });
-        await writeFile(p, bytes);
-        savedTo = p;
+        if (opts.path && isAbsolute(opts.path)) {
+          checkHostPath(opts.path, 'write');
+          await mkdir(dirname(opts.path), { recursive: true });
+          await writeFile(opts.path, bytes, { mode: 0o600 });
+          savedTo = opts.path;
+        } else {
+          savedTo = writeCaptureFile(`overtake-${tabId}-${Date.now()}.${format}`, bytes);
+        }
       }
       return {
         data: bytes.length <= 4_500_000 ? r.data : undefined,
@@ -2528,8 +2941,8 @@ export class Engine {
         contentSize: m.cssContentSize,
         clip,
         fullPage: !!opts.fullPage,
-        // Image pixels per CSS pixel: 1 unless hiDpi.
-        scale: cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
+        // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it).
+        scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
       };
     });
   }
@@ -2669,12 +3082,27 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Interception (Fetch domain)
 
+  #fetchPatterns(t: TabState) {
+    return t.intercepts.map((r) => ({ urlPattern: r.urlPattern, requestStage: 'Request' }));
+  }
+
+  /** Cross-site iframes of the tab: each has its own session, and its requests pause only there. */
+  #frameSessions(t: TabState): string[] {
+    return [...t.children].filter(([, c]) => c.type === 'iframe').map(([sid]) => sid);
+  }
+
+  /** Apply the rules on the tab and on every cross-site iframe session it has now (frames that
+   *  attach later get them in Target.attachedToTarget). */
   async #applyFetch(t: TabState) {
+    const frames = this.#frameSessions(t);
     if (!t.intercepts.length) {
-      await this.cdp(t.tabId, 'Fetch.disable').catch(() => {});
+      await Promise.all([undefined, ...frames].map((sid) => this.cdp(t.tabId, 'Fetch.disable', {}, sid).catch(() => {})));
       return;
     }
-    await this.cdp(t.tabId, 'Fetch.enable', { patterns: t.intercepts.map((r) => ({ urlPattern: r.urlPattern, requestStage: 'Request' })) });
+    const patterns = this.#fetchPatterns(t);
+    await this.cdp(t.tabId, 'Fetch.enable', { patterns });
+    // A frame session can go away at any moment (the frame navigated or was removed).
+    await Promise.all(frames.map((sid) => this.cdp(t.tabId, 'Fetch.enable', { patterns }, sid).catch(() => {})));
   }
 
   async #onRequestPaused(t: TabState, sessionId: string | undefined, p: Json) {
@@ -2720,9 +3148,10 @@ export class Engine {
   // Emulation
 
   async emulate(tabId: number, opts: { device?: string; width?: number; height?: number; deviceScaleFactor?: number; mobile?: boolean; userAgent?: string; touch?: boolean; colorScheme?: 'light' | 'dark'; offline?: boolean; reset?: boolean }) {
-    return this.action(tabId, async () => {
+    return this.action(tabId, async (t) => {
       if (opts.reset) {
         await this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride');
+        t.emulation = null;
         await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
@@ -2733,32 +3162,98 @@ export class Engine {
       if (opts.device && !dev) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Unknown device "${opts.device}". Known: ${Object.keys(DEVICES).join(', ')}`);
       const width = opts.width ?? dev?.width;
       const height = opts.height ?? dev?.height;
+      const metrics = width && height ? { width, height, deviceScaleFactor: opts.deviceScaleFactor ?? dev?.deviceScaleFactor ?? 1, mobile: opts.mobile ?? dev?.mobile ?? false } : undefined;
+      // A device brings its own user agent; one without (a desktop) brings the browser's.
+      const ua = opts.userAgent ?? (dev ? dev.userAgent ?? '' : undefined);
+      // New metrics without an explicit touch setting take touch from mobile, so a desktop size
+      // after a phone has no touch screen.
+      const touch = opts.touch ?? metrics?.mobile;
+      // The screen's own pixel ratio, read before the first metrics hide it (screenshots need it).
+      if (metrics) await this.#measureScreen(t);
+      // Each setting is remembered once Chrome took it: one it refused (a negative width, say)
+      // must not replace what is on the page when the emulation is applied again.
+      const set = async (method: string, params: Json) => {
+        await this.cdp(tabId, method, params);
+        this.#rememberEmulation(t, method, params);
+      };
       const applied: Json = {};
-      if (width && height) {
-        const metrics = { width, height, deviceScaleFactor: opts.deviceScaleFactor ?? dev?.deviceScaleFactor ?? 1, mobile: opts.mobile ?? dev?.mobile ?? false };
-        await this.cdp(tabId, 'Emulation.setDeviceMetricsOverride', metrics);
+      if (metrics) {
+        await set(METRICS, metrics);
         applied.metrics = metrics;
       }
-      const ua = opts.userAgent ?? dev?.userAgent;
-      if (ua) {
-        await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: ua });
-        applied.userAgent = ua;
+      if (ua !== undefined) {
+        await set('Emulation.setUserAgentOverride', { userAgent: ua });
+        applied.userAgent = ua || 'the browser\'s own';
       }
-      const touch = opts.touch ?? dev?.mobile;
       if (touch !== undefined) {
-        await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: touch, maxTouchPoints: touch ? 5 : 1 });
+        await set('Emulation.setTouchEmulationEnabled', { enabled: touch, maxTouchPoints: touch ? 5 : 1 });
         applied.touch = touch;
       }
       if (opts.colorScheme) {
-        await this.cdp(tabId, 'Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: opts.colorScheme }] });
+        await set('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: opts.colorScheme }] });
         applied.colorScheme = opts.colorScheme;
       }
       if (opts.offline !== undefined) {
-        await this.cdp(tabId, 'Network.emulateNetworkConditions', { offline: opts.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+        await set('Network.emulateNetworkConditions', { offline: opts.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
         applied.offline = opts.offline;
       }
-      return { applied };
+      return { applied, note: 'The emulation is lifted while the user has control of the Space (hand-off, take over) and applied again when you get control back.' };
     });
+  }
+
+  /** Apply the remembered emulation again, before the agent's next command on this Space. */
+  #reapplyEmulation(t: TabState, spaceId: number) {
+    if (t.reapplying) return;
+    t.reapplying = true;
+    void this.#mutex.run(spaceId, async () => {
+      t.reapplying = false;
+      t.reapplyOnControl = false;
+      const e = t.emulation;
+      if (!e || this.#tabs.get(t.tabId) !== t) return;
+      for (const method of EMULATION_METHODS) {
+        const params = e.get(method);
+        if (params) await this.cdp(t.tabId, method, params).catch(() => {});
+      }
+    });
+  }
+
+  /** Chrome took `params` for an emulation command on the tab's own session. */
+  #rememberEmulation(t: TabState, method: string, params: Json) {
+    method = EMULATION_ALIASES[method] ?? method;
+    if (method === 'Emulation.clearDeviceMetricsOverride') t.emulation?.delete(METRICS);
+    else if (EMULATION_METHODS.includes(method)) (t.emulation ??= new Map()).set(method, params);
+    if (!t.emulation?.size) t.emulation = null;
+  }
+
+  /** Before the first metrics: the screen's pixel ratio, which they hide. */
+  async #measureScreen(t: TabState) {
+    if (!t.emulation?.has(METRICS)) t.screenDpr = await this.#screenDpr(t.tabId);
+  }
+
+  /** A raw CDP command (browser_cdp). Emulation sent this way is remembered like browser_emulate's:
+   *  it is applied again after the human had control, and a raw clear is not undone then. */
+  async rawCdp(tabId: number, method: string, params: Json, sessionId?: string): Promise<unknown> {
+    // Local files named in a command are read by the browser for the page: same rule as browser_upload.
+    const named = method === 'DOM.setFileInputFiles' ? params.files : method === 'Input.dispatchDragEvent' ? (params.data as { files?: unknown } | undefined)?.files : undefined;
+    if (Array.isArray(named)) for (const f of named) if (typeof f === 'string') checkHostPath(f, 'read');
+    if (method === 'Page.navigate') checkPageUrl(params.url);
+    const own = !sessionId && (method === 'Emulation.clearDeviceMetricsOverride' || EMULATION_METHODS.includes(EMULATION_ALIASES[method] ?? method));
+    const t = own ? this.#tab(tabId) : undefined;
+    if (t && method === METRICS) await this.#measureScreen(t);
+    const r = await this.client.request('cdp', { tabId, method, params, ...(sessionId ? { sessionId } : {}) });
+    if (t) this.#rememberEmulation(t, method, params);
+    return r;
+  }
+
+  /** The screen's device pixel ratio for a tab that is not emulated: the page's ratio without
+   *  the browser zoom. */
+  async #screenDpr(tabId: number): Promise<number | null> {
+    const r = await this.cdp<{ result: { value?: number } }>(tabId, 'Runtime.evaluate', { expression: 'devicePixelRatio', returnByValue: true }).catch(() => null);
+    const m = await this.cdp<{ cssVisualViewport: { zoom?: number } }>(tabId, 'Page.getLayoutMetrics').catch(() => null);
+    const dpr = r?.result.value;
+    if (typeof dpr !== 'number' || !(dpr > 0)) return null;
+    const zoom = m?.cssVisualViewport.zoom && m.cssVisualViewport.zoom > 0 ? m.cssVisualViewport.zoom : 1;
+    return dpr / zoom;
   }
 
   // -------------------------------------------------------------------------
@@ -2785,6 +3280,8 @@ export class Engine {
   async traceStop(tabId: number, path?: string) {
     return this.action(tabId, async (t) => {
       if (!t.tracing) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'No trace is running for this tab.');
+      // Before the trace ends, so a refused path leaves it running for a retry.
+      if (path && isAbsolute(path)) checkHostPath(path, 'write');
       const tr = t.tracing;
       const done = new Promise<void>((resolve) => {
         tr.done = () => resolve();
@@ -2792,12 +3289,20 @@ export class Engine {
       });
       await this.cdp(tabId, 'Tracing.end');
       await done;
+      if (tr.lost) throw new OvertakeError(ErrorCode.DEBUGGER_DETACHED, 'The trace ended with its debugger session (the tab left the page, or showed a local file); start a new one.');
       t.tracing = null;
       const events = tr.chunks.map((c) => JSON.parse(c) as { name?: string; dur?: number; cat?: string });
       const metrics = await this.cdp<{ metrics: { name: string; value: number }[] }>(tabId, 'Performance.getMetrics').catch(() => ({ metrics: [] }));
-      const out = path && isAbsolute(path) ? path : join(tmpdir(), `overtake-trace-${tabId}-${Date.now()}.json`);
-      await mkdir(dirname(out), { recursive: true });
-      await writeFile(out, JSON.stringify({ traceEvents: events }));
+      const body = JSON.stringify({ traceEvents: events });
+      let out: string;
+      if (path && isAbsolute(path)) {
+        checkHostPath(path, 'write');
+        out = path;
+        await mkdir(dirname(out), { recursive: true });
+        await writeFile(out, body, { mode: 0o600 });
+      } else {
+        out = writeCaptureFile(`overtake-trace-${tabId}-${Date.now()}.json`, body);
+      }
       const longTasks = events.filter((e) => e.name === 'RunTask' && (e.dur ?? 0) > 50_000).length;
       const pick = ['JSHeapUsedSize', 'Nodes', 'LayoutCount', 'RecalcStyleCount', 'ScriptDuration', 'TaskDuration'];
       return { savedTo: out, eventCount: events.length, longTasksOver50ms: longTasks, metrics: Object.fromEntries(metrics.metrics.filter((m) => pick.includes(m.name)).map((m) => [m.name, m.value])), note: 'Open the file in Chrome DevTools > Performance > Load profile.' };
@@ -2940,6 +3445,7 @@ export class Engine {
     if (!files.length) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Give at least one file.');
     for (const f of files) {
       if (!isAbsolute(f)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `File paths must be absolute: ${f}`);
+      checkHostPath(f, 'read');
       const st = await stat(f).catch(() => null);
       if (!st?.isFile()) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Not a readable file: ${f}`);
     }
@@ -2991,7 +3497,7 @@ export class Engine {
    * that is profile-wide and denied). wait: until the given (or newest recent) download finishes.
    * save: copy a finished download to an absolute path.
    */
-  async downloads(spaceId: number, opts: { action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs?: number; path?: string }) {
+  async downloads(spaceId: number, opts: { action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs?: number; path?: string; overwrite?: boolean }) {
     type D = { downloadId: number; url: string; filename: string; state: string; startTime: string; error?: string; bytesReceived: number; totalBytes: number };
     const list = async () => (await this.client.request<{ downloads: D[] }>('downloads.list', { spaceId })).downloads;
     if (opts.action === 'list') return { downloads: await list() };
@@ -3001,8 +3507,12 @@ export class Engine {
       const d = (await list()).find((x) => x.downloadId === opts.downloadId);
       if (!d) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${opts.downloadId} is not one of this Space's downloads.`);
       if (d.state !== 'complete') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${d.downloadId} is ${d.state}; wait for it first.`);
+      checkHostPath(opts.path, 'write');
       await mkdir(dirname(opts.path), { recursive: true });
-      await copyFile(d.filename, opts.path);
+      await copyFile(d.filename, opts.path, opts.overwrite ? 0 : fsConstants.COPYFILE_EXCL).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === 'EEXIST') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${opts.path} already exists; pass overwrite: true to replace it.`);
+        throw e;
+      });
       return { saved: opts.path, from: d.filename, bytes: d.totalBytes || d.bytesReceived };
     }
     const since = opts.sinceMs ?? Date.now() - 15_000;

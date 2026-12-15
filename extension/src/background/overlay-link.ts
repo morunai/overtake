@@ -36,15 +36,26 @@ export interface Permit {
   loose?: string[];
   /** For a drop: the drag data it must carry (the agent's intercepted drag). */
   drop?: { mimeType: string; data?: string }[];
+  /** Each type is admitted once: one wheel step is one wheel event, and the step's permit stays
+   *  up while the worker waits for the page to handle it (a human wheel at the same point then
+   *  must not pass too). */
+  once?: boolean;
+  /** For a wheel step: the signs of its deltas (-1, 0 or 1), which the admitted wheel must have. */
+  wheel?: { x: number; y: number };
 }
 
 export type OverlayMessage =
   | { type: 'overtake:state'; state: OverlayState }
   | { type: 'overtake:pass'; pass: boolean; burstId: string; paint?: boolean } // agent burst in progress
-  | { type: 'overtake:permit'; permit: Permit | null; burstId: string } // native drop or revocation
+  // A native drop, or a revocation. `expect`: the step went out and must have produced a page
+  // event (a press, a key down); the answer is 'blocked' when no input reached the document
+  // while this permit was current.
+  | { type: 'overtake:permit'; permit: Permit | null; burstId: string; expect?: boolean }
+  // Whether trusted input reached the document since `since` (answered true or false).
+  | { type: 'overtake:input-seen'; since: number }
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
-  | { type: 'overtake:paint'; since?: number }
+  | { type: 'overtake:paint'; since?: number; timeoutMs?: number }
   | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }
@@ -69,9 +80,9 @@ export async function askFrameOnce<T>(tabId: number, target: { frameId: number }
   ]).finally(() => clearTimeout(timer));
 }
 
-export function withFrameTimeout<T>(p: Promise<T>): Promise<T | undefined> {
+export function withFrameTimeout<T>(p: Promise<T>, ms = FRAME_TIMEOUT_MS): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([p, new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), FRAME_TIMEOUT_MS); })])
+  return Promise.race([p, new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), ms); })])
     .finally(() => clearTimeout(timer));
 }
 
@@ -89,6 +100,14 @@ export async function sendAllFramesAcked(tabId: number, msg: OverlayMessage): Pr
   const ids = await frameIds(tabId);
   const acks = await Promise.all(ids.map((frameId) => askFrame(tabId, { frameId }, msg)));
   return acks.filter((ack) => ack === 'ack').length;
+}
+
+/** Whether any document of the tab says trusted input reached it since `since`. A frame that does
+ *  not answer says nothing. */
+export async function anyFrameSawInput(tabId: number, since: number): Promise<boolean> {
+  const ids = await frameIds(tabId);
+  const seen = await Promise.all(ids.map((frameId) => askFrame<boolean>(tabId, { frameId }, { type: 'overtake:input-seen', since })));
+  return seen.includes(true);
 }
 
 export async function sendTopAcked(tabId: number, msg: OverlayMessage): Promise<boolean> {

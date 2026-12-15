@@ -74,11 +74,32 @@ Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue
 - anything else: refuse (`USER_IN_CONTROL`, `NOT_OWNER`, `STOPPED`)
 
 Take over, hand-off, stop and disconnect also reject every queued command and lift
-agent request interception (`Fetch.disable`), so no request hangs while the human
-drives. Commands that resolve work the queue head is waiting on bypass the FIFO but are
-still ownership-gated. These are `Fetch.continue*/fulfill/fail`,
-`Debugger.resume/step*/evaluateOnCallFrame`, `Page.handleJavaScriptDialog`,
-`Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
+agent request interception (`Fetch.disable` on the tab and on each of its cross-site iframe
+sessions), so no request hangs while the human drives. Each cross-site iframe or worker
+attaches waiting to start (`waitForDebuggerOnStart`). The extension first puts the tab's
+interception patterns on an iframe (only while the agent drives) and enables auto-attach for
+its children, then always lets it run (after 2 s at most), so a frame's first requests are
+intercepted too. A `Fetch.disable` on the tab lifts them from the frames that got them this way
+first: the MCP server may not know of a frame that started while it cleared its rules.
+Take over, hand-off and disconnect also lift device emulation (size, touch,
+user agent, media, network conditions), so the human gets the real page. The lift waits for
+a capture in flight (any `Page.captureScreenshot` on the tab's own session, up to 5 s), and a
+capture that ends with the human in control is followed by another lift: Chrome puts back the
+view size and the emulation a capture started with, and a clear made in between leaves the page
+at the device's size in its window. Pause lifts neither:
+the human's input stays blocked, and the agent's action in flight goes on at Resume on the
+page it started on. The engine remembers what `browser_emulate` (or `browser_cdp`, for the same
+commands, a clear and `Network.setUserAgentOverride` included) set and applies it again when the
+agent gets control back, and after a new debugger session (when that session starts during a
+pause or a hand-off, once the agent has control again). A lift
+that waited checks before each command that the human still has the page: when control came back
+meanwhile, the engine's re-apply must not be undone. An emulation command checks again once the
+debugger is attached: the human may have got the page meanwhile, with nothing yet to lift. A debugger detach waits for a capture in flight (up to 5 s): Chrome
+resizes the page's view for a capture and only puts it back if the session is still there.
+Commands that resolve work the
+queue head is waiting on bypass the FIFO but are still ownership-gated. These are
+`Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
+`Page.handleJavaScriptDialog`, `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
 or a paused request would deadlock the queue. Every queued command has a 45 s deadline
 (callers can raise it to 300 s), so a hung CDP call fails with `TIMEOUT` instead of wedging
 a Space. A real Claude Code session hit exactly this before it was fixed.
@@ -170,6 +191,48 @@ them, so two more rules keep it from changing the agent's click:
   The document forgets the agent's press once it has reported on it, and when the press becomes
   a native drag. `browser_type` clicks a field only to focus it, and the focus moves on the press:
   when no click event reached the page but the target field itself has the focus, it types on.
+  After the click the engine checks that a text field target holds the focus, and the burst that
+  types checks it again right before the clearing key and the first text go out
+  (`InputStep.focus`, the same page-side check, `shared/focus.ts`), and that the focus is still
+  on the element that had it after the click, not on another field inside the target. A page
+  that moved the focus in between (on a timer, after a re-render, in a select handler) gets nothing typed:
+  `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
+  cleared. Later steps follow the focus, as a code field that moves to the next box expects.
+
+Chrome drops all input to a tab while one of its tab-modal dialogs covers it (the HTTP sign-in
+prompt, the warning that a submitted password appeared in a data breach), and still answers
+`Input.dispatchMouseEvent` and `Input.dispatchKeyEvent` as if the event went through. Such a
+dialog stays open across same-site navigations. A mouse press, and a key down that types one
+printable character with no modifier but Shift, always produce an event in their destination
+(`pointerdown`, `keydown`) when the tab takes input, and Chrome answers them only once the page has
+handled them. That holds for a page that has not rendered yet (a render-blocking stylesheet still
+loading): Chrome holds the press for it and delivers it, rather than answering and dropping it. Other keys are not judged: Chrome's autofill and password suggestions take arrows,
+Enter, Tab and Escape before the page, its shortcuts take keys with Control, Alt or Meta, and it
+answers for them all the same. When the worker revokes the permit of such a step it asks the
+destination whether any trusted input reached it while that permit was current, let through or not
+(an event handled late, after a long task, still shows that the tab takes input). A document whose
+shield is up and that saw nothing answers `blocked`; the worker then asks every document of the tab
+whether it saw any input since the step was armed (`overtake:input-seen`), since input that went to
+another document than the one armed is not held back. Only when none did does the agent get
+`INPUT_BLOCKED` instead of a click or key that silently did nothing; a press is released as after
+any interrupted burst. The message never names the key (it may be a character of a password typed
+slowly), and when earlier input of the same action went out first (earlier in the batch, or the
+click `browser_type` sends in a batch before its text) it says so and asks the agent to check the
+page rather than repeat the action. The extension knows only its own batch, so its message asks to
+check the page before retrying; the MCP server, which knows whether an earlier batch of the action
+went out, turns that into a plain retry when none did. An MCP server from before `INPUT_BLOCKED`
+passes the extension's message on unchanged, and it stays safe. This relies on the overlay's
+capture listeners on `window` running before the page's, which holds for an overlay injected at
+`document_start`. One injected into a loaded page after an extension reload or update
+(`reinjectOverlay`, which marks the document first) may come after the page's own listeners, which
+can stop an event before it sees it: such a document never answers `blocked`, and answers that it
+saw input, until a new document replaces it. Some points and focuses are not judged by the
+destination: an `<iframe>`, `<frame>`, `<embed>`, `<object>`, `<fencedframe>` or `<portal>` (its
+input goes past the document, into the embedded one), a scrollbar or border (a press there need not
+cause a `pointerdown`; that includes the body's own scrollbars when it scrolls on its own; on an element that it or an ancestor scales, rotates or zooms, the scrollbars
+are not where its layout size puts them, so a press anywhere on such an element with a scrollbar),
+and keys with the focus on a `<select>` or on an input that opens a page
+popup (date, time, color, or with a `list`), whose popup takes the keys while it is open.
 
 Native HTML5 drags (`browser_drag`): a drag burst turns on `Input.setInterceptDrags` for its
 own duration only (agents cannot call it through `browser_cdp`, since left on it would
@@ -339,8 +402,13 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   on its own tab's Space. Dock buttons ignore untrusted (script-generated) clicks.
 * CDP deny-list: profile-wide cookie reads and writes, cache clearing, browser close/crash,
   target creation and closing, download behaviour and cancelling, and the gate's own
-  `Input.setIgnoreInputEvents`. Whole domains are denied when every method acts on the profile
+  `Input.setIgnoreInputEvents`, browser contexts, `Target.sendMessageToTarget` (it would carry a
+  command past these checks). Whole domains are denied when every method acts on the profile
   or browser: `BackgroundService`, `PWA`, `Extensions`, `Tethering`.
+* CDP known methods: a method missing from `cdp-known-methods.ts` is refused, so a method a newer
+  Chrome adds cannot be reached until it is reviewed. The list holds every command of every
+  protocol revision from before Chrome 125 (the minimum version) to the pinned one, and is
+  regenerated with `scripts/cdp-protocol-diff.mjs --history`.
 * CDP site scope: methods that take an origin, storage key or cookie url/domain
   (`Network.setCookie`, `Network.deleteCookies`, `Network.getCookies`, which gets the tab URL when urls is omitted,
   `FileSystem.getDirectory`, `Network.loadNetworkResource` (it sends the named url's cookies and skips CORS),
@@ -348,6 +416,30 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   permissions) must name the carrier tab's own origin (cookies: its exact host; a parent
   domain is refused because public suffixes cannot be told apart without the suffix list). The check runs against the tab's URL right before the command is sent. Other
   methods in those domains are denied unless known to have no site parameter.
+* Local documents: no Space tab shows the agent a page from the computer's disk (`file:`, `view-source:`
+  of one, `filesystem:file:`, `blob:file:`; `shared/local-url.ts`). The navigation tools and raw
+  `Page.navigate`, `tabs.create` and `spaces.create` refuse such URLs, in the MCP server and again in the
+  extension. Other ways there (page script such as `history.back()` into an entry the human opened, a
+  link, a tab the human opened and the agent adopted) are caught in the extension (`debugger.ts`,
+  `onLocalPage` in `main.ts`): every debugger session pauses requests for `file:` URLs (`Fetch.enable`;
+  the agent's own interception patterns are added to that one, and its `Fetch.disable` puts it back
+  alone), and `webNavigation` events, the tab's URL and CDP navigation events mark the tab as soon as a
+  local document starts loading or is found. A marked tab refuses agent commands (`LOCAL_FILE`), passes
+  on no event, drops the result of a command that was running when it was marked, and refuses a new
+  debugger session, until a top document that is not local commits. Then, while the agent drives, the
+  tab goes to `about:blank` (which cancels the paused request) and the agent's next command says why;
+  otherwise (the human has the page, or the tab already showed a local file, such as one the agent
+  adopted) the debugger leaves the tab at once, before the paused request goes on, so nothing the agent
+  set up on the session (scripts for new documents, bindings, breakpoints) runs in the local page.
+  Agents get no title for a tab that shows a local file, nor for local entries of
+  `Page.getNavigationHistory` (an HTML file's title is part of the file).
+* Traces: `Tracing.start` accepts only listed categories about the page (`TRACE_CATEGORIES` in
+  `cdp-policy.ts`, which covers `browser_trace`'s default) and no option that widens the trace (the
+  deprecated `options`, `perfettoConfig`, the system backend, `enableSystrace`, `memoryDumpConfig`,
+  synthetic delays, unknown `traceConfig` keys, or a start without categories, which records Chrome's
+  default set). `Tracing.requestMemoryDump` is denied. Before Chrome limited traces from extensions to
+  the tab's renderer, a tab's trace also recorded the browser and GPU processes; the allowed categories
+  keep what those add small, but on such versions they can still carry browser-side events.
 * Network results: `browser_network`, `browser_events` and `browser_cdp` mask credentials before returning them to the agent:
   `Authorization`, `Cookie`, `Set-Cookie` and other auth headers, plus token, password,
   session and API-key fields in query strings and JSON or form bodies (`mcp/redact.ts`).

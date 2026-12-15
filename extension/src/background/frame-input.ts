@@ -1,6 +1,6 @@
 import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
 import type { DebuggerManager, OverlayContext } from './debugger.ts';
-import { askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
+import { anyFrameSawInput, askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
 /** A document a permit request went to. `late`: a request was not answered in time, so whether
@@ -8,7 +8,7 @@ type Target = { frameId: number } | { documentId: string };
 interface Armed { target: Target; until: number; late: boolean }
 const targetKey = (target: Target) => ('documentId' in target ? `d:${target.documentId}` : `f:${target.frameId}`);
 /** See FrameInput.clear. */
-export type ClickOutcome = 'lost' | 'unclear' | 'unknown' | undefined;
+export type ClickOutcome = 'blocked' | 'lost' | 'unclear' | 'unknown' | undefined;
 export interface FrameRoute {
   target: Target;
   owners: string[];
@@ -24,6 +24,8 @@ const PERMIT_MS = 1500;
 const ACK_WAIT_MS = 3000;
 /** Time a permit must still have left when the step is dispatched. */
 const DISPATCH_MARGIN_MS = 100;
+/** How long a wheel step waits for the page to handle it (see afterWheel). */
+const WHEEL_WAIT_MS = 500;
 /** The lifetime the overlay gives a cleanup permit (see overlay.ts, 'overtake:route-input'). */
 const CLEANUP_PERMIT_MS = 500;
 
@@ -211,6 +213,23 @@ export class FrameInput {
     await askFrame(this.#tabId, route.target, { type: 'overtake:paint', since });
   }
 
+  /** After a wheel step: wait until the destination admitted the wheel (sent since `since`), then
+   *  until the top document painted. Chrome can answer Input.dispatchMouseEvent for a wheel before
+   *  the wheel reached the page (on the acknowledgment of the previous wheel's end). It scrolls
+   *  only when the page has handled the wheel, and drops that scroll when it ignores input again by
+   *  then. And the next step's route, found by hit-testing its point, must see the page where this
+   *  wheel scrolled it: the wheel would otherwise land in a document the permit is not in, which
+   *  cancels it. Bounded: a wheel Chrome merged with the one before never arrives on its own. */
+  async afterWheel(route: FrameRoute, since: number, deadline: number): Promise<void> {
+    const end = Math.min(Date.now() + WHEEL_WAIT_MS, deadline - DISPATCH_MARGIN_MS);
+    const ask = (target: Target, msg: OverlayMessage) => {
+      const left = end - Date.now();
+      return left > 0 ? withFrameTimeout(chrome.tabs.sendMessage(this.#tabId, msg, target).catch(() => undefined), left) : undefined;
+    };
+    await ask(route.target, { type: 'overtake:paint', since, timeoutMs: Math.max(0, end - Date.now()) });
+    await ask(TOP, { type: 'overtake:paint' });
+  }
+
   /** Dragstart fires in the press document, even when the triggering move leaves it. */
   async armDragStart(source: FrameRoute, destination: FrameRoute, deadline: number, check?: () => void): Promise<void> {
     const sameDocument = 'documentId' in source.target
@@ -295,19 +314,30 @@ export class FrameInput {
   /** Revokes this step's permits in every document that may hold one. After a release, the
    *  document also says when a human button event got between the agent's press and release and
    *  the page saw no click: 'lost' when both hit the same element, 'unclear' when they did not;
-   *  'unknown' when a document that is still live did not answer. */
-  async clear(): Promise<ClickOutcome> {
+   *  'unknown' when a document that is still live did not answer. `expect`: the step was
+   *  dispatched and must have produced an event in its destination (see mustReachPage). The
+   *  destination says 'blocked' when no input reached it during its permit; the step is then
+   *  'blocked' only when no document of the tab saw any input since `since` either, which is
+   *  how Chrome holding back all input to the tab looks (a browser dialog over it). Input that
+   *  went to another document than the one armed (the page moved an iframe under the point, say)
+   *  is not that. */
+  async clear(expect?: { since: number }): Promise<ClickOutcome> {
     const armed = [...this.#armed.values()];
+    const destination = this.#pending;
     this.#armed.clear();
     this.#pending = undefined;
     this.#dragStart = undefined;
-    const outcomes = await Promise.all(armed.map((p) => this.#clear(p)));
-    for (const o of ['unclear', 'lost', 'unknown'] as const) if (outcomes.includes(o)) return o;
+    const outcomes = await Promise.all(armed.map((p) => this.#clear(p, !!expect && p === destination)));
+    if (outcomes.includes('blocked') && expect && await anyFrameSawInput(this.#tabId, expect.since)) {
+      outcomes.splice(outcomes.indexOf('blocked'), 1, undefined);
+    }
+    for (const o of ['blocked', 'unclear', 'lost', 'unknown'] as const) if (outcomes.includes(o)) return o;
     return undefined;
   }
 
-  async #clear(pending: Armed): Promise<ClickOutcome> {
-    const reply = await askFrame<string>(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId });
+  async #clear(pending: Armed, expect: boolean): Promise<ClickOutcome> {
+    const reply = await askFrame<string>(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId, ...(expect ? { expect } : {}) });
+    if (reply === 'blocked') return 'blocked';
     if (reply === 'click-lost') return 'lost';
     if (reply === 'click-unclear') return 'unclear';
     if (reply === 'ack') return undefined;

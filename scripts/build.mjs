@@ -17,7 +17,7 @@ mkdirSync(join(out, 'icons'), { recursive: true });
 
 const common = { absWorkingDir: root, bundle: true, target: 'chrome125', sourcemap: 'linked', logLevel: 'warning', legalComments: 'none' };
 await build({ ...common, entryPoints: { background: join(root, 'extension/src/background/main.ts') }, format: 'esm', outdir: out });
-await build({ ...common, entryPoints: { overlay: join(root, 'extension/src/content/overlay.ts') }, format: 'iife', outdir: out });
+await build({ ...common, entryPoints: { overlay: join(root, 'extension/src/content/overlay.ts'), 'theme-init': join(root, 'extension/src/overview/theme-init.ts') }, format: 'iife', outdir: out });
 await build({
   ...common,
   entryPoints: { overview: join(root, 'extension/src/overview/overview.ts'), panel: join(root, 'extension/src/panel/panel.ts') },

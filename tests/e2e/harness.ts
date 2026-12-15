@@ -239,11 +239,11 @@ export class Harness {
     await sleep(300);
   }
 
-  async agent(name: string, home = this.home): Promise<Agent> {
+  async agent(name: string, home = this.home, env: Record<string, string> = {}): Promise<Agent> {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [join(ROOT, 'mcp', 'server.ts')],
-      env: { ...(process.env as Record<string, string>), OVERTAKE_HOME: home, OVERTAKE_AGENT_NAME: name, OVERTAKE_TIMING: '1' },
+      env: { ...(process.env as Record<string, string>), OVERTAKE_HOME: home, OVERTAKE_AGENT_NAME: name, OVERTAKE_TIMING: '1', ...env },
       stderr: 'inherit',
     });
     const client = new Client({ name: `e2e-${name}`, version: '1.0.0' });

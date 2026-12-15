@@ -175,13 +175,14 @@ test('a cross-document drag arms only dragstart in the press document and clears
 });
 
 /** FrameInput on the top document only, with a mocked chrome.tabs.sendMessage and clock. */
-async function topRouting(t: import('node:test').TestContext, answer: (message: { type: string; until?: number }, call: number) => Promise<unknown>, owns?: () => boolean) {
+async function topRouting(t: import('node:test').TestContext, answer: (message: { type: string; until?: number }, call: number) => Promise<unknown>, owns?: () => boolean, frames = [0]) {
   const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   let call = 0;
-  const sends = t.mock.fn(async (_tabId: number, message: { type: string; until?: number }) => answer(message, call++));
+  const sends = t.mock.fn(async (_tabId: number, message: { type: string; until?: number }, _target?: unknown) => answer(message, call++));
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
-  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: sends } } });
+  const webNavigation = { getAllFrames: async () => frames.map((frameId) => ({ frameId })) };
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: sends }, webNavigation } });
   t.after(() => {
     if (previous) Object.defineProperty(globalThis, 'chrome', previous);
     else Reflect.deleteProperty(globalThis, 'chrome');
@@ -214,6 +215,31 @@ test('a permit acknowledged after the 400 ms frame timeout is asked again and th
   assert.deepEqual(asks.map((m) => m.type), ['overtake:route-input', 'overtake:route-input']);
   assert.ok(asks[1].until! > asks[0].until!, 'the repeated request carries a fresh lifetime');
   assert.equal(checks, 1, 'control is checked before the request is sent again');
+});
+
+test('a dispatched press or key no document of the tab saw is reported as blocked; other steps ask nothing', async (t) => {
+  // The destination answers 'blocked' only when asked whether input reached it during its permit.
+  const { routing, sends } = await topRouting(t, (m) => Promise.resolve(m.type === 'overtake:permit' && (m as { expect?: boolean }).expect ? 'blocked'
+    : m.type === 'overtake:input-seen' ? false : 'ack'));
+  await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['pointerdown', 'mousedown'] }, { deadline: Date.now() + 45_000 });
+  assert.equal(await routing.clear({ since: 1234 }), 'blocked');
+  await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['pointerup', 'mouseup'] }, { deadline: Date.now() + 45_000 });
+  assert.equal(await routing.clear(), undefined);
+  const asked = sends.mock.calls.map((c) => c.arguments[1] as { type: string; expect?: boolean; since?: number }).filter((m) => m.type !== 'overtake:route-input');
+  assert.deepEqual(asked.map((m) => [m.type, m.expect ?? m.since]), [
+    ['overtake:permit', true], ['overtake:input-seen', 1234], ['overtake:permit', undefined],
+  ]);
+});
+
+test('a press its destination did not see is not blocked when another document of the tab saw input', async (t) => {
+  // The page moved an iframe under the point between the permit and the press: the press went
+  // there. Chrome did not hold anything back, so this is not INPUT_BLOCKED.
+  const { routing, sends } = await topRouting(t, (m) => Promise.resolve(m.type === 'overtake:permit' && (m as { expect?: boolean }).expect ? 'blocked'
+    : m.type === 'overtake:input-seen' ? true : 'ack'), undefined, [0, 3]);
+  await routing.arm({ points: [{ x: 5, y: 8 }] }, { types: ['pointerdown', 'mousedown'] }, { deadline: Date.now() + 45_000 });
+  assert.equal(await routing.clear({ since: 1 }), undefined);
+  const seen = sends.mock.calls.filter((c) => (c.arguments[1] as { type: string }).type === 'overtake:input-seen');
+  assert.deepEqual(seen.map((c) => c.arguments[2]), [{ frameId: 0 }, { frameId: 3 }], 'every frame of the tab is asked');
 });
 
 test('a permit never acknowledged fails the step after about 3 s, and is still revoked', async (t) => {
@@ -444,3 +470,82 @@ test('with less than the dispatch margin left before the deadline, no permit is 
   assert.equal(sends.mock.callCount(), 0);
 });
 
+
+test('a press is judged on the client area only when the element is drawn at its layout size', async () => {
+  const { inClientArea } = await import('../../extension/src/content/frame-input.ts');
+  const plain = { transform: 'none', scale: 'none', rotate: 'none', zoom: '1', borderLeftWidth: '0px', borderRightWidth: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' };
+  // A 400 x 400 scroll container with a 15 px vertical scrollbar, at (100, 100) before transforms.
+  const scroller = (rect: { left: number; top: number; width: number; height: number }, styles: Record<string, string> = {}, parent: Element | null = null) => {
+    const el = {
+      clientWidth: 385, clientHeight: 400, clientLeft: 0, clientTop: 0, offsetWidth: 400, offsetHeight: 400,
+      getBoundingClientRect: () => rect, assignedSlot: null, parentElement: parent, getRootNode: () => ({}),
+    } as unknown as Element;
+    stylesOf.set(el, { ...plain, ...styles });
+    return el;
+  };
+  const stylesOf = new Map<Element, typeof plain>();
+  const styleOf = (e: Element) => stylesOf.get(e) ?? plain;
+  const flat = scroller({ left: 100, top: 100, width: 400, height: 400 });
+  assert.equal(inClientArea(flat, { x: 300, y: 300 }, styleOf), true);
+  assert.equal(inClientArea(flat, { x: 492, y: 300 }, styleOf), false, 'on the scrollbar');
+  // A translation moves the rect only: still judged by it.
+  const moved = scroller({ left: 150, top: 100, width: 400, height: 400 }, { transform: 'matrix(1, 0, 0, 1, 50, 0)' });
+  assert.equal(inClientArea(moved, { x: 542, y: 300 }, styleOf), false, 'on the translated scrollbar');
+  assert.equal(inClientArea(moved, { x: 350, y: 300 }, styleOf), true);
+  // Scaled to half: the scrollbar is drawn at x 292..300, well inside the unscaled client width.
+  const half = scroller({ left: 100, top: 100, width: 200, height: 200 }, { transform: 'matrix(0.5, 0, 0, 0.5, -100, -100)' });
+  assert.equal(inClientArea(half, { x: 296, y: 150 }, styleOf), false, 'on the scaled scrollbar');
+  // Turned a quarter: the scrollbar is at the bottom, inside the client height.
+  const turned = scroller({ left: 100, top: 100, width: 400, height: 400 }, { transform: 'matrix(0, 1, -1, 0, 0, 0)' });
+  assert.equal(inClientArea(turned, { x: 300, y: 492 }, styleOf), false, 'on the turned scrollbar');
+  const turnedOrScaled: Record<string, string>[] = [{ scale: '0.5' }, { rotate: '90deg' }, { zoom: '0.5' }, { transform: 'matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)' }];
+  for (const styles of turnedOrScaled) {
+    assert.equal(inClientArea(scroller({ left: 100, top: 100, width: 200, height: 200 }, styles), { x: 296, y: 150 }, styleOf), false, JSON.stringify(styles));
+  }
+  // The transform may be on an ancestor.
+  const ancestor = { parentElement: null, assignedSlot: null, getRootNode: () => ({}) } as unknown as Element;
+  stylesOf.set(ancestor, { ...plain, transform: 'matrix(0.5, 0, 0, 0.5, 0, 0)' });
+  assert.equal(inClientArea(scroller({ left: 50, top: 50, width: 200, height: 200 }, {}, ancestor), { x: 246, y: 100 }, styleOf), false, 'inside a scaled ancestor');
+  // A scaled element with no scrollbar (a button that grows on hover, with its border) is judged.
+  const button = { clientWidth: 96, clientHeight: 36, clientLeft: 2, clientTop: 2, offsetWidth: 100, offsetHeight: 40,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 110, height: 44 }), assignedSlot: null, parentElement: null, getRootNode: () => ({}) } as unknown as Element;
+  stylesOf.set(button, { ...plain, transform: 'matrix(1.1, 0, 0, 1.1, 0, 0)', borderLeftWidth: '2px', borderRightWidth: '2px', borderTopWidth: '2px', borderBottomWidth: '2px' });
+  assert.equal(inClientArea(button, { x: 105, y: 40 }, styleOf), true);
+});
+
+test('a press on the body is judged on its client area when the body scrolls on its own', async () => {
+  const { pressLands } = await import('../../extension/src/content/frame-input.ts');
+  const plain = { transform: 'none', scale: 'none', rotate: 'none', zoom: '1', borderLeftWidth: '0px', borderRightWidth: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' };
+  const styleOf = () => plain;
+  const box = (clientWidth: number, clientHeight: number, rect: { left: number; top: number; width: number; height: number }) => ({
+    clientWidth, clientHeight, clientLeft: 0, clientTop: 0, offsetWidth: rect.width, offsetHeight: rect.height,
+    getBoundingClientRect: () => rect, assignedSlot: null, parentElement: null, getRootNode: () => ({}),
+  }) as unknown as Element;
+  const root = box(1000, 800, { left: 0, top: 0, width: 1000, height: 800 });
+  // html { overflow: hidden } body { margin: 8px; height: 300px; overflow: auto }: the body has a
+  // 15 px scrollbar of its own, at x 977..992, and the root is the viewport's scroller.
+  const scroller = box(969, 300, { left: 8, top: 8, width: 984, height: 300 });
+  const own = { documentElement: root, body: scroller, compatMode: 'CSS1Compat', scrollingElement: root } as unknown as Document;
+  assert.equal(pressLands(scroller, { x: 985, y: 100 }, own, styleOf), false, 'on the body\'s own scrollbar');
+  assert.equal(pressLands(scroller, { x: 500, y: 100 }, own, styleOf), true);
+  // A body whose overflow scrolls the viewport has no scrollbar: a press anywhere on it is judged.
+  const body = box(984, 1200, { left: 8, top: 8, width: 984, height: 1200 });
+  const plainDoc = { documentElement: root, body, compatMode: 'CSS1Compat', scrollingElement: root } as unknown as Document;
+  assert.equal(pressLands(body, { x: 985, y: 100 }, plainDoc, styleOf), true);
+  // The viewport's own scrollbar (outside the root's client width) is never judged.
+  assert.equal(pressLands(root, { x: 1005, y: 100 }, plainDoc, styleOf), false);
+  assert.equal(pressLands(root, { x: 500, y: 100 }, plainDoc, styleOf), true);
+  // Quirks mode: the body scrolls the viewport and holds its size.
+  const quirksBody = box(1000, 800, { left: 8, top: 8, width: 984, height: 1200 });
+  const quirks = { documentElement: root, body: quirksBody, compatMode: 'BackCompat', scrollingElement: quirksBody } as unknown as Document;
+  assert.equal(pressLands(quirksBody, { x: 995, y: 100 }, quirks, styleOf), true);
+});
+
+test('a wheel step admits one wheel event, in its direction; a synthetic scroll gesture admits its many', () => {
+  const wheel = permitFor({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: 3, y: 4, deltaY: 200 } }, false);
+  assert.equal(wheel.once, true);
+  assert.deepEqual(wheel.wheel, { x: 0, y: 1 }, 'the direction it must have');
+  assert.deepEqual(permitFor({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: 3, y: 4, deltaX: -50, deltaY: 0 } }, false).wheel, { x: -1, y: 0 });
+  assert.equal(permitFor({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 3, y: 4 } }, false).once, undefined);
+  assert.equal(permitFor({ method: 'Input.synthesizeScrollGesture', params: { x: 3, y: 4, yDistance: -200 } }, false).once, undefined);
+});

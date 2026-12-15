@@ -377,10 +377,37 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   `focus-new-windows` for about a second while a Space window opens
   ([Linux](#linux-experimental)). Only the extension can ask for it, agents cannot, and nothing in
   the request reaches the command line.
+- **Host file rules.** The file tools (upload, saving downloads, screenshot and trace paths,
+  report export, script files) refuse home folders that start with `.` (`~/.ssh`, `~/.config`),
+  `~/Library` (except iCloud Drive and `CloudStorage`), and the Overtake state folder
+  (`~/.overtake`: nothing can be written there, and only `reports`, `recordings` and `captures`
+  can be read). Saving a download never replaces an existing file unless `overwrite` is true.
+  Screenshots and traces without a path go to `~/.overtake/captures`, owner-only. The same
+  rule applies to file paths in raw `DOM.setFileInputFiles` and `Input.dispatchDragEvent`
+  commands, and a folder there may not hold the home or state folder (the page would get every
+  file below it). Paths are compared after symlinks, and also by file identity, so another name
+  for the same folder (such as `/System/Volumes/Data/Users/...` on macOS) is held to the same
+  rule. `browser_navigate`, `browser_tabs` new, `spaces_create` and raw `Page.navigate` refuse
+  `file:` URLs (and `view-source:` of them): a local file opened as a page can open any other
+  file, so serve a local folder over http instead. To allow a project that lives under a
+  dot-folder, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
+  separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state folder
+  stays protected even then.
+- **No local pages for agents.** Whatever opens it (page script, a link, history, the human), a
+  Space tab that shows a local file (`file:`, and `filesystem:` or `blob:` of one) gives the
+  agent nothing: its commands on that tab fail with `LOCAL_FILE`, no event from it is passed on,
+  and nothing the agent set up on the tab's debugger session runs in it. While the agent
+  drives, the navigation is stopped and the tab goes to `about:blank`. While the human has
+  control they may open local files; the agent gets the tab back once it shows a web page again
+  (`browser_navigate` can take it there).
 - **CDP policy.** Profile-wide cookie access, cache clearing, background service data, web app
   and extension management, and browser shutdown are denied. Raw commands that name a site
   (cookies, storage, IndexedDB, Cache Storage, service workers, permissions, credentialed
-  resource loads) may only name the site of the tab the agent controls.
+  resource loads) may only name the site of the tab the agent controls. `Tracing.start` accepts
+  only the page's own trace categories (what `browser_trace` records by default and the rest of
+  DevTools' page timeline) and no option that records more: other processes or the system,
+  memory dumps, or a raw Perfetto config. Older Chrome versions record the browser process too
+  when a tab starts a trace, so a wider trace could hold other tabs' addresses.
 - **Secrets masked in network results.** `browser_network`, `browser_events` and raw
   `browser_cdp` results mask auth headers, cookie values, and token, password and API-key
   fields in URLs and bodies before they reach the agent.
@@ -555,6 +582,10 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   local dev server) the agent gets `CERT_ERROR` and hands off; click **Advanced**, then **Proceed**
   once and Chrome remembers it for that site until it restarts. A trusted local certificate
   ([mkcert](https://github.com/FiloSottile/mkcert)) avoids the warning entirely.
+- Chrome holds back all input to a tab while one of its own dialogs covers the page (an HTTP
+  sign-in prompt, a warning that a submitted password appeared in a data breach). The agent then
+  gets `INPUT_BLOCKED` instead of a click or a typed character that did nothing, and hands off so
+  you close the dialog.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
 - macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)

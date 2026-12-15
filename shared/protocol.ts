@@ -2,6 +2,8 @@
 // and the extension service worker. Kept free of runtime dependencies so it can
 // be bundled into the extension and imported directly by Node (type stripping).
 
+import type { HeldFocusState } from './focus.ts';
+
 export const PROTOCOL_VERSION = 1;
 /** The broker also accepts the protocol of the release before, so an MCP server started before
  *  an update keeps working with the updated broker until its agent session restarts. */
@@ -34,6 +36,8 @@ export const ErrorCode = {
   DEBUGGER_ATTACH_FAILED: 'DEBUGGER_ATTACH_FAILED',
   DEBUGGER_DETACHED: 'DEBUGGER_DETACHED',
   PROTECTED_PAGE: 'PROTECTED_PAGE',
+  /** The tab shows (or was about to show) a file from this computer's disk: agents may not read it. */
+  LOCAL_FILE: 'LOCAL_FILE',
   CDP_ERROR: 'CDP_ERROR',
   CERT_ERROR: 'CERT_ERROR',
   CDP_METHOD_DENIED: 'CDP_METHOD_DENIED',
@@ -41,6 +45,8 @@ export const ErrorCode = {
   TIMEOUT: 'TIMEOUT',
   /** Input ended early after some of it reached the page; data.dispatched says how much. */
   INPUT_INTERRUPTED: 'INPUT_INTERRUPTED',
+  /** Chrome did not pass the agent's input to the page (a browser dialog over the tab, say). */
+  INPUT_BLOCKED: 'INPUT_BLOCKED',
   ELEMENT_NOT_FOUND: 'ELEMENT_NOT_FOUND',
   ELEMENT_AMBIGUOUS: 'ELEMENT_AMBIGUOUS',
   ELEMENT_NOT_ACTIONABLE: 'ELEMENT_NOT_ACTIONABLE',
@@ -288,4 +294,11 @@ export interface InputStep {
    *  one, 'pointer' steps are skipped and 'native' steps (Input.dispatchDragEvent, without
    *  data) run with the intercepted drag data. Without a native drag, 'native' steps are skipped. */
   drag?: 'pointer' | 'native';
+  /** Typing (browser_type): right before this step goes out, the target element (in the given
+   *  frame session) must still hold the focus the way the engine saw after its click: `state`
+   *  as FOCUS_STATE_FN (shared/focus.ts) gives it, with the focus still on the element
+   *  `focusedNodeId` (in the same session; FOCUSED_FROM_FN gave it, IS_FOCUSED_FN checks it), so
+   *  not on another field inside the target. Otherwise the burst ends there with
+   *  ELEMENT_NOT_ACTIONABLE and data.focusMoved, and this step and the rest are not sent. */
+  focus?: { backendNodeId: number; sessionId?: string; state: HeldFocusState; focusedNodeId: number };
 }

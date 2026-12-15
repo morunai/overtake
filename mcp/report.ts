@@ -12,6 +12,7 @@ import { isAbsolute, join } from 'node:path';
 import type { ActionEvent, Engine, NetEntry } from './engine.ts';
 import { isSensitiveHeader, redactNetworkEntry, redactUrl } from './redact.ts';
 import { overtakeHome } from '../bridge/paths.ts';
+import { checkHostPath } from './path-guard.ts';
 import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
 import { agentIdentity } from '../extension/src/ui/identity.ts';
 
@@ -681,6 +682,7 @@ export class Reports {
   async export(tabId: number, dir?: string) {
     const r = this.#need(tabId);
     if (dir && !isAbsolute(dir)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `dir must be an absolute path: ${dir}`);
+    if (dir) checkHostPath(dir, 'write');
     const open = r.steps.at(-1);
     if (open) await this.#close(r, open);
     for (const id of keyRequests(r)) {
