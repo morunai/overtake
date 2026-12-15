@@ -1,20 +1,24 @@
 // browser_run: run a whole flow from one script, so the agent is in the loop only at the start
-// and the end. The script runs in a worker (run-worker.ts); each API call comes back here and
-// goes through the same Engine methods as the tools (real input, top-hit checks, settle).
+// and the end. The script runs in a child Node process (run-worker.ts) started under the Node
+// permission model (no file, child process or worker access, empty environment, and no network
+// on Node 25 or later); each API call comes back here over JSON IPC and goes through the same
+// Engine methods as the tools (real input, top-hit checks, settle). The child's stdout is never
+// the MCP transport: it is a pipe that is drained and dropped.
 //
 // Stops:
-// - A hard stop (USER_IN_CONTROL, STOPPED, SPACE_CLOSED, ...) terminates the worker at once,
+// - A hard stop (USER_IN_CONTROL, STOPPED, SPACE_CLOSED, ...) kills the child at once,
 //   so a script cannot catch the error and keep going after the human takes over. It is seen
 //   from control events too, so a script that is sleeping or busy is stopped as well.
-// - The total timeout and the step limit also terminate it.
+// - The total timeout and the step limit also kill it.
 // - Calls run one at a time, in order. When the run ends, calls not started yet are dropped;
 //   the one in flight (a single action, such as one click) finishes. A script that returns
 //   without awaiting its calls still has them run before success is reported.
 // - Other errors are thrown into the script, which may catch them; if it does not, the run
 //   fails with the step, the script line and a snapshot of the page.
-import { Worker } from 'node:worker_threads';
+import { fork, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { openSync, fstatSync, readSync, closeSync, constants } from 'node:fs';
+import { openSync, fstatSync, readSync, closeSync, realpathSync, constants } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { extname, isAbsolute, basename } from 'node:path';
 import { OvertakeError, ErrorCode, toWireError } from '../shared/protocol.ts';
 import { isHardStop, type Engine } from './engine.ts';
@@ -88,6 +92,12 @@ export interface RunOutcome {
   /** When the last input or navigation started, for settling before a snapshot. */
   lastActionAt?: number;
 }
+
+// Children that are alive; killed when the server exits so none outlives it.
+const liveChildren = new Set<ChildProcess>();
+process.on('exit', () => {
+  for (const c of liveChildren) c.kill('SIGKILL');
+});
 
 const MAX_LOGS = 200;
 const MAX_TRAIL = 40;
@@ -195,8 +205,30 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
   };
 
   // From the repository this file is run.ts; in an installed release it is bundled into
-  // mcp/server.mjs, next to run-worker.mjs.
-  const worker = new Worker(new URL(import.meta.url.endsWith('.ts') ? './run-worker.ts' : './run-worker.mjs', import.meta.url), { resourceLimits: { maxOldGenerationSizeMb: 256 } });
+  // mcp/server.mjs, next to run-worker.mjs. The path is resolved first: under --permission the
+  // child cannot call realpath, and the release layout runs from a symlinked folder.
+  let worker: ChildProcess;
+  try {
+    const workerPath = realpathSync(fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './run-worker.ts' : './run-worker.mjs', import.meta.url)));
+    worker = fork(workerPath, [], {
+      execPath: process.execPath,
+      execArgv: ['--permission', '--max-old-space-size=256'],
+      env: {},
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      serialization: 'json',
+    });
+  } catch (e) {
+    unsubscribe();
+    throw e;
+  }
+  liveChildren.add(worker);
+  worker.once('exit', () => liveChildren.delete(worker));
+  worker.once('error', () => liveChildren.delete(worker));
+  worker.stdout?.resume(); // drained and dropped, never parsed
+  worker.stderr?.resume();
+  const send = (m: object) => {
+    if (worker.connected) worker.send(m, () => {});
+  };
   status('Running a script', true);
 
   const outcome = await new Promise<RunOutcome>((resolve) => {
@@ -213,7 +245,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       void requestScope.exit(() => client.request('run.cancel', { runId: scope.runId })).catch(() => {});
       clearTimeout(timer);
       unsubscribe();
-      void worker.terminate().catch(() => {});
+      worker.kill('SIGKILL');
       resolve({ ...r, steps, ms: Date.now() - t0, logs, trail: trail.slice(-MAX_TRAIL), lastActionAt });
     };
     const hardStop = (code: string, message: string, where: Where = active ?? {}) =>
@@ -228,7 +260,8 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     const runOne = async (m: Call) => {
       const n = ++steps;
       if (n > o.maxSteps) return fail({ code: 'STEP_LIMIT', message: `The script went over maxSteps (${o.maxSteps}).`, step: n, op: m.op, line: m.line });
-      const args = Array.isArray(m.args) ? m.args : [];
+      // JSON carries undefined as null: give the ops the undefined they were written for.
+      const args = (Array.isArray(m.args) ? m.args : []).map((a) => (a === null ? undefined : a));
       const detail = args.length ? short(args.filter((a) => a !== undefined && a !== null).slice(0, 2).map((a) => short(a, 40)).join(' ')) : undefined;
       const where: Where = { step: n, op: m.op, line: m.line };
       active = { ...where, started: Date.now() };
@@ -239,13 +272,13 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
         if (!fn) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Unknown script call ${m.op}.`);
         const value = await requestScope.run(scope, () => fn(...args));
         trail.push({ n, op: m.op, detail, line: m.line, ms: Date.now() - s0, ok: true });
-        if (!ended) worker.postMessage({ type: 'reply', id: m.id, ok: true, value });
+        if (!ended) send({ type: 'reply', id: m.id, ok: true, value });
       } catch (e) {
         const w = toWireError(e);
         trail.push({ n, op: m.op, detail, line: m.line, ms: Date.now() - s0, ok: false });
         // Terminate now: the script must not be able to catch this and continue.
         if (isHardStop(w.code)) return hardStop(w.code, w.message, where);
-        if (!ended) worker.postMessage({ type: 'reply', id: m.id, ok: false, error: { code: w.code, message: w.message, ...where } });
+        if (!ended) send({ type: 'reply', id: m.id, ok: false, error: { code: w.code, message: w.message, ...where } });
       } finally {
         active = null;
       }
@@ -261,30 +294,48 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       })().catch((e) => fail({ code: ErrorCode.INTERNAL, message: (e as Error).message }));
     };
 
-    worker.on('message', (m: any) => {
+    // The child runs script code: treat every message as untrusted and check its shape.
+    worker.on('message', (m: unknown) => {
       if (ended) return;
       try {
-        if (m.type === 'log') {
-          if (logs.length < MAX_LOGS) logs.push(String(m.text).slice(0, 2000));
+        const msg = (m ?? {}) as Record<string, unknown>;
+        if (msg.type === 'log') {
+          if (logs.length < MAX_LOGS) logs.push(String(msg.text).slice(0, 2000));
           else if (logs.length === MAX_LOGS) logs.push('(more logs dropped)');
-        } else if (m.type === 'call') {
-          queue.push(m);
+        } else if (msg.type === 'call') {
+          if (!Number.isSafeInteger(msg.id) || typeof msg.op !== 'string' || (msg.args !== undefined && !Array.isArray(msg.args)) || (msg.line !== undefined && typeof msg.line !== 'number')) {
+            return fail({ code: ErrorCode.INTERNAL, message: 'The script process sent a malformed call.' });
+          }
+          queue.push({ id: msg.id as number, op: msg.op, args: msg.args as unknown[] | undefined, line: msg.line as number | undefined });
+          // A burst may exceed maxSteps (the first calls still run, the rest are dropped at the limit);
+          // this only bounds memory against a flood.
+          if (queue.length > o.maxSteps + 1000) return fail({ code: 'STEP_LIMIT', message: `The script went over maxSteps (${o.maxSteps}).`, step: steps + queue.length, op: msg.op });
           pump();
-        } else if (m.type === 'done') {
+        } else if (msg.type === 'done') {
           // Calls the script started but did not await still run before success is reported.
-          const ok = () => finish({ ok: true, result: m.value });
+          const ok = () => finish({ ok: true, result: msg.value });
           if (!pumping && !queue.length) ok();
           else drained = () => { if (!queue.length && !pumping) ok(); };
-        } else if (m.type === 'fail') {
-          fail(m.error);
+        } else if (msg.type === 'fail') {
+          const e = (msg.error ?? {}) as Record<string, unknown>;
+          const num = (v: unknown) => (typeof v === 'number' ? v : undefined);
+          fail({
+            code: typeof e.code === 'string' ? e.code : 'SCRIPT_ERROR',
+            message: typeof e.message === 'string' ? e.message : 'Script error',
+            step: num(e.step),
+            op: typeof e.op === 'string' ? e.op : undefined,
+            line: num(e.line),
+          });
+        } else {
+          fail({ code: ErrorCode.INTERNAL, message: 'The script process sent an unknown message.' });
         }
       } catch (e) {
         fail({ code: ErrorCode.INTERNAL, message: (e as Error).message });
       }
     });
     worker.on('error', (e: Error) => fail({ code: 'SCRIPT_ERROR', message: e.message, ...(active ?? { step: steps }) }));
-    worker.on('exit', (code) => fail({ code: 'SCRIPT_ERROR', message: `The script worker exited (${code}).`, ...(active ?? { step: steps }) }));
-    worker.postMessage({ type: 'start', code: o.code, filename: o.filename, args: o.args ?? null });
+    worker.on('exit', (code, signal) => fail({ code: 'SCRIPT_ERROR', message: `The script process exited (${code ?? signal}).`, ...(active ?? { step: steps }) }));
+    send({ type: 'start', code: o.code, filename: o.filename, args: o.args ?? null });
   });
 
   if (!outcome.hardStop) status(outcome.ok ? `Script done (${outcome.steps} steps)` : `Script failed at step ${outcome.error?.step ?? '?'}`, true);
