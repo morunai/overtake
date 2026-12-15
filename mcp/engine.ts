@@ -833,6 +833,9 @@ export class Engine {
         const t = this.#tabs.get(e.tabId);
         if (t) {
           t.enabled = false;
+          // A trace lives in the session: a new one has none (browser_trace start works again).
+          t.tracing?.done?.();
+          t.tracing = null;
           t.children.clear();
           t.contexts.clear();
           t.childContexts.clear();
@@ -1181,7 +1184,16 @@ export class Engine {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       const started = Date.now();
       await this.client.request('tabs.navigate', { tabId, url });
-      const loaded = opts.waitUntil === 'none' ? false : await this.#pollLoaded(tabId, url, timeoutMs);
+      if (opts.waitUntil === 'none' && !opts.waitFor) return { url, loaded: false, sameDocument: false };
+      // The debugger answers again once the local document is gone (it may redirect elsewhere).
+      let state: string | undefined;
+      while (Date.now() - started < timeoutMs) {
+        const r = await this.cdp<{ result: { value?: string } }>(tabId, 'Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, undefined, 5000).catch(softFail(null));
+        state = r?.result.value;
+        if (state && (opts.waitUntil === 'commit' || opts.waitUntil === 'none' || state === 'complete')) break;
+        await sleep(150);
+      }
+      if (!state) throw new OvertakeError(ErrorCode.TIMEOUT, `The tab did not leave its local file for ${url} within ${timeoutMs} ms.`);
       const t = await this.ensureTab(tabId);
       let found: { found: string; matched?: string } | undefined;
       if (opts.waitFor) {
@@ -1193,7 +1205,7 @@ export class Engine {
       const info = await this.pageInfo(tabId);
       this.#saw(t, info);
       this.#acted({ tabId, kind: 'navigate', at: started, url });
-      return { ...info, loaded, sameDocument: false, ...found };
+      return { ...info, loaded: state === 'complete', sameDocument: false, ...found };
     });
   }
 

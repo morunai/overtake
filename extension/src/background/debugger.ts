@@ -20,8 +20,9 @@ export interface LocalSignal {
   paused?: { requestId: string; sessionId?: string };
 }
 /** Told of every signal, synchronously; by then the tab is marked: no agent command reaches it
- *  and no event from it is passed on, until a new top document that is not local commits. */
-export type LocalListener = (tabId: number, signal: LocalSignal) => void;
+ *  and no event from it is passed on, until a new top document that is not local commits.
+ *  `already`: the tab was marked before this signal. */
+export type LocalListener = (tabId: number, signal: LocalSignal, already: boolean) => void;
 
 /** Every session pauses requests for local files, so none loads while a session is attached
  *  without the extension deciding first (see LocalListener). Agent interception is added on top. */
@@ -186,14 +187,22 @@ export class DebuggerManager {
 
   /** Marks the tab as showing, or loading, a local document and tells the listener. */
   markLocal(tabId: number, signal: LocalSignal) {
+    const already = this.#local.has(tabId);
     this.#local.set(tabId, signal.url);
     this.#localEpoch.set(tabId, (this.#localEpoch.get(tabId) ?? 0) + 1);
-    this.#onLocal(tabId, signal);
+    this.#onLocal(tabId, signal, already);
   }
 
-  /** A top document that is not local committed in the tab: the mark is over. */
-  clearLocal(tabId: number) {
+  /** A top document that is not local committed in the tab, or nothing local is left in it: the
+   *  mark is over. With epoch, only if no signal came since localMark gave it. */
+  clearLocal(tabId: number, epoch?: number) {
+    if (epoch !== undefined && this.#localEpoch.get(tabId) !== epoch) return;
     this.#local.delete(tabId);
+  }
+
+  localMark(tabId: number): { url: string; epoch: number } | undefined {
+    const url = this.#local.get(tabId);
+    return url === undefined ? undefined : { url, epoch: this.#localEpoch.get(tabId) ?? 0 };
   }
 
   /** The tab is gone. */

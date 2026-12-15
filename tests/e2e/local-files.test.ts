@@ -28,7 +28,7 @@ before(async () => {
   // A throwaway folder with a marker, never real files.
   dir = mkdtempSync(join(tmpdir(), 'overtake-local-'));
   writeFileSync(join(dir, 'note.txt'), `${MARK}-text\n`);
-  writeFileSync(join(dir, 'page.html'), `<title>local</title><p>${MARK}-page</p><iframe src="note.txt"></iframe>`);
+  writeFileSync(join(dir, 'page.html'), `<title>${MARK}-title</title><p>${MARK}-page</p><iframe src="note.txt"></iframe>`);
   page = `file://${join(dir, 'page.html')}`;
   text = `file://${join(dir, 'note.txt')}`;
   sink = createServer((req, res) => { sunk.push(decodeURIComponent(req.url ?? '')); res.end('ok'); });
@@ -126,6 +126,10 @@ test('a tab the human opened on a local file stays theirs: adopting it gives the
   assert.doesNotMatch(r.text, new RegExp(MARK));
   assert.equal(r.refused, 5, r.text.slice(0, 2000));
   assert.match(adopted.note ?? '', /local file/, 'adopting says so');
+  // Its title is part of the file too.
+  const lists = JSON.stringify([await A.call('browser_tabs', { action: 'list', spaceId: s.spaceId }), await A.call('spaces_list')]);
+  assert.match(lists, new RegExp(`"tabId":${humanTab}`));
+  assert.doesNotMatch(lists, new RegExp(MARK));
   assert.equal(await tabUrl(humanTab), page, 'the human\'s page is left as it is');
   // The agent can take the tab to a web page, and then use it.
   const nav = await A.call('browser_navigate', { tabId: humanTab, url: `${SITE}/index.html` });

@@ -316,7 +316,14 @@ function reopenFor(agentKey: string, proof?: string) {
 // ---------------------------------------------------------------------------
 // Summaries and notifications
 
-function summary(s: Space): SpaceSummary {
+/** The Space as agents (and, with human, the extension's own pages) see it. A tab that shows a
+ *  local file gives agents no title: an HTML file's title is part of the file. */
+function summary(s: Space, human = false): SpaceSummary {
+  const tab = (t: Space['tabs'] extends Map<number, infer T> ? T : never) => {
+    const info = { ...t, ...(tabInfo.get(t.tabId) || {}) };
+    if (!human && (isLocalUrl(info.url) || dbg.localUrl(t.tabId) !== undefined)) info.title = '';
+    return info;
+  };
   return {
     spaceId: s.id,
     name: s.name,
@@ -331,7 +338,7 @@ function summary(s: Space): SpaceSummary {
     statusText: s.statusText,
     actionRequired: s.ctl.actionRequired,
     error: s.error,
-    tabs: [...s.tabs.values()].map((t) => ({ ...t, ...(tabInfo.get(t.tabId) || {}) })) as SpaceTab[],
+    tabs: [...s.tabs.values()].map(tab) as SpaceTab[],
     isolation: 'shared-profile',
     createdAt: s.createdAt,
   };
@@ -343,7 +350,7 @@ function overlayStateFor(s: Space | undefined): OverlayState {
   if (!s) {
     return { shield: false, control: 'NONE', spaceId: null, spaceName: '', ownerName: null, ownerConnected: false, statusText: '', actionRequired: null, userReason: null, inSpace: false, error: null, suppressForeignFrames: false, recording: null };
   }
-  const sum = summary(s);
+  const sum = summary(s, true);
   return {
     shield: shieldActive(s.ctl),
     control: s.ctl.control,
@@ -374,7 +381,7 @@ function emit(agentKey: string | null, event: AgentEvent) {
 const panelHub = new PanelHub({
   space(tabId) {
     const s = spaceOfTab(tabId);
-    return s ? { ...summary(s), recording: s.recording ?? null, recordingAt: s.recordingAt } : null;
+    return s ? { ...summary(s, true), recording: s.recording ?? null, recordingAt: s.recordingAt } : null;
   },
   toAgent(tabId, action) {
     const s = spaceOfTab(tabId);
@@ -411,7 +418,7 @@ function pushUi() {
 function uiSnapshot() {
   return {
     type: 'overtake:spaces',
-    spaces: [...spaces.values()].map((s) => ({ ...summary(s), activityAt: s.activityAt ?? s.createdAt })),
+    spaces: [...spaces.values()].map((s) => ({ ...summary(s, true), activityAt: s.activityAt ?? s.createdAt })),
     agents: [...agents.entries()].map(([agentKey, a]) => ({ agentKey, name: a.name, connected: a.connected })),
     // Saved Spaces show only what the overview needs: no URLs, no reclaim data.
     saved: [...dormant.values()].map((d) => ({ spaceId: d.id, name: d.name, tabCount: d.tabs.length, savedAt: d.dormantSince ?? 0 })),
@@ -834,7 +841,7 @@ function detachDebugger(tabId: number) {
   // Brave: the page keeps the device's size, in a corner of its window. Clear it first, once the
   // capture is over, as Take over does.
   const emulated = emulatedTabs.delete(tabId);
-  return dbg.detach(tabId, emulated ? () => dbg.send(tabId, 'Emulation.clearDeviceMetricsOverride', {}).then(() => {}, () => {}) : undefined);
+  return dbg.detach(tabId, emulated ? () => dbg.sendOwn(tabId, 'Emulation.clearDeviceMetricsOverride', {}).then(() => {}, () => {}) : undefined);
 }
 
 /** Whether a native drag event at this point would land on a frame owner element. Drag events go
@@ -1368,15 +1375,38 @@ const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (
 // opened), a link, or the human. These events come before the document does, and the debugger
 // session pauses its requests (debugger.ts), so the tab is marked before anything of it reaches
 // the agent; onLocalPage then stops it or takes the session off the tab.
-chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, url }) => {
-  if (isLocalUrl(url) && spaceOfTab(tabId)) dbg.markLocal(tabId, { url, phase: 'pending' });
+/** Local navigations started in each tab that have not committed or failed yet, by frame. */
+const localPending = new Map<number, Set<number>>();
+chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
+  if (!isLocalUrl(url) || !spaceOfTab(tabId)) return;
+  localPending.set(tabId, (localPending.get(tabId) ?? new Set()).add(frameId));
+  dbg.markLocal(tabId, { url, phase: 'pending' });
 });
+const settleLocal = (tabId: number, frameId: number) => {
+  const pending = localPending.get(tabId);
+  if (pending?.delete(frameId) && !pending.size) localPending.delete(tabId);
+};
+chrome.webNavigation.onErrorOccurred.addListener(({ tabId, frameId }) => {
+  settleLocal(tabId, frameId);
+  // A cancelled local navigation leaves the page it started from: unmark the tab once nothing
+  // local is loading or shown (a failed one shows an error page under the local URL: kept).
+  const mark = dbg.localMark(tabId);
+  if (!mark || localPending.has(tabId)) return;
+  void Promise.all([chrome.tabs.get(tabId), chrome.webNavigation.getAllFrames({ tabId })]).then(([tab, frames]) => {
+    const local = [tab.pendingUrl, tab.url, ...(frames ?? []).map((f) => f.url)].some(isLocalUrl);
+    if (!local && !localPending.has(tabId)) dbg.clearLocal(tabId, mark.epoch);
+  }, () => {});
+});
+
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
+  settleLocal(tabId, frameId);
   if (isLocalUrl(url)) {
     if (spaceOfTab(tabId)) dbg.markLocal(tabId, { url, phase: 'committed' });
   } else if (frameId === 0) {
     // A new top document, not local: whatever local frame or navigation the tab had is gone.
     dbg.clearLocal(tabId);
+    localStops.delete(tabId);
+    localPending.delete(tabId);
   }
   if (frameId !== 0) return;
   freshTabs.delete(tabId);
@@ -1389,7 +1419,8 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   forgetInputRoutes(tabId);
   dbg.forgetLocal(tabId);
   localNotices.delete(tabId);
-  localRedirects.delete(tabId);
+  localStops.delete(tabId);
+  localPending.delete(tabId);
   removals.forget(tabId);
   const recipient = removalRecipients.get(tabId);
   removalRecipients.delete(tabId);
@@ -1482,26 +1513,28 @@ chrome.windows.onRemoved.addListener(lifecycle((windowId) => {
 /** Tabs where a local document was stopped while the agent drove, with its URL: the agent's
  *  next command on the tab fails once with that, so it learns why the page is blank. */
 const localNotices = new Map<number, string>();
-/** When each tab was last sent to about:blank, so the several signals of one navigation send it
- *  once. */
-const localRedirects = new Map<number, number>();
+/** Tabs being sent to about:blank because a local document started in them while the agent
+ *  drove, with when, so the several signals of one navigation send them once. */
+const localStops = new Map<number, number>();
 
 /** A Space tab got to a local document (see DebuggerManager.markLocal; it is marked already).
- *  While the agent drives, the navigation is stopped: the tab goes to about:blank, which also
- *  cancels a request still paused. Otherwise (the human has the page, or no agent owns the
- *  Space) the human may open it: the debugger leaves the tab first, so the document loads with
- *  no session on it, and agent commands are refused until the tab shows something else. A
- *  document that did load loses the session either way: what the agent set up on it (scripts
- *  for new documents, bindings, breakpoints) goes with it. */
-function onLocalPage(tabId: number, signal: LocalSignal) {
+ *  While the agent drives, a navigation there is stopped: the tab goes to about:blank, which also
+ *  cancels a request still paused. Otherwise (the human has the page, no agent owns the Space,
+ *  or the tab already showed a local file before, such as one the human opened and the agent
+ *  adopted) the page is left to the human: the debugger leaves the tab first, so the document
+ *  loads with no session on it, and agent commands are refused until the tab shows something
+ *  else. A document that did load loses the session either way: what the agent set up on it
+ *  (scripts for new documents, bindings, breakpoints) goes with it. */
+function onLocalPage(tabId: number, signal: LocalSignal, already: boolean) {
   const s = spaceOfTab(tabId);
   const agentDrives = !!s?.ctl.owner && !humanHasPage(s) && !!s.tabs.get(tabId)?.managed;
-  if (!agentDrives || signal.phase === 'committed' || signal.phase === 'found') void detachDebugger(tabId);
-  if (!agentDrives || signal.phase === 'found') return;
+  const stop = agentDrives && signal.phase !== 'found' && (!already || localStops.has(tabId));
+  if (!stop || signal.phase === 'committed') void detachDebugger(tabId);
+  if (!stop) return;
   localNotices.set(tabId, signal.url);
-  const last = localRedirects.get(tabId) ?? 0;
-  if (Date.now() - last > 500) {
-    localRedirects.set(tabId, Date.now());
+  const last = localStops.get(tabId);
+  if (last === undefined || Date.now() - last > 500) {
+    localStops.set(tabId, Date.now());
     void chrome.tabs.update(tabId, { url: 'about:blank' }).catch(() => {});
   }
   // Once the redirect is on its way, which cancels the request; on its own this would leave an
@@ -1726,7 +1759,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     }
 
     case 'spaces.list':
-      return { spaces: [...spaces.values()].map(summary), you: agentKey };
+      return { spaces: [...spaces.values()].map((s) => summary(s)), you: agentKey };
 
     case 'spaces.create': {
       if (isLocalUrl(args.url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(args.url as string));
