@@ -259,7 +259,7 @@ test('a new broker that cannot get the socket still confirms the switch when the
   }
 });
 
-test('after a crash mid-switch, the launcher and the broker put the extension folder back, and a watchdog ignores a polite kill', async () => {
+test('after a crash mid-switch, the launcher and the broker put the extension folder back, and a polite kill stops a watchdog only between switches', async () => {
   const { home, run } = checkout();
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false, gnomeFocusGuard: false }));
@@ -282,21 +282,30 @@ test('after a crash mid-switch, the launcher and the broker put the extension fo
   assert.ok(existsSync(join(ext, 'manifest.json')));
   assert.match(readFileSync(join(home, 'logs', 'broker.log'), 'utf8'), /restored the extension folder/);
 
-  // A watchdog a few seconds before its deadline gets SIGTERM (as recover.mjs's spawnSync
-  // timeout sends): it carries on and finishes the rollback.
+  // A watchdog that gets SIGTERM while it waits (as recover.mjs's spawnSync timeout sends):
+  // its own handler ends it, so the signal can only take effect between event-loop turns, never
+  // inside a switch; nothing is half done, and the launcher is not held up.
   const { writeVersion, activate } = await import('../../bridge/layout.ts');
   const { releaseFiles } = await import('./release-fixture.ts');
   const { loadState, saveState } = await import('../../bridge/updater.ts');
   const { spawn } = await import('node:child_process');
   writeVersion(home, '99.0.0', releaseFiles('99.0.0'));
   activate(home, '99.0.0');
-  saveState(home, { ...loadState(home), status: 'switching', switch: { from: v, to: '99.0.0', at: Date.now() - 58_000, phase: 'switched' } });
+  saveState(home, { ...loadState(home), status: 'switching', switch: { from: v, to: '99.0.0', at: Date.now() - 50_000, phase: 'switched' } });
   const w = spawn(process.execPath, [join(home, 'versions', v, 'broker.mjs'), '--update-watchdog'], { stdio: 'ignore', env: { ...process.env, OVERTAKE_HOME: home } });
   await new Promise((res) => setTimeout(res, 500));
   w.kill('SIGTERM');
-  const code = await new Promise((res) => w.once('exit', res));
-  assert.equal(code, 0);
+  const [code, signal] = await new Promise<[number | null, string | null]>((res) => w.once('exit', (c, s) => res([c, s])));
+  assert.deepEqual([code, signal], [1, null], 'ended by its own handler, not by the signal\'s default action');
+  assert.equal(readlinkSync(join(home, 'current')), join('versions', '99.0.0'), 'not rolled back yet');
+  assert.equal(JSON.parse(readFileSync(join(ext, 'release.json'), 'utf8')).version, '99.0.0', 'the extension folder is whole');
+  assert.equal(loadState(home).switch?.phase, 'switched', 'the switch record stays, for the next start');
+  // The next start (the record is now overdue) finishes the rollback.
+  saveState(home, { ...loadState(home), switch: { from: v, to: '99.0.0', at: Date.now() - 300_000, phase: 'switched' } });
+  r = spawnSync(join(home, 'bin', 'overtake-broker'), [], { input: '', encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r.status, 0, r.stderr);
   assert.equal(readlinkSync(join(home, 'current')), join('versions', v), 'the rollback finished');
+  assert.equal(JSON.parse(readFileSync(join(ext, 'release.json'), 'utf8')).version, v);
 });
 
 test('the release\'s own broker.mjs bundle verifies a real recorded attestation with its bundled verifier', () => {

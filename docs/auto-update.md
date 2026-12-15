@@ -195,9 +195,10 @@ checked. Every installed broker, socket or not, confirms a switch to its own ver
    still fails, the watchdog exits with an error and the launcher's `bin/recover.mjs` runs it
    again at the next broker start. That script also covers a watchdog that died (a crash, the
    machine asleep): before every start it rolls back a switch whose record is over 200 s old and
-   still unconfirmed. The watchdog ignores SIGTERM and SIGHUP (its run is bounded), so neither
-   that script's time limit nor a signal to its process group stops it between the two renames
-   of a switch. If a crash does fall between them (no `extension/`, only its copies
+   still unconfirmed. The watchdog handles SIGTERM and SIGHUP itself: it exits, but only between
+   event-loop turns, and a switch (both renames) runs within one turn, so neither that script's
+   time limit nor a signal to its process group stops it between the two renames of a switch.
+   A rollback stopped this way is redone at the next start. If a crash does fall between them (no `extension/`, only its copies
    `extension.tmp-*`), the recovery script and every broker start put back the copy that matches
    `current`, and pruning keeps those copies while `extension/` is missing. The broker that meets an extension of the other version after a rollback
    asks it to reload, once no agent holds a Space; a rolled-back broker that is still connected
@@ -258,9 +259,11 @@ their own. So:
   (`run/update.lock`, a folder holding its owner's pid and a random nonce). It is created whole
   (the owner file is written into a temporary folder that is then renamed into place), taken
   over only when its holder process is gone or it is older than 10 minutes, and both a takeover
-  and a release rename it to `update.lock.stale-<holder nonce>`, so a waiter that judged a
-  holder stale fails its rename instead of taking the next holder's lock: two can never both
-  hold it. (0.2.0's own lock code takes over a lock older than 30 s; an update from 0.2.0 still
+  and a release rename it to `update.lock.stale-<holder nonce>` (dated at that rename and
+  removed 10 minutes later), so a waiter that judged a holder stale fails its rename instead of
+  taking the next holder's lock. A waiter gives up after about 40 s. Holders keep the lock for
+  seconds; the 10-minute limit is there for a pid that was reused, and the one case it does not
+  cover is a holder stopped for longer than that in the middle of its work. (0.2.0's own lock code takes over a lock older than 30 s; an update from 0.2.0 still
   meets it once, in its watchdog.) The lock exists so a confirmation and a rollback, or a manual install and a switch, cannot
   both happen. A manual install also marks a switch in progress as superseded, so its watchdog
   stands down instead of undoing the install. Each reads the state from disk under the lock; a broker never writes back an

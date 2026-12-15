@@ -9,7 +9,7 @@
 // Used by scripts/install.mjs and by the broker's updater. Everything here is owner-only:
 // directories 0700, files 0600.
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, copyFileSync, statSync, realpathSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, copyFileSync, statSync, realpathSync, openSync, writeSync, fsyncSync, closeSync, utimesSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join, relative, sep } from 'node:path';
 import { parseVersion, compareVersions } from '../shared/version.ts';
@@ -297,7 +297,9 @@ export function restoreExtensionFolder(home: string): string | null {
       /* incomplete copy */
     }
   }
-  const pick = copies.find((c) => c.version === cur) ?? copies.sort((a, b) => b.mtime - a.mtime)[0];
+  // Newest first: an older copy of the same version can be the remains of an interrupted delete.
+  copies.sort((a, b) => b.mtime - a.mtime);
+  const pick = copies.find((c) => c.version === cur) ?? copies[0];
   if (!pick) return null;
   renameSync(pick.path, L.extension);
   return pick.version;
@@ -371,14 +373,18 @@ const LOCK_MAX_AGE_MS = 10 * 60_000;
  *    someone acquired meanwhile.
  *  - It is released by renaming it to `<lock>.stale-<own nonce>` as well, so a waiter that
  *    judged this holder stale before the release cannot take the next holder's lock either.
- *    The `.stale-*` folders are removed after 10 minutes.
+ *    The `.stale-*` folders are removed 10 minutes after they were retired (their time is set
+ *    at the rename), not 10 minutes after the lock was made.
+ *  - A waiter gives up after about 40 s (`maxWaits` rounds of 50 ms), whether or not its
+ *    takeovers fail.
  *
  *  Holders do a few file operations and at most wait for the extension's answer (a few seconds)
  *  and the watchdog's start (10 s). */
-export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, hooks: { beforeTakeover?: () => Promise<void> } = {}): Promise<T> {
+export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, hooks: { beforeTakeover?: () => Promise<void>; maxWaits?: number } = {}): Promise<T> {
   const lock = layout(home).lock;
   ownerDir(dirname(lock));
   const nonce = randomBytes(8).toString('hex');
+  const maxWaits = hooks.maxWaits ?? 800;
   for (let i = 0; ; i++) {
     if (tryCreateLock(lock, nonce)) break;
     const holder = readLockOwner(lock);
@@ -387,29 +393,39 @@ export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, 
     const id = holder ? holder.nonce : !holder && lockAge(lock) > LOCK_MAX_AGE_MS ? `ino-${lockInode(lock)}` : null;
     if (id && (!holder || lockIsStale(holder))) {
       await hooks.beforeTakeover?.();
-      try {
-        renameSync(lock, `${lock}.stale-${id}`);
-      } catch {
-        /* someone else took it over, or it was released */
-      }
-      continue;
+      if (retireLock(lock, id)) continue;
+      // Someone else took it over, or it was released, or the rename cannot be done at all:
+      // wait like any other round, so a takeover that keeps failing cannot spin forever.
     }
-    if (i > 800) throw new Error('the update lock is held');
+    if (i >= maxWaits) throw new Error('the update lock is held');
     await new Promise((r) => setTimeout(r, 50));
   }
   try {
     return await fn();
   } finally {
     // Release only our own lock, out of the way first (see above), then tidy up.
-    if (readLockOwner(lock)?.nonce === nonce) {
-      try {
-        renameSync(lock, `${lock}.stale-${nonce}`);
-      } catch {
-        /* taken over meanwhile */
-      }
-    }
+    if (readLockOwner(lock)?.nonce === nonce) retireLock(lock, nonce); // false: taken over meanwhile
     cleanStaleLocks(lock);
   }
+}
+
+/** Moves the lock out of the way as `<lock>.stale-<id>` and dates that folder now: a rename
+ *  keeps the folder's old time, and cleanStaleLocks must not remove it (letting a late waiter's
+ *  rename to the same name succeed) just because the lock was old. */
+function retireLock(lock: string, id: string): boolean {
+  const stale = `${lock}.stale-${id}`;
+  try {
+    renameSync(lock, stale);
+  } catch {
+    return false;
+  }
+  try {
+    const now = new Date();
+    utimesSync(stale, now, now);
+  } catch {
+    /* removed meanwhile */
+  }
+  return true;
 }
 
 function tryCreateLock(lock: string, nonce: string): boolean {

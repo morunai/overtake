@@ -47,11 +47,14 @@ if (process.argv[2] === '--verify-attestation') {
 
 // The rollback watchdog of an update (bridge/updater.ts) runs this file in its own process.
 if (process.argv[2] === '--update-watchdog') {
-  // Not interrupted by a polite kill (bin/recover.mjs's spawnSync timeout, a process-group
-  // signal): stopping between the renames of a switch could leave no extension folder. Its own
-  // run is bounded (the confirmation window, then a few retries).
-  process.on('SIGTERM', () => {});
-  process.on('SIGHUP', () => {});
+  // A polite kill (bin/recover.mjs's spawnSync timeout, a process-group signal) must not land
+  // between the renames of a switch, which could leave no extension folder. With a handler the
+  // signal is only handled between event-loop turns, and every switch (activate(), under the
+  // lock) runs within one turn; so the handler can exit at once. A rollback cut short this way
+  // is redone by bin/recover.mjs at the next start, and the launcher is never held up for long.
+  const stop = () => process.exit(1);
+  process.on('SIGTERM', stop);
+  process.on('SIGHUP', stop);
   const home = overtakeHome();
   const wlog = (...a: unknown[]) => {
     try {

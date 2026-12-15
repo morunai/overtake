@@ -4,7 +4,7 @@
 // just before that holder released.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withUpdateLock } from '../../bridge/layout.ts';
@@ -97,6 +97,69 @@ test('a waiter that judged a holder stale just before it released cannot take th
     resumeB();
     await Promise.all([B, C]);
     assert.equal(c.max(), 1, 'max simultaneous holders');
+  } finally {
+    rmSync(h, { recursive: true, force: true });
+  }
+});
+
+test('a lock folder made over 10 minutes ago is not cleaned up right at its release: a late takeover still fails', async () => {
+  const { h, lock } = home();
+  try {
+    const c = counter();
+    // D holds the lock, and both its owner time and its folder are 11 minutes old (a rename
+    // keeps a folder's time, so the retired folder would look ready for removal at once).
+    let dHolds!: () => void;
+    const dHasLock = new Promise<void>((r) => { dHolds = r; });
+    let releaseD!: () => void;
+    const dRelease = new Promise<void>((r) => { releaseD = r; });
+    const D = withUpdateLock(h, async () => { dHolds(); await dRelease; });
+    await dHasLock;
+    const [pid, nonce] = readFileSync(join(lock, 'owner'), 'utf8').trim().split(' ');
+    const old = Date.now() - 11 * 60_000;
+    writeFileSync(join(lock, 'owner'), `${pid} ${nonce} ${old}\n`);
+    utimesSync(lock, old / 1000, old / 1000);
+    let resumeB!: () => void;
+    const bPaused = new Promise<void>((r) => { resumeB = r; });
+    let bJudged!: () => void;
+    const judged = new Promise<void>((r) => { bJudged = r; });
+    const B = withUpdateLock(h, c.body(), { beforeTakeover: () => { bJudged(); return bPaused; } });
+    await judged;
+    releaseD();
+    await D;
+    assert.ok(existsSync(`${lock}.stale-${nonce}`), 'the released lock is kept a while');
+    let cHolds!: () => void;
+    const cHasLock = new Promise<void>((r) => { cHolds = r; });
+    const C = withUpdateLock(h, c.body(300, () => cHolds()));
+    await cHasLock;
+    resumeB();
+    await Promise.all([B, C]);
+    assert.equal(c.max(), 1, 'max simultaneous holders');
+  } finally {
+    rmSync(h, { recursive: true, force: true });
+  }
+});
+
+test('a takeover that keeps failing does not spin: the waiter gives up after its bound', { timeout: 10_000 }, async () => {
+  const { h, lock } = home();
+  try {
+    // A stale holder (its time is 11 minutes old) whose takeover rename always fails: the target
+    // name is taken by a folder that is not empty.
+    const nonce = 'ef'.repeat(8);
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, 'owner'), `${process.pid} ${nonce} ${Date.now() - 11 * 60_000}\n`);
+    mkdirSync(`${lock}.stale-${nonce}`);
+    writeFileSync(join(`${lock}.stale-${nonce}`, 'owner'), 'x');
+    let tries = 0;
+    const started = Date.now();
+    await assert.rejects(
+      withUpdateLock(h, () => assert.fail('must not get the lock'), {
+        maxWaits: 10,
+        beforeTakeover: () => { tries++; return new Promise((r) => setTimeout(r, 5)); },
+      }),
+      /the update lock is held/,
+    );
+    assert.ok(tries <= 11, `takeover attempts: ${tries}`);
+    assert.ok(Date.now() - started >= 10 * 50, 'it waited between attempts');
   } finally {
     rmSync(h, { recursive: true, force: true });
   }

@@ -51,7 +51,9 @@ try {
           /* incomplete copy */
         }
       }
-      const pick = copies.find((c) => c.v === cur) ?? copies.sort((a, b) => b.mtime - a.mtime)[0];
+      // Newest first: an older copy of the same version can be the remains of an interrupted delete.
+      copies.sort((a, b) => b.mtime - a.mtime);
+      const pick = copies.find((c) => c.v === cur) ?? copies[0];
       if (pick && missing()) renameSync(pick.path, ext);
     }
   }

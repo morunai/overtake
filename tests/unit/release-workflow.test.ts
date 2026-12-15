@@ -13,7 +13,7 @@ test('build, attest, verify and publish are separate jobs, in that order', () =>
   assert.deepEqual(Object.keys(jobs), ['build', 'attest', 'verify', 'publish']);
   assert.match(jobs.attest, /needs: build/);
   assert.match(jobs.verify, /needs: \[build, attest\]/);
-  assert.match(jobs.publish, /needs: \[build, verify\]/);
+  assert.match(jobs.publish, /needs: \[build, attest, verify\]/);
 });
 
 test('only attest can sign and only publish can write; neither runs npm, Node or a checkout', () => {
@@ -41,4 +41,21 @@ test('the release is verified and loaded in Chrome before it is published', () =
   assert.match(jobs.verify, /node scripts\/verify-release\.mjs/);
   assert.match(jobs.verify, /node scripts\/smoke-release\.mjs/);
   assert.match(jobs.publish, /gh release create/);
+});
+
+test('publish uploads only the files build made and attest signed, checked by digest', () => {
+  // Artifacts are taken by name, never by pattern: an artifact that a job running the release or
+  // npm code uploaded cannot be merged in.
+  assert.doesNotMatch(yml, /pattern:|merge-multiple/);
+  for (const name of ['verify', 'publish']) {
+    assert.match(jobs[name], /name: release-tarball/, name);
+    assert.match(jobs[name], /name: release-bundle/, name);
+  }
+  assert.match(jobs.build, /sha256: \$\{\{ steps\.digest\.outputs\.sha256 \}\}/);
+  assert.match(jobs.attest, /bundle_sha256: \$\{\{ steps\.bundle\.outputs\.sha256 \}\}/);
+  assert.match(jobs.publish, /TARBALL_SHA256: \$\{\{ needs\.build\.outputs\.sha256 \}\}/);
+  assert.match(jobs.publish, /BUNDLE_SHA256: \$\{\{ needs\.attest\.outputs\.bundle_sha256 \}\}/);
+  const check = jobs.publish.indexOf('sha256sum -c -');
+  assert.ok(check > 0, 'publish checks the digests');
+  assert.ok(check < jobs.publish.indexOf('gh release create'), 'before it publishes');
 });
