@@ -416,6 +416,28 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   permissions) must name the carrier tab's own origin (cookies: its exact host; a parent
   domain is refused because public suffixes cannot be told apart without the suffix list). The check runs against the tab's URL right before the command is sent. Other
   methods in those domains are denied unless known to have no site parameter.
+* Local documents: no Space tab shows the agent a page from the computer's disk (`file:`, `view-source:`
+  of one, `filesystem:file:`, `blob:file:`; `shared/local-url.ts`). The navigation tools and raw
+  `Page.navigate`, `tabs.create` and `spaces.create` refuse such URLs, in the MCP server and again in the
+  extension. Other ways there (page script such as `history.back()` into an entry the human opened, a
+  link, a tab the human opened and the agent adopted) are caught in the extension (`debugger.ts`,
+  `onLocalPage` in `main.ts`): every debugger session pauses requests for `file:` URLs (`Fetch.enable`;
+  the agent's own interception patterns are added to that one, and its `Fetch.disable` puts it back
+  alone), and `webNavigation` events, the tab's URL and CDP navigation events mark the tab as soon as a
+  local document starts loading or is found. A marked tab refuses agent commands (`LOCAL_FILE`), passes
+  on no event, drops the result of a command that was running when it was marked, and refuses a new
+  debugger session, until a top document that is not local commits. Then, while the agent drives, the
+  tab goes to `about:blank` (which cancels the paused request) and the agent's next command says why;
+  otherwise (the human has the page) the debugger leaves the tab before the paused request goes on,
+  so nothing the agent set up on the session (scripts for new documents, bindings, breakpoints) runs in
+  the local page.
+* Traces: `Tracing.start` accepts only listed categories about the page (`TRACE_CATEGORIES` in
+  `cdp-policy.ts`, which covers `browser_trace`'s default) and no option that widens the trace (the
+  deprecated `options`, `perfettoConfig`, the system backend, `enableSystrace`, `memoryDumpConfig`,
+  synthetic delays, unknown `traceConfig` keys, or a start without categories, which records Chrome's
+  default set). `Tracing.requestMemoryDump` is denied. Before Chrome limited traces from extensions to
+  the tab's renderer, a tab's trace also recorded the browser and GPU processes; the allowed categories
+  keep what those add small, but on such versions they can still carry browser-side events.
 * Network results: `browser_network`, `browser_events` and `browser_cdp` mask credentials before returning them to the agent:
   `Authorization`, `Cookie`, `Set-Cookie` and other auth headers, plus token, password,
   session and API-key fields in query strings and JSON or form bodies (`mcp/redact.ts`).

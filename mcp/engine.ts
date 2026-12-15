@@ -1169,6 +1169,35 @@ export class Engine {
 
   async navigate(tabId: number, url: string, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string } = {}) {
     checkPageUrl(url);
+    try {
+      return await this.#navigate(tabId, url, opts);
+    } catch (e) {
+      // The tab shows a local file, so the extension keeps the debugger off it: leave it through
+      // the tabs API (web pages only), then go on as usual on the new page.
+      if (!(e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) || !/^https?:\/\//i.test(url)) throw e;
+    }
+    const spaceId = await this.spaceOf(tabId);
+    return this.#mutex.run(spaceId, async () => {
+      const timeoutMs = opts.timeoutMs ?? 30_000;
+      const started = Date.now();
+      await this.client.request('tabs.navigate', { tabId, url });
+      const loaded = opts.waitUntil === 'none' ? false : await this.#pollLoaded(tabId, url, timeoutMs);
+      const t = await this.ensureTab(tabId);
+      let found: { found: string; matched?: string } | undefined;
+      if (opts.waitFor) {
+        const left = timeoutMs - (Date.now() - started);
+        if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Navigation used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
+        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+        found = { found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
+      }
+      const info = await this.pageInfo(tabId);
+      this.#saw(t, info);
+      this.#acted({ tabId, kind: 'navigate', at: started, url });
+      return { ...info, loaded, sameDocument: false, ...found };
+    });
+  }
+
+  async #navigate(tabId: number, url: string, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string }) {
     return this.action(tabId, async (t) => {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       const started = Date.now();

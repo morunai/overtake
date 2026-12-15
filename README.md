@@ -393,10 +393,21 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   dot-folder, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
   separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state folder
   stays protected even then.
+- **No local pages for agents.** Whatever opens it (page script, a link, history, the human), a
+  Space tab that shows a local file (`file:`, and `filesystem:` or `blob:` of one) gives the
+  agent nothing: its commands on that tab fail with `LOCAL_FILE`, no event from it is passed on,
+  and nothing the agent set up on the tab's debugger session runs in it. While the agent
+  drives, the navigation is stopped and the tab goes to `about:blank`. While the human has
+  control they may open local files; the agent gets the tab back once it shows a web page again
+  (`browser_navigate` can take it there).
 - **CDP policy.** Profile-wide cookie access, cache clearing, background service data, web app
   and extension management, and browser shutdown are denied. Raw commands that name a site
   (cookies, storage, IndexedDB, Cache Storage, service workers, permissions, credentialed
-  resource loads) may only name the site of the tab the agent controls.
+  resource loads) may only name the site of the tab the agent controls. `Tracing.start` accepts
+  only the page's own trace categories (what `browser_trace` records by default and the rest of
+  DevTools' page timeline) and no option that records more: other processes or the system,
+  memory dumps, or a raw Perfetto config. Older Chrome versions record the browser process too
+  when a tab starts a trace, so a wider trace could hold other tabs' addresses.
 - **Secrets masked in network results.** `browser_network`, `browser_events` and raw
   `browser_cdp` results mask auth headers, cookie values, and token, password and API-key
   fields in URLs and bodies before they reach the agent.
