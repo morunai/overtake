@@ -9,7 +9,7 @@
 // Used by scripts/install.mjs and by the broker's updater. Everything here is owner-only:
 // directories 0700, files 0600.
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, copyFileSync, statSync, realpathSync, openSync, writeSync, fsyncSync, closeSync, utimesSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, copyFileSync, statSync, realpathSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join, relative, sep } from 'node:path';
 import { parseVersion, compareVersions } from '../shared/version.ts';
@@ -279,8 +279,10 @@ export function versionsInUse(home: string): Set<string> {
 
 /** A crash between the two renames in activate() leaves no extension/ folder, only its old and
  *  new copies as extension.tmp-*. Puts back the copy that matches `current` (the old one: current
- *  moves after the folder), or else the newest complete copy. Call under the update lock.
- *  Returns the version restored, or null if nothing was missing or nothing fits. */
+ *  moves after the folder), or else the newest complete copy. Complete means every extension
+ *  file of that version's manifest is in it, unchanged: a copy whose removal was cut short keeps
+ *  its markers and can be the newest. Call under the update lock. bin/recover.mjs does the same
+ *  without imports. Returns the version restored, or null if nothing was missing or nothing fits. */
 export function restoreExtensionFolder(home: string): string | null {
   const L = layout(home);
   if (existsSync(L.extension)) return null;
@@ -291,18 +293,32 @@ export function restoreExtensionFolder(home: string): string | null {
     const path = join(home, name);
     try {
       const v = JSON.parse(readFileSync(join(path, RELEASE_MARKER), 'utf8')).version;
-      if (!parseVersion(v) || !existsSync(join(path, 'manifest.json'))) continue; // incomplete
+      if (!parseVersion(v) || !extensionCopyComplete(home, path, v)) continue;
       copies.push({ path, version: v, mtime: statSync(path).mtimeMs });
     } catch {
       /* incomplete copy */
     }
   }
-  // Newest first: an older copy of the same version can be the remains of an interrupted delete.
   copies.sort((a, b) => b.mtime - a.mtime);
   const pick = copies.find((c) => c.version === cur) ?? copies[0];
   if (!pick) return null;
   renameSync(pick.path, L.extension);
   return pick.version;
+}
+
+function extensionCopyComplete(home: string, path: string, version: string): boolean {
+  try {
+    const m = JSON.parse(readFileSync(join(layout(home).versionDir(version), MANIFEST_NAME), 'utf8')) as ReleaseManifest;
+    let n = 0;
+    for (const [file, hash] of Object.entries(m.files)) {
+      if (!file.startsWith('extension/')) continue;
+      if (!safeRelativePath(file) || sha256(readFileSync(join(path, file.slice('extension/'.length)))) !== hash) return false;
+      n++;
+    }
+    return n > 0;
+  } catch {
+    return false;
+  }
 }
 
 /** Removes versions other than those kept and those live MCP servers run from, and leftovers
@@ -373,8 +389,8 @@ const LOCK_MAX_AGE_MS = 10 * 60_000;
  *    someone acquired meanwhile.
  *  - It is released by renaming it to `<lock>.stale-<own nonce>` as well, so a waiter that
  *    judged this holder stale before the release cannot take the next holder's lock either.
- *    The `.stale-*` folders are removed 10 minutes after they were retired (their time is set
- *    at the rename), not 10 minutes after the lock was made.
+ *    The `.stale-*` folders are removed 10 minutes after they were retired (by the time the
+ *    rename set), not 10 minutes after the lock was made.
  *  - A waiter gives up after about 40 s (`maxWaits` rounds of 50 ms), whether or not its
  *    takeovers fail.
  *
@@ -387,10 +403,13 @@ export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, 
   const maxWaits = hooks.maxWaits ?? 800;
   for (let i = 0; ; i++) {
     if (tryCreateLock(lock, nonce)) break;
+    // Looked at before its owner, in one stat: if the lock is replaced in between, the owner
+    // read shows the new holder, and an age and inode never belong to a different lock.
+    const seen = statLock(lock);
     const holder = readLockOwner(lock);
     // No readable owner and not empty: garbage. After LOCK_MAX_AGE_MS it is taken over too,
     // identified by its inode, which a new lock never shares.
-    const id = holder ? holder.nonce : !holder && lockAge(lock) > LOCK_MAX_AGE_MS ? `ino-${lockInode(lock)}` : null;
+    const id = holder ? holder.nonce : seen && Date.now() - seen.mtimeMs > LOCK_MAX_AGE_MS ? `ino-${seen.ino}` : null;
     if (id && (!holder || lockIsStale(holder))) {
       await hooks.beforeTakeover?.();
       if (retireLock(lock, id)) continue;
@@ -409,23 +428,14 @@ export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, 
   }
 }
 
-/** Moves the lock out of the way as `<lock>.stale-<id>` and dates that folder now: a rename
- *  keeps the folder's old time, and cleanStaleLocks must not remove it (letting a late waiter's
- *  rename to the same name succeed) just because the lock was old. */
+/** Moves the lock out of the way as `<lock>.stale-<id>`. */
 function retireLock(lock: string, id: string): boolean {
-  const stale = `${lock}.stale-${id}`;
   try {
-    renameSync(lock, stale);
+    renameSync(lock, `${lock}.stale-${id}`);
+    return true;
   } catch {
     return false;
   }
-  try {
-    const now = new Date();
-    utimesSync(stale, now, now);
-  } catch {
-    /* removed meanwhile */
-  }
-  return true;
 }
 
 function tryCreateLock(lock: string, nonce: string): boolean {
@@ -474,11 +484,11 @@ function isEmptyDir(p: string): boolean {
   }
 }
 
-function lockInode(lock: string): string {
+function statLock(lock: string): { mtimeMs: number; ino: number } | null {
   try {
-    return String(statSync(lock).ino);
+    return statSync(lock);
   } catch {
-    return 'gone';
+    return null;
   }
 }
 
@@ -493,7 +503,10 @@ function lockIsStale(holder: { pid: number; at: number }): boolean {
   }
 }
 
-/** Leftovers of taken-over locks, kept a while so a late waiter's rename still fails. */
+/** Leftovers of taken-over locks, kept a while so a late waiter's rename still fails. Aged by
+ *  their status-change time, which the rename that retired them sets (on Linux and macOS): a
+ *  rename keeps the folder's modification time, so a lock made long ago would otherwise be
+ *  removed at once, letting a late waiter's rename to the same name succeed. */
 function cleanStaleLocks(lock: string) {
   const dir = dirname(lock);
   const name0 = lock.slice(dir.length + 1);
@@ -501,7 +514,7 @@ function cleanStaleLocks(lock: string) {
     for (const name of readdirSync(dir)) {
       if (!name.startsWith(`${name0}.stale-`) && !name.startsWith(`${name0}.tmp-`)) continue;
       const p = join(dir, name);
-      if (Date.now() - statSync(p).mtimeMs > 10 * 60_000) rmSync(p, { recursive: true, force: true });
+      if (Date.now() - statSync(p).ctimeMs > 10 * 60_000) rmSync(p, { recursive: true, force: true });
     }
   } catch {
     /* best effort */

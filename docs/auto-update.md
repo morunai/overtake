@@ -200,7 +200,8 @@ checked. Every installed broker, socket or not, confirms a switch to its own ver
    time limit nor a signal to its process group stops it between the two renames of a switch.
    A rollback stopped this way is redone at the next start. If a crash does fall between them (no `extension/`, only its copies
    `extension.tmp-*`), the recovery script and every broker start put back the copy that matches
-   `current`, and pruning keeps those copies while `extension/` is missing. The broker that meets an extension of the other version after a rollback
+   `current` (or else the newest), taking only a copy whose extension files all match that
+   version's manifest, and pruning keeps those copies while `extension/` is missing. The broker that meets an extension of the other version after a rollback
    asks it to reload, once no agent holds a Space; a rolled-back broker that is still connected
    notices at its next scheduled round. A declined reload is asked again; one without effect
    after two minutes, at most three times. A version that a live MCP server runs from is kept on

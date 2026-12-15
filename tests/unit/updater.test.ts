@@ -881,18 +881,18 @@ function crashMidSwitch(home: string) {
   writeFileSync(join(home, 'extension.tmp-cccccccccccc', 'manifest.json'), '{}');
 }
 
-test('of two copies of the current version, the restore takes the newer: the older can be the remains of an interrupted delete', () => {
+test('of two copies of the current version, the restore takes the complete one, even when the other is newer', () => {
   const home = installedHome();
   try {
     crashMidSwitch(home);
-    // An earlier copy of the same version whose removal was cut short: its markers are still
-    // there, its background.js is not. Named to come first in a directory listing.
+    // A copy of the same version whose removal was cut short: its markers are still there, its
+    // background.js is not, and the deletes made it the newest. Named to come first in a listing.
     const partial = join(home, 'extension.tmp-000000000000');
     mkdirSync(partial);
-    writeFileSync(join(partial, 'manifest.json'), '{}');
+    writeFileSync(join(partial, 'manifest.json'), readFileSync(join(home, 'extension.tmp-bbbbbbbbbbbb', 'manifest.json')));
     writeFileSync(join(partial, RELEASE_MARKER), JSON.stringify({ version: OLD }) + '\n');
-    const earlier = new Date(Date.now() - 3600_000);
-    utimesSync(partial, earlier, earlier);
+    const later = new Date(Date.now() + 3600_000);
+    utimesSync(partial, later, later);
     assert.equal(restoreExtensionFolder(home), OLD);
     assert.equal(ext(home, 'background.js'), `// background ${OLD}\n`);
   } finally {

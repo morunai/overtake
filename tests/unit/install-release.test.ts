@@ -268,11 +268,21 @@ test('after a crash mid-switch, the launcher and the broker put the extension fo
   const { renameSync } = await import('node:fs');
   const ext = join(home, 'extension');
   const crash = () => renameSync(ext, join(home, 'extension.tmp-abcdefabcdef'));
-  // The launcher's recovery script.
+  // The launcher's recovery script. Also there: a newer copy of the same version whose removal
+  // was cut short (markers kept, background.js gone), which must not be the one put back.
   crash();
+  const { utimesSync } = await import('node:fs');
+  const partial = join(home, 'extension.tmp-000000000000');
+  mkdirSync(partial);
+  writeFileSync(join(partial, 'manifest.json'), readFileSync(join(home, 'extension.tmp-abcdefabcdef', 'manifest.json')));
+  writeFileSync(join(partial, 'release.json'), JSON.stringify({ version: v }) + '\n');
+  const later = new Date(Date.now() + 3600_000);
+  utimesSync(partial, later, later);
   let r = spawnSync(join(home, 'bin', 'overtake-broker'), [], { input: '', encoding: 'utf8', timeout: 20_000 });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(JSON.parse(readFileSync(join(ext, 'release.json'), 'utf8')).version, v);
+  assert.ok(existsSync(join(ext, 'background.js')), 'the complete copy was put back');
+  rmSync(partial, { recursive: true, force: true });
   const brokerLog = () => { try { return readFileSync(join(home, 'logs', 'broker.log'), 'utf8'); } catch { return ''; } };
   assert.doesNotMatch(brokerLog(), /restored the extension folder/, 'bin/recover.mjs did it, before the broker');
   // The broker itself, started without the launcher.
