@@ -15,6 +15,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test tests/unit/*.test.ts",
     "test:e2e": "node --test --test-concurrency=1 tests/e2e/*.test.ts",
+    "test:e2e:ci": "node scripts/e2e-ci.mjs",
     "install:host": "node scripts/install.mjs",
     "doctor": "node scripts/doctor.ts",
     "mcp": "node mcp/server.ts",
