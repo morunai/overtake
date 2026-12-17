@@ -60,7 +60,16 @@ test('the Notify me button asks for the permission and stores the setting', asyn
   // The real prompt cannot be answered here, so the page's request is stubbed; the click is real.
   await h.eval(ext, `(() => { window.__granted = false; chrome.permissions.request = async () => (window.__granted = true); chrome.permissions.contains = async () => window.__granted; chrome.permissions.remove = async () => { window.__granted = false; return true; }; })()`);
   const press = async () => {
-    const box = await h.eval(ext, `(() => { const r = document.getElementById('notify').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    // The header moves the button when the list of Spaces changes (the test before closed one):
+    // click once it has stayed in place for a while.
+    const where = () => h.eval<{ x: number; y: number }>(ext, `(() => { const r = document.getElementById('notify').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    let box = await where();
+    for (let still = 0, i = 0; still < 5 && i < 50; i++) {
+      await sleep(100);
+      const now = await where();
+      still = now.x === box.x && now.y === box.y ? still + 1 : 0;
+      box = now;
+    }
     await h.humanClick(ext, box.x, box.y);
   };
   const stored = () => h.eval(ext, `chrome.storage.local.get('handoffNotify').then((r) => r.handoffNotify ?? null)`);
