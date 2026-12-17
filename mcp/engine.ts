@@ -8,7 +8,7 @@ import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
-import { buildSnapshot, describeMatch, frameKey, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
+import { buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSummary } from '../shared/protocol.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
@@ -1928,7 +1928,7 @@ export class Engine {
     const group = `overtake-find-${++findGroup}`;
     const tooMany = async (count: number, cands: Cand[]) => {
       const list = await this.#describeMatches(t, cands, count, navAt).catch(() => '');
-      return new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count || 'several'} elements; make it unique ${hint}.${list}`);
+      return new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique ${hint}.${list}`);
     };
     // Visible matches first, everywhere: the page and the frames it reaches, then each document
     // it cannot reach (whose enclosing iframes must be visible too). Hidden matches count only
@@ -1960,7 +1960,8 @@ export class Engine {
 
   /** An ambiguous finder result (an array: the count, then the first few matches) read into its
    *  count, with those matches described (backend node ids, in `sid`'s session) added to
-   *  `cands` up to the listing limit (none when `where` is null: a match no ref could reach). Frees everything the finder made in its object group. */
+   *  `cands` up to the listing limit (none when `where` is null: a match no ref could reach).
+   *  Frees everything the finder made in its object group. */
   async #readAmbiguous(t: TabState, arrayId: string, sid: string | undefined, group: string, where: Partial<Cand> | null, cands: Cand[]): Promise<number> {
     const tabId = t.tabId;
     try {
@@ -1994,7 +1995,37 @@ export class Engine {
       try {
         const ax = await this.cdp<{ nodes: AXNode[] }>(t.tabId, 'Accessibility.getPartialAXTree', { backendNodeId: c.backendNodeId, fetchRelatives: false }, c.sessionId, left);
         const n = ax.nodes.find((x) => x.backendDOMNodeId === c.backendNodeId) ?? ax.nodes[0];
-        if (n) items.push({ c, ...describeMatch(n, c.tag) });
+        if (n) {
+          // Whether the name may be shown depends on what is inside the match, or in its label
+          // or labelling elements: read from the DOM tree (not page script). Any failure leaves
+          // the check false, and the role alone is shown.
+          const need = nameChecks(n);
+          const dom = (backendNodeId: number) => this.cdp<{ node: DomNode }>(t.tabId, 'DOM.describeNode', { backendNodeId, depth: 6, pierce: true }, c.sessionId, Math.max(deadline - Date.now(), 1)).then((d) => d.node).catch(() => null);
+          let contentPlain = false;
+          let labelsPlain = false;
+          let password = false;
+          if (need.content) {
+            const d = await dom(c.backendNodeId);
+            contentPlain = !!d && !holdsField(d);
+          }
+          if (need.related) {
+            const read = async (id: number) => {
+              const d = await dom(id);
+              if (!d || holdsField(d, 400, c.backendNodeId)) return false;
+              // A labelling element can itself sit in an editor: its AX node says so.
+              const ax = await this.cdp<{ nodes: AXNode[] }>(t.tabId, 'Accessibility.getPartialAXTree', { backendNodeId: id, fetchRelatives: false }, c.sessionId, Math.max(deadline - Date.now(), 1)).catch(() => null);
+              const rn = ax?.nodes.find((x) => x.backendDOMNodeId === id) ?? ax?.nodes[0];
+              return !!rn && !(rn.properties ?? []).some((p) => p.name === 'editable');
+            };
+            labelsPlain = need.related.length <= 8 && (await Promise.all(need.related.map(read))).every(Boolean);
+          }
+          if (['input', 'textarea'].includes(c.tag)) {
+            const d = await dom(c.backendNodeId);
+            const a = d?.attributes ?? [];
+            password = !d || a.some((x, i) => i % 2 === 0 && x.toLowerCase() === 'type' && /^password$/i.test(a[i + 1] ?? ''));
+          }
+          items.push({ c, ...describeMatch(n, c.tag, { contentPlain, labelsPlain, password }) });
+        }
       } catch {
         // skipped; it stays in the count
       }

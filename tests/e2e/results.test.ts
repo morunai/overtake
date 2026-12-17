@@ -371,7 +371,7 @@ test('an ambiguous target lists a few matches with refs that work, and no secret
   // A password field is named by its label, never by its value.
   const pw = await click('input[type=password]').then(() => null, (e: Error) => e);
   assert.equal(code(pw), 'ELEMENT_AMBIGUOUS');
-  assert.match((pw as Error).message, /@\d+ textbox "Password"/);
+  assert.match((pw as Error).message, /@\d+ textbox[;.]/, 'a password field is never named by its aria-label');
   assert.ok(!(pw as Error).message.includes('hunter2'), (pw as Error).message);
   // A field whose title mirrors its value, and a wrapper around an editable draft: role only.
   const mirror = await click('.mirror').then(() => null, (e: Error) => e);
@@ -381,6 +381,42 @@ test('an ambiguous target lists a few matches with refs that work, and no secret
   assert.equal(code(wrap), 'ELEMENT_AMBIGUOUS');
   assert.match((wrap as Error).message, /@\d+ div[;.]/);
   assert.ok(!(wrap as Error).message.includes('draft-secret-words'), (wrap as Error).message);
+  // A button, link or tab named from its content holds the text of a field or editor inside it
+  // (in a shadow root too): the error gives only the role, where a snapshot would print the text.
+  for (const [sel, role, leak] of [['.wb', 'button', 'wrapped-draft-text'], ['.wl', 'link', 'wrapped-input-value'], ['.wsr', 'tab', 'shadow-draft-text']]) {
+    const e = await click(sel).then(() => null, (x: Error) => x);
+    assert.equal(code(e), 'ELEMENT_AMBIGUOUS', sel);
+    assert.match((e as Error).message, new RegExp(`@\\d+ ${role}[;.]`), (e as Error).message);
+    assert.ok(!(e as Error).message.includes(leak), (e as Error).message);
+  }
+});
+
+test('ambiguity names carry no field value or draft, and keep the plain names', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/ambiguous.html` });
+  const msgOf = async (sel: string) => {
+    const e = await click(sel).then(() => null, (x: Error) => x);
+    assert.equal(code(e), 'ELEMENT_AMBIGUOUS', sel);
+    return (e as Error).message;
+  };
+  // Role only: in an editable region, in a designMode frame, slotted fields, labels that hold a field.
+  for (const [sel, role, leak] of [
+    ['.ed-h', 'heading', 'EDITOR-HEADING-DRAFT'], ['.ed-a', 'link', 'EDITOR-LINK-DRAFT'], ['.dmh', 'heading', 'DESIGNMODE-DRAFT'],
+    ['.slotbtn', 'button', 'SLOT-INPUT-VALUE'], ['.slotbtn', 'button', 'SLOT-EDITOR-DRAFT'], ['.lb', 'button', 'LABELLEDBY-VALUE'], ['.lf', 'button', 'LABELFOR-VALUE'],
+    ['.lbed', 'button', 'LABELED-EDITOR-DRAFT'], ['.own', 'button', 'OWNED-VALUE'], ['.pwl', 'textbox', 'PW-REPEAT'],
+  ]) {
+    const m = await msgOf(sel);
+    assert.match(m, new RegExp(`@\\d+ ${role}[;.]`), m);
+    assert.ok(!m.includes(leak), m);
+  }
+  // A valued field keeps its label, not its value.
+  const fax = await msgOf('.tv');
+  assert.match(fax, /@\d+ textbox "Fax"/);
+  assert.ok(!fax.includes('FAX-VALUE'), fax);
+  // Names that stay: an icon button, a plain link, an aria-label, and a field's label (for and wrapping).
+  for (const [sel, shown] of [['.icon', 'button "Save icon"'], ['.plain', 'link "Plain link"'], ['.al', 'button "Buy now"'], ['.tf', 'textbox "Email address"'], ['.tw', 'textbox "Phone number"'], ['.nopt', 'option "Alpha"']]) {
+    const m = await msgOf(sel);
+    assert.ok(m.includes(`@`) && new RegExp(`@\\d+ ${shown}`).test(m), m);
+  }
 });
 
 const frameHits = async () => {
