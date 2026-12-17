@@ -217,7 +217,8 @@ function within<T>(work: Promise<T>, what: string, ms = 30_000): Promise<T> {
 
 /**
  * Watches the extension's captures of a tab from its service worker: `capture.started` resolves
- * once Chrome has got one (also when it got it before the call: the event is kept), and `capture.seen` lists, in order, each human action the worker received
+ * once Chrome has got one of the tab's own PNG captures (also when it got it before the call: the
+ * event is kept; the overview's JPEG preview of the tab is not the capture a test acts on), and `capture.seen` lists, in order, each human action the worker received
  * and each device metrics override it sent for the tab, with whether a capture was still running
  * then ("during") or not ("after"). That tells whether a test met the race it is about. With
  * `slowClear`, a clear of the device metrics reaches Chrome 300 ms late, as on a busy page.
@@ -228,7 +229,7 @@ async function watchCaptures(tabId: number, { slowClear = false } = {}) {
     const note = (what) => capture.seen.push(what + (capture.pending ? ' during' : ' after'));
     const human = (msg) => { if (msg?.type === 'overtake:human') note(msg.action); };
     let started;
-    const began = new Promise((resolve) => { started = resolve; });
+    const began = new Promise((resolve) => { started = () => resolve('began'); });
     globalThis.capture = { pending: 0, seen: [], began, started, restore: () => { chrome.debugger.sendCommand = send; chrome.runtime.onMessage.removeListener(human); } };
     chrome.runtime.onMessage.addListener(human);
     chrome.debugger.sendCommand = (...args) => {
@@ -239,7 +240,7 @@ async function watchCaptures(tabId: number, { slowClear = false } = {}) {
         if (${slowClear}) return new Promise((r) => setTimeout(r, 300)).then(() => send.apply(chrome.debugger, args));
       }
       const sent = send.apply(chrome.debugger, args);
-      if (own && args[1] === 'Page.captureScreenshot') {
+      if (own && args[1] === 'Page.captureScreenshot' && (args[2]?.format ?? 'png') === 'png') {
         capture.pending++;
         capture.started();
         sent.finally(() => capture.pending--).catch(() => {});
@@ -248,9 +249,14 @@ async function watchCaptures(tabId: number, { slowClear = false } = {}) {
     };
   })()`);
   return {
-    started: () => within(h.eval(sw, 'capture.began'), 'the extension to send Page.captureScreenshot'),
+    // A missing watcher or a failed evaluation answers with something else than the sentinel.
+    started: async (ms?: number) => {
+      const got = await within(h.eval(sw, 'capture.began'), 'the extension to send Page.captureScreenshot', ms);
+      assert.equal(got, 'began', 'the capture watcher reported a capture');
+    },
     seen: () => within(h.eval<string[]>(sw, 'capture.seen'), 'the list of what the extension received'),
-    restore: () => h.eval(sw, 'capture.restore(); delete globalThis.capture'),
+    // Runs in a finally: it must not replace the failure that got the test there.
+    restore: () => h.eval(sw, 'capture.restore(); delete globalThis.capture').then(() => {}, () => {}),
   };
 }
 
@@ -265,6 +271,27 @@ test('watchCaptures reports a capture that began before started() was called', a
     await capture.restore();
     await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
   }
+});
+
+// The overview's JPEG preview of the tab is not the capture a test acts on.
+test('watchCaptures does not take another kind of capture for the one it waits for', async () => {
+  const s = await open('other');
+  const capture = await watchCaptures(s.tabId);
+  try {
+    await A.call('browser_cdp', { tabId: s.tabId, method: 'Page.captureScreenshot', params: { format: 'jpeg', quality: 10 } });
+    await assert.rejects(capture.started(1500), /timed out after 1500 ms waiting for the extension to send Page.captureScreenshot/);
+    assert.equal(await h.eval(sw, 'capture.pending'), 0);
+  } finally {
+    await capture.restore();
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
+
+// A request to the browser that is never answered fails with the method named.
+test('a DevTools request without an answer fails after its deadline', async () => {
+  await assert.rejects(
+    h.browser.send('Runtime.evaluate', { expression: 'new Promise(() => {})', awaitPromise: true }, sw, 300),
+    /no answer to Runtime.evaluate within 300 ms/);
 });
 
 /** A raw capture of the emulated iPhone, big enough to still run while the test acts. */
