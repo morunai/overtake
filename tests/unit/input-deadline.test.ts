@@ -249,3 +249,20 @@ test('a drag whose debugger session ended is decided at once, without waiting', 
   assert.equal(decision.data, null);
   assert.equal(ledger.complete(), true);
 });
+
+test('a deadline answer from the timer names what the burst was still waiting for', () => {
+  const ledger = new InputLedger(click());
+  run(ledger, 0);
+  ledger.sending(1);
+  ledger.stage = "Chrome's reply to Input.dispatchMouseEvent (mousePressed)";
+  const stalled = ledger.cutOff('deadline', 45000, true);
+  assert.equal(stalled.code, ErrorCode.INPUT_INTERRUPTED);
+  assert.match(stalled.message, /^2 of 3 input steps had been dispatched when the action ran out of time \(45000 ms\)\. It was waiting for Chrome's reply to Input\.dispatchMouseEvent \(mousePressed\)\. The page may already have reacted/);
+  assert.equal((stalled.data as { stage?: string }).stage, "Chrome's reply to Input.dispatchMouseEvent (mousePressed)");
+  // A check between steps that found the deadline passed did not stall on anything.
+  assert.doesNotMatch(ledger.cutOff('deadline', 45000).message, /waiting for/);
+  // Nothing to name once the burst is between steps; and nothing sent is still a plain TIMEOUT.
+  ledger.stage = undefined;
+  assert.doesNotMatch(ledger.cutOff('deadline', 45000, true).message, /waiting for/);
+  assert.equal(new InputLedger(click()).cutOff('deadline', 45000, true).code, ErrorCode.TIMEOUT);
+});
