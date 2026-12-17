@@ -245,7 +245,7 @@ it is still valid).
   file is hashed against the manifest before the rename, and a corrupt or unreadable
   `update.json` counts as not confirmed. If only the final sync of `bin/` fails, the new script
   is already in place and the log says so. A crash leaves the old or the new file, plus at
-  most a `recover.mjs.tmp-*` that the next refresh removes.
+  most a `recover.mjs.tmp-*`, which the next refresh that writes the script removes.
 - Old script with a new version: works as before (it needs no new feature), but lacks later
   fixes until the new version is confirmed.
 - New script with an old version: the script depends only on things that exist since 0.2.0 (the
@@ -254,7 +254,6 @@ it is still valid).
   was later rolled back, still runs. Because only confirmed versions write it, a version that
   fails to start never leaves its script behind. A change to the script must keep these
   dependencies, which a unit test checks against a state written the old way.
-
 
 The overview's details panel (Bridge) shows the version and one line about updates: up to date
 and when it last checked, an update waiting for agents to finish, "updated to X (from Y). What's
