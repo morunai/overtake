@@ -28,10 +28,24 @@ const INVISIBLE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2
 // (user:secret@host.test).
 const URL_START = /(?:[a-z][a-z0-9+.-]*:\/\/|www\.|(?:(?:[a-z0-9-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|localhost)(?::\d+)?(?=[/?#]|$))/i;
 
+/** Quotes, brackets and sentence punctuation that can open or close a URL in text. */
+const WRAP = new Set(['(', ')', '[', ']', '"', "'", '`', '\u201c', '\u201d', '\u2018', '\u2019', ',', '.', ';', ':', '!']);
+
 /** One word of the text: a URL loses its user:password@, query string and fragment (tokens, codes
  *  and ids travel there). redactUrl in mcp/redact.ts only masks known-sensitive parameters and
  *  keeps the rest, which is not enough for text the person reads in a system notification. */
 function cleanWord(w: string): string {
+  // Punctuation around a URL, as in "(user:secret@host.test)," is not part of it: set it aside
+  // and put it back. Scanned by hand, so a long run of it costs linear time.
+  let a = 0;
+  let b = w.length;
+  while (a < b && WRAP.has(w[a])) a++;
+  while (b > a && WRAP.has(w[b - 1])) b--;
+  return w.slice(0, a) + cleanCore(w.slice(a, b)) + w.slice(b);
+}
+
+function cleanCore(w: string): string {
+  if (!w) return w;
   const m = URL_START.exec(w);
   if (!m) return w;
   let head = w.slice(0, m.index);

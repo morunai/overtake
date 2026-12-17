@@ -231,7 +231,7 @@ test('the title cannot pass for an Overtake message; the Space name is not in th
 test('cleaning: credentials, scheme-less URLs, invisible characters, surrogate pairs', () => {
   assert.equal(cleanText('open https://user:pw@host.test/a?x=1#f now', 200), 'open https://host.test/a now');
   assert.equal(cleanText('go to www.x.test/path?token=1 ok', 200), 'go to www.x.test/path ok');
-  assert.equal(cleanText('host.tld/path?x and (site.org?y=2)', 200), 'host.tld/path and (site.org');
+  assert.equal(cleanText('host.tld/path?x and (site.org?y=2)', 200), 'host.tld/path and (site.org)');
   assert.equal(cleanText('user:pass@host.tld/p?q', 200), 'host.tld/p');
   assert.equal(cleanText('mail me a@b.com or mailto:a@b.com', 200), 'mail me a@b.com or mailto:a@b.com');
   assert.equal(cleanText('user:secret@host.test', 200), 'host.test');
@@ -242,6 +242,23 @@ test('cleaning: credentials, scheme-less URLs, invisible characters, surrogate p
   const cut = cleanText('\u{1F600}'.repeat(10), 5);
   assert.equal(cut, '\u{1F600}'.repeat(4) + '\u2026');
   assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(cut));
+});
+
+test('cleaning: punctuation around a URL does not keep its credentials, and stays', () => {
+  assert.equal(cleanText('Sign in (user:secret@host.test)', 200), 'Sign in (host.test)');
+  assert.equal(cleanText('at [user:secret@host.test], "user:secret@host.test". user:secret@host.test; then', 200), 'at [host.test], "host.test". host.test; then');
+  assert.equal(cleanText('user:secret@host.test: user:secret@host.test! \u201cuser:secret@host.test\u201d', 200), 'host.test: host.test! \u201chost.test\u201d');
+  assert.equal(cleanText("('user:secret@10.0.0.5:8080'), (localhost?code=1).", 200), "('10.0.0.5:8080'), (localhost).");
+  assert.equal(cleanText('(https://u:p@h.test/a?t=1). [www.x.test/p#f]!', 200), '(https://h.test/a). [www.x.test/p]!');
+  // Ordinary text and addresses are left alone.
+  for (const s of ['Hello, world! (see "notes"): done.', 'Write to (a@b.com), or [mailto:a@b.com].', 'e.g. this; i.e. that: file.txt, ok!', '(...) [] "" \'\' ,.;:!']) assert.equal(cleanText(s, 200), s);
+});
+
+test('cleaning: long runs of punctuation take linear time', () => {
+  const t0 = Date.now();
+  for (const s of ['('.repeat(100_000) + 'user:secret@host.test' + ')'.repeat(100_000), ','.repeat(100_000) + 'a', 'a' + '.'.repeat(100_000) + 'a', '!:'.repeat(50_000)]) cleanText(s, 200);
+  assert.ok(Date.now() - t0 < 1000, `${Date.now() - t0} ms`);
+  assert.equal(cleanText('('.repeat(20) + 'user:secret@host.test' + ')'.repeat(20), 200), '('.repeat(20) + 'host.test' + ')'.repeat(20));
 });
 
 test('events that leave the Space waiting do not cancel a notification in progress', async () => {
