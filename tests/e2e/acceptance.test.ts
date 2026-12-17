@@ -912,18 +912,26 @@ test('browser_type types nothing when the page moves the focus to another field 
   // checks. The text goes into neither the password field nor, by the end, anywhere else.
   await ev(`(() => {
     const user = document.getElementById('user');
-    let held = null;
+    // Released once both have happened, whichever comes second: the real event is held, and
+    // the engine's listener is in place. Then it goes through as a later task.
+    let held = false, listening = false;
+    const release = () => {
+      if (!held || !listening) return;
+      held = listening = false;
+      setTimeout(() => user.dispatchEvent(new Event('select')), 20);
+    };
     user.addEventListener('select', (e) => {
       if (!e.isTrusted || !window.slowSelect) return;
       e.stopImmediatePropagation();
       held = true;
+      release();
     }, true);
     const add = EventTarget.prototype.addEventListener;
     EventTarget.prototype.addEventListener = function (type, ...rest) {
       const r = add.call(this, type, ...rest);
       if (window.slowSelect && this === user && type === 'select' && rest[1] && rest[1].once) {
-        // The engine's listener is in place: now let the held event through, as a later task.
-        setTimeout(() => { if (held) { held = null; user.dispatchEvent(new Event('select')); } }, 20);
+        listening = true;
+        release();
       }
       return r;
     };

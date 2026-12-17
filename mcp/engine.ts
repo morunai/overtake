@@ -2751,7 +2751,7 @@ export class Engine {
     type R = { result: { value?: { remote?: boolean; result?: unknown } } };
     const call = `(${FOCUSED_OP})(${JSON.stringify(op)}${op === 'describe' ? `, ${NAME_FN}` : ''})`;
     const run = (sid?: string, guard = '') => this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-      expression: `(() => { ${guard} return ${call}; })()`, returnByValue: true, awaitPromise: true,
+      expression: `(() => { ${guard} return ${call}; })()`, returnByValue: true, ...(op === 'clear-after-select' ? { awaitPromise: true } : {}),
     }, sid).catch(() => null);
     const top = (await run())?.result.value;
     if (!top?.remote) return top?.result ?? null;
@@ -2761,7 +2761,7 @@ export class Engine {
     // focused frame have focus too, and answer remote.
     for (const o of this.#otherDocs(t)) {
       const r = await this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return ${call}; })()`, returnByValue: true, awaitPromise: true, ...(o.contextId ? { contextId: o.contextId } : {}),
+        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return ${call}; })()`, returnByValue: true, ...(op === 'clear-after-select' ? { awaitPromise: true } : {}), ...(o.contextId ? { contextId: o.contextId } : {}),
       }, o.sid).catch(() => null);
       const v = r?.result.value as { remote?: boolean; result?: unknown; away?: boolean } | undefined;
       if (v && !v.away && !v.remote) return v.result ?? null;
