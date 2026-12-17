@@ -39,8 +39,9 @@ before(async () => {
 });
 after(() => h.stop());
 
+let n = 0;
 async function newSpace() {
-  const s = await A.call('spaces_create', { name: 'notice' });
+  const s = await A.call('spaces_create', { name: `notice ${++n}` });
   return s.spaceId as number;
 }
 
@@ -59,7 +60,7 @@ test('on: a hand-off shows one notification with a fixed title and the reason on
   await grant(true);
   const id = await newSpace();
   await A.call('space_handoff', { spaceId: id, reason: 'Enter the 2FA code' });
-  assert.deepEqual(await waitShown(1), [{ id: `overtake-handoff:${id}`, title: 'Overtake needs you', message: 'Enter the 2FA code' }]);
+  assert.deepEqual(await waitShown(1), [{ id: `overtake-handoff:${id}`, title: 'An agent handed you a Space', message: 'Enter the 2FA code' }]);
   // Giving control back clears it.
   await h.humanAction(ext, 'giveback', id);
   assert.deepEqual(await waitShown(0), []);
@@ -95,8 +96,7 @@ test('a failing notification API never fails the hand-off', async () => {
   const id = await newSpace();
   const r = await A.call('space_handoff', { spaceId: id, reason: 'still works' });
   assert.ok(r);
-  const st = await A.call('space_status', { spaceId: id });
-  assert.match(JSON.stringify(st), /USER_CONTROL|human|user/i);
+  assert.match(JSON.stringify(r), /USER_CONTROL/);
   await h.humanAction(ext, 'giveback', id);
   await A.call('spaces_close', { spaceId: id });
 });

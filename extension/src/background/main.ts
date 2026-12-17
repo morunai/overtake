@@ -431,7 +431,6 @@ function uiSnapshot() {
   };
 }
 
-/** Commit a control transition: persist, update overlays, wake the executor, tell agents and UI. */
 // Optional desktop notification on hand-off (handoff-notice.ts); off until the person enables it.
 const handoffNotices = new HandoffNotices(chromeHost((id) => {
   const s = spaces.get(id);
@@ -439,6 +438,7 @@ const handoffNotices = new HandoffNotices(chromeHost((id) => {
 }));
 attachNoticeListeners(handoffNotices);
 
+/** Commit a control transition: persist, update overlays, wake the executor, tell agents and UI. */
 function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; code: string; message: string } {
   const prevOwner = s.ctl.owner;
   if ('agent' in ev && ev.type !== 'HUMAN_ASSIGN' && ev.type !== 'AGENT_DISCONNECTED' && s.reclaim && s.ctl.owner === ev.agent && !mayReclaim(s.reclaim, ev.agent, agents.get(ev.agent)?.reconnectProof)) {
@@ -473,7 +473,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
     pushUi();
     updateBadge();
   }
-  handoffNotices.onControl({ spaceId: s.id, windowId: s.windowId, type: ev.type, waiting: s.ctl.control === 'USER_CONTROL' && s.ctl.userReason === 'handoff', reason: s.ctl.actionRequired ?? undefined });
+  handoffNotices.onControl({ spaceId: s.id, windowId: s.windowId, name: s.name, type: ev.type, waiting: s.ctl.control === 'USER_CONTROL' && s.ctl.userReason === 'handoff', reason: s.ctl.actionRequired ?? undefined });
   return { ok: true };
 }
 
@@ -2626,6 +2626,7 @@ async function openOverview() {
 
 // restore() never rejects: a bad checkpoint must not keep the agent bridge down.
 const ready = restore().catch((e) => console.error('Space recovery failed', e));
+void ready.then(() => handoffNotices.sweep());
 void ready.then(() => {
   connectBroker();
   updateBadge();

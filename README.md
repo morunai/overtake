@@ -67,8 +67,8 @@ remote debugging port.
 - **Hand-off.** The agent can ask you to step in for logins, CAPTCHAs and 2FA, then continue
   where it left off. An optional **Notify me** switch in the overview shows a desktop
   notification (the reason only) when an agent hands off; Chrome asks for the notifications
-  permission when you turn it on, and it is off until then. Clicking the notification opens
-  that Space.
+  permission when you turn it on, and it is off until then. Clicking the notification brings
+  that Space's window to the front.
 - **Full automation.** Accessibility snapshots with `@refs`, trusted input, screenshots,
   network, console, request interception, emulation, tracing, a JS debugger, file upload,
   downloads, popups and validated raw CDP.
