@@ -102,7 +102,8 @@ test('claiming a profile: the first browser wins, also when launchers start at o
       let out = '';
       p.stdout.on('data', (d) => { out += d; });
       p.on('error', reject);
-      p.on('exit', (c) => c === 0 ? resolve(out) : reject(new Error(`exit ${c}`)));
+      // 'close', not 'exit': 'exit' can fire before the piped stdout has been read, giving ''.
+      p.on('close', (c) => c === 0 ? resolve(out) : reject(new Error(`exit ${c}`)));
     })));
     const winner = readFileSync(join(race, 'browser'), 'utf8').trim();
     assert.ok(['edge', 'chromium'].includes(winner));
