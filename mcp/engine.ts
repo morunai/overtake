@@ -411,7 +411,7 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
         }
         break;
       }
-      if (!e) return { result: op === 'clear' ? false : null };
+      if (!e) return { result: op.startsWith('clear') ? false : null };
       const d = e.ownerDocument;
       if (op === 'describe') {
         if (e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: null };
@@ -427,13 +427,37 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
       const editable = field || (e as HTMLElement).isContentEditable;
       // Not a text field: focus may be past a closed shadow root this document cannot follow
       // (an iframe inside it, say), so let the caller ask the other documents too.
-      if (!editable || e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: op === 'clear' ? false : null };
+      if (!editable || e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: op.startsWith('clear') ? false : null };
       if (op === 'secret') {
         const names = ['type', 'name', 'id', 'autocomplete', 'aria-label', 'placeholder'].map((a) => e!.getAttribute(a) || '');
         names.push(...Array.from((e as HTMLInputElement).labels || [], (l) => l.textContent || ''));
         return { result: names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
       }
-      if (op === 'clear') {
+      if (op === 'clear' || op === 'clear-after-select') {
+        // 'clear-after-select': the page's handlers for the selection run in a task the browser
+        // queues, not inside this call (a 'select' handler that moves the focus, say). Answer
+        // only after it ran, so the focus checks that follow see where the page put the focus.
+        // Only for a caller that guards its later steps with such a check; plain 'clear' is as
+        // it was. Bounded, and nothing is waited for in a field that is empty already (it queues
+        // no event). The listener is removed on every path.
+        let seen: Promise<void> | null = null;
+        if (op === 'clear-after-select' && (field ? (e as HTMLInputElement).value !== '' : (e.textContent ?? '') !== '')) {
+          const ctl = new AbortController();
+          seen = new Promise<void>((done) => {
+            const finish = () => { ctl.abort(); clearTimeout(timer); done(); };
+            const timer = setTimeout(finish, 150);
+            // Another task after the event, so that every listener of the same dispatch has run.
+            const after = () => { clearTimeout(timer); setTimeout(finish, 0); };
+            if (field) e!.addEventListener('select', after, { once: true, signal: ctl.signal });
+            else {
+              // The selection just made: inside this element.
+              d.addEventListener('selectionchange', () => {
+                const s = d.defaultView!.getSelection()!;
+                if (s.rangeCount && (e as HTMLElement).contains(s.getRangeAt(0).startContainer)) after();
+              }, { signal: ctl.signal });
+            }
+          });
+        }
         if (field) (e as HTMLInputElement).select();
         else {
           const r = d.createRange();
@@ -442,7 +466,7 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
           s.removeAllRanges();
           s.addRange(r);
         }
-        return { result: true };
+        return seen ? seen.then(() => ({ result: true })) : { result: true };
       }
       if (field && (e as HTMLInputElement).type === 'password') return { result: `(password, ${(e as HTMLInputElement).value.length} chars)` };
       const v = field ? (e as HTMLInputElement).value : (e as HTMLElement).innerText;
@@ -2618,7 +2642,10 @@ export class Engine {
       }
       const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
-      const clearSteps: InputStep[] = opts.clear && (await this.#onFocused(t, 'clear')) ? chordSteps('Backspace') : [];
+      // The wait for the page's select handlers only where the steps that follow are guarded by the
+      // focus check (a target that holds the focus); otherwise the clear is as it was.
+      const guarded = !!(held && field && focusedNodeId !== null);
+      const clearSteps: InputStep[] = opts.clear && (await this.#onFocused(t, guarded ? 'clear-after-select' : 'clear')) ? chordSteps('Backspace') : [];
       const textSteps: InputStep[] = opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [];
       // The page can still move the focus after the check above (on a timer, in an effect after a
       // re-render, in a select handler): the extension checks again right before the clearing
@@ -2720,11 +2747,11 @@ export class Engine {
 
   /** Run FOCUSED_OP where focus is: the page (with its same-origin iframes), or the cross-site
    *  iframe that has focus. */
-  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret' | 'describe'): Promise<unknown> {
+  async #onFocused(t: TabState, op: 'clear' | 'clear-after-select' | 'value' | 'secret' | 'describe'): Promise<unknown> {
     type R = { result: { value?: { remote?: boolean; result?: unknown } } };
     const call = `(${FOCUSED_OP})(${JSON.stringify(op)}${op === 'describe' ? `, ${NAME_FN}` : ''})`;
     const run = (sid?: string, guard = '') => this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-      expression: `(() => { ${guard} return ${call}; })()`, returnByValue: true,
+      expression: `(() => { ${guard} return ${call}; })()`, returnByValue: true, awaitPromise: true,
     }, sid).catch(() => null);
     const top = (await run())?.result.value;
     if (!top?.remote) return top?.result ?? null;
@@ -2734,7 +2761,7 @@ export class Engine {
     // focused frame have focus too, and answer remote.
     for (const o of this.#otherDocs(t)) {
       const r = await this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return ${call}; })()`, returnByValue: true, ...(o.contextId ? { contextId: o.contextId } : {}),
+        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return ${call}; })()`, returnByValue: true, awaitPromise: true, ...(o.contextId ? { contextId: o.contextId } : {}),
       }, o.sid).catch(() => null);
       const v = r?.result.value as { remote?: boolean; result?: unknown; away?: boolean } | undefined;
       if (v && !v.away && !v.remote) return v.result ?? null;

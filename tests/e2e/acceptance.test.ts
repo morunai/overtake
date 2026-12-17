@@ -905,8 +905,44 @@ test('browser_type types nothing when the page moves the focus to another field 
     });
   }
   assert.deepEqual(await ev(`creds()`), ['old', '', 'old', '']);
+  // The 'select' event is queued by the browser, so on a busy page it arrives after the calls
+  // that follow the selection, right before the text goes out. Forced deterministically: the
+  // page holds the real event back and sends it only once the engine has started waiting for it
+  // (it adds its listener), so a call that does not wait never sees the focus move before its
+  // checks. The text goes into neither the password field nor, by the end, anywhere else.
+  await ev(`(() => {
+    const user = document.getElementById('user');
+    let held = null;
+    user.addEventListener('select', (e) => {
+      if (!e.isTrusted || !window.slowSelect) return;
+      e.stopImmediatePropagation();
+      held = true;
+    }, true);
+    const add = EventTarget.prototype.addEventListener;
+    EventTarget.prototype.addEventListener = function (type, ...rest) {
+      const r = add.call(this, type, ...rest);
+      if (window.slowSelect && this === user && type === 'select' && rest[1] && rest[1].once) {
+        // The engine's listener is in place: now let the held event through, as a later task.
+        setTimeout(() => { if (held) { held = null; user.dispatchEvent(new Event('select')); } }, 20);
+      }
+      return r;
+    };
+    window.unslow = () => { EventTarget.prototype.addEventListener = add; };
+    window.slowSelect = true;
+    document.activeElement.blur();
+  })()`);
+  for (const opts of [{}, { slowly: true }]) {
+    await ev(`document.activeElement.blur()`);
+    await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'meant for user', clear: true, ...opts }), (e: Error) => {
+      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
+      assert.match(e.message, /the focus is now on textbox "Pass", so nothing was typed/);
+      return true;
+    });
+    assert.deepEqual(await ev(`creds()`), ['old', '', 'old', ''], JSON.stringify(opts));
+  }
+  await ev(`window.unslow()`);
   // With the page leaving the focus alone, the text goes into the field that has it.
-  await ev(`window.jump = false; document.activeElement.blur()`);
+  await ev(`window.jump = false; window.slowSelect = false; document.activeElement.blur()`);
   const r = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'new', clear: true });
   assert.equal(r.receivedBy, 'textbox "User"');
   await ev(`document.activeElement.blur()`);
