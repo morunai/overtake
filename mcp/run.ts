@@ -192,16 +192,27 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     return p();
   };
 
+  // One check for every call that takes a target, so a missing or wrong-typed one fails with a
+  // plain message instead of reaching the engine. `optional` lets null/undefined through (type).
+  const need = (op: string, v: unknown, what = 'target', optional = false): string => {
+    if (optional && (v === null || v === undefined)) return undefined as unknown as string;
+    if (typeof v !== 'string' || !v.trim()) {
+      const got = v === null ? 'null' : v === undefined ? 'undefined' : typeof v === 'string' ? 'an empty string' : Array.isArray(v) ? 'an array' : `a ${typeof v}`;
+      throw new OvertakeError(ErrorCode.BAD_REQUEST, `${op}() needs a ${what}: a non-empty selector string or @ref (got ${got}).`);
+    }
+    return v;
+  };
+
   const ops: Record<string, (...a: any[]) => Promise<unknown>> = {
-    click: (target: string, opts: Opts) => acting(() => engine.click(tabId, target, { label: 'script: click', ...opts })),
-    type: (target: string | null, text: string, opts: Opts) => acting(() => engine.type(tabId, { ...opts, target: target ?? undefined, text: String(text) })),
-    fill: (target: string, text: string, opts: Opts) => acting(() => engine.type(tabId, { ...opts, target, text: String(text), clear: true })),
-    select: (target: string, values: string | string[], opts: Opts) => acting(() => engine.select(tabId, target, values, opts ?? {})),
+    click: (target: string, opts: Opts) => acting(() => engine.click(tabId, need('click', target), { label: 'script: click', ...opts })),
+    type: (target: string | null, text: string, opts: Opts) => acting(() => engine.type(tabId, { ...opts, target: need('type', target, 'target', true) ?? undefined, text: String(text) })),
+    fill: (target: string, text: string, opts: Opts) => acting(() => engine.type(tabId, { ...opts, target: need('fill', target), text: String(text), clear: true })),
+    select: (target: string, values: string | string[], opts: Opts) => acting(() => engine.select(tabId, need('select', target), values, opts ?? {})),
     press: (keys: string, opts: Opts) => acting(() => engine.press(tabId, keys, Number(opts?.repeat ?? 1))),
-    hover: (target: string, opts: Opts) => acting(() => engine.hover(tabId, target, opts?.label as string | undefined)),
-    scroll: (opts: Opts) => acting(() => engine.scroll(tabId, { dx: 0, dy: 600, ...opts })),
-    drag: (from: string, to: string, opts: Opts) => acting(() => engine.drag(tabId, from, to, opts?.label as string | undefined)),
-    upload: (target: string, files: string[]) => acting(() => engine.upload(tabId, target, files)),
+    hover: (target: string, opts: Opts) => acting(() => engine.hover(tabId, need('hover', target), opts?.label as string | undefined)),
+    scroll: (opts: Opts) => acting(() => engine.scroll(tabId, { dx: 0, dy: 600, ...opts, ...(opts?.target === undefined ? {} : { target: need('scroll', opts.target) }) })),
+    drag: (from: string, to: string, opts: Opts) => acting(() => engine.drag(tabId, need('drag', from, 'from target'), need('drag', to, 'to target'), opts?.label as string | undefined)),
+    upload: (target: string, files: string[]) => acting(() => engine.upload(tabId, need('upload', target), files)),
     dialog: (accept: boolean, promptText?: string) => engine.dialog(tabId, !!accept, promptText),
     navigate: (url: string, opts: Opts) => acting(() => engine.navigate(tabId, url, opts ?? {})),
     reload: (opts: Opts) => acting(() => engine.reload(tabId, opts ?? {})),
