@@ -162,6 +162,10 @@ function softFail<T>(fallback: T) {
 
 /** CDP errors meaning the page's JS context went away under the call (a navigation or reload). */
 const CONTEXT_GONE = /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/i;
+/** The page that was just left is still the debugger target: Chrome refuses the attach. */
+function isAttachRefusal(e: unknown) {
+  return e instanceof OvertakeError && e.code === ErrorCode.CDP_ERROR && /cannot attach to this target/i.test(e.message);
+}
 function contextGone(e: unknown) {
   return e instanceof OvertakeError && !HARD_STOP.has(e.code) && CONTEXT_GONE.test(e.message);
 }
@@ -1188,7 +1192,7 @@ export class Engine {
     } catch (e) {
       // The tab shows a local file, so the extension keeps the debugger off it: leave it through
       // the tabs API (web pages only), then go on as usual on the new page.
-      if (!(e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) || !/^https?:\/\//i.test(url)) throw e;
+      if (!(e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) || (e as { afterNavigation?: boolean }).afterNavigation || !/^https?:\/\//i.test(url)) throw e;
     }
     const spaceId = await this.spaceOf(tabId);
     return this.#mutex.run(spaceId, async () => {
@@ -1264,11 +1268,49 @@ export class Engine {
         this.#acted({ tabId, kind: 'navigate', at: started, url });
         return { url: w.url, title: w.title, readyState: w.readyState, loaded: isLoaded, sameDocument: !r.loaderId, found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
       }
-      const info = await this.pageInfo(tabId);
+      let info: Awaited<ReturnType<Engine['pageInfo']>>;
+      let loadedNow = isLoaded;
+      try {
+        info = await this.pageInfo(tabId);
+      } catch (e) {
+        // The interstitial can still be the target for a moment after the navigation left it.
+        if (!isAttachRefusal(e) || !(started + timeoutMs > Date.now())) throw e;
+        const waitsForLoad = opts.waitUntil !== 'none' && opts.waitUntil !== 'commit' && !!r.loaderId;
+        info = await this.#readAfterRefusal(tabId, e, Math.min(Date.now() + 3000, started + timeoutMs), waitsForLoad);
+        loadedNow = info.readyState === 'complete';
+      }
       this.#saw(t, info);
       this.#acted({ tabId, kind: 'navigate', at: started, url });
-      return { ...info, loaded: isLoaded, sameDocument: !r.loaderId };
+      return { ...info, loaded: loadedNow, sameDocument: !r.loaderId };
     });
+  }
+
+  /** The page read was refused with "Cannot attach to this target" (the page that was just left
+   *  is still the target). Reads again, read-only, until `end`: checked before every attempt,
+   *  each read bounded by what is left. Only that same refusal is retried; any other error goes
+   *  up at once. When waiting for load, goes on until readyState is complete. If no read ever
+   *  succeeds, the original refusal is thrown. The navigation already happened: errors are
+   *  marked so that navigate() does not run it again. */
+  async #readAfterRefusal(tabId: number, refusal: unknown, end: number, waitsForLoad: boolean) {
+    let last: Awaited<ReturnType<Engine['pageInfo']>> | undefined;
+    for (;;) {
+      const left = end - Date.now();
+      if (!(left > 0)) {
+        if (last) return last;
+        throw refusal;
+      }
+      try {
+        const got = await within(this.pageInfo(tabId, left).then((v) => ({ v })), left, null);
+        if (got) {
+          last = got.v;
+          if (!waitsForLoad || last.readyState === 'complete') return last;
+        }
+      } catch (e) {
+        if (!isAttachRefusal(e)) throw Object.assign(e as object, { afterNavigation: true });
+        last = undefined;
+      }
+      await sleep(Math.min(150, Math.max(end - Date.now(), 0)));
+    }
   }
 
   /** Poll readyState: survives a dropped/re-attached debugger session, where the
