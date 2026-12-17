@@ -1048,7 +1048,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       const armedAt = Date.now();
       const synthetic = isSyntheticGesture(step);
       try {
-        ledger.stage = `the page to acknowledge step ${index + 1} of ${steps.length}`;
+        ledger.stage = `step ${index + 1} to be made ready`;
         if (shield && step.method === 'Input.dispatchDragEvent') {
           if (isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit, burstId });
         } else if (routing) {
