@@ -207,9 +207,17 @@ test('every wheel tick scrolls when the point crosses an iframe on a slow page',
   }
 });
 
+/** Fails with a message naming `what` when `work` does not settle within `ms`, so a missed event
+ *  fails the test at once instead of holding the job until its timeout. */
+function within<T>(work: Promise<T>, what: string, ms = 30_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms waiting for ${what}`)), ms); });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 /**
  * Watches the extension's captures of a tab from its service worker: `capture.started` resolves
- * when Chrome gets one, and `capture.seen` lists, in order, each human action the worker received
+ * once Chrome has got one (also when it got it before the call: the event is kept), and `capture.seen` lists, in order, each human action the worker received
  * and each device metrics override it sent for the tab, with whether a capture was still running
  * then ("during") or not ("after"). That tells whether a test met the race it is about. With
  * `slowClear`, a clear of the device metrics reaches Chrome 300 ms late, as on a busy page.
@@ -219,7 +227,9 @@ async function watchCaptures(tabId: number, { slowClear = false } = {}) {
     const send = chrome.debugger.sendCommand;
     const note = (what) => capture.seen.push(what + (capture.pending ? ' during' : ' after'));
     const human = (msg) => { if (msg?.type === 'overtake:human') note(msg.action); };
-    globalThis.capture = { pending: 0, seen: [], restore: () => { chrome.debugger.sendCommand = send; chrome.runtime.onMessage.removeListener(human); } };
+    let started;
+    const began = new Promise((resolve) => { started = resolve; });
+    globalThis.capture = { pending: 0, seen: [], began, started, restore: () => { chrome.debugger.sendCommand = send; chrome.runtime.onMessage.removeListener(human); } };
     chrome.runtime.onMessage.addListener(human);
     chrome.debugger.sendCommand = (...args) => {
       const own = args[0].tabId === ${tabId} && !args[0].sessionId;
@@ -231,18 +241,31 @@ async function watchCaptures(tabId: number, { slowClear = false } = {}) {
       const sent = send.apply(chrome.debugger, args);
       if (own && args[1] === 'Page.captureScreenshot') {
         capture.pending++;
-        capture.started?.();
+        capture.started();
         sent.finally(() => capture.pending--).catch(() => {});
       }
       return sent;
     };
   })()`);
   return {
-    started: () => h.eval(sw, 'new Promise((resolve) => { capture.started = resolve; })'),
-    seen: () => h.eval<string[]>(sw, 'capture.seen'),
+    started: () => within(h.eval(sw, 'capture.began'), 'the extension to send Page.captureScreenshot'),
+    seen: () => within(h.eval<string[]>(sw, 'capture.seen'), 'the list of what the extension received'),
     restore: () => h.eval(sw, 'capture.restore(); delete globalThis.capture'),
   };
 }
+
+// Chrome can get the capture before the test asks for it: the wait must not depend on the order.
+test('watchCaptures reports a capture that began before started() was called', async () => {
+  const s = await open('began');
+  const capture = await watchCaptures(s.tabId);
+  try {
+    await A.call('browser_screenshot', { tabId: s.tabId });
+    await capture.started();
+  } finally {
+    await capture.restore();
+    await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
+  }
+});
 
 /** A raw capture of the emulated iPhone, big enough to still run while the test acts. */
 const BIG_CAPTURE = { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: 393, height: 5000, scale: 1 } };
@@ -259,8 +282,8 @@ test('Stop while a screenshot is being captured leaves the page at its real size
     const started = capture.started();
     const shot = A.call('browser_screenshot', { tabId: s.tabId, fullPage: true }).then(() => 'captured', (e: Error) => e.message);
     await started;
-    await h.humanAction(ext, 'stop', s.spaceId);
-    const outcome = await shot;
+    await within(h.humanAction(ext, 'stop', s.spaceId), 'the extension to handle Stop');
+    const outcome = await within(shot, 'the screenshot to settle after Stop');
     assert.equal((await capture.seen())[0], 'stop during', 'Stop reached the extension while the capture ran');
     await sleep(800);
     const now = await s.seen();
@@ -282,8 +305,8 @@ test('Take over while a raw CDP capture runs leaves the human the real page', as
     const shot = A.call('browser_cdp', { tabId: s.tabId, method: 'Page.captureScreenshot', params: BIG_CAPTURE })
       .then(() => 'captured', (e: Error) => e.message);
     await started;
-    await h.humanAction(ext, 'takeover', s.spaceId);
-    const outcome = await shot;
+    await within(h.humanAction(ext, 'takeover', s.spaceId), 'the extension to handle Take over');
+    const outcome = await within(shot, 'the capture to settle after Take over');
     assert.equal((await capture.seen())[0], 'takeover during', 'Take over reached the extension while the capture ran');
     await sleep(800);
     const now = await s.seen();
@@ -308,8 +331,8 @@ test('Take over then Give back while a capture runs leaves the agent its emulate
       .then(() => 'captured', (e: Error) => e.message);
     await started;
     const message = (action: string) => `chrome.runtime.sendMessage(${JSON.stringify({ type: 'overtake:human', action, spaceId: s.spaceId })})`;
-    await h.eval(ext, `Promise.all([${message('takeover')}, ${message('giveback')}])`);
-    const outcome = await shot;
+    await within(h.eval(ext, `Promise.all([${message('takeover')}, ${message('giveback')}])`), 'the extension to handle Take over and Give back');
+    const outcome = await within(shot, 'the capture to settle after Take over and Give back');
     await sleep(800);
     const w = await A.call('browser_evaluate', { tabId: s.tabId, expression: '[innerWidth, devicePixelRatio, navigator.maxTouchPoints, /iPhone/.test(navigator.userAgent)]' });
     assert.deepEqual(w.value, [393, 3, 5, true], 'the emulation the agent set');
