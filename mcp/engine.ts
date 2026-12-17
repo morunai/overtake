@@ -3137,7 +3137,12 @@ export class Engine {
     // Only an image of the view itself depends on its size at capture time (a clip carries its
     // own size).
     const sized = !opts.target && !opts.fullPage;
-    const after = sized ? await this.cdp<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>(tabId, 'Page.getLayoutMetrics').catch(() => null) : null;
+    // A failure of this check leaves the image as it is, but not a hard stop (the person took
+    // over, the tab went) or the one-time LOCAL_FILE notice, which would be lost.
+    const after = sized ? await this.cdp<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>(tabId, 'Page.getLayoutMetrics').catch((e) => {
+      if (e instanceof OvertakeError && (e.code === ErrorCode.LOCAL_FILE || HARD_STOP.has(e.code))) throw e;
+      return null;
+    }) : null;
     const viewportHeld = !after || (after.cssVisualViewport.clientWidth === m.cssVisualViewport.clientWidth && after.cssVisualViewport.clientHeight === m.cssVisualViewport.clientHeight);
     const bytes = Buffer.from(r.data, 'base64');
     // Nothing is saved for an image that is taken again.
