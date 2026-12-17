@@ -173,7 +173,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     // A touch press is followed by its compatibility mouse events only.
     if (pointerEvent && (e as PointerEvent).pointerType !== 'mouse' && (e as PointerEvent).pointerType !== 'pen') return;
     const target = e.composedPath()[0];
-    const inner = innerTarget(e, target);
+    // Looked up only for a press or release that is recorded: blocking human input never waits on it.
+    const inner = () => innerTarget(e, target);
     if (!admitted) {
       if (agentPress && !agentPress.up && !agentPress.disturbed) {
         agentPress.disturbed = true;
@@ -181,13 +182,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         // the human was in the way, and that the click is in doubt.
         void chrome.runtime.sendMessage({ type: 'overtake:click-disturbed' }).catch(() => {});
       }
-    } else if (e.type === 'pointerdown') agentPress = { down: target, downIn: inner, disturbed: false, clicked: false, pointer: true };
+    } else if (e.type === 'pointerdown') agentPress = { down: target, downIn: inner(), disturbed: false, clicked: false, pointer: true };
     else if (e.type === 'mousedown') {
       if (agentPress?.pointer && !agentPress.mouse && !agentPress.up) agentPress.mouse = true; // the same press
-      else agentPress = { down: target, downIn: inner, disturbed: false, clicked: false, mouse: true };
+      else agentPress = { down: target, downIn: inner(), disturbed: false, clicked: false, mouse: true };
     } else if (agentPress && !agentPress.up) {
       agentPress.up = target;
-      agentPress.upIn = inner;
+      agentPress.upIn = inner();
       agentPress.burst = permit?.burstId;
     }
   }
