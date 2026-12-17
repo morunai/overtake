@@ -992,6 +992,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     }
     for (let index = 0; index < steps.length; index++) {
       let step = steps[index];
+      // Numbered like the ledger: steps skipped off the drag path are not counted.
+      ledger.stage = `step ${ledger.sent + 1} to be made ready`;
       if (step.drag === 'pointer' && drag.data) continue; // the page took it as a native drag
       if (step.drag === 'native') {
         // The drag may start on the last move: give Chrome's event a moment to arrive, once,
@@ -1048,7 +1050,6 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       const armedAt = Date.now();
       const synthetic = isSyntheticGesture(step);
       try {
-        ledger.stage = `step ${index + 1} to be made ready`;
         if (shield && step.method === 'Input.dispatchDragEvent') {
           if (isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit, burstId });
         } else if (routing) {

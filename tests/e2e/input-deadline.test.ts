@@ -168,8 +168,6 @@ async function waitFor(expression: string, what: string, action: Promise<unknown
   assert.fail(`timed out waiting for ${what}`);
 }
 
-const LATE_REPLY_DEADLINE_MS = 4000;
-
 test('a press whose reply comes after the deadline is reported as dispatched, not as TIMEOUT', async () => {
   const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
     'spaces.create', { name: 'late reply', url: `${SITE}/?late-reply=1` },
@@ -186,17 +184,18 @@ test('a press whose reply comes after the deadline is reported as dispatched, no
         return result;
       }
       return send(...args);`);
-    // The deadline must leave the press time to go out before it passes: arming the page and
-    // opening the gate take a second or more on a loaded macOS runner, and a press that never
-    // goes out is the other case (TIMEOUT, nothing dispatched), not the one this test is about.
+    // The command's own deadline timer is captured, and fired once the press is out and its
+    // reply is held: no real time decides whether the press goes out first.
+    await hookTimers();
     const pending = client.request('cdp', {
       tabId, method: 'Input.dispatchMouseEvent',
-      params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: LATE_REPLY_DEADLINE_MS,
+      params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 },
     });
     void pending.catch(() => {});
     await waitFor('!!hooked.done', 'the press to be sent', pending);
     const human = await h.humanSession('late-reply=1');
     assert.equal(await h.eval(human, 'window.downs'), 1, 'the press reached the page');
+    await h.eval(sw, 'hooked.fire()');
     await assert.rejects(pending, (e: Error) => {
       assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
       assert.match(e.message, /input step had been dispatched/);
@@ -204,6 +203,8 @@ test('a press whose reply comes after the deadline is reported as dispatched, no
       assert.doesNotMatch(e.message, /before dispatch/);
       return true;
     });
+    // Now the held reply may come.
+    await h.eval(sw, 'hooked.done()');
   } finally {
     await unhook();
     await client.request('spaces.close', { spaceId }).catch(() => {});
