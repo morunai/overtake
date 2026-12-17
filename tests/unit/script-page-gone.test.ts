@@ -33,6 +33,36 @@ function setup(opts: { listed: () => number[]; probe: () => unknown }) {
 }
 const probeFails = () => new OvertakeError(ErrorCode.CDP_ERROR, 'Runtime.evaluate: No tab with given id');
 
+test('a tab closed under a script is TAB_CLOSED, not PAGE_NAVIGATED, when the extension no longer lists it', async () => {
+  let listed = [7];
+  const { engine } = setup({ listed: () => listed, probe: probeFails });
+  await engine.listSpaces();
+  // The close has reached the extension's list but its event has not reached the engine.
+  listed = [];
+  const t0 = Date.now();
+  await assert.rejects(engine.evaluate(7, 'await 1'), (e: OvertakeError) => e.code === ErrorCode.TAB_CLOSED);
+  assert.ok(Date.now() - t0 < 3000, 'answered fast');
+});
+
+test('a close event that arrived first gives its own reason', async () => {
+  let listed = [7];
+  const { client, engine } = setup({ listed: () => listed, probe: probeFails });
+  await engine.listSpaces();
+  const run = engine.evaluate(7, 'await 1');
+  listed = [];
+  client.emit('event', { type: 'tab-closed', tabId: 7, spaceId: 1, code: ErrorCode.TAB_CLOSED, reason: 'Tab 7 was closed by the user.' });
+  await assert.rejects(run, (e: OvertakeError) => e.code === ErrorCode.TAB_CLOSED && /closed by the user/.test(e.message));
+});
+
+test('the debugger ending with the page target is TAB_CLOSED within a bound, even before any close event', async () => {
+  const { client, engine } = setup({ listed: () => [7], probe: probeFails });
+  await engine.listSpaces();
+  client.emit('event', { type: 'debugger-detached', tabId: 7, reason: 'target_closed' });
+  const t0 = Date.now();
+  await assert.rejects(engine.evaluate(7, 'await 1'), (e: OvertakeError) => e.code === ErrorCode.TAB_CLOSED);
+  assert.ok(Date.now() - t0 < 4000, 'bounded');
+});
+
 test('a local file stopped under a script is LOCAL_FILE: the probe after the page change does not swallow it', async () => {
   let n = 0;
   const { engine } = setup({

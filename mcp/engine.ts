@@ -632,6 +632,8 @@ export class Engine {
   #tabSpace = new Map<number, number>();
   /** Why a tab left its Space, from the extension's close events (see rememberGone there). */
   #gone = new Map<number, { code: string; message: string }>();
+  /** Tabs whose debugger session ended because the page's target closed (the close event may follow). */
+  #targetClosed = new Set<number>();
 
   constructor(client: BrokerClient) {
     this.client = client;
@@ -830,6 +832,8 @@ export class Engine {
       // falls through
       case 'debugger-attached':
       case 'debugger-detached': {
+        if (e.type === 'debugger-detached' && (e as { reason?: string }).reason === 'target_closed') this.#targetClosed.add(e.tabId);
+        else this.#targetClosed.delete(e.tabId);
         const t = this.#tabs.get(e.tabId);
         if (t) {
           t.enabled = false;
@@ -3003,11 +3007,34 @@ export class Engine {
     });
   }
 
-  /** The page navigated under a script. Wait briefly for the new document, then say where it is. */
+  /** Why the tab is gone, if it is: the extension's close reason, or a tab no longer in any Space. */
+  async #closedError(tabId: number): Promise<OvertakeError | null> {
+    const say = (g: { code: string; message: string }) => new OvertakeError(g.code, `${g.message} Tab ${tabId} is gone; check spaces_list or create a new Space if the user wants you to continue.`);
+    let g = this.#gone.get(tabId);
+    if (g) return say(g);
+    // The extension's own list, in case the close event is still on its way.
+    const spaces = await within(this.listSpaces().catch(() => null), 1000, null);
+    if (spaces && !spaces.some((s) => s.tabs.some((x) => x.tabId === tabId))) {
+      g = this.#gone.get(tabId);
+      return say(g ?? { code: ErrorCode.TAB_CLOSED, message: `Tab ${tabId} was closed while the script ran.` });
+    }
+    return null;
+  }
+
+  /** A script's page went away under it: the tab closed, or the page navigated. Say which
+   *  (a closed tab is TAB_CLOSED, a stopped local file LOCAL_FILE), waiting briefly for the new
+   *  document in the second case. */
   async #navigatedError(tabId: number): Promise<OvertakeError> {
     let info: { url: string; title: string; readyState: string } | null = null;
-    const deadline = Date.now() + 5000;
+    const started = Date.now();
+    const deadline = started + 5000;
     while (Date.now() < deadline) {
+      const closed = await this.#closedError(tabId);
+      if (closed) return closed;
+      // The session ended with the page's target: the close event follows at once.
+      if (this.#targetClosed.has(tabId) && Date.now() - started > 1500) {
+        return new OvertakeError(ErrorCode.TAB_CLOSED, `Tab ${tabId} was closed while the script ran.`);
+      }
       const left = Math.min(1000, deadline - Date.now());
       // LOCAL_FILE is told once per stopped navigation, on the first command after it, and this
       // probe is that command: swallowing it would leave the agent on a blank page with no reason.
@@ -3015,6 +3042,9 @@ export class Engine {
       if (info && info.readyState !== 'loading') break;
       await sleep(200);
     }
+    // A close that raced the page's answer.
+    const closed = await this.#closedError(tabId);
+    if (closed) return closed;
     const where = info ? `It is now at ${info.url} (readyState ${info.readyState}).` : 'The new page did not answer yet.';
     return new OvertakeError(ErrorCode.PAGE_NAVIGATED,
       `The page navigated while the script ran, so its result was lost; the script may have run in part. ${where} Wait for what you need with browser_wait (selector, text or urlIncludes), then evaluate again.`,
