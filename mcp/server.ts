@@ -328,7 +328,7 @@ server.registerTool('browser_wait', {
 // Observation
 
 server.registerTool('browser_snapshot', {
-  description: 'Accessibility snapshot of the page (includes iframe content) with @refs for interactive elements. Default scope is the viewport; use full_page for everything, or root for one part (an element or an iframe, by @ref or selector; root "main" also finds role=main when the page has no <main>), which keeps big pages small. An element keeps its @ref across snapshots until the page navigates.',
+  description: 'Accessibility snapshot of the page (includes iframe content) with @refs for interactive elements. Default scope is the viewport; use full_page for everything, or root for one part (an element or an iframe, by @ref or selector; root "main" also finds role=main, after a visible <main>), which keeps big pages small. An element keeps its @ref across snapshots until the page navigates.',
   inputSchema: {
     tabId, scope: z.enum(['viewport', 'full_page']).default('viewport'), maxLines: z.number().int().min(50).max(5000).optional(),
     root: z.string().optional().describe('Only this element\'s subtree, by @ref or selector, e.g. the main panel or an iframe ("iframe#editor"). The whole subtree, not just the viewport.'),

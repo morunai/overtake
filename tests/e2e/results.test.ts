@@ -59,10 +59,20 @@ test('snapshot root "main" also finds role=main, but a <main> element wins', asy
   part = await A.call('browser_snapshot', { tabId, root: 'main' });
   assert.match(part, /button "Tag one"/);
   assert.doesNotMatch(part, /Role one/);
+  // A hidden <main> does not block a visible role=main; with no visible role=main it still answers.
+  await setBody('<main hidden><button>Old tag</button></main><div role="main"><button>New role</button></div>');
+  part = await A.call('browser_snapshot', { tabId, root: 'main' });
+  assert.match(part, /button "New role"/);
+  // role=main inside a same-origin iframe, no <main> anywhere.
+  await setBody('<button>Outside</button><iframe srcdoc="<div role=main><button>Framed role</button></div>" style="width:300px;height:60px"></iframe>');
+  await A.call('browser_wait', { tabId, text: 'Framed role' });
+  part = await A.call('browser_snapshot', { tabId, root: 'main' });
+  assert.match(part, /button "Framed role"/);
+  assert.doesNotMatch(part, /Outside/);
   // Two role=main elements stay ambiguous; other tools and other selectors are not widened.
   await setBody('<div role="main"><button>A</button></div><div role="main"><button>B</button></div>');
   await assert.rejects(A.call('browser_snapshot', { tabId, root: 'main' }), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS');
-  await setBody('<div role="main"><button id="inrole">Inside role</button></div>');
+  await setBody('<div role="main"><div><button id="inrole">Inside role</button></div></div>');
   await assert.rejects(A.call('browser_click', { tabId, target: 'main' }), (e: Error) => code(e) === 'ELEMENT_NOT_FOUND');
   await assert.rejects(A.call('browser_snapshot', { tabId, root: 'main > div' }), (e: Error) => code(e) === 'ELEMENT_NOT_FOUND');
   // Nothing at all.
