@@ -159,6 +159,28 @@ function unscaled(s: Styles): boolean {
 }
 
 /**
+ * The element at `point` inside `target`'s shadow roots, closed ones included, or `target` itself
+ * when the descent from the document does not pass through it (a pointer captured by another
+ * element, say). It reads page elements through the platform's own functions only: a form in the
+ * page can shadow its own methods and properties (DOM clobbering), and the page's shadow roots
+ * and the document are no objects to ask by name either.
+ */
+export function innerTargetAt(target: Element, point: Point): Element {
+  let el: Element | null = Document.prototype.elementFromPoint.call(document, point.x, point.y);
+  let found = false;
+  let last: Element | null = null;
+  for (let i = 0; el && i < 64; i++) {
+    last = el;
+    if (el === target) found = true;
+    const root = el instanceof HTMLElement ? chrome.dom.openOrClosedShadowRoot(el) : null;
+    const inner: Element | null = root ? ShadowRoot.prototype.elementFromPoint.call(root, point.x, point.y) : null;
+    if (!inner || inner === el) break;
+    el = inner;
+  }
+  return found && last ? last : target;
+}
+
+/**
  * Whether a press at `point` (layout viewport coordinates, like the element's rects) is sure to
  * cause a pointerdown on `el`, the element at that point: not when it is on one of its scrollbars,
  * which Chrome may take on the compositor. Its client area is: a border is left out with the

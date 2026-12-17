@@ -146,6 +146,116 @@ for (const [when, event, what] of LOST) {
   });
 }
 
+// A page that cancels the agent's pointerdown: Chrome then sends no mousedown or mouseup for the
+// press, so the human press in between is seen through the pointer events only.
+async function cancelPointerdown(page: string) {
+  await h.eval(page, `document.getElementById('btn').addEventListener('pointerdown', (e) => e.preventDefault())`);
+}
+
+test('a page that cancels pointerdown: a human press between the agent\'s press and release is reported once as a lost click', async () => {
+  const page = await openPage('cancel-pointerdown-lost');
+  await cancelPointerdown(page);
+  const away = await center(page, '#fetch');
+  const r = await race('after', 'mousePressed', () => A.call('browser_click', { tabId: space.tabId, target: '#btn' }), () => human(page, away, 'press'));
+  assert.equal(r.status, 'rejected', 'a lost click is not reported as done');
+  const e = (r as PromiseRejectedResult).reason as Error;
+  assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
+  assert.match(e.message, /^INPUT_INTERRUPTED: No click event reached the page for this click: /);
+  // The page saw the agent's pointer events only (the mouse events were dropped), and no click.
+  assert.deepEqual(await h.eval(page, 'seen'), ['pointerdown btn', 'pointerup btn']);
+  assert.equal(await count(page), '0');
+  await human(page, away, 'release');
+  await A.call('browser_click', { tabId: space.tabId, target: '#btn' });
+  assert.equal(await count(page), '1');
+});
+
+test('a page that cancels pointerdown: a click that landed is not reported, with or without a human press before it', async () => {
+  const page = await openPage('cancel-pointerdown-ok');
+  await cancelPointerdown(page);
+  const away = await center(page, '#fetch');
+  await A.call('browser_click', { tabId: space.tabId, target: '#btn' });
+  assert.equal(await count(page), '1');
+  const r = await race('after', 'mouseMoved', () => A.call('browser_click', { tabId: space.tabId, target: '#btn' }), () => human(page, away, 'press'));
+  assert.equal(r.status, 'fulfilled', String((r as PromiseRejectedResult).reason));
+  assert.equal(await count(page), '2');
+  await human(page, away, 'release');
+});
+
+// Inside a closed shadow root the events are retargeted to the host: the element at the point is
+// what tells a press and release on different elements inside it.
+async function closedShadowPage(page: string, moves: boolean) {
+  await h.eval(page, `(() => {
+    const host = document.createElement('div');
+    host.id = 'shost';
+    host.style.cssText = 'position: fixed; left: 40px; bottom: 40px; width: 160px; height: 50px;';
+    const root = host.attachShadow({ mode: 'closed' });
+    root.innerHTML = '<div id="under" style="position:absolute;inset:0;background:#0cf"></div><div id="top" style="position:absolute;inset:0;background:#fc0"></div>';
+    // The press hides the element it hit: the release lands on the one below.
+    ${moves ? `root.getElementById('top').addEventListener('pointerdown', () => { root.getElementById('top').style.display = 'none'; });` : ''}
+    document.body.append(host);
+  })()`);
+}
+
+for (const [moves, what, pattern] of [
+  [true, 'on different elements inside it: the click is in doubt', /ended on different elements, so whether the page got a click is not known/],
+  [false, 'on the same element inside it: the click is lost', /^INPUT_INTERRUPTED: No click event reached the page for this click: /],
+] as const) {
+  test(`a click in a closed shadow root with a human press between press and release, ${what}`, async () => {
+    const page = await openPage(`closed-shadow-${moves}`);
+    await closedShadowPage(page, moves);
+    const away = await center(page, '#fetch');
+    const r = await race('after', 'mousePressed', () => A.call('browser_click', { tabId: space.tabId, target: '#shost' }), () => human(page, away, 'press'));
+    assert.equal(r.status, 'rejected');
+    const e = (r as PromiseRejectedResult).reason as Error;
+    assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
+    assert.match(e.message, pattern);
+    assert.deepEqual(clicks(await h.eval<string[]>(page, 'seen')), []);
+    await human(page, away, 'release');
+  });
+}
+
+// A form in a closed shadow root with a control named like one of its methods: the page can shadow
+// the form's own getRootNode, which must not stop the press from being followed.
+test('a click on the padding of a form with a control named getRootNode, closed shadow root: a human press between is still reported', async () => {
+  const page = await openPage('clobbered');
+  await h.eval(page, `(() => {
+    const host = document.createElement('div');
+    host.id = 'shost';
+    host.style.cssText = 'position: fixed; left: 40px; bottom: 40px; width: 160px; height: 50px;';
+    host.attachShadow({ mode: 'closed' }).innerHTML = '<form style="position:absolute;inset:0;padding:20px;background:#fc0"><input name="getRootNode" style="position:absolute;right:0;top:0;width:20px"></form>';
+    document.body.append(host);
+  })()`);
+  const away = await center(page, '#fetch');
+  const r = await race('after', 'mousePressed', () => A.call('browser_click', { tabId: space.tabId, target: '#shost' }), () => human(page, away, 'press'));
+  assert.equal(r.status, 'rejected', 'the human press was seen');
+  const e = (r as PromiseRejectedResult).reason as Error;
+  assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
+  await human(page, away, 'release');
+});
+
+// Inside one closed host the agent presses A, a human presses B and the agent releases over C: Chrome
+// may click their common ancestor inside, which shows as a click on the host. It is not the agent's.
+test('a human press on another element of the same closed shadow root between press and release: the click is in doubt, not done', async () => {
+  const page = await openPage('closed-abc');
+  await h.eval(page, `(() => {
+    const host = document.createElement('div');
+    host.id = 'shost';
+    host.style.cssText = 'position: fixed; left: 40px; bottom: 40px; width: 160px; height: 50px;';
+    const root = host.attachShadow({ mode: 'closed' });
+    // C below everything, B a strip on the left, A over all of it and gone once it is pressed.
+    root.innerHTML = '<div style="position:absolute;inset:0"><div style="position:absolute;inset:0;background:#0cf"></div><div id="b" style="position:absolute;left:0;top:0;bottom:0;width:30px;background:#0f6"></div><div id="a" style="position:absolute;inset:0;background:#fc0"></div></div>';
+    root.getElementById('a').addEventListener('pointerdown', () => { root.getElementById('a').style.display = 'none'; });
+    document.body.append(host);
+  })()`);
+  const r0 = await h.eval<{ x: number; y: number }>(page, `(() => { const r = document.getElementById('shost').getBoundingClientRect(); return { x: r.x + 10, y: r.y + r.height / 2 }; })()`);
+  const r = await race('after', 'mousePressed', () => A.call('browser_click', { tabId: space.tabId, target: '#shost' }), () => human(page, r0, 'press'));
+  assert.equal(r.status, 'rejected', 'a click that may be the human\'s is not reported as the agent\'s');
+  const e = (r as PromiseRejectedResult).reason as Error;
+  assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
+  assert.match(e.message, /ended on different elements, so whether the page got a click is not known/);
+  await human(page, r0, 'release');
+});
+
 test('a double click keeps both clicks and the dblclick when the human clicks before it', async () => {
   const page = await openPage('double');
   const away = await center(page, '#fetch');
