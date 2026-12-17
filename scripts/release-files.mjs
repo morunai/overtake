@@ -3,6 +3,7 @@
 //   broker.mjs              the native host, one self-contained file
 //   mcp/server.mjs          the MCP server, with mcp/run-worker.mjs and mcp/recording-player.html
 //   extension/              the built extension
+//   bin/recover.mjs         the launcher's recovery script (the updater refreshes ~/.overtake/bin/recover.mjs from it)
 //   manifest.json           version, protocol range, SHA-256 of every other file
 //
 // Used by scripts/build-release.mjs (the tarball a GitHub release carries) and by
@@ -51,6 +52,7 @@ export async function releaseFiles(root) {
     await build(nodeBundle(root, join(root, 'mcp', 'run-worker.ts'), join(dir, 'mcp', 'run-worker.mjs'), `${gen} browser_run worker`));
     execFileSync(process.execPath, [join(root, 'scripts', 'build.mjs'), '--out', join(dir, 'extension')], { stdio: 'ignore' });
     const files = walk(dir);
+    files.set('bin/recover.mjs', readFileSync(join(root, 'bridge', 'recover.mjs')));
     files.set('mcp/recording-player.html', readFileSync(join(root, 'mcp', 'recording-player.html')));
     const manifest = makeManifest(OVERTAKE_VERSION, { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION }, files);
     files.set(MANIFEST_NAME, Buffer.from(JSON.stringify(manifest, null, 1) + '\n'));

@@ -19,7 +19,7 @@ import { compareVersions, parseVersion } from '../shared/version.ts';
 import type { UpdateState } from '../shared/protocol.ts';
 import { RELEASE_SOURCE, bundleName, tagOf, tarballName } from './release.ts';
 import { verifyRelease } from './update-verify.ts';
-import { activate, checkVersionFolder, currentVersion, layout, pruneVersions, versionsInUse, withUpdateLock, writeFileAtomic, writeVersion } from './layout.ts';
+import { activate, checkVersionFolder, currentVersion, installedLayout, layout, pruneVersions, RecoverDurabilityError, refreshRecoverScript, versionsInUse, withUpdateLock, writeFileAtomic, writeVersion } from './layout.ts';
 
 export const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const ROLLBACK_AFTER_MS = 60_000;
@@ -221,6 +221,8 @@ export interface UpdaterOptions {
   trustedRoot?: unknown;
   /** Tests: replaces layout.activate to make a switch fail. */
   activate?: typeof activate;
+  /** Tests: hooks into the bin/recover.mjs refresh (failing fsync, say). */
+  recoverHooks?: Parameters<typeof refreshRecoverScript>[2];
   /** Tests: the Node version to judge (process.versions.node). */
   nodeVersion?: string;
 }
@@ -351,12 +353,44 @@ export class Updater {
           this.#o.log('update: prune failed', String(e));
         }
       }
+      this.#refreshRecover(extensionVersion);
       this.#state = s;
       this.#status = s.status;
       this.#message = s.message;
     });
     this.#o.onState(this.state());
     await this.reconcile();
+  }
+
+  /** Refreshes bin/recover.mjs from this version's verified files, only when this version is the
+   *  active one, its extension is connected, and it is not on trial: no switch record, or the
+   *  one that brought it here is confirmed ('applied'). A version that was rolled back, is still
+   *  being switched to, or was superseded never touches bin/. A failure is logged and the old
+   *  script keeps working. Under the update lock. Not for a development install, whose launcher
+   *  does not run it. */
+  #refreshRecover(extensionVersion: string) {
+    // An unreadable or corrupt state file is not a confirmation: read it strictly.
+    const strict = loadStateStrict(this.#o.home);
+    const sw = strict?.switch;
+    // loadStateStrict drops a malformed switch record to null, which would read as "no switch":
+    // here a record that is present but malformed is not a confirmation either.
+    let malformedSwitch = false;
+    try {
+      const raw = JSON.parse(readFileSync(layout(this.#o.home).state, 'utf8'));
+      malformedSwitch = raw?.switch != null && !sw;
+    } catch (e) {
+      malformedSwitch = (e as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+    const confirmed = strict !== null && !malformedSwitch && (!sw || (sw.phase === 'applied' && sw.to === this.#o.version));
+    if (!confirmed || extensionVersion !== this.#o.version) return;
+    try {
+      if (installedLayout(this.#o.home) !== 'release' || currentVersion(this.#o.home) !== this.#o.version) return;
+      const r = refreshRecoverScript(this.#o.home, this.#o.version, this.#o.recoverHooks);
+      if (r === 'updated') this.#o.log('update: refreshed bin/recover.mjs from', this.#o.version);
+    } catch (e) {
+      if (e instanceof RecoverDurabilityError) this.#o.log('update: bin/recover.mjs was replaced with', this.#o.version + "'s, but", String(e));
+      else this.#o.log('update: could not refresh bin/recover.mjs; the old one stays', String(e));
+    }
   }
 
   /** After a rollback, either this is the rolled-back broker (come up late, or still connected

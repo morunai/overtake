@@ -1,5 +1,5 @@
 // Run by the native host launcher (bin/overtake-broker) before every broker start, from a copy
-// in ~/.overtake/bin that updates do not replace. If an update switch was never confirmed and
+// in ~/.overtake/bin, refreshed only from a version that was confirmed. If an update switch was never confirmed and
 // its rollback window is long over (the watchdog process died, the machine slept or rebooted),
 // it runs the previous version's watchdog, which switches back at once. Plain JavaScript with
 // no imports beyond Node's own, so a broken release cannot break it. Never fails the launch.

@@ -9,7 +9,7 @@
 // Needs Google Chrome (CHROME_PATH overrides the standard location). No npm packages: the
 // release's broker is self-contained.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -54,6 +54,10 @@ for (const [path, data] of files) {
   writeFileSync(join(release, path), data);
 }
 const manifest = JSON.parse(files.get('manifest.json').toString('utf8'));
+if (!files.has('bin/recover.mjs') || !manifest.files['bin/recover.mjs']) fail('the release does not carry bin/recover.mjs');
+if (!files.get('bin/recover.mjs').equals(readFileSync(join(root, 'bridge', 'recover.mjs')))) fail('bin/recover.mjs in the release is not bridge/recover.mjs');
+const recoverCheck = spawnSync(process.execPath, ['--check', join(release, 'bin', 'recover.mjs')]);
+if (recoverCheck.status !== 0) fail(`bin/recover.mjs does not parse: ${recoverCheck.stderr}`);
 const extensionId = readFileSync(join(root, 'keys', 'extension-id.txt'), 'utf8').trim();
 
 // 2. Its broker as the native host of a throwaway profile, with a throwaway home.
