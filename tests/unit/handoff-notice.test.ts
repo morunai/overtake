@@ -354,3 +354,64 @@ test('a click reads the live Space again after its await', async () => {
   await new HandoffNotices(host).clicked('overtake-handoff:1');
   assert.deepEqual(f.log, []);
 });
+
+// Calls given up after 20 ms that still finish later, when the browser gets to them.
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test('a create that finishes after its step was given up leaves the newer hand-off up, with its text', async () => {
+  const { f, host } = board();
+  const show = host.show;
+  host.show = async (id, m) => { if (m === 'A') await wait(80); return show(id, m); };
+  const n = new HandoffNotices(host, 20);
+  n.onControl(handoff('A'));
+  await wait(5); // A's create has started
+  n.onControl({ ...handoff(), type: 'AGENT_RESUME', waiting: false });
+  n.onControl(handoff('B'));
+  await wait(45);
+  assert.deepEqual([...f.up.entries()], [['overtake-handoff:1', 'B']], 'B is up before A lands');
+  await wait(150);
+  assert.deepEqual([...f.up.entries()], [['overtake-handoff:1', 'B']]);
+  assert.equal((n as unknown as { tails: Map<number, unknown> }).tails.size, 0);
+});
+
+test('a late create when nothing is wanted any more leaves nothing up', async () => {
+  for (const last of [{ ...handoff(), type: 'AGENT_RESUME', waiting: false }, null]) {
+    const { f, host } = board();
+    const show = host.show;
+    host.show = async (id, m) => { await wait(80); return show(id, m); };
+    const n = new HandoffNotices(host, 20);
+    n.onControl(handoff('A'));
+    await wait(5);
+    if (last) n.onControl(last); else n.gone(1);
+    await wait(200);
+    assert.deepEqual([...f.up.entries()], [], last ? 'resumed' : 'gone');
+  }
+});
+
+test('a clear that finishes after its step was given up does not take down the newer hand-off', async () => {
+  const { f, host } = board();
+  const clear = host.clear;
+  let slow = true;
+  host.clear = async (id) => { if (slow) { slow = false; await wait(80); } return clear(id); };
+  const n = new HandoffNotices(host, 20);
+  n.onControl(handoff('A'));
+  await wait(5);
+  n.onControl({ ...handoff(), type: 'AGENT_RESUME', waiting: false });
+  n.onControl(handoff('B'));
+  await wait(200);
+  assert.deepEqual([...f.up.entries()], [['overtake-handoff:1', 'B']]);
+});
+
+test('a create that never finishes does not block a newer hand-off', async () => {
+  const { f, host } = board();
+  const show = host.show;
+  host.show = (id, m) => (m === 'A' ? new Promise(() => {}) : show(id, m));
+  const n = new HandoffNotices(host, 20);
+  n.onControl(handoff('A'));
+  await wait(5);
+  n.onControl({ ...handoff(), type: 'AGENT_RESUME', waiting: false });
+  n.onControl(handoff('B'));
+  await wait(120);
+  assert.deepEqual([...f.up.entries()], [['overtake-handoff:1', 'B']]);
+  assert.equal((n as unknown as { tails: Map<number, unknown> }).tails.size, 0);
+});
