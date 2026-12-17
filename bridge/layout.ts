@@ -9,9 +9,9 @@
 // Used by scripts/install.mjs and by the broker's updater. Everything here is owner-only:
 // directories 0700, files 0600.
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, copyFileSync, statSync, realpathSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
+import { constants as fsc, fchmodSync, unlinkSync, readSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, copyFileSync, statSync, realpathSync, openSync, writeSync, fsyncSync, closeSync, fstatSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { dirname, join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { parseVersion, compareVersions } from '../shared/version.ts';
 import { safeRelativePath } from './tar.ts';
 import { MANIFEST_NAME, sha256 } from './release.ts';
@@ -347,6 +347,98 @@ export function pruneVersions(home: string, keep: string[]) {
     if (name.startsWith('extension.') && !existsSync(L.extension)) continue;
     rmSync(join(home, name), { recursive: true, force: true });
   }
+}
+
+/** The recovery script a release carries, and where the launcher runs it from. */
+export const RECOVER_IN_RELEASE = 'bin/recover.mjs';
+
+/** Reads a regular file without following a link at the last component. */
+function readRegularNoFollow(path: string): Buffer {
+  const fd = openSync(path, fsc.O_RDONLY | (fsc.O_NOFOLLOW ?? 0));
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${path} is not a regular file`);
+    const out = Buffer.alloc(st.size);
+    let n = 0;
+    while (n < out.length) {
+      const r = readSync(fd, out, n, out.length - n, n);
+      if (r === 0) break;
+      n += r;
+    }
+    return out.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Refreshes ~/.overtake/bin/recover.mjs from the verified files of `version`, which the caller
+ *  has established is the current, confirmed version (never one still on trial). Updates used
+ *  not to replace it, so an install that began on an old release kept an old recovery script.
+ *
+ *  Only that one file: the launcher (bin/overtake-broker) holds this install's own paths (node,
+ *  home, log) and stays as the installer wrote it. The script is taken from the version folder
+ *  only if it matches the version's manifest. It is replaced atomically (a temporary file in
+ *  bin/, created exclusively without following links, fsynced, owner-only, renamed over the
+ *  old one, then the folder fsynced), and not at all when the content is identical. A link or
+ *  anything but a regular file at the destination, or a bin/ that is not a plain folder we
+ *  own, is left alone and reported by throwing. Returns 'absent' for a release without the file
+ *  (older releases), 'same' or 'updated'. Call under the update lock. */
+export function refreshRecoverScript(home: string, version: string, hooks: { fsync?: (fd: number) => void; beforeRename?: () => void } = {}): 'absent' | 'same' | 'updated' {
+  if (!parseVersion(version)) throw new Error(`not a release version: ${version}`);
+  const dir = layout(home).versionDir(version);
+  const manifest = JSON.parse(readFileSync(join(dir, MANIFEST_NAME), 'utf8')) as ReleaseManifest;
+  const expected = manifest.files?.[RECOVER_IN_RELEASE];
+  if (!expected) return 'absent';
+  const data = readRegularNoFollow(join(dir, RECOVER_IN_RELEASE));
+  if (sha256(data) !== expected) throw new Error(`versions/${version}/${RECOVER_IN_RELEASE} does not match its manifest`);
+
+  const bin = join(home, 'bin');
+  const mine = (st: { uid: number }) => typeof process.getuid !== 'function' || st.uid === process.getuid();
+  const binStat = lstatSync(bin);
+  if (!binStat.isDirectory() || !mine(binStat)) throw new Error(`${bin} is not a plain folder of this user`);
+  const dest = join(bin, basename(RECOVER_IN_RELEASE));
+  let existing: Buffer | null = null;
+  try {
+    const st = lstatSync(dest);
+    if (!st.isFile() || !mine(st)) throw new Error(`${dest} is not a plain file of this user`);
+    existing = readRegularNoFollow(dest);
+    if (existing.equals(data)) {
+      if (st.mode & 0o077) chmodSync(dest, 0o600);
+      return 'same';
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+  // Leftovers of an earlier crash (under the update lock nothing else of ours writes here).
+  for (const name of readdirSync(bin)) if (name.startsWith(`${basename(dest)}.tmp-`)) rmSync(join(bin, name), { force: true });
+  const tmp = tmpName(dest);
+  const sync = hooks.fsync ?? fsyncSync;
+  const fd = openSync(tmp, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | (fsc.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    try {
+      writeSync(fd, data);
+      fchmodSync(fd, 0o600);
+      sync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    hooks.beforeRename?.();
+    renameSync(tmp, dest);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* already gone */
+    }
+    throw e;
+  }
+  const d = openSync(bin, 'r');
+  try {
+    sync(d);
+  } finally {
+    closeSync(d);
+  }
+  return 'updated';
 }
 
 /** Which layout the launcher starts: the release one (current/broker.mjs) or the development

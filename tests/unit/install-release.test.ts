@@ -44,7 +44,7 @@ test('the default install builds this checkout as a release under versions/, own
   assert.equal(first.status, 0, first.stderr);
   const v = OVERTAKE_VERSION;
   assert.equal(readlinkSync(join(home, 'current')), join('versions', v));
-  for (const f of ['broker.mjs', 'mcp/server.mjs', 'mcp/run-worker.mjs', 'mcp/recording-player.html', 'extension/manifest.json', 'manifest.json']) {
+  for (const f of ['broker.mjs', 'mcp/server.mjs', 'mcp/run-worker.mjs', 'mcp/recording-player.html', 'bin/recover.mjs', 'extension/manifest.json', 'manifest.json']) {
     assert.ok(existsSync(join(home, 'versions', v, f)), f);
     assert.equal(mode(join(home, 'versions', v, f)), 0o600, f);
   }
