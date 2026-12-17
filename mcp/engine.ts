@@ -1782,7 +1782,22 @@ export class Engine {
       // A subtree only: an element by ref or selector (an iframe gives its frame's content).
       let root: { backendNodeId: number; sessionId?: string } | undefined;
       if (opts.root) {
-        const r = await this.#resolve(t, opts.root);
+        // "main" alone also finds role="main". Order: a visible <main>, a visible role=main, then
+        // what "main" matched before (a hidden <main>), then a hidden role=main. Several matches
+        // at one step stay ambiguous. Only the snapshot root does this: other tools take
+        // selectors literally.
+        const steps: [string, boolean][] = opts.root.trim() === 'main' ? [['main', true], ['[role="main"]', true], ['main', false], ['[role="main"]', false]] : [[opts.root, false]];
+        let r!: { point?: { x: number; y: number }; node?: RefTarget & { objectId?: string }; desc: string };
+        for (const [i, [sel, visibleOnly]] of steps.entries()) {
+          try {
+            r = await this.#resolve(t, sel, visibleOnly);
+            break;
+          } catch (e) {
+            if (!(e instanceof OvertakeError) || e.code !== ErrorCode.ELEMENT_NOT_FOUND) throw e;
+            // After the fallbacks, name what the caller asked for; otherwise the error as it is.
+            if (i === steps.length - 1) throw steps.length > 1 ? new OvertakeError(e.code, `${opts.root} matched no element.`) : e;
+          }
+        }
         if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'root must be an element (@ref or selector), not coordinates.');
         root = { backendNodeId: r.node.backendNodeId, sessionId: r.node.sessionId };
         if (r.node.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }).catch(() => {});
@@ -1883,7 +1898,7 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Target resolution
 
-  async #resolve(t: TabState, target: string): Promise<{ point?: { x: number; y: number }; node?: RefTarget & { objectId?: string }; desc: string }> {
+  async #resolve(t: TabState, target: string, onlyVisible = false): Promise<{ point?: { x: number; y: number }; node?: RefTarget & { objectId?: string }; desc: string }> {
     const tabId = t.tabId;
     const coord = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(target);
     if (coord) return { point: { x: Number(coord[1]), y: Number(coord[2]) }, desc: `point ${coord[1]},${coord[2]}` };
@@ -1904,7 +1919,7 @@ export class Engine {
     // Visible matches first, everywhere: the page and the frames it reaches, then each document
     // it cannot reach (whose enclosing iframes must be visible too). Hidden matches count only
     // when nothing visible matches, so a hidden copy of a widget does not get in the way.
-    for (const visibleOnly of [true, false]) {
+    for (const visibleOnly of onlyVisible ? [true] : [true, false]) {
       const finder = finderExpr(sel, kind, false, visibleOnly);
       const find = () => this.cdp<Found>(tabId, 'Runtime.evaluate', { expression: finder, returnByValue: false });
       // Finding is read-only: if the document was just replaced, look again in the new one.
