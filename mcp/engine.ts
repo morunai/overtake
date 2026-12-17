@@ -1751,7 +1751,9 @@ export class Engine {
             r = await this.#resolve(t, sel, visibleOnly);
             break;
           } catch (e) {
-            if (i === steps.length - 1 || !(e instanceof OvertakeError) || e.code !== ErrorCode.ELEMENT_NOT_FOUND) throw e;
+            if (!(e instanceof OvertakeError) || e.code !== ErrorCode.ELEMENT_NOT_FOUND) throw e;
+            // After the fallbacks, name what the caller asked for; otherwise the error as it is.
+            if (i === steps.length - 1) throw steps.length > 1 ? new OvertakeError(e.code, `${opts.root} matched no element.`) : e;
           }
         }
         if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'root must be an element (@ref or selector), not coordinates.');
