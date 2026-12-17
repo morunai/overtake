@@ -88,6 +88,8 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export class Cdp {
   ws: WebSocket;
   #id = 0;
+  /** Why and when the connection closed, for the errors of requests that needed it. */
+  #closed = '';
   #pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   listeners = new Set<(m: any) => void>();
   constructor(ws: WebSocket) {
@@ -103,8 +105,9 @@ export class Cdp {
       } else for (const l of this.listeners) l(m);
     };
     // A request nobody can answer any more must fail, not wait for the job's timeout.
-    ws.onclose = () => {
-      for (const [id, p] of this.#pending) (clearTimeout(p.timer), this.#pending.delete(id), p.reject(new Error('the DevTools connection closed with a request unanswered')));
+    ws.onclose = (ev) => {
+      this.#closed = `code ${ev.code}${ev.reason ? `, ${ev.reason}` : ''}, at ${new Date().toISOString()}`;
+      for (const [id, p] of this.#pending) (clearTimeout(p.timer), this.#pending.delete(id), p.reject(new Error(`the DevTools connection closed with a request unanswered (${this.#closed})`)));
     };
   }
   static async connect(url: string, timeoutMs = 10_000) {
@@ -125,7 +128,7 @@ export class Cdp {
    *  suite makes in one request); the error names the method. */
   send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = CDP_TIMEOUT_MS): Promise<T> {
     // A closed socket drops what is sent on it without an error.
-    if (this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error(`${method} was not sent: the DevTools connection is closed`));
+    if (this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error(`${method} was not sent: the DevTools connection is closed (${this.#closed || 'closing'})`));
     const id = ++this.#id;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
