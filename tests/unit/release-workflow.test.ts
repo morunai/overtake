@@ -78,7 +78,9 @@ test('the on-main check is the first step after checkout, before any install or 
   assert.match(jobs.build, /permissions:\n {6}contents: read\n/);
 });
 
-const quiet = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
+// No inherited GIT_* variable (GIT_DIR, GIT_CONFIG, GIT_WORK_TREE...) may point the fixture's git
+// commands at a real repository or its configuration.
+const quiet: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: quiet }).trim();
 }
@@ -102,6 +104,7 @@ function setup() {
   const off = git(seed, 'rev-parse', 'HEAD');
   git(seed, 'push', '-q', 'origin', 'side');
   git(seed, 'tag', '-a', '-m', 'annotated', 'v9.9.9', head);
+  git(seed, 'tag', '-a', '-m', 'annotated off main', 'v9.9.8', off);
   git(root, 'clone', '-q', '--no-checkout', remote, clone);
   git(clone, 'fetch', '-q', 'origin', 'side');
   git(clone, 'checkout', '-q', '--detach', head);
@@ -109,6 +112,7 @@ function setup() {
 }
 
 function run(clone: string, sha: string) {
+  assert.ok(script.trim().length > 0, 'the on-main step script is missing or empty');
   return spawnSync('bash', ['-c', script], { cwd: clone, encoding: 'utf8', env: { ...quiet, SHA: sha } });
 }
 
@@ -123,7 +127,7 @@ test('on-main check: main head and an older main commit pass; an off-main commit
   } finally { rmSync(t.root, { recursive: true, force: true }); }
 });
 
-test('on-main check: an annotated tag object resolves to its commit', () => {
+test('on-main check: an annotated tag object resolves to its commit; one on an off-main commit is rejected', () => {
   const t = setup();
   try {
     git(t.seed, 'push', '-q', 'origin', 'v9.9.9');
@@ -131,6 +135,13 @@ test('on-main check: an annotated tag object resolves to its commit', () => {
     const tagObject = git(t.clone, 'rev-parse', 'refs/tags/v9.9.9');
     assert.notEqual(tagObject, t.head);
     assert.equal(run(t.clone, tagObject).status, 0);
+    git(t.seed, 'push', '-q', 'origin', 'v9.9.8');
+    git(t.clone, 'fetch', '-q', 'origin', 'tag', 'v9.9.8');
+    const offTagObject = git(t.clone, 'rev-parse', 'refs/tags/v9.9.8');
+    assert.notEqual(offTagObject, t.off);
+    const bad = run(t.clone, offTagObject);
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stdout + bad.stderr, /not on main/);
   } finally { rmSync(t.root, { recursive: true, force: true }); }
 });
 
