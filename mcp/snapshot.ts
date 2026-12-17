@@ -1,6 +1,7 @@
 // Accessibility snapshot: compact role/name text with @refs bound to backend DOM nodes.
 
-export interface AXValue { type: string; value?: unknown; sources?: { type: string; attribute?: string; superseded?: boolean; value?: AXValue }[] }
+export interface AXRelated { backendDOMNodeId?: number; idref?: string; text?: string }
+export interface AXValue { type: string; value?: unknown; relatedNodes?: AXRelated[]; sources?: { type: string; attribute?: string; superseded?: boolean; value?: AXValue; attributeValue?: AXValue; nativeSourceValue?: AXValue }[] }
 export interface AXNode {
   nodeId: string;
   ignored: boolean;
@@ -100,57 +101,77 @@ const FIELD_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', '
 const CONTENT_NAMED = new Set(['button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option', 'treeitem', 'heading', 'checkbox', 'radio', 'switch']);
 const UNINFORMATIVE = new Set(['', 'none', 'presentation', 'generic', 'genericcontainer', 'div', 'section']);
 
-/** Whether a match's name comes from its content, so what is inside it must be checked
- *  before the name is shown (see holdsField). */
-export function namedFromContent(n: AXNode): boolean {
-  const role = str(n.role).toLowerCase();
-  return CONTENT_NAMED.has(role) && (n.name?.sources ?? []).some((s) => !s.superseded && s.value?.value && s.type === 'contents');
+/** The source the accessible name comes from: the first one in use that gave a value. */
+const nameSource = (n: AXNode) => (n.name?.sources ?? []).find((s) => !s.superseded && s.value?.value);
+/** In an editable region (a contenteditable, or a designMode document): the AX node says so. */
+const isEditable = (n: AXNode) => (n.properties ?? []).some((p) => p.name === 'editable');
+
+/** What must be looked up in the DOM before a match's name may be shown: whether what is inside
+ *  it holds a field (a name from its content), or what its label or labelling elements hold
+ *  (the backend node ids to read; null when the name is not from related elements, or they
+ *  are not given). */
+export function nameChecks(n: AXNode): { content: boolean; related: number[] | null } {
+  const src = nameSource(n);
+  // The labelling elements: a native label (nativeSourceValue) or aria-labelledby (attributeValue).
+  const ids = src?.type === 'relatedElement' ? [src.value, src.nativeSourceValue, src.attributeValue].flatMap((v) => v?.relatedNodes ?? []).map((r) => r.backendDOMNodeId) : [];
+  return {
+    content: src?.type === 'contents' && CONTENT_NAMED.has(str(n.role).toLowerCase()),
+    related: ids.length && ids.every((i) => typeof i === 'number') ? (ids as number[]) : null,
+  };
 }
 
-export interface DomNode { nodeName?: string; attributes?: string[]; childNodeCount?: number; children?: DomNode[]; shadowRoots?: DomNode[]; contentDocument?: DomNode; templateContent?: DomNode }
+export interface DomNode { backendNodeId?: number; nodeName?: string; attributes?: string[]; childNodeCount?: number; children?: DomNode[]; shadowRoots?: DomNode[]; contentDocument?: DomNode; templateContent?: DomNode }
 
-/** Whether an element (a DOM.describeNode tree with depth and pierce, shadow roots and frames
- *  included) is, or holds, a form field or an editable element: true when it does, and also
- *  when that cannot be ruled out (the tree is cut short, or a frame is not visible in it). */
-export function holdsField(root: DomNode, maxNodes = 400): boolean {
+/** Whether an element (a DOM.describeNode tree with depth and pierce, shadow roots included) is,
+ *  or holds, a form field or an editable element, other than `except` itself (a field's own
+ *  wrapping label): true when it does, and also when that cannot be ruled out (the tree is cut
+ *  short, a frame, or a slot, whose slotted nodes do not show under it). */
+export function holdsField(root: DomNode, maxNodes = 400, except?: number): boolean {
   let seen = 0;
   const walk = (n: DomNode): boolean => {
     if (++seen > maxNodes) return true;
     const name = (n.nodeName || '').toLowerCase();
-    if (['input', 'textarea', 'select', 'iframe', 'frame', 'object', 'embed'].includes(name) && !(n.contentDocument && (name === 'iframe' || name === 'frame'))) return true;
+    const self = except !== undefined && n.backendNodeId === except;
+    if (!self && ['input', 'textarea', 'select', 'iframe', 'frame', 'object', 'embed', 'slot'].includes(name)) return true;
     const a = n.attributes ?? [];
-    for (let i = 0; i + 1 < a.length; i += 2) {
+    for (let i = 0; !self && i + 1 < a.length; i += 2) {
       const k = a[i].toLowerCase();
       if (k === 'contenteditable' && a[i + 1].toLowerCase() !== 'false') return true;
       if (k === 'role' && /^(textbox|searchbox|combobox|spinbutton|slider|listbox)$/i.test(a[i + 1].trim())) return true;
     }
-    const kids = [...(n.children ?? []), ...(n.shadowRoots ?? []), ...(n.contentDocument ? [n.contentDocument] : []), ...(n.templateContent ? [n.templateContent] : [])];
     // Children the tree does not show (cut by depth) are unknown.
     if ((n.childNodeCount ?? 0) > (n.children?.length ?? 0)) return true;
+    const kids = [...(n.children ?? []), ...(n.shadowRoots ?? []), ...(n.contentDocument ? [n.contentDocument] : []), ...(n.templateContent ? [n.templateContent] : [])];
     return kids.some(walk);
   };
   return walk(root);
 }
 
-/** Role and name of a match, for an ambiguity error, from its accessibility node: never more
- *  than a snapshot line shows for it. A field is named only by a label (never by its title,
- *  placeholder or content, which can mirror its value) and never by its value; a container
- *  named from its content gives only its role (or tag). The role is validated, and the name
- *  has control and bidirectional characters removed: both are page-controlled. */
-export function describeMatch(n: AXNode, tag: string, holdsField = true): { role: string; name: string } {
+/** Role and name of a match, for an ambiguity error, from its accessibility node. The default
+ *  is the role alone; a name is shown only when it is known to carry no field's value or
+ *  draft (page content, so also quoted by the caller):
+ *  - an aria-label, when the match is not editable (a field's may be shown, never one that holds
+ *    its value);
+ *  - its content, for a link, button, heading and the like that is not editable and holds no
+ *    field (`contentPlain`, from holdsField);
+ *  - a label or labelling elements (`labelsPlain`: all were read and hold no field but the
+ *    match itself).
+ *  Any other source, or any doubt, gives the role alone. The role is validated and the name has
+ *  control and bidirectional characters removed. */
+export function describeMatch(n: AXNode, tag: string, checks: { contentPlain?: boolean; labelsPlain?: boolean } = {}): { role: string; name: string } {
   const safeTag = /^[a-z][a-z0-9-]{0,23}$/.test(tag) ? tag : 'element';
   let role = str(n.role).toLowerCase();
   if (UNINFORMATIVE.has(role) || !/^[a-z0-9-]{1,24}$/.test(role)) role = safeTag;
-  const src = (n.name?.sources ?? []).find((s) => !s.superseded && s.value?.value);
-  let name = n.ignored ? '' : str(n.name);
-  // A name from content includes the text of any field or editable inside: unless that is
-  // ruled out (holdsField false), give only the role.
-  if (src?.type === 'contents' && (!CONTENT_NAMED.has(role) || holdsField)) name = '';
-  if (FIELD_ROLES.has(role) || (['input', 'textarea', 'select'].includes(tag) && !['button', 'checkbox', 'radio', 'switch'].includes(role))) {
-    const label = src && (src.type === 'relatedElement' || (src.type === 'attribute' && src.attribute === 'aria-label'));
-    if (!label || name === str(n.value)) name = '';
+  const src = nameSource(n);
+  const field = FIELD_ROLES.has(role) || (['input', 'textarea', 'select'].includes(tag) && !['button', 'checkbox', 'radio', 'switch'].includes(role));
+  const editable = isEditable(n);
+  let show = false;
+  if (src && !n.ignored) {
+    const fromLabel = src.type === 'attribute' && src.attribute === 'aria-label';
+    if (field) show = (fromLabel || (src.type === 'relatedElement' && !!checks.labelsPlain)) && !(str(n.value) && str(n.name).includes(str(n.value)));
+    else if (!editable) show = fromLabel || (src.type === 'contents' && CONTENT_NAMED.has(role) && !!checks.contentPlain) || (src.type === 'relatedElement' && !!checks.labelsPlain);
   }
-  name = name.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+  const name = show ? str(n.name).replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) : '';
   return { role, name };
 }
 

@@ -26,6 +26,28 @@
   <div role="tab" class="wsr" tabindex="0"></div>
   <div role="tab" class="wsr" tabindex="0"></div>
   <script>for (const e of document.querySelectorAll('.wsr')) e.attachShadow({ mode: 'open' }).innerHTML = 'Tab <span contenteditable="true">shadow-draft-text</span>';</script>
+  <!-- Names that must not carry a field's value or a draft, and names that are fine. -->
+  <div contenteditable="true"><h2 class="ed-h">EDITOR-HEADING-DRAFT</h2><a href="#" class="ed-a">EDITOR-LINK-DRAFT</a></div>
+  <div contenteditable="true"><h2 class="ed-h">EDITOR-HEADING-DRAFT</h2><a href="#" class="ed-a">EDITOR-LINK-DRAFT</a></div>
+  <iframe class="dm" srcdoc="<h3 class=dmh>DESIGNMODE-DRAFT</h3>"></iframe>
+  <iframe class="dm" srcdoc="<h3 class=dmh>DESIGNMODE-DRAFT</h3>"></iframe>
+  <x-slotted><input slot="s" value="SLOT-INPUT-VALUE"></x-slotted>
+  <x-slotted><span slot="s" contenteditable="true">SLOT-EDITOR-DRAFT</span></x-slotted>
+  <span id="lab1">Pay <input value="LABELLEDBY-VALUE"></span><button class="lb" aria-labelledby="lab1">x</button>
+  <span id="lab2">Pay <input value="LABELLEDBY-VALUE"></span><button class="lb" aria-labelledby="lab2">x</button>
+  <label for="lf1">Go <input value="LABELFOR-VALUE"></label><button id="lf1" class="lf">x</button>
+  <label for="lf2">Go <input value="LABELFOR-VALUE"></label><button id="lf2" class="lf">x</button>
+  <button class="icon"><span><svg width="10" height="10"><g><path d="M0 0L5 5"/></g></svg></span><span>Save icon</span></button>
+  <button class="icon"><span><svg width="10" height="10"><g><path d="M0 0L5 5"/></g></svg></span><span>Save icon</span></button>
+  <a href="#" class="plain">Plain link</a><a href="#" class="plain">Plain link</a>
+  <button class="al" aria-label="Buy now">$</button><button class="al" aria-label="Buy now">$</button>
+  <label for="tf1">Email address</label><input id="tf1" class="tf"><label for="tf2">Email address</label><input id="tf2" class="tf">
+  <label>Phone number <input class="tw"></label><label>Phone number <input class="tw"></label>
+  <label>Fax <input class="tv" value="FAX-VALUE"></label><label>Fax <input class="tv" value="FAX-VALUE"></label>
+  <script>
+    customElements.define('x-slotted', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<div role="button" class="slotbtn">Edit <slot name="s"></slot></div>'; } });
+    for (const f of document.querySelectorAll('.dm')) f.onload = () => { f.contentDocument.designMode = 'on'; };
+  </script>
   <div id="host"></div>
   <iframe id="inner" srcdoc="<button class=dup onclick=&quot;parent.document.body.dataset.picked='frame-a'&quot;>Frame dup</button><button class=dup onclick=&quot;parent.document.body.dataset.picked='frame-b'&quot;>Frame dup</button>"></iframe>
   <script>

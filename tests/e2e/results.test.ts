@@ -356,6 +356,33 @@ test('an ambiguous target lists a few matches with refs that work, and no secret
   }
 });
 
+test('ambiguity names carry no field value or draft, and keep the plain names', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/ambiguous.html` });
+  const msgOf = async (sel: string) => {
+    const e = await click(sel).then(() => null, (x: Error) => x);
+    assert.equal(code(e), 'ELEMENT_AMBIGUOUS', sel);
+    return (e as Error).message;
+  };
+  // Role only: in an editable region, in a designMode frame, slotted fields, labels that hold a field.
+  for (const [sel, role, leak] of [
+    ['.ed-h', 'heading', 'EDITOR-HEADING-DRAFT'], ['.ed-a', 'link', 'EDITOR-LINK-DRAFT'], ['.dmh', 'heading', 'DESIGNMODE-DRAFT'],
+    ['.slotbtn', 'button', 'SLOT-INPUT-VALUE'], ['.slotbtn', 'button', 'SLOT-EDITOR-DRAFT'], ['.lb', 'button', 'LABELLEDBY-VALUE'], ['.lf', 'button', 'LABELFOR-VALUE'],
+  ]) {
+    const m = await msgOf(sel);
+    assert.match(m, new RegExp(`@\\d+ ${role}[;.]`), m);
+    assert.ok(!m.includes(leak), m);
+  }
+  // A valued field keeps its label, not its value.
+  const fax = await msgOf('.tv');
+  assert.match(fax, /@\d+ textbox "Fax"/);
+  assert.ok(!fax.includes('FAX-VALUE'), fax);
+  // Names that stay: an icon button, a plain link, an aria-label, and a field's label (for and wrapping).
+  for (const [sel, shown] of [['.icon', 'button "Save icon"'], ['.plain', 'link "Plain link"'], ['.al', 'button "Buy now"'], ['.tf', 'textbox "Email address"'], ['.tw', 'textbox "Phone number"']]) {
+    const m = await msgOf(sel);
+    assert.ok(m.includes(`@`) && new RegExp(`@\\d+ ${shown}`).test(m), m);
+  }
+});
+
 const frameHits = async () => {
   const frames = (await A.call('browser_frames', { tabId })).frames.filter((f: { outOfProcess: boolean }) => f.outOfProcess);
   const hits: unknown[] = [];
