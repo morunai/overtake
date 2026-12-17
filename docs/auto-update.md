@@ -239,8 +239,12 @@ it is still valid).
   version's manifest, and written to a temporary file in `bin/` (created exclusively, owner-only
   0600, fsynced), renamed over the old one, and the folder fsynced. Identical content is not
   rewritten. A link or a non-file at the destination, a `bin/` that is not a plain folder of the
-  user, or any error is logged ("could not refresh bin/recover.mjs; the old one stays") and
-  changes nothing; the old script keeps working. A crash leaves the old or the new file, plus at
+  user, or any error before the rename is logged ("could not refresh bin/recover.mjs; the old one
+  stays") and changes nothing; the old script keeps working. The source is limited to 256 KB and
+  opened without blocking, every byte is written (short writes are completed), the temporary
+  file is hashed against the manifest before the rename, and a corrupt or unreadable
+  `update.json` counts as not confirmed. If only the final sync of `bin/` fails, the new script
+  is already in place and the log says so. A crash leaves the old or the new file, plus at
   most a `recover.mjs.tmp-*` that the next refresh removes.
 - Old script with a new version: works as before (it needs no new feature), but lacks later
   fixes until the new version is confirmed.

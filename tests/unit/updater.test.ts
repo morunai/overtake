@@ -4,11 +4,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, symlinkSync, mkdirSync, renameSync, utimesSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
+import { writeSync, chmodSync, existsSync, lstatSync, symlinkSync, mkdirSync, renameSync, utimesSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall, markStarted, nodeSupportsUpdater, RELEASE_COOLDOWN_MS } from '../../bridge/updater.ts';
-import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, assertManagedLayout, withUpdateLock, restoreExtensionFolder, refreshRecoverScript, RELEASE_MARKER } from '../../bridge/layout.ts';
+import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, assertManagedLayout, withUpdateLock, restoreExtensionFolder, refreshRecoverScript, RecoverDurabilityError, RELEASE_MARKER } from '../../bridge/layout.ts';
 import { tarballName, bundleName } from '../../bridge/release.ts';
 import { FakeSigstore, OVERTAKE_IDENTITY } from './fake-sigstore.ts';
 import { releaseFiles, signedRelease } from './release-fixture.ts';
@@ -1076,38 +1076,128 @@ test('refreshRecoverScript: identical content is not rewritten, a tampered versi
   }
 });
 
+const REAL_RECOVER = readFileSync(join(process.cwd(), 'bridge', 'recover.mjs'), 'utf8');
+
 test('refreshRecoverScript: a crash between writing and renaming leaves the old file, and the next refresh cleans up and succeeds', () => {
   const home = homeWithRecover('// recover old\n');
   try {
-    writeVersion(home, NEW, releaseFiles(NEW, { recover: '// recover new\n' }));
-    // The process dies after the temporary file is written (no cleanup runs).
+    writeVersion(home, NEW, releaseFiles(NEW, { recover: REAL_RECOVER }));
     assert.throws(() => refreshRecoverScript(home, NEW, { beforeRename: () => { throw new Error('killed'); } }), /killed/);
     assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
-    // A real crash does not run the catch: simulate its leftover.
+    // A real crash does not run the catch: simulate its leftover, and an unrelated file.
     writeFileSync(join(home, 'bin', 'recover.mjs.tmp-0123456789ab'), '// half');
+    writeFileSync(join(home, 'bin', 'recover.mjs.tmp-backup'), 'mine');
     assert.equal(refreshRecoverScript(home, NEW), 'updated');
-    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover new\n');
-    assert.deepEqual(readdirSync(join(home, 'bin')).sort(), ['overtake-broker', 'recover.mjs']);
-    // The script a crash left is always a whole old or whole new file: it parses and runs.
-    const run = spawnSync(process.execPath, ['--check', join(process.cwd(), 'bridge', 'recover.mjs')]);
-    assert.equal(run.status, 0);
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), REAL_RECOVER);
+    assert.deepEqual(readdirSync(join(home, 'bin')).sort(), ['overtake-broker', 'recover.mjs', 'recover.mjs.tmp-backup'], 'only the generated name is cleaned');
+    // What the crash scenario leaves is the refreshed file itself: it parses.
+    assert.equal(spawnSync(process.execPath, ['--check', recoverPath(home)]).status, 0);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('the real bridge/recover.mjs of this release works against a state written by an old updater (new script, old version)', () => {
-  // Compatibility contract: the script reads only update.json's switch record, the version's
-  // broker.mjs and manifest.json, and calls `broker.mjs --update-watchdog`. All exist since 0.2.0.
-  const home = homeWithRecover(null);
+test('refreshRecoverScript: a short write is completed, a write that stops is refused and the old file stays', () => {
+  const home = homeWithRecover('// recover old\n');
   try {
-    writeFileSync(join(layout(home).versionDir(OLD), 'broker.mjs'), "import { writeFileSync } from 'node:fs'; writeFileSync(process.env.OVERTAKE_HOME + '/watchdog-ran', process.argv.slice(2).join(' '));\n");
+    writeVersion(home, NEW, releaseFiles(NEW, { recover: REAL_RECOVER }));
+    const chunky = (fd: number, b: Buffer, off: number, len: number) => writeSync(fd, b, off, Math.min(len, 1000));
+    assert.equal(refreshRecoverScript(home, NEW, { write: chunky }), 'updated');
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), REAL_RECOVER, 'every byte arrived');
+    writeFileSync(recoverPath(home), '// recover old\n');
+    assert.throws(() => refreshRecoverScript(home, NEW, { write: () => 0 }), /short write/);
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
+    // A write that reports success without writing everything is caught by the hash check.
+    assert.throws(() => refreshRecoverScript(home, NEW, { write: (_f, b) => b.length }), /does not match the manifest/);
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
+    assert.deepEqual(readdirSync(join(home, 'bin')).sort(), ['overtake-broker', 'recover.mjs']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('refreshRecoverScript: an oversized or non-regular source is refused without reading it', () => {
+  const home = homeWithRecover('// recover old\n');
+  try {
+    const big = '//' + 'x'.repeat(300 * 1024);
+    writeVersion(home, NEW, releaseFiles(NEW, { recover: big }));
+    assert.throws(() => refreshRecoverScript(home, NEW), /larger than/);
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
+    // A FIFO in its place must not block the open.
+    writeVersion(home, NEW, releaseFiles(NEW, { recover: '// x\n' }));
+    const src = join(layout(home).versionDir(NEW), 'bin', 'recover.mjs');
+    rmSync(src);
+    assert.equal(spawnSync('mkfifo', [src]).status, 0);
+    assert.throws(() => refreshRecoverScript(home, NEW), /not a regular file/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a failing directory sync after the rename is reported as installed, a failing one before as not installed', async () => {
+  const home = homeWithRecover('// recover old\n');
+  try {
+    writeVersion(home, NEW, releaseFiles(NEW, { recover: '// recover new\n' }));
+    let calls = 0;
+    // The first fsync is the file's, the second the folder's.
+    assert.throws(() => refreshRecoverScript(home, NEW, { fsync: () => { if (++calls === 2) throw new Error('EIO'); } }), (e) => e instanceof RecoverDurabilityError && /EIO/.test(String(e)));
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover new\n', 'the new script is in place');
+    writeFileSync(recoverPath(home), '// recover old\n');
+    assert.throws(() => refreshRecoverScript(home, NEW, { fsync: () => { throw new Error('EIO'); } }), (e) => !(e instanceof RecoverDurabilityError));
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
+
+    // Through the updater: the two messages differ.
+    const logs: string[] = [];
+    writeVersion(home, NEW, releaseFiles(NEW, { recover: '// recover new\n' }));
+    activate(home, NEW);
     const s = loadState(home);
-    s.switch = { from: OLD, to: NEW, at: Date.now() - 300_000, phase: 'switched' };
+    s.switch = { from: OLD, to: NEW, at: Date.now(), phase: 'applied' };
     saveState(home, s);
-    const r = spawnSync(process.execPath, [join(process.cwd(), 'bridge', 'recover.mjs')], { env: { ...process.env, OVERTAKE_HOME: home } });
-    assert.equal(r.status, 0);
+    chmodSync(join(home, 'bin'), 0o500);
+    try {
+      await updater(home, NEW, { log: (...a) => logs.push(a.join(' ')) }).u.onExtensionReady(NEW, true);
+    } finally {
+      chmodSync(join(home, 'bin'), 0o700);
+    }
+    if (process.getuid?.() !== 0) assert.ok(logs.some((l) => /could not refresh bin\/recover\.mjs; the old one stays/.test(l)), logs.join('\n'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a corrupt update.json is not a confirmation: nothing is refreshed', async () => {
+  const home = homeWithRecover('// recover old\n');
+  try {
+    writeVersion(home, NEW, releaseFiles(NEW, { recover: '// recover new\n' }));
+    activate(home, NEW);
+    writeFileSync(layout(home).state, '{ not json');
+    await updater(home, NEW).u.onExtensionReady(NEW, true);
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('the refreshed bin/recover.mjs restores a missing extension folder after a rollback, from a state written the old way', () => {
+  const home = homeWithRecover('// recover 0.2.0\n');
+  try {
+    // Refresh the real script into place through the updater's own function.
+    writeVersion(home, NEW, releaseFiles(NEW, { recover: REAL_RECOVER }));
+    assert.equal(refreshRecoverScript(home, NEW), 'updated');
+    // OLD is current (rolled back); its extension folder is gone, a complete copy is left.
+    const copy = join(home, 'extension.tmp-0123456789ab');
+    mkdirSync(copy, { mode: 0o700 });
+    for (const f of ['manifest.json', 'background.js']) writeFileSync(join(copy, f), readFileSync(join(layout(home).versionDir(OLD), 'extension', f)));
+    writeFileSync(join(copy, RELEASE_MARKER), JSON.stringify({ version: OLD }));
+    rmSync(layout(home).extension, { recursive: true, force: true });
+    // A watchdog that records its call; the state is the literal JSON an old updater wrote.
+    writeFileSync(join(layout(home).versionDir(OLD), 'broker.mjs'), "import { writeFileSync } from 'node:fs'; writeFileSync(process.env.OVERTAKE_HOME + '/watchdog-ran', process.argv.slice(2).join(' '));\n");
+    writeFileSync(layout(home).state, JSON.stringify({ lastCheck: null, bad: [], failures: {}, highestSeen: NEW, declines: 0, retryAt: null, pending: null, switch: { from: OLD, to: NEW, at: Date.now() - 300_000, phase: 'switched' }, status: 'switching', message: null }));
+    const r = spawnSync(process.execPath, [recoverPath(home)], { env: { ...process.env, OVERTAKE_HOME: home }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
     assert.equal(readFileSync(join(home, 'watchdog-ran'), 'utf8'), '--update-watchdog');
+    assert.equal(readFileSync(join(layout(home).extension, 'background.js'), 'utf8'), `// background ${OLD}\n`, 'the extension folder is back');
+    assert.equal(existsSync(copy), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

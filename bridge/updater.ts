@@ -19,7 +19,7 @@ import { compareVersions, parseVersion } from '../shared/version.ts';
 import type { UpdateState } from '../shared/protocol.ts';
 import { RELEASE_SOURCE, bundleName, tagOf, tarballName } from './release.ts';
 import { verifyRelease } from './update-verify.ts';
-import { activate, checkVersionFolder, currentVersion, installedLayout, layout, pruneVersions, refreshRecoverScript, versionsInUse, withUpdateLock, writeFileAtomic, writeVersion } from './layout.ts';
+import { activate, checkVersionFolder, currentVersion, installedLayout, layout, pruneVersions, RecoverDurabilityError, refreshRecoverScript, versionsInUse, withUpdateLock, writeFileAtomic, writeVersion } from './layout.ts';
 
 export const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const ROLLBACK_AFTER_MS = 60_000;
@@ -351,7 +351,7 @@ export class Updater {
           this.#o.log('update: prune failed', String(e));
         }
       }
-      this.#refreshRecover(s, extensionVersion);
+      this.#refreshRecover(extensionVersion);
       this.#state = s;
       this.#status = s.status;
       this.#message = s.message;
@@ -366,16 +366,19 @@ export class Updater {
    *  being switched to, or was superseded never touches bin/. A failure is logged and the old
    *  script keeps working. Under the update lock. Not for a development install, whose launcher
    *  does not run it. */
-  #refreshRecover(s: PersistedState, extensionVersion: string) {
-    const sw = s.switch;
-    const confirmed = !sw || (sw.phase === 'applied' && sw.to === this.#o.version);
+  #refreshRecover(extensionVersion: string) {
+    // An unreadable or corrupt state file is not a confirmation: read it strictly.
+    const strict = loadStateStrict(this.#o.home);
+    const sw = strict?.switch;
+    const confirmed = strict !== null && (!sw || (sw.phase === 'applied' && sw.to === this.#o.version));
     if (!confirmed || extensionVersion !== this.#o.version) return;
     try {
       if (installedLayout(this.#o.home) !== 'release' || currentVersion(this.#o.home) !== this.#o.version) return;
       const r = refreshRecoverScript(this.#o.home, this.#o.version);
       if (r === 'updated') this.#o.log('update: refreshed bin/recover.mjs from', this.#o.version);
     } catch (e) {
-      this.#o.log('update: could not refresh bin/recover.mjs; the old one stays', String(e));
+      if (e instanceof RecoverDurabilityError) this.#o.log('update: bin/recover.mjs was replaced with', this.#o.version + "'s, but", String(e));
+      else this.#o.log('update: could not refresh bin/recover.mjs; the old one stays', String(e));
     }
   }
 

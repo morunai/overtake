@@ -353,11 +353,16 @@ export function pruneVersions(home: string, keep: string[]) {
 export const RECOVER_IN_RELEASE = 'bin/recover.mjs';
 
 /** Reads a regular file without following a link at the last component. */
+const MAX_RECOVER_BYTES = 256 * 1024;
+
+/** O_NONBLOCK so that a FIFO in the place of the file cannot block the broker at open(); the
+ *  type and the size are checked on the descriptor before anything is allocated. */
 function readRegularNoFollow(path: string): Buffer {
-  const fd = openSync(path, fsc.O_RDONLY | (fsc.O_NOFOLLOW ?? 0));
+  const fd = openSync(path, fsc.O_RDONLY | (fsc.O_NOFOLLOW ?? 0) | (fsc.O_NONBLOCK ?? 0));
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error(`${path} is not a regular file`);
+    if (st.size > MAX_RECOVER_BYTES) throw new Error(`${path} is larger than ${MAX_RECOVER_BYTES} bytes`);
     const out = Buffer.alloc(st.size);
     let n = 0;
     while (n < out.length) {
@@ -383,7 +388,11 @@ function readRegularNoFollow(path: string): Buffer {
  *  anything but a regular file at the destination, or a bin/ that is not a plain folder we
  *  own, is left alone and reported by throwing. Returns 'absent' for a release without the file
  *  (older releases), 'same' or 'updated'. Call under the update lock. */
-export function refreshRecoverScript(home: string, version: string, hooks: { fsync?: (fd: number) => void; beforeRename?: () => void } = {}): 'absent' | 'same' | 'updated' {
+/** The new script is in place but the folder could not be synced: it may not survive a power
+ *  loss. Not a failure to install. */
+export class RecoverDurabilityError extends Error {}
+
+export function refreshRecoverScript(home: string, version: string, hooks: { fsync?: (fd: number) => void; beforeRename?: () => void; write?: (fd: number, buf: Buffer, off: number, len: number) => number } = {}): 'absent' | 'same' | 'updated' {
   if (!parseVersion(version)) throw new Error(`not a release version: ${version}`);
   const dir = layout(home).versionDir(version);
   const manifest = JSON.parse(readFileSync(join(dir, MANIFEST_NAME), 'utf8')) as ReleaseManifest;
@@ -410,18 +419,26 @@ export function refreshRecoverScript(home: string, version: string, hooks: { fsy
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
   // Leftovers of an earlier crash (under the update lock nothing else of ours writes here).
-  for (const name of readdirSync(bin)) if (name.startsWith(`${basename(dest)}.tmp-`)) rmSync(join(bin, name), { force: true });
+  for (const name of readdirSync(bin)) if (/^recover\.mjs\.tmp-[0-9a-f]{12}$/.test(name)) rmSync(join(bin, name), { force: true });
   const tmp = tmpName(dest);
   const sync = hooks.fsync ?? fsyncSync;
   const fd = openSync(tmp, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | (fsc.O_NOFOLLOW ?? 0), 0o600);
   try {
     try {
-      writeSync(fd, data);
+      // writeSync may write less than asked: loop until every byte is out.
+      const write = hooks.write ?? ((f, b, o, l) => writeSync(f, b, o, l));
+      for (let off = 0; off < data.length;) {
+        const n = write(fd, data, off, data.length - off);
+        if (!(n > 0)) throw new Error('short write to the temporary recovery script');
+        off += n;
+      }
       fchmodSync(fd, 0o600);
       sync(fd);
     } finally {
       closeSync(fd);
     }
+    // What is about to replace the working script must be exactly the verified one.
+    if (sha256(readRegularNoFollow(tmp)) !== expected) throw new Error('the temporary recovery script does not match the manifest');
     hooks.beforeRename?.();
     renameSync(tmp, dest);
   } catch (e) {
@@ -432,11 +449,15 @@ export function refreshRecoverScript(home: string, version: string, hooks: { fsy
     }
     throw e;
   }
-  const d = openSync(bin, 'r');
   try {
-    sync(d);
-  } finally {
-    closeSync(d);
+    const d = openSync(bin, 'r');
+    try {
+      sync(d);
+    } finally {
+      closeSync(d);
+    }
+  } catch (e) {
+    throw new RecoverDurabilityError(`installed, but the folder could not be synced: ${String(e)}`);
   }
   return 'updated';
 }
