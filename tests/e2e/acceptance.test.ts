@@ -1153,11 +1153,16 @@ test('console, exceptions, interception, emulation, tracing, debugging', async (
   // Clicking calls slowWork(); the breakpoint pauses the page while the click receipt waits.
   const clicking = A.call('browser_click', { tabId: space.tabId, target: '#slow' }).catch((e) => e);
   let st: { paused: boolean; callFrames?: { function: string }[]; locals?: Record<string, unknown> } = { paused: false };
-  for (let i = 0; i < 30 && !st.paused; i++) {
+  // The click is dispatched after scrolling and hit testing, which can take seconds on a slow
+  // machine. Wait for the pause itself; the click settling first (it only does when it was
+  // refused or the page did not pause) ends the wait with what it said.
+  let settled: unknown;
+  void clicking.then((v) => { settled = v ?? 'resolved'; });
+  for (let i = 0; i < 300 && !st.paused && settled === undefined; i++) {
     await sleep(100);
     st = await A.call('browser_debug', { tabId: space.tabId, action: 'state' });
   }
-  assert.equal(st.paused, true, 'breakpoint hit');
+  assert.equal(st.paused, true, `breakpoint hit (the click ended with ${JSON.stringify(settled instanceof Error ? settled.message : settled)})`);
   assert.equal(st.callFrames![0].function, 'slowWork');
   assert.ok('n' in st.locals!);
   const ev = await A.call('browser_debug', { tabId: space.tabId, action: 'evaluate', expression: 'n * 2' });
