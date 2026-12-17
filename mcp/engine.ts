@@ -3009,7 +3009,9 @@ export class Engine {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       const left = Math.min(1000, deadline - Date.now());
-      info = await within(this.pageInfo(tabId, left).catch(softFail(null)), left, null);
+      // LOCAL_FILE is told once per stopped navigation, on the first command after it, and this
+      // probe is that command: swallowing it would leave the agent on a blank page with no reason.
+      info = await within(this.pageInfo(tabId, left).catch((e) => { if (e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) throw e; return softFail(null)(e); }), left, null);
       if (info && info.readyState !== 'loading') break;
       await sleep(200);
     }
