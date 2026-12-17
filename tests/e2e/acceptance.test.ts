@@ -963,11 +963,13 @@ test('browser_type types nothing when the page moves the focus to another field 
     ['a handler that collapses the selection', `window.collapse = true`],
     ['a page that replaced AbortController', `window.AbortController = function () { throw new Error('replaced'); }`],
   ]) {
-    await ev(`(() => { const u = document.getElementById('user'); u.value = 'old'; u.setSelectionRange(3, 3); ${setup}; document.activeElement.blur(); })()`);
+    // Armed a moment later: moving the caret here queues a select event of its own.
+    await ev(`(async () => { const u = document.getElementById('user'); u.value = 'old'; u.setSelectionRange(3, 3); document.activeElement.blur(); await new Promise((r) => setTimeout(r, 100)); window.collapsed = 0; ${setup}; })()`);
     const outcome = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'new', clear: true }).then(() => 'resolved', (e: Error) => `${code(e)}: ${e.message}`);
     const collapsed = await ev('window.collapsed');
     await ev(`window.AbortController = window.RealAbort; window.collapse = false`);
     const fields = await ev(`creds()`);
+    if (setup.includes('collapse')) assert.equal(collapsed, 1, `${name}: the handler ran for the clear; outcome ${outcome}`);
     assert.deepEqual(fields, ['new', '', 'old', ''], `${name} (the handler collapsed ${collapsed} times): outcome ${outcome}; fields ${JSON.stringify(fields)}`);
   }
   await ev(`document.getElementById('user').value = 'old'`);
@@ -981,22 +983,25 @@ test('browser_type types nothing when the page moves the focus to another field 
   assert.deepEqual(await ev(`creds()`), ['new', '', 'new', '']);
   // An editable that is no field, with indented markup and hidden text (its textContent is longer
   // than what a selection shows): the clear does not wait for its whole bound for an event it
-  // already got. Measured in the page, from the selection change to the Backspace.
+  // already got. The page sees whether the timer of that bound ran out, so no real time is judged.
   await ev(`(() => {
     const ce = document.createElement('div');
     ce.id = 'ce';
     ce.contentEditable = 'true';
     ce.innerHTML = '\\n    <span>old</span>\\n    <span style="display:none">hidden</span>\\n  ';
     document.getElementById('creds').before(ce);
-    window.marks = {};
-    document.addEventListener('selectionchange', () => { if (ce.contains(getSelection().anchorNode) && !window.marks.sel) window.marks.sel = performance.now(); });
-    ce.addEventListener('keydown', (e) => { if (e.key === 'Backspace' && !window.marks.key) window.marks.key = performance.now(); });
+    window.bounds = { set: 0, ranOut: 0 };
+    const later = window.setTimeout;
+    window.setTimeout = (f, ms, ...rest) => {
+      if (ms !== 1000) return later(f, ms, ...rest);
+      window.bounds.set++;
+      return later(() => { window.bounds.ranOut++; f(); }, ms);
+    };
     document.activeElement.blur();
   })()`);
   const edited = await A.call('browser_type', { tabId: space.tabId, target: '#ce', text: 'new', clear: true });
-  const marks = await ev(`window.marks`) as { sel: number; key: number };
   assert.match(String(edited.value), /^\s*new\s*$/, `contenteditable value ${JSON.stringify(edited.value)}`);
-  assert.ok(marks.key - marks.sel < 700, `the clear waited ${Math.round(marks.key - marks.sel)} ms for an editable that is no field`);
+  assert.deepEqual(await ev(`window.bounds`), { set: 1, ranOut: 0 }, 'the clear waited for the event, not for its whole bound');
   // The same in an open shadow root, where the window's selection may name the host.
   await ev(`(() => {
     const host = document.createElement('div');
@@ -1007,16 +1012,11 @@ test('browser_type types nothing when the page moves the focus to another field 
     ce.textContent = 'old';
     root.append(ce);
     document.getElementById('creds').before(host);
-    window.smarks = {};
-    document.addEventListener('selectionchange', () => { if (!window.smarks.sel && window.smarks.armed) window.smarks.sel = performance.now(); });
-    ce.addEventListener('keydown', (e) => { if (e.key === 'Backspace' && !window.smarks.key) window.smarks.key = performance.now(); });
-    window.smarks.armed = true;
     document.activeElement.blur();
   })()`);
   const shadowEdited = await A.call('browser_type', { tabId: space.tabId, target: '#sce', text: 'new', clear: true });
-  const smarks = await ev(`window.smarks`) as { sel: number; key: number };
   assert.equal(shadowEdited.value, 'new');
-  assert.ok(smarks.key - smarks.sel < 700, `the clear waited ${Math.round(smarks.key - smarks.sel)} ms in an open shadow root`);
+  assert.deepEqual(await ev(`window.bounds`), { set: 2, ranOut: 0 }, 'the same in an open shadow root');
 });
 
 test('browser_drag completes native HTML5 drags and still does pointer drags', async () => {
