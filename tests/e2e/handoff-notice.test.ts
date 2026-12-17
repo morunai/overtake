@@ -23,7 +23,7 @@ async function waitShown(n: number) {
 const switchState = () => h.eval<string>(ext, `document.getElementById('notify').getAttribute('aria-checked')`);
 const grant = (on: boolean) => h.eval(sw, `(() => {
   globalThis.__notes ??= new Map();
-  chrome.notifications = ${on} ? { create: (id, o) => { globalThis.__notes.set(id, o); return Promise.resolve(id); }, clear: (id) => Promise.resolve(globalThis.__notes.delete(id)) } : undefined;
+  chrome.notifications = ${on} ? { create: (id, o) => { globalThis.__notes.set(id, o); return Promise.resolve(id); }, clear: (id) => Promise.resolve(globalThis.__notes.delete(id)), getAll: () => Promise.resolve(Object.fromEntries([...globalThis.__notes.keys()].map((id) => [id, true]))) } : undefined;
   chrome.permissions.contains = () => Promise.resolve(${on});
   return chrome.storage.local.set({ handoffNotify: ${on} });
 })()`);
@@ -90,7 +90,10 @@ test('on: a hand-off shows one notification with a fixed title and the reason on
   await grant(true);
   const id = await newSpace();
   await A.call('space_handoff', { spaceId: id, reason: 'Enter the 2FA code' });
-  assert.deepEqual(await waitShown(1), [{ id: `overtake-handoff:${id}`, options: {
+  const up = await waitShown(1);
+  // One id per hand-off: the Space id and a random part, nothing else.
+  assert.match(up[0]?.id ?? '', new RegExp(`^overtake-handoff:${id}:[0-9a-f]{32}$`));
+  assert.deepEqual(up, [{ id: up[0].id, options: {
     type: 'basic', iconUrl: 'icons/icon128.png', title: 'An agent handed you a Space', message: 'Enter the 2FA code',
     contextMessage: 'Reason given by the agent', priority: 1,
   } }]);

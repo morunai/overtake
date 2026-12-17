@@ -7,8 +7,16 @@
 // permission nothing here does anything.
 //
 // Every browser call is best effort: the hand-off never waits for it and never fails because
-// of it. The notification id carries the Space id and nothing else; the service worker can
-// restart between showing and clicking, so a click is checked against the live Space.
+// of it, and no call waits for another, so one that never finishes holds up nothing.
+//
+// Each hand-off has its own notification id, overtake-handoff:<spaceId>:<random hex>: it carries
+// the Space id and nothing else, and is never used again, also after a service worker restart.
+// A hand-off creates only its own id, and a create that finishes after its hand-off ended
+// takes itself down, so a late or slow call can never replace or clear a newer hand-off's
+// notification. A resume, a close or a newer hand-off takes down the Space's earlier ones (the
+// one the worker remembers, and those the browser lists for the Space, from before a restart
+// too), never the current one. The service worker can restart between showing and clicking, so
+// a click is checked against the live Space (see clicked).
 
 export const NOTIFY_KEY = 'handoffNotify';
 export const NOTICE_TITLE = 'An agent handed you a Space';
@@ -16,9 +24,16 @@ export const MAX_REASON = 140;
 const ID_PREFIX = 'overtake-handoff:';
 const FALLBACK = 'The agent needs your action';
 
-export const noticeId = (spaceId: number) => `${ID_PREFIX}${spaceId}`;
+const NOTICE_ID = /^overtake-handoff:(\d{1,9}):[0-9a-f]{32}$/;
+
+/** A new id for a hand-off of the Space: 128 random bits, so it is never used twice. */
+export function newNoticeId(spaceId: number): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return `${ID_PREFIX}${spaceId}:${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+/** The Space of one of these ids, or null for any other string. */
 export function spaceOfNotice(id: unknown): number | null {
-  const m = typeof id === 'string' ? /^overtake-handoff:(\d{1,9})$/.exec(id) : null;
+  const m = typeof id === 'string' ? NOTICE_ID.exec(id) : null;
   return m ? Number(m[1]) : null;
 }
 
@@ -118,62 +133,16 @@ export interface NoticeHost {
 
 export interface ControlChange { spaceId: number; windowId: number | null; type: string; waiting: boolean; reason?: string }
 
-/** How long one browser call may hold up the next one for the same Space. */
-const STEP_MS = 5000;
-
 export class HandoffNotices {
-  // Bumped on every change of a Space, so a notification still being prepared when the person
-  // gives control back (or the Space goes) is dropped instead of shown late. From one counter,
-  // so a generation is never used twice, even after a Space is forgotten.
-  private seq = 0;
-  private gen = new Map<number, number>();
-  // The notification steps of one Space run in order, so a slow create of an earlier hand-off
-  // can never land after, or clean up, a newer one (same id). Removed when idle.
-  private tails = new Map<number, Promise<void>>();
-  // The text the live generation of a Space put up. A step that was given up can still finish
-  // later, after newer steps: what it did is then put right from this (reconcile).
-  private wanted = new Map<number, { gen: number; text: string }>();
+  // The id of each Space's current hand-off while the Space waits for the person: set by the
+  // hand-off, removed when waiting ends or the Space goes, so it never holds more than the
+  // Spaces that wait.
+  private live = new Map<number, string>();
   private host: NoticeHost;
-  private stepMs: number;
-  constructor(host: NoticeHost, stepMs = STEP_MS) { this.host = host; this.stepMs = stepMs; }
+  constructor(host: NoticeHost) { this.host = host; }
 
-  private bump(spaceId: number) {
-    const g = ++this.seq;
-    this.gen.set(spaceId, g);
-    return g;
-  }
   private quiet<T>(p: () => Promise<T>): Promise<T | null> {
     try { return p().catch(() => null); } catch { return Promise.resolve(null); }
-  }
-  /** Run a step after the earlier ones of this Space; a hanging step is given up after stepMs.
-   *  The step is told (late()) once it was given up and later steps may run. */
-  private enqueue(spaceId: number, step: (late: () => boolean) => Promise<unknown>): void {
-    const run = async () => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let late = false;
-      try {
-        await Promise.race([this.quiet(() => step(() => late)), new Promise((r) => { timer = setTimeout(() => { late = true; r(null); }, this.stepMs); })]);
-      } finally { clearTimeout(timer); }
-    };
-    const next = (this.tails.get(spaceId) ?? Promise.resolve()).then(run);
-    this.tails.set(spaceId, next);
-    void next.then(() => { if (this.tails.get(spaceId) === next) this.tails.delete(spaceId); });
-  }
-
-  /** A browser call that changes the notification of a Space, made for generation g. One that
-   *  finishes after its step was given up, when g is no longer live, may have undone newer
-   *  steps (replaced their text, or cleared their notification): put up what the live
-   *  generation wants, or nothing. */
-  private async change(spaceId: number, g: number | undefined, late: () => boolean, call: () => Promise<unknown>) {
-    await this.quiet(call);
-    if (late() && this.gen.get(spaceId) !== g) this.enqueue(spaceId, (l) => this.reconcile(spaceId, l));
-  }
-
-  private async reconcile(spaceId: number, late: () => boolean) {
-    const id = noticeId(spaceId);
-    const g = this.gen.get(spaceId);
-    const w = this.wanted.get(spaceId);
-    await this.change(spaceId, g, late, () => (w && w.gen === g ? this.host.show(id, w.text) : this.host.clear(id)));
   }
 
   /** After every control change of a Space. Returns once the work is started; never throws. */
@@ -183,55 +152,76 @@ export class HandoffNotices {
       // change nothing: a notification in progress stays. Only a new hand-off or waiting
       // ending does something.
       if (c.waiting && c.type !== 'AGENT_HANDOFF') return;
-      const g = this.bump(c.spaceId);
-      if (!c.waiting) { this.enqueue(c.spaceId, (late) => this.change(c.spaceId, g, late, () => this.host.clear(noticeId(c.spaceId)))); return; }
-      this.enqueue(c.spaceId, (late) => this.show(c, g, late));
+      const earlier = this.live.get(c.spaceId);
+      if (!c.waiting) {
+        this.live.delete(c.spaceId);
+        void this.takeDown(c.spaceId, earlier);
+        return;
+      }
+      const id = newNoticeId(c.spaceId);
+      this.live.set(c.spaceId, id);
+      void this.takeDown(c.spaceId, earlier);
+      void this.show(c, id);
     } catch { /* best effort */ }
   }
 
   /** The Space ended (closed, window gone, forgotten). */
   gone(spaceId: number): void {
-    const g = this.bump(spaceId);
-    this.enqueue(spaceId, (late) => this.change(spaceId, g, late, () => this.host.clear(noticeId(spaceId))));
-    this.gen.delete(spaceId);
-    this.wanted.delete(spaceId);
+    const earlier = this.live.get(spaceId);
+    this.live.delete(spaceId);
+    void this.takeDown(spaceId, earlier);
   }
 
-  private async show(c: ControlChange, g: number, late: () => boolean) {
-    const id = noticeId(c.spaceId);
-    const current = () => this.gen.get(c.spaceId) === g;
+  /** Take down every notice of a Space but its current one: the last one this worker made, and
+   *  those the browser lists (from before a restart, or a create that landed late). None of
+   *  the calls waits for another, so one that never finishes holds up nothing. */
+  private async takeDown(spaceId: number, earlier: string | undefined) {
+    if (earlier) void this.quiet(() => this.host.clear(earlier));
+    const ids = await this.quiet(() => this.host.list());
+    for (const id of ids ?? []) {
+      if (id !== earlier && spaceOfNotice(id) === spaceId && id !== this.live.get(spaceId)) void this.quiet(() => this.host.clear(id));
+    }
+  }
+
+  private async show(c: ControlChange, id: string) {
+    const current = () => this.live.get(c.spaceId) === id;
     if (!(await this.quiet(() => this.host.enabled())) || !current()) return;
     if (c.windowId !== null && (await this.quiet(() => this.host.watching(c.windowId!)))) return;
     if (!current()) return;
-    const text = noticeText(c.reason);
-    this.wanted.set(c.spaceId, { gen: g, text });
-    await this.change(c.spaceId, g, late, () => this.host.show(id, text));
-    // Control came back while it was being created: take it down. A newer hand-off has its
-    // own step queued behind this one, so it shows after this clean-up, never before it. Once
-    // this step was given up, newer steps may have run: change() reconciles instead.
-    if (!current() && !late()) await this.change(c.spaceId, g, late, () => this.host.clear(id));
+    await this.quiet(() => this.host.show(id, noticeText(c.reason)));
+    // Its hand-off ended (resumed, closed, or a newer one) while it was being created, however
+    // late that create finished: it takes itself down. Its id is its own, so a newer hand-off
+    // is never touched.
+    if (!current()) await this.quiet(() => this.host.clear(id));
   }
 
-  /** After a worker restart: take down leftovers whose Space is gone or no longer waiting. */
+  /** After a worker restart, and at any time: take down the notices whose Space is gone or no
+   *  longer waits, and, for a Space handed off in this worker, all but that hand-off's own. A
+   *  notice from before the restart stays while its Space still waits: it is of the hand-off
+   *  the Space waits on (see clicked). */
   async sweep(): Promise<void> {
     const ids = await this.quiet(() => this.host.list());
     for (const id of ids ?? []) {
       const n = spaceOfNotice(id);
       if (n === null) continue;
-      if (!this.host.space(n)?.waiting) await this.quiet(() => this.host.clear(id));
+      const cur = this.live.get(n);
+      const keep = cur !== undefined ? id === cur : !!this.host.space(n)?.waiting;
+      if (!keep) void this.quiet(() => this.host.clear(id));
     }
   }
 
-  /** The person clicked a notification. */
+  /** The person clicked a notification: it goes, and the Space's window is focused if the
+   *  notice is of the hand-off the Space waits on now. That is the id this worker gave the
+   *  current hand-off. Without one (the worker restarted since the notice was shown) it is
+   *  a Space that still waits for the person: waiting only begins with a hand-off, and every
+   *  hand-off in this worker records its id, so no newer hand-off happened. */
   async clicked(id: unknown): Promise<void> {
     const spaceId = spaceOfNotice(id);
     if (spaceId === null) return;
-    // Taken down by the person: a later reconcile does not put it up again.
-    this.wanted.delete(spaceId);
-    await this.quiet(() => this.host.clear(noticeId(spaceId)));
-    // Read the Space again after the await: the agent may have resumed meanwhile.
+    void this.quiet(() => this.host.clear(id as string));
     const s = this.host.space(spaceId);
-    if (s && s.waiting && s.windowId !== null) await this.quiet(() => this.host.focusWindow(s.windowId!));
+    const cur = this.live.get(spaceId);
+    if (s && s.waiting && s.windowId !== null && (cur === undefined || cur === id)) await this.quiet(() => this.host.focusWindow(s.windowId!));
   }
 }
 
