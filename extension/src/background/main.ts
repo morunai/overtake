@@ -10,6 +10,7 @@ import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from '.
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { waitForFirstCommit } from './tab-commit.ts';
 import { PanelHub } from './panel-hub.ts';
+import { HandoffNotices, attachNoticeListeners, chromeHost } from './handoff-notice.ts';
 import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, DragDecision, InputLedger } from './input-deadline.ts';
@@ -431,6 +432,13 @@ function uiSnapshot() {
   };
 }
 
+// Optional desktop notification on hand-off (handoff-notice.ts); off until the person enables it.
+const handoffNotices = new HandoffNotices(chromeHost((id) => {
+  const s = spaces.get(id);
+  return s ? { windowId: s.windowId, waiting: s.ctl.control === 'USER_CONTROL' && s.ctl.userReason === 'handoff' } : null;
+}, extensionFocusesWindows));
+attachNoticeListeners(handoffNotices);
+
 /** Commit a control transition: persist, update overlays, wake the executor, tell agents and UI. */
 function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; code: string; message: string } {
   const prevOwner = s.ctl.owner;
@@ -466,6 +474,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
     pushUi();
     updateBadge();
   }
+  handoffNotices.onControl({ spaceId: s.id, windowId: s.windowId, type: ev.type, waiting: s.ctl.control === 'USER_CONTROL' && s.ctl.userReason === 'handoff', reason: s.ctl.actionRequired ?? undefined });
   return { ok: true };
 }
 
@@ -796,9 +805,14 @@ async function windowFocusedWithin(windowId: number, ms: number): Promise<boolea
   }
 }
 
-async function activateBeforePress(tabId: number) {
+// Whether activateBeforePress focuses a Space's window before an agent click (the same condition).
+async function extensionFocusesWindows(): Promise<boolean> {
   linuxDesktop ??= chrome.runtime.getPlatformInfo().then((p) => p.os === 'linux', () => false);
-  if (!(await linuxDesktop) || refusedActivations >= 2) return;
+  return (await linuxDesktop) && refusedActivations < 2;
+}
+
+async function activateBeforePress(tabId: number) {
+  if (!(await extensionFocusesWindows())) return;
   const windowId = spaceOfTab(tabId)?.windowId;
   if (windowId == null || windowId === focusedWindowId) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -1334,6 +1348,7 @@ function endSpace(s: Space, code: string, message: string) {
     broadcastState(tabId, overlayStateFor(undefined));
   }
   spaces.delete(s.id);
+  handoffNotices.gone(s.id);
   spaceDownloads.delete(s.id);
   lastAgentAt.delete(s.id);
   persist();
@@ -2627,6 +2642,7 @@ async function openOverview() {
 
 // restore() never rejects: a bad checkpoint must not keep the agent bridge down.
 const ready = restore().catch((e) => console.error('Space recovery failed', e));
+void ready.then(() => handoffNotices.sweep());
 void ready.then(() => {
   connectBroker();
   updateBadge();

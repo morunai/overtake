@@ -65,7 +65,10 @@ remote debugging port.
   the toolbar icon or a hotkey. Human input is blocked while the agent drives, and agent
   commands are refused while you drive.
 - **Hand-off.** The agent can ask you to step in for logins, CAPTCHAs and 2FA, then continue
-  where it left off.
+  where it left off. An optional **Notify me** switch in the overview shows a desktop
+  notification (the reason only) when an agent hands off; Chrome asks for the notifications
+  permission when you turn it on, and it is off until then. Clicking the notification brings
+  that Space's window to the front.
 - **Full automation.** Accessibility snapshots with `@refs`, trusted input, screenshots,
   network, console, request interception, emulation, tracing, a JS debugger, file upload,
   downloads, popups and validated raw CDP.
@@ -331,6 +334,7 @@ needed.
 | Tuck the dock away | Drag it against the left or right edge; it becomes a small tab there. Click the tab to bring it back |
 | Open the side panel | The panel button on the dock, `Alt+Shift+R`, or **Open side panel** in a Space's menu on the overview |
 | Open the Spaces overview | Toolbar icon, or `Alt+Shift+S` |
+| Get a desktop notification when an agent hands off | **Notify me** switch in the overview header (off by default) |
 | Take over or give back | `Alt+Shift+E` |
 | New Space | `N` on the Spaces overview, or the **New Space** card |
 

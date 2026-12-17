@@ -173,6 +173,16 @@ kbd { font-family: var(--mono); font-size: 11px; line-height: 1; padding: 3px 6p
 .seg button[aria-checked="true"] { background: var(--seg-on); color: var(--text); font-weight: 600; box-shadow: inset 0 0 0 1px var(--muted); }
 .panel a { color: var(--link); }
 
+/* Hand-off notification switch: off until the person turns it on. */
+.switch { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px 0 8px; border: 1px solid var(--chip-edge); border-radius: 999px; font-size: 13px; color: var(--soft); white-space: nowrap; }
+.switch:hover { color: var(--text); }
+.switch .knob { position: relative; width: 26px; height: 16px; border-radius: 999px; background: var(--edge-strong); box-shadow: inset 0 0 0 1px var(--chip-edge); transition: background 120ms ease-out; }
+.switch .knob::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); transition: translate 120ms ease-out, background 120ms ease-out; }
+.switch[aria-checked="true"] .knob { background: var(--green); box-shadow: none; }
+.switch[aria-checked="true"] .knob::after { translate: 10px 0; background: var(--bg); }
+.switch:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .switch .knob, .switch .knob::after { transition: none; } }
+
 .layout { flex: 1 0 auto; display: flex; flex-direction: column; }
 .main { flex: 1 0 auto; display: flex; flex-direction: column; }
 
