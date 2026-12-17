@@ -666,6 +666,17 @@ export class Engine {
     return t;
   }
 
+  /** Running #navigatedError calls: a close they were not told about is the one thing they wait for. */
+  #closeWatchers = new Set<{ tabId: number; gone?: { code: string; message: string } }>();
+
+  /** A tab left: remembered for later commands (#gone), and told to the calls watching it. A
+   *  membership list answered later, but sent before the close, may clear #gone (#joined); the
+   *  watchers keep what they were told. */
+  #recordGone(tabId: number, g: { code: string; message: string }) {
+    this.#gone.set(tabId, g);
+    for (const w of this.#closeWatchers) if (w.tabId === tabId) w.gone = g;
+  }
+
   /** Authoritative membership from the extension: an earlier "gone" reason no longer applies. */
   #joined(tabId: number, spaceId: number) {
     this.#tabSpace.set(tabId, spaceId);
@@ -827,7 +838,7 @@ export class Engine {
         for (const [tabId, spaceId] of this.#tabSpace) {
           if (spaceId !== e.spaceId) continue;
           this.#tabSpace.delete(tabId);
-          if (!this.#gone.has(tabId)) this.#gone.set(tabId, { code: ErrorCode.SPACE_CLOSED, message: e.reason || `Space ${e.spaceId} was closed.` });
+          if (!this.#gone.has(tabId)) this.#recordGone(tabId, { code: ErrorCode.SPACE_CLOSED, message: e.reason || `Space ${e.spaceId} was closed.` });
         }
         for (const w of this.#controlWaiters) w();
         return;
@@ -837,7 +848,7 @@ export class Engine {
         let message = e.reason || `Tab ${e.tabId} was closed.`;
         const at = this.#tabs.get(e.tabId)?.downloadAt;
         if (at && Date.now() - at <= 10_000 && !/download/i.test(message)) message += ' It had just started a download; use browser_downloads.';
-        this.#gone.set(e.tabId, { code: e.code || ErrorCode.TAB_CLOSED, message });
+        this.#recordGone(e.tabId, { code: e.code || ErrorCode.TAB_CLOSED, message });
       }
       // falls through
       case 'debugger-attached':
@@ -3019,8 +3030,8 @@ export class Engine {
   }
 
   /** Why the tab is gone, if the close event said. */
-  #closedByEvent(tabId: number): OvertakeError | null {
-    const g = this.#gone.get(tabId);
+  #closedByEvent(tabId: number, watcher?: { gone?: { code: string; message: string } }): OvertakeError | null {
+    const g = watcher?.gone ?? this.#gone.get(tabId);
     return g ? new OvertakeError(g.code, `${g.message} Tab ${tabId} is gone; check spaces_list or create a new Space if the user wants you to continue.`) : null;
   }
 
@@ -3034,6 +3045,16 @@ export class Engine {
    *  the signals are watched, and a detach hint holds the answer until its close event or
    *  CLOSE_EVENT_MS have passed. */
   async #navigatedError(tabId: number): Promise<OvertakeError> {
+    const watcher: { tabId: number; gone?: { code: string; message: string } } = { tabId };
+    this.#closeWatchers.add(watcher);
+    try {
+      return await this.#examineNavigation(tabId, watcher);
+    } finally {
+      this.#closeWatchers.delete(watcher);
+    }
+  }
+
+  async #examineNavigation(tabId: number, watcher: { gone?: { code: string; message: string } }): Promise<OvertakeError> {
     type Info = { url: string; title: string; readyState: string };
     type Probe = { result?: { info: Info } | { error: unknown } };
     const deadline = Date.now() + NAVIGATED_DEADLINE_MS;
@@ -3042,17 +3063,18 @@ export class Engine {
     let retryAt = 0;
     let settleAt = 0;
     for (;;) {
-      const byEvent = this.#closedByEvent(tabId);
+      const byEvent = this.#closedByEvent(tabId, watcher);
       if (byEvent) return byEvent;
       const p = st.probe;
       if (p?.result) {
         st.probe = null;
         const r = p.result;
         retryAt = Date.now() + 200;
-        if ('info' in r) {
+        // An answer without its value (the page's own getter threw) is a failed probe, retried.
+        if ('info' in r && typeof r.info?.readyState === 'string') {
           st.info = r.info;
           if (r.info.readyState !== 'loading' && !settleAt) settleAt = Date.now() + SETTLE_MS;
-        } else {
+        } else if ('error' in r) {
           const e = r.error;
           if (e instanceof OvertakeError) {
             if (e.code === ErrorCode.LOCAL_FILE || HARD_STOP.has(e.code)) return e;
@@ -3064,7 +3086,8 @@ export class Engine {
       }
       const now = Date.now();
       if (now >= deadline) break;
-      if (settleAt && now >= settleAt) {
+      // Not while a probe is out: its answer (tab missing, local file) is the one thing still wanted.
+      if (settleAt && now >= settleAt && !st.probe) {
         const hint = this.#targetClosed.get(tabId);
         if (hint === undefined || now - hint >= CLOSE_EVENT_MS) break;
       }
@@ -3079,7 +3102,7 @@ export class Engine {
       }
       await sleep(25);
     }
-    const byEvent = this.#closedByEvent(tabId);
+    const byEvent = this.#closedByEvent(tabId, watcher);
     if (byEvent) return byEvent;
     const { info } = st;
     const where = info ? `It is now at ${info.url} (readyState ${info.readyState}).` : 'The new page did not answer yet.';

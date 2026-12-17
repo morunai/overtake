@@ -14,11 +14,11 @@ const cdpError = (m: string) => new OvertakeError(ErrorCode.CDP_ERROR, m);
 
 /** An engine whose script call fails as the page goes. `probe` answers the page-info probes
  *  (it gets the probe number); `onScript` runs at that moment, to deliver events in an order. */
-function setup(opts: { probe: (n: number) => Promise<unknown> | unknown; onScript?: (client: EventEmitter) => void }) {
+function setup(opts: { probe: (n: number) => Promise<unknown> | unknown; onScript?: (client: EventEmitter) => void; list?: () => Promise<unknown> }) {
   let probes = 0;
   const client = Object.assign(new EventEmitter(), {
     async request(op: string, args: { method?: string; params?: { expression?: string } }) {
-      if (op === 'spaces.list') return { spaces: [{ spaceId: 1, tabs: [{ tabId: 7 }] }] };
+      if (op === 'spaces.list') return opts.list ? opts.list() : { spaces: [{ spaceId: 1, tabs: [{ tabId: 7 }] }] };
       if (op !== 'cdp') throw new Error(`unexpected ${op}`);
       if (args.method === 'Runtime.evaluate') {
         if (args.params?.expression?.includes('location.href')) {
@@ -150,4 +150,37 @@ test('a page that never answers is PAGE_NAVIGATED at the one deadline, and no pr
   assert.ok(started.length > 3);
   // The first probe starts at once: the offsets are from the start of the examination.
   assert.ok(Math.max(...started) - started[0] <= 4000, `last probe started at ${Math.max(...started) - started[0]} ms`);
+});
+
+test('a probe still out when the detach wait ends is waited for: its tab-missing answer is the close', async (t) => {
+  // Answer at once, detach at 30 ms, the next probe (about 225 ms) answers only at about 1.1 s.
+  const { engine } = setup({ probe: async (n) => { if (n === 0) return page(); await sleep(880); return tabMissing(); }, onScript: (c) => later(30, () => detach(c)) });
+  const { e } = await failure(t, engine);
+  assert.ok(isClosed(e), `${e.code}: ${e.message}`);
+});
+
+test('a probe still out when the detach wait ends is waited for: its LOCAL_FILE is not lost', async (t) => {
+  const { engine } = setup({ probe: async (n) => { if (n === 0) return page('about:blank'); await sleep(880); return new OvertakeError(ErrorCode.LOCAL_FILE, 'Tab 7 started to open a local file'); }, onScript: (c) => later(30, () => detach(c)) });
+  assert.equal((await failure(t, engine)).e.code, ErrorCode.LOCAL_FILE);
+});
+
+test('a membership list sent before the close but answered after it does not erase the close', async (t) => {
+  // The list starts at 60 ms (it sees the tab), the close event comes at 80 ms, the list answers at 90 ms.
+  let slow = false;
+  let engine: Engine;
+  const made = setup({
+    probe: () => cdpError('busy'),
+    list: async () => { if (slow) await sleep(30); return { spaces: [{ spaceId: 1, tabs: [{ tabId: 7 }] }] }; },
+    onScript: (c) => { later(60, () => { slow = true; void engine.listSpaces(); }); later(80, () => closeEvent(c)); },
+  });
+  engine = made.engine;
+  const { e } = await failure(t, engine);
+  assert.ok(isClosed(e) && /closed by the user/.test(e.message), `${e.code}: ${e.message}`);
+});
+
+test('a probe answered with an exception and no value (a throwing getter) is retried, not a TypeError', async (t) => {
+  const { engine } = setup({ probe: (n) => (n === 0 ? { result: { type: 'object', subtype: 'error' }, exceptionDetails: { text: 'Uncaught' } } : page('https://example.test/next')) });
+  const { e } = await failure(t, engine);
+  assert.equal(e.code, ErrorCode.PAGE_NAVIGATED);
+  assert.match(e.message, /example\.test\/next/);
 });
