@@ -368,7 +368,7 @@ test('an ambiguous target lists a few matches with refs that work, and no secret
   }
   const again = await click('.pick').then(() => null, (e: Error) => e);
   assert.deepEqual([...(again as Error).message.matchAll(/@(\d+) button "/g)].map((m) => Number(m[1])), refs);
-  // A password field is named by its label, never by its value.
+  // A password field is never named, so never by its value.
   const pw = await click('input[type=password]').then(() => null, (e: Error) => e);
   assert.equal(code(pw), 'ELEMENT_AMBIGUOUS');
   assert.match((pw as Error).message, /@\d+ textbox[;.]/, 'a password field is never named by its aria-label');
