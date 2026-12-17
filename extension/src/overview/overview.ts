@@ -2,6 +2,7 @@
 // the actions that fit its state), filters for the Spaces that need the user, a New Space
 // tile, and an empty state that walks through setup.
 import { apply, loadChoice, parseChoice, readMirror, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
+import { NOTIFY_KEY } from '../background/handoff-notice.ts';
 import { human, identityOf, el, activeTab, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
@@ -479,6 +480,28 @@ chrome.storage.onChanged.addListener((ch, area) => {
 });
 void loadChoice().then((c) => { if (c) showTheme(c); });
 showTheme(readMirror() ?? 'auto');
+// Hand-off notifications: off until switched on here. The permission is optional and asked
+// for from this click; the switch shows the setting only while the permission is granted.
+const notifyBtn = $('notify');
+const hasNotifyPermission = () => chrome.permissions.contains({ permissions: ['notifications'] }).catch(() => false);
+async function showNotify() {
+  const on = (await chrome.storage.local.get(NOTIFY_KEY).catch(() => ({} as Record<string, unknown>)))[NOTIFY_KEY] === true && await hasNotifyPermission();
+  notifyBtn.setAttribute('aria-checked', String(on));
+}
+notifyBtn.addEventListener('click', () => {
+  const turnOn = notifyBtn.getAttribute('aria-checked') !== 'true';
+  // permissions.request needs the click's user gesture: nothing may be awaited before it.
+  const asked = turnOn ? chrome.permissions.request({ permissions: ['notifications'] }) : Promise.resolve(true);
+  void asked.then(async (granted) => {
+    if (turnOn && !granted) { flash('Notifications were not allowed.'); return; }
+    await chrome.storage.local.set({ [NOTIFY_KEY]: turnOn });
+    if (!turnOn) await chrome.permissions.remove({ permissions: ['notifications'] }).catch(() => false);
+  }).catch((e) => flash((e as Error).message)).finally(() => void showNotify());
+});
+chrome.storage.onChanged.addListener((ch, area) => { if (area === 'local' && ch[NOTIFY_KEY]) void showNotify(); });
+chrome.permissions.onRemoved.addListener(() => void showNotify());
+chrome.permissions.onAdded.addListener(() => void showNotify());
+void showNotify();
 $('newTop').addEventListener('click', () => void newSpace());
 $('newEmpty').addEventListener('click', () => void newSpace());
 document.addEventListener('click', (e) => {

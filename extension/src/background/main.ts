@@ -9,6 +9,7 @@ import { downloadCloseMessage, matchesDownload, type RecentDownload } from './do
 import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { PanelHub } from './panel-hub.ts';
+import { HandoffNotices, attachNoticeListeners, chromeHost } from './handoff-notice.ts';
 import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, DragDecision, InputLedger } from './input-deadline.ts';
@@ -431,6 +432,13 @@ function uiSnapshot() {
 }
 
 /** Commit a control transition: persist, update overlays, wake the executor, tell agents and UI. */
+// Optional desktop notification on hand-off (handoff-notice.ts); off until the person enables it.
+const handoffNotices = new HandoffNotices(chromeHost((id) => {
+  const s = spaces.get(id);
+  return s ? { windowId: s.windowId, waiting: s.ctl.control === 'USER_CONTROL' && s.ctl.userReason === 'handoff' } : null;
+}));
+attachNoticeListeners(handoffNotices);
+
 function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; code: string; message: string } {
   const prevOwner = s.ctl.owner;
   if ('agent' in ev && ev.type !== 'HUMAN_ASSIGN' && ev.type !== 'AGENT_DISCONNECTED' && s.reclaim && s.ctl.owner === ev.agent && !mayReclaim(s.reclaim, ev.agent, agents.get(ev.agent)?.reconnectProof)) {
@@ -465,6 +473,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
     pushUi();
     updateBadge();
   }
+  handoffNotices.onControl({ spaceId: s.id, windowId: s.windowId, type: ev.type, waiting: s.ctl.control === 'USER_CONTROL' && s.ctl.userReason === 'handoff', reason: s.ctl.actionRequired ?? undefined });
   return { ok: true };
 }
 
@@ -1323,6 +1332,7 @@ function endSpace(s: Space, code: string, message: string) {
     broadcastState(tabId, overlayStateFor(undefined));
   }
   spaces.delete(s.id);
+  handoffNotices.gone(s.id);
   spaceDownloads.delete(s.id);
   lastAgentAt.delete(s.id);
   persist();
