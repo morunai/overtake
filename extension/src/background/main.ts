@@ -1314,7 +1314,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
   // call made before that would see no page. Brave on Linux can be slow to commit.
   // No lock is held: the Space is already registered, so a take-over or a close during the wait
   // is seen by its handlers as usual, and a close is reported below.
-  if (tab?.id !== undefined && url) {
+  if (createdBy === 'agent' && tab?.id !== undefined && url) {
     const first = await waitForFirstCommit(() => chrome.tabs.get(tab.id!), url);
     if (first === 'gone' || spaces.get(s.id) !== s || !s.tabs.has(tab.id)) {
       throw new OvertakeError(ErrorCode.SPACE_CLOSED, `Space ${s.id} was closed before its first page loaded.`);
