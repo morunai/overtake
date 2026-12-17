@@ -15,7 +15,7 @@ let ext: string;
 let sw: string;
 let A: Awaited<ReturnType<Harness['agent']>>;
 
-const shown = () => h.eval<Array<{ id: string; title: string; message: string }>>(sw, `[...globalThis.__notes.entries()].map(([id, o]) => ({ id, title: o.title, message: o.message }))`);
+const shown = () => h.eval<Array<{ id: string; options: Record<string, unknown> }>>(sw, `[...globalThis.__notes.entries()].map(([id, options]) => ({ id, options }))`);
 async function waitShown(n: number) {
   for (let i = 0; i < 50; i++) { const s = await shown(); if (s.length === n) return s; await sleep(100); }
   return shown();
@@ -56,11 +56,35 @@ test('off by default: the switch is off and a hand-off shows nothing', async () 
   await A.call('spaces_close', { spaceId: id });
 });
 
+test('the Notify me button asks for the permission and stores the setting', async () => {
+  // The real prompt cannot be answered here, so the page's request is stubbed; the click is real.
+  await h.eval(ext, `(() => { window.__granted = false; chrome.permissions.request = async () => (window.__granted = true); chrome.permissions.contains = async () => window.__granted; chrome.permissions.remove = async () => { window.__granted = false; return true; }; })()`);
+  const press = async () => {
+    const box = await h.eval(ext, `(() => { const r = document.getElementById('notify').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    await h.humanClick(ext, box.x, box.y);
+  };
+  const stored = () => h.eval(ext, `chrome.storage.local.get('handoffNotify').then((r) => r.handoffNotify ?? null)`);
+  assert.equal(await switchState(), 'false');
+  await press();
+  for (let i = 0; i < 40 && (await switchState()) !== 'true'; i++) await sleep(100);
+  assert.equal(await switchState(), 'true');
+  assert.equal(await stored(), true);
+  await press();
+  for (let i = 0; i < 40 && (await switchState()) !== 'false'; i++) await sleep(100);
+  assert.equal(await switchState(), 'false');
+  assert.equal(await stored(), false);
+  await h.eval(ext, `location.reload()`);
+  await sleep(900);
+});
+
 test('on: a hand-off shows one notification with a fixed title and the reason only', async () => {
   await grant(true);
   const id = await newSpace();
   await A.call('space_handoff', { spaceId: id, reason: 'Enter the 2FA code' });
-  assert.deepEqual(await waitShown(1), [{ id: `overtake-handoff:${id}`, title: 'An agent handed you a Space', message: 'Enter the 2FA code' }]);
+  assert.deepEqual(await waitShown(1), [{ id: `overtake-handoff:${id}`, options: {
+    type: 'basic', iconUrl: 'icons/icon128.png', title: 'An agent handed you a Space', message: 'Enter the 2FA code',
+    contextMessage: 'Reason given by the agent', priority: 1,
+  } }]);
   // Giving control back clears it.
   await h.humanAction(ext, 'giveback', id);
   assert.deepEqual(await waitShown(0), []);
@@ -71,7 +95,7 @@ test('on: a hand-off shows one notification with a fixed title and the reason on
   await A.call('space_resume', { spaceId: id });
   await A.call('space_handoff', { spaceId: id, reason: 'second' });
   await sleep(300);
-  assert.deepEqual((await shown()).map((n) => n.message), ['second']);
+  assert.deepEqual((await shown()).map((n) => n.options.message), ['second']);
   // Closing the Space clears it.
   await A.call('spaces_close', { spaceId: id });
   assert.deepEqual(await waitShown(0), []);
@@ -84,8 +108,7 @@ test('no notification when the person takes over, and release clears it', async 
   assert.deepEqual(await shown(), []);
   await h.humanAction(ext, 'giveback', id);
   await A.call('space_handoff', { spaceId: id, reason: 'then released' });
-  await waitShown(1);
-  await h.humanAction(ext, 'giveback', id);
+  assert.equal((await waitShown(1)).length, 1, 'the notification is up before the release');
   await A.call('space_release', { spaceId: id });
   assert.deepEqual(await waitShown(0), []);
   await A.call('spaces_close', { spaceId: id }).catch(() => {});

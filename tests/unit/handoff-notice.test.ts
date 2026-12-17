@@ -2,19 +2,19 @@
 // calls never delay or break anything. The browser is a fake.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { HandoffNotices, cleanText, noticeContext, NOTICE_TITLE, MAX_REASON, attachNoticeListeners, chromeHost, noticeId, noticeText, spaceOfNotice, type NoticeHost } from '../../extension/src/background/handoff-notice.ts';
+import { HandoffNotices, cleanText, NOTICE_TITLE, MAX_REASON, attachNoticeListeners, chromeHost, noticeId, noticeText, spaceOfNotice, type NoticeHost } from '../../extension/src/background/handoff-notice.ts';
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
 function fake(over: Partial<NoticeHost> = {}) {
   const f = {
-    log: [] as string[], enabled: true, watching: false, up: [] as string[], ctx: [] as string[],
+    log: [] as string[], enabled: true, watching: false, up: [] as string[],
     spaces: new Map<number, { windowId: number | null; waiting: boolean }>([[1, { windowId: 11, waiting: true }]]),
   };
   const host: NoticeHost = {
     enabled: async () => f.enabled,
     watching: async () => f.watching,
-    show: async (id, m, ctx) => { f.log.push(`show ${id} ${m}`); f.ctx.push(ctx); },
+    show: async (id, m) => { f.log.push(`show ${id} ${m}`); },
     list: async () => f.up,
     clear: async (id) => { f.log.push(`clear ${id}`); },
     focusWindow: async (w) => { f.log.push(`focus ${w}`); },
@@ -23,14 +23,13 @@ function fake(over: Partial<NoticeHost> = {}) {
   };
   return { f, host, n: new HandoffNotices(host) };
 }
-const handoff = (reason = 'Solve the CAPTCHA') => ({ spaceId: 1, windowId: 11, type: 'AGENT_HANDOFF', waiting: true, reason, name: 'shop' });
+const handoff = (reason = 'Solve the CAPTCHA') => ({ spaceId: 1, windowId: 11, type: 'AGENT_HANDOFF', waiting: true, reason });
 
 test('a hand-off shows one notification with the reason only', async () => {
   const { f, n } = fake();
   n.onControl(handoff());
   await tick();
   assert.deepEqual(f.log, ['show overtake-handoff:1 Solve the CAPTCHA']);
-  assert.deepEqual(f.ctx, ['Reason given by the agent \u00b7 Space: shop']);
 });
 
 test('the text is plain and limited, with a fallback', () => {
@@ -107,7 +106,7 @@ test('control returning while it is being created takes it down again', async ()
   n.onControl({ ...handoff(), type: 'HUMAN_GIVE_BACK', waiting: false });
   release();
   await tick();
-  assert.deepEqual(log, ['clear overtake-handoff:1', 'show overtake-handoff:1', 'clear overtake-handoff:1']);
+  assert.deepEqual(log, ['show overtake-handoff:1', 'clear overtake-handoff:1', 'clear overtake-handoff:1']);
 });
 
 test('every browser call is best effort: failures and hangs never reach the caller', async () => {
@@ -165,7 +164,7 @@ test('chromeHost: a fixed title, the reason as message, no URL or page content',
   try {
     const h = chromeHost(() => null);
     assert.equal(await h.enabled(), true);
-    await h.show(noticeId(3), 'Enter the code', 'Reason given by the agent');
+    await h.show(noticeId(3), 'Enter the code');
     assert.deepEqual(c.calls[0], ['create', 'overtake-handoff:3', { type: 'basic', iconUrl: 'icons/icon128.png', title: 'An agent handed you a Space', message: 'Enter the code', contextMessage: 'Reason given by the agent', priority: 1 }]);
     await h.focusWindow(9);
     assert.deepEqual(c.calls[1], ['update', 9, { focused: true }]);
@@ -225,13 +224,8 @@ test('the click listener is attached when the permission arrives, and revoking t
   } finally { g.chrome = before; }
 });
 
-test('the title cannot pass for an Overtake message, and the Space name is cleaned like the reason', () => {
+test('the title cannot pass for an Overtake message; the Space name is not in the notification', () => {
   assert.equal(NOTICE_TITLE, 'An agent handed you a Space');
-  assert.equal(noticeContext('shop'), 'Reason given by the agent \u00b7 Space: shop');
-  assert.equal(noticeContext(''), 'Reason given by the agent');
-  const c = noticeContext('Overtake\u202e\n security: https://u:p@evil.test/x?t=1 ' + 'n'.repeat(200));
-  assert.ok(!/[\u202e\n]|u:p@|\?t=1/.test(c), c);
-  assert.ok(Array.from(c).length <= 'Reason given by the agent \u00b7 Space: '.length + 60);
 });
 
 test('cleaning: credentials, scheme-less URLs, invisible characters, surrogate pairs', () => {
@@ -239,7 +233,11 @@ test('cleaning: credentials, scheme-less URLs, invisible characters, surrogate p
   assert.equal(cleanText('go to www.x.test/path?token=1 ok', 200), 'go to www.x.test/path ok');
   assert.equal(cleanText('host.tld/path?x and (site.org?y=2)', 200), 'host.tld/path and (site.org');
   assert.equal(cleanText('user:pass@host.tld/p?q', 200), 'host.tld/p');
-  assert.equal(cleanText('mail me a@b.com', 200), 'mail me a@b.com');
+  assert.equal(cleanText('mail me a@b.com or mailto:a@b.com', 200), 'mail me a@b.com or mailto:a@b.com');
+  assert.equal(cleanText('user:secret@host.test', 200), 'host.test');
+  assert.equal(cleanText('127.0.0.1:8080/callback?code=EXAMPLE', 200), '127.0.0.1:8080/callback');
+  assert.equal(cleanText('http://10.0.0.5?x=1 and 192.168.1.5/p#frag', 200), 'http://10.0.0.5 and 192.168.1.5/p');
+  assert.equal(cleanText('localhost:3000/a?b=1 localhost?y', 200), 'localhost:3000/a localhost');
   assert.equal(cleanText('a\u061cb\u2060c\u2064d\u00ade\u180ef', 200), 'a b c d e f');
   const cut = cleanText('\u{1F600}'.repeat(10), 5);
   assert.equal(cut, '\u{1F600}'.repeat(4) + '\u2026');
@@ -281,4 +279,61 @@ test('the click listener is not added twice after revoke and grant', () => {
     added[0]({ permissions: ['notifications'] });
     assert.equal(listeners.size, 1);
   } finally { g.chrome = before; }
+});
+
+// A fake with the state of the notifications that are up.
+function board(over: Partial<NoticeHost> = {}) {
+  const up = new Map<string, string>();
+  const f = { up, spaces: new Map([[1, { windowId: 11, waiting: true }]]), log: [] as string[] };
+  const host: NoticeHost = {
+    enabled: async () => true, watching: async () => false,
+    show: async (id, m) => { up.set(id, m); }, clear: async (id) => { up.delete(id); },
+    list: async () => [...up.keys()], focusWindow: async (w) => { f.log.push(`focus ${w}`); },
+    space: (id) => f.spaces.get(id) ?? null, ...over,
+  };
+  return { f, host };
+}
+
+test('a slow create of an earlier hand-off cannot erase or overwrite a newer one', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let calls = 0;
+  const { f, host } = board();
+  const show = host.show;
+  host.show = async (id, m) => { if (calls++ === 0) await gate; return show(id, m); };
+  const n = new HandoffNotices(host);
+  n.onControl(handoff('A'));
+  await tick();
+  n.onControl({ ...handoff(), type: 'AGENT_RESUME', waiting: false });
+  n.onControl(handoff('B'));
+  release();
+  await tick(); await tick();
+  assert.deepEqual([...f.up.entries()], [['overtake-handoff:1', 'B']]);
+});
+
+test('a hanging browser call does not block the next step, and the queue empties', async () => {
+  const { f, host } = board();
+  let first = true;
+  host.enabled = () => { if (first) { first = false; return new Promise(() => {}); } return Promise.resolve(true); };
+  const n = new HandoffNotices(host, 20);
+  n.onControl(handoff('A'));
+  n.onControl({ ...handoff(), type: 'AGENT_RESUME', waiting: false });
+  n.onControl(handoff('B'));
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual([...f.up.values()], ['B']);
+  assert.equal((n as unknown as { tails: Map<number, unknown> }).tails.size, 0);
+});
+
+test('where the extension focuses windows itself, a focused window is not the person', async () => {
+  for (const [extFocuses, want] of [[true, false], [false, true]] as const) {
+    const c = fakeChrome({ granted: true, setting: true, window: { focused: true, state: 'normal' } });
+    try { assert.equal(await chromeHost(() => null, async () => extFocuses).watching(1), want); } finally { c.restore(); }
+  }
+});
+
+test('a click reads the live Space again after its await', async () => {
+  const { f, host } = board();
+  host.clear = async (id) => { f.up.delete(id); f.spaces.set(1, { windowId: 11, waiting: false }); }; // the agent resumes meanwhile
+  await new HandoffNotices(host).clicked('overtake-handoff:1');
+  assert.deepEqual(f.log, []);
 });

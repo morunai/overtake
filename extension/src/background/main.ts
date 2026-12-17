@@ -435,7 +435,7 @@ function uiSnapshot() {
 const handoffNotices = new HandoffNotices(chromeHost((id) => {
   const s = spaces.get(id);
   return s ? { windowId: s.windowId, waiting: s.ctl.control === 'USER_CONTROL' && s.ctl.userReason === 'handoff' } : null;
-}));
+}, extensionFocusesWindows));
 attachNoticeListeners(handoffNotices);
 
 /** Commit a control transition: persist, update overlays, wake the executor, tell agents and UI. */
@@ -473,7 +473,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
     pushUi();
     updateBadge();
   }
-  handoffNotices.onControl({ spaceId: s.id, windowId: s.windowId, name: s.name, type: ev.type, waiting: s.ctl.control === 'USER_CONTROL' && s.ctl.userReason === 'handoff', reason: s.ctl.actionRequired ?? undefined });
+  handoffNotices.onControl({ spaceId: s.id, windowId: s.windowId, type: ev.type, waiting: s.ctl.control === 'USER_CONTROL' && s.ctl.userReason === 'handoff', reason: s.ctl.actionRequired ?? undefined });
   return { ok: true };
 }
 
@@ -804,9 +804,14 @@ async function windowFocusedWithin(windowId: number, ms: number): Promise<boolea
   }
 }
 
-async function activateBeforePress(tabId: number) {
+// Whether activateBeforePress focuses a Space's window before an agent click (the same condition).
+async function extensionFocusesWindows(): Promise<boolean> {
   linuxDesktop ??= chrome.runtime.getPlatformInfo().then((p) => p.os === 'linux', () => false);
-  if (!(await linuxDesktop) || refusedActivations >= 2) return;
+  return (await linuxDesktop) && refusedActivations < 2;
+}
+
+async function activateBeforePress(tabId: number) {
+  if (!(await extensionFocusesWindows())) return;
   const windowId = spaceOfTab(tabId)?.windowId;
   if (windowId == null || windowId === focusedWindowId) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
