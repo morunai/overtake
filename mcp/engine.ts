@@ -434,39 +434,66 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
         return { result: names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
       }
       if (op === 'clear' || op === 'clear-after-select') {
+        const selectAll = () => {
+          if (field) (e as HTMLInputElement).select();
+          else {
+            const r = d.createRange();
+            r.selectNodeContents(e!);
+            const s = d.defaultView!.getSelection()!;
+            s.removeAllRanges();
+            s.addRange(r);
+          }
+        };
+        const input = e as HTMLInputElement;
+        // A selection inside this element, as far as the API tells.
+        const inside = () => {
+          const s = d.defaultView!.getSelection()!;
+          return s.rangeCount > 0 && e!.contains(s.getRangeAt(0).startContainer);
+        };
+        // Whether a page's handler left the selection broken: no longer all of a field's text,
+        // or collapsed, or gone from the element.
+        const broken = () => {
+          if (field) return typeof input.selectionStart === 'number' && !(input.selectionStart === 0 && input.selectionEnd === input.value.length);
+          const s = d.defaultView!.getSelection()!;
+          return !inside() || s.isCollapsed;
+        };
         // 'clear-after-select': the page's handlers for the selection run in a task the browser
         // queues, not inside this call (a 'select' handler that moves the focus, say). Answer
         // only after it ran, so the focus checks that follow see where the page put the focus.
         // Only for a caller that guards its later steps with such a check; plain 'clear' is as
-        // it was. Bounded, and nothing is waited for in a field that is empty already (it queues
-        // no event). The listener is removed on every path.
-        let seen: Promise<void> | null = null;
-        if (op === 'clear-after-select' && (field ? (e as HTMLInputElement).value !== '' : (e.textContent ?? '') !== '')) {
-          const ctl = new AbortController();
-          seen = new Promise<void>((done) => {
-            const finish = () => { ctl.abort(); clearTimeout(timer); done(); };
-            const timer = setTimeout(finish, 150);
-            // Another task after the event, so that every listener of the same dispatch has run.
-            const after = () => { clearTimeout(timer); setTimeout(finish, 0); };
-            if (field) e!.addEventListener('select', after, { once: true, signal: ctl.signal });
-            else {
-              // The selection just made: inside this element.
-              d.addEventListener('selectionchange', () => {
-                const s = d.defaultView!.getSelection()!;
-                if (s.rangeCount && (e as HTMLElement).contains(s.getRangeAt(0).startContainer)) after();
-              }, { signal: ctl.signal });
-            }
-          });
+        // it was. Nothing is waited for when no event can come: an empty field, a text that is
+        // all selected already, a type that fires no select event. KNOWN LIMIT: the wait is
+        // bounded and goes on when it runs out (a page may stop the event, and must keep
+        // working), so a handler later than the bound can still act after the last check.
+        const silent = field && /^(date|time|month|week|datetime-local|color|range)$/.test(input.type);
+        const selected = field && input.value !== '' && typeof input.selectionStart === 'number' && !broken();
+        if (op !== 'clear-after-select' || silent || selected || (field ? input.value === '' : (e.textContent ?? '') === '')) {
+          selectAll();
+          return { result: true };
         }
-        if (field) (e as HTMLInputElement).select();
-        else {
-          const r = d.createRange();
-          r.selectNodeContents(e);
-          const s = d.defaultView!.getSelection()!;
-          s.removeAllRanges();
-          s.addRange(r);
-        }
-        return seen ? seen.then(() => ({ result: true })) : { result: true };
+        let off = () => {};
+        const seen = new Promise<void>((done) => {
+          const finish = () => { clearTimeout(timer); off(); done(); };
+          const timer = setTimeout(finish, 1000);
+          // Another task after the event, so that every listener of the same dispatch has run.
+          const after = () => { clearTimeout(timer); setTimeout(finish, 0); };
+          // For an editable that is no field: the selection just made, inside this element.
+          const handler = field ? after : () => { if (inside()) after(); };
+          const on: EventTarget = field ? e! : d;
+          const type = field ? 'select' : 'selectionchange';
+          try {
+            on.addEventListener(type, handler);
+            off = () => on.removeEventListener(type, handler);
+          } catch { finish(); }
+        });
+        // The selection comes first, whatever the waiting does.
+        selectAll();
+        return seen.then(() => {
+          // A handler that only collapsed the selection must not turn the clear into one
+          // Backspace: select once more, without waiting again.
+          if (broken() && (e!.getRootNode() as Document | ShadowRoot).activeElement === e) selectAll();
+          return { result: true };
+        });
       }
       if (field && (e as HTMLInputElement).type === 'password') return { result: `(password, ${(e as HTMLInputElement).value.length} chars)` };
       const v = field ? (e as HTMLInputElement).value : (e as HTMLElement).innerText;

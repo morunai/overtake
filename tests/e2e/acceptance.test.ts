@@ -929,7 +929,7 @@ test('browser_type types nothing when the page moves the focus to another field 
     const add = EventTarget.prototype.addEventListener;
     EventTarget.prototype.addEventListener = function (type, ...rest) {
       const r = add.call(this, type, ...rest);
-      if (window.slowSelect && this === user && type === 'select' && rest[1] && rest[1].once) {
+      if (window.slowSelect && this === user && type === 'select') {
         listening = true;
         release();
       }
@@ -940,15 +940,37 @@ test('browser_type types nothing when the page moves the focus to another field 
     document.activeElement.blur();
   })()`);
   for (const opts of [{}, { slowly: true }]) {
-    await ev(`document.activeElement.blur()`);
-    await assert.rejects(A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'meant for user', clear: true, ...opts }), (e: Error) => {
-      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', e.message);
-      assert.match(e.message, /the focus is now on textbox "Pass", so nothing was typed/);
-      return true;
-    });
-    assert.deepEqual(await ev(`creds()`), ['old', '', 'old', ''], JSON.stringify(opts));
+    // A caret, not a selection: selecting an all-selected text queues no event to wait for.
+    await ev(`document.getElementById('user').setSelectionRange(3, 3); document.activeElement.blur()`);
+    // Settled and read before asserting, so a failure says where the text went.
+    const outcome = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'meant for user', clear: true, ...opts })
+      .then(() => 'resolved', (e: Error) => `${code(e)}: ${e.message}`);
+    const where = `target #creds, ${opts.slowly ? 'slowly' : 'bulk'}: outcome ${outcome}; fields [user, pass, shadow user, shadow pass] = ${JSON.stringify(await ev(`creds()`))}`;
+    assert.match(outcome, /^ELEMENT_NOT_ACTIONABLE: .*the focus is now on textbox "Pass", so nothing was typed/, where);
+    assert.deepEqual(await ev(`creds()`), ['old', '', 'old', ''], where);
   }
   await ev(`window.unslow()`);
+  // A select handler that only collapses the selection: the whole old text is still replaced,
+  // not one character of it. And a page that replaced AbortController: the clear still selects.
+  await ev(`(() => {
+    window.jump = false;
+    window.slowSelect = false;
+    const user = document.getElementById('user');
+    user.addEventListener('select', () => { if (window.collapse) { window.collapse = false; window.collapsed = (window.collapsed || 0) + 1; user.setSelectionRange(3, 3); } });
+    window.RealAbort = window.AbortController;
+  })()`);
+  for (const [name, setup] of [
+    ['a handler that collapses the selection', `window.collapse = true`],
+    ['a page that replaced AbortController', `window.AbortController = function () { throw new Error('replaced'); }`],
+  ]) {
+    await ev(`(() => { const u = document.getElementById('user'); u.value = 'old'; u.setSelectionRange(3, 3); ${setup}; document.activeElement.blur(); })()`);
+    const outcome = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'new', clear: true }).then(() => 'resolved', (e: Error) => `${code(e)}: ${e.message}`);
+    const collapsed = await ev('window.collapsed');
+    await ev(`window.AbortController = window.RealAbort; window.collapse = false`);
+    const fields = await ev(`creds()`);
+    assert.deepEqual(fields, ['new', '', 'old', ''], `${name} (the handler collapsed ${collapsed} times): outcome ${outcome}; fields ${JSON.stringify(fields)}`);
+  }
+  await ev(`document.getElementById('user').value = 'old'`);
   // With the page leaving the focus alone, the text goes into the field that has it.
   await ev(`window.jump = false; window.slowSelect = false; document.activeElement.blur()`);
   const r = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'new', clear: true });
@@ -957,6 +979,44 @@ test('browser_type types nothing when the page moves the focus to another field 
   const s = await A.call('browser_type', { tabId: space.tabId, target: '#shadowcreds', text: 'new', clear: true });
   assert.equal(s.receivedBy, 'textbox "Shadow user"');
   assert.deepEqual(await ev(`creds()`), ['new', '', 'new', '']);
+  // An editable that is no field, with indented markup and hidden text (its textContent is longer
+  // than what a selection shows): the clear does not wait for its whole bound for an event it
+  // already got. Measured in the page, from the selection change to the Backspace.
+  await ev(`(() => {
+    const ce = document.createElement('div');
+    ce.id = 'ce';
+    ce.contentEditable = 'true';
+    ce.innerHTML = '\\n    <span>old</span>\\n    <span style="display:none">hidden</span>\\n  ';
+    document.getElementById('creds').before(ce);
+    window.marks = {};
+    document.addEventListener('selectionchange', () => { if (ce.contains(getSelection().anchorNode) && !window.marks.sel) window.marks.sel = performance.now(); });
+    ce.addEventListener('keydown', (e) => { if (e.key === 'Backspace' && !window.marks.key) window.marks.key = performance.now(); });
+    document.activeElement.blur();
+  })()`);
+  const edited = await A.call('browser_type', { tabId: space.tabId, target: '#ce', text: 'new', clear: true });
+  const marks = await ev(`window.marks`) as { sel: number; key: number };
+  assert.match(String(edited.value), /^\s*new\s*$/, `contenteditable value ${JSON.stringify(edited.value)}`);
+  assert.ok(marks.key - marks.sel < 700, `the clear waited ${Math.round(marks.key - marks.sel)} ms for an editable that is no field`);
+  // The same in an open shadow root, where the window's selection may name the host.
+  await ev(`(() => {
+    const host = document.createElement('div');
+    host.id = 'sce';
+    const root = host.attachShadow({ mode: 'open' });
+    const ce = document.createElement('div');
+    ce.contentEditable = 'true';
+    ce.textContent = 'old';
+    root.append(ce);
+    document.getElementById('creds').before(host);
+    window.smarks = {};
+    document.addEventListener('selectionchange', () => { if (!window.smarks.sel && window.smarks.armed) window.smarks.sel = performance.now(); });
+    ce.addEventListener('keydown', (e) => { if (e.key === 'Backspace' && !window.smarks.key) window.smarks.key = performance.now(); });
+    window.smarks.armed = true;
+    document.activeElement.blur();
+  })()`);
+  const shadowEdited = await A.call('browser_type', { tabId: space.tabId, target: '#sce', text: 'new', clear: true });
+  const smarks = await ev(`window.smarks`) as { sel: number; key: number };
+  assert.equal(shadowEdited.value, 'new');
+  assert.ok(smarks.key - smarks.sel < 700, `the clear waited ${Math.round(smarks.key - smarks.sel)} ms in an open shadow root`);
 });
 
 test('browser_drag completes native HTML5 drags and still does pointer drags', async () => {
