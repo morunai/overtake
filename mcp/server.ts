@@ -348,7 +348,7 @@ server.registerTool('browser_screenshot', {
   },
 }, wrap(async (a: { tabId: number; fullPage: boolean; target?: string; format: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; inline?: boolean; includeOverlay: boolean; hiDpi: boolean }) => {
   const r = await engine.screenshot(a.tabId, a);
-  const meta = { mimeType: r.mimeType, bytes: r.bytes, savedTo: r.savedTo, viewport: r.viewport, contentSize: r.contentSize, clip: r.clip, fullPage: r.fullPage, scale: r.scale };
+  const meta = { mimeType: r.mimeType, bytes: r.bytes, savedTo: r.savedTo, viewport: r.viewport, contentSize: r.contentSize, clip: r.clip, fullPage: r.fullPage, scale: r.scale, note: r.note };
   const content: Content[] = [{ type: 'text', text: JSON.stringify(meta) }];
   if (r.data && (a.inline ?? !a.path)) content.unshift({ type: 'image', data: r.data, mimeType: r.mimeType });
   return { content };

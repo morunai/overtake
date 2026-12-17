@@ -2967,123 +2967,146 @@ export class Engine {
 
   async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }) {
     return this.action(tabId, async (t) => {
-      // Refused before the capture, so a bad path costs nothing; the write checks again.
-      if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
-      const format = opts.format || 'png';
-      const params: Json = { format, ...(format !== 'png' && opts.quality ? { quality: opts.quality } : {}) };
-      let clip: { x: number; y: number; width: number; height: number } | null = null;
-      const m = await this.cdp<{ cssContentSize: { width: number; height: number }; cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number; scale?: number } }>(tabId, 'Page.getLayoutMetrics');
-      if (opts.target) {
-        const r = await this.#resolve(t, opts.target);
-        if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Screenshot target must be an element, not coordinates.');
-        await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: r.node.backendNodeId }, r.node.sessionId).catch(() => {});
-        const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: r.node.backendNodeId }, r.node.sessionId);
-        let quad = q.quads[0];
-        if (r.node.sessionId && r.node.ownerBackendNodeId !== undefined) quad = await this.#frameToRoot(tabId, r.node.sessionId, r.node.ownerBackendNodeId, quad);
-        const xs = [quad[0], quad[2], quad[4], quad[6]];
-        const ys = [quad[1], quad[3], quad[5], quad[7]];
-        let box = { x: Math.min(...xs), y: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
-        // An element in a frame is cut to that frame's viewport, so the capture never shows the
-        // page around the frame (the element can be larger than its frame).
-        const inFrame = await this.#frameClip(tabId, r.node);
-        if (inFrame) {
-          if (inFrame.length < 4) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
-          const [u0, v0, u1, v1] = inFrame;
-          const bw = box.right - box.x, bh = box.bottom - box.y;
-          box = { x: box.x + u0 * bw, y: box.y + v0 * bh, right: box.x + u1 * bw, bottom: box.y + v1 * bh };
-        }
-        // Frames the element's document cannot see (another origin): cut to each enclosing
-        // <iframe> found through CDP.
-        const fid = r.node.frameId ?? (r.node.sessionId ? t.children.get(r.node.sessionId)?.targetId : undefined);
-        if (fid) {
-          for (const o of await this.#frameOwners(t, fid, r.node.sessionId)) {
-            const ob = await this.#ownerBox(t, o);
-            if (!ob) continue;
-            box = { x: Math.max(box.x, ob.x), y: Math.max(box.y, ob.y), right: Math.min(box.right, ob.right), bottom: Math.min(box.bottom, ob.bottom) };
-          }
-          if (box.right <= box.x || box.bottom <= box.y) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
-        }
-        const vp = (await this.cdp<{ cssVisualViewport: { pageX: number; pageY: number } }>(tabId, 'Page.getLayoutMetrics')).cssVisualViewport;
-        clip = { x: box.x + vp.pageX, y: box.y + vp.pageY, width: box.right - box.x, height: box.bottom - box.y };
-        params.captureBeyondViewport = true;
-      } else if (opts.fullPage) {
-        clip = { x: 0, y: 0, width: Math.ceil(m.cssContentSize.width), height: Math.min(Math.ceil(m.cssContentSize.height), 16384) };
-        params.captureBeyondViewport = true;
+      // The view's size is read before the capture. A window that changes size in between (the
+      // "debugging this browser" bar sliding in after the first attach, a window manager settling
+      // a new window) would leave an image that does not match the viewport reported with it:
+      // take it again, now that the size is known to have changed. A few tries, then the last one.
+      const tries: { last: boolean; hiddenFrom?: number } = { last: false };
+      for (let attempt = 1; ; attempt++) {
+        tries.last = attempt >= 3;
+        const shot = await this.#screenshotOnce(tabId, t, opts, tries);
+        if (shot) return shot;
       }
-      // CSS pixels by default, the units clicks take: on a HiDPI screen, a zoomed page or a
-      // pinch-zoomed one, a device-pixel image would need every coordinate divided by the
-      // device pixel ratio times the pinch zoom.
-      // The view's size with its scrollbars (cssVisualViewport leaves out classic ones).
-      const dprR = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
-      const [dprV, innerW, innerH] = Array.isArray(dprR?.result.value) ? dprR.result.value : [];
-      const dpr = typeof dprV === 'number' && dprV > 0 ? dprV : 1;
-      const pinch = m.cssVisualViewport.scale && m.cssVisualViewport.scale > 0 ? m.cssVisualViewport.scale : 1;
-      const factor = dpr * pinch;
-      // A capture with a clip comes out at clip size times devicePixelRatio (pinch zoom does not
-      // apply); one without, at the window's device pixels (pinch zoom applies).
-      const clipped = !!clip;
-      const native = clipped ? dpr : factor;
-      // A viewport capture under pinch zoom stays as it is: adding a clip would make Chrome
-      // reset the zoom, changing what the user sees. Its scale then says how to convert.
-      const pinched = !clipped && Math.abs(pinch - 1) > 0.01;
-      const cssScale = !opts.hiDpi && !pinched && Math.abs(native - 1) > 0.01;
-      const emulated = !!t.emulation?.has(METRICS);
-      // Without a known screen ratio, 1: the view then flashes, as before, but the image is right.
-      const screen = emulated ? t.screenDpr ?? 1 : dpr;
-      // For a capture with a clip, or of an emulated device whose pixel ratio is not the screen's
-      // (deviceScaleFactor 1 on a HiDPI screen too), Chrome resizes the page's view in its window
-      // to the size of the image it makes (in screen pixels) and back afterwards: the page flashes
-      // in a corner of the window. A viewport shot therefore keeps the view's size and the
-      // extension scales the image to CSS pixels (up, at a browser zoom below 100%): without a clip
-      // when not emulated, and with a clip at the screen's pixel ratio when emulated (image = clip
-      // x scale x the page's ratio). That clip is the whole view, scrollbars included: one the
-      // width of the view without its scrollbar (a screen with classic scrollbars, a page that is
-      // not emulated as mobile) would still resize the view by the scrollbar's width.
-      let rescale: number | undefined;
-      if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
-        const vv = m.cssVisualViewport;
-        // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
-        // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
-        const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
-        const viewport = { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) };
-        if (emulated) params.clip = { ...viewport, scale: screen / dpr };
-        if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
-        clip = viewport;
-      } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
-      const from = Date.now();
-      let r: { data: string; rescaled?: boolean };
-      try {
-        // The image's size in CSS pixels is the view's (innerWidth x innerHeight). The page reports
-        // those rounded down, while the device pixels times the factor can end in a fraction (719
-        // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
-        const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
-        r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}) }, 60_000);
-      } finally {
-        if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
-      }
-      const bytes = Buffer.from(r.data, 'base64');
-      let savedTo: string | undefined;
-      if (opts.path || bytes.length > 4_500_000) {
-        if (opts.path && isAbsolute(opts.path)) {
-          writeHostFile(opts.path, bytes, !!opts.overwrite);
-          savedTo = opts.path;
-        } else {
-          savedTo = writeCaptureFile(`overtake-${tabId}-${Date.now()}.${format}`, bytes);
-        }
-      }
-      return {
-        data: bytes.length <= 4_500_000 ? r.data : undefined,
-        mimeType: `image/${format}`,
-        bytes: bytes.length,
-        savedTo,
-        viewport: { width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight },
-        contentSize: m.cssContentSize,
-        clip,
-        fullPage: !!opts.fullPage,
-        // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it).
-        scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
-      };
     });
+  }
+
+  /** One try: null when the window changed size during it and another try follows. `hiddenFrom`
+   *  keeps when the first try hid the overlay, so a recording leaves out the frames of them all. */
+  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }, tries: { last: boolean; hiddenFrom?: number }) {
+    // Refused before the capture, so a bad path costs nothing; the write checks again.
+    if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
+    const format = opts.format || 'png';
+    const params: Json = { format, ...(format !== 'png' && opts.quality ? { quality: opts.quality } : {}) };
+    let clip: { x: number; y: number; width: number; height: number } | null = null;
+    const m = await this.cdp<{ cssContentSize: { width: number; height: number }; cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number; scale?: number } }>(tabId, 'Page.getLayoutMetrics');
+    if (opts.target) {
+      const r = await this.#resolve(t, opts.target);
+      if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Screenshot target must be an element, not coordinates.');
+      await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: r.node.backendNodeId }, r.node.sessionId).catch(() => {});
+      const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: r.node.backendNodeId }, r.node.sessionId);
+      let quad = q.quads[0];
+      if (r.node.sessionId && r.node.ownerBackendNodeId !== undefined) quad = await this.#frameToRoot(tabId, r.node.sessionId, r.node.ownerBackendNodeId, quad);
+      const xs = [quad[0], quad[2], quad[4], quad[6]];
+      const ys = [quad[1], quad[3], quad[5], quad[7]];
+      let box = { x: Math.min(...xs), y: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
+      // An element in a frame is cut to that frame's viewport, so the capture never shows the
+      // page around the frame (the element can be larger than its frame).
+      const inFrame = await this.#frameClip(tabId, r.node);
+      if (inFrame) {
+        if (inFrame.length < 4) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
+        const [u0, v0, u1, v1] = inFrame;
+        const bw = box.right - box.x, bh = box.bottom - box.y;
+        box = { x: box.x + u0 * bw, y: box.y + v0 * bh, right: box.x + u1 * bw, bottom: box.y + v1 * bh };
+      }
+      // Frames the element's document cannot see (another origin): cut to each enclosing
+      // <iframe> found through CDP.
+      const fid = r.node.frameId ?? (r.node.sessionId ? t.children.get(r.node.sessionId)?.targetId : undefined);
+      if (fid) {
+        for (const o of await this.#frameOwners(t, fid, r.node.sessionId)) {
+          const ob = await this.#ownerBox(t, o);
+          if (!ob) continue;
+          box = { x: Math.max(box.x, ob.x), y: Math.max(box.y, ob.y), right: Math.min(box.right, ob.right), bottom: Math.min(box.bottom, ob.bottom) };
+        }
+        if (box.right <= box.x || box.bottom <= box.y) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
+      }
+      const vp = (await this.cdp<{ cssVisualViewport: { pageX: number; pageY: number } }>(tabId, 'Page.getLayoutMetrics')).cssVisualViewport;
+      clip = { x: box.x + vp.pageX, y: box.y + vp.pageY, width: box.right - box.x, height: box.bottom - box.y };
+      params.captureBeyondViewport = true;
+    } else if (opts.fullPage) {
+      clip = { x: 0, y: 0, width: Math.ceil(m.cssContentSize.width), height: Math.min(Math.ceil(m.cssContentSize.height), 16384) };
+      params.captureBeyondViewport = true;
+    }
+    // CSS pixels by default, the units clicks take: on a HiDPI screen, a zoomed page or a
+    // pinch-zoomed one, a device-pixel image would need every coordinate divided by the
+    // device pixel ratio times the pinch zoom.
+    // The view's size with its scrollbars (cssVisualViewport leaves out classic ones).
+    const dprR = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
+    const [dprV, innerW, innerH] = Array.isArray(dprR?.result.value) ? dprR.result.value : [];
+    const dpr = typeof dprV === 'number' && dprV > 0 ? dprV : 1;
+    const pinch = m.cssVisualViewport.scale && m.cssVisualViewport.scale > 0 ? m.cssVisualViewport.scale : 1;
+    const factor = dpr * pinch;
+    // A capture with a clip comes out at clip size times devicePixelRatio (pinch zoom does not
+    // apply); one without, at the window's device pixels (pinch zoom applies).
+    const clipped = !!clip;
+    const native = clipped ? dpr : factor;
+    // A viewport capture under pinch zoom stays as it is: adding a clip would make Chrome
+    // reset the zoom, changing what the user sees. Its scale then says how to convert.
+    const pinched = !clipped && Math.abs(pinch - 1) > 0.01;
+    const cssScale = !opts.hiDpi && !pinched && Math.abs(native - 1) > 0.01;
+    const emulated = !!t.emulation?.has(METRICS);
+    // Without a known screen ratio, 1: the view then flashes, as before, but the image is right.
+    const screen = emulated ? t.screenDpr ?? 1 : dpr;
+    // For a capture with a clip, or of an emulated device whose pixel ratio is not the screen's
+    // (deviceScaleFactor 1 on a HiDPI screen too), Chrome resizes the page's view in its window
+    // to the size of the image it makes (in screen pixels) and back afterwards: the page flashes
+    // in a corner of the window. A viewport shot therefore keeps the view's size and the
+    // extension scales the image to CSS pixels (up, at a browser zoom below 100%): without a clip
+    // when not emulated, and with a clip at the screen's pixel ratio when emulated (image = clip
+    // x scale x the page's ratio). That clip is the whole view, scrollbars included: one the
+    // width of the view without its scrollbar (a screen with classic scrollbars, a page that is
+    // not emulated as mobile) would still resize the view by the scrollbar's width.
+    let rescale: number | undefined;
+    if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
+      const vv = m.cssVisualViewport;
+      // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
+      // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
+      const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
+      const viewport = { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) };
+      if (emulated) params.clip = { ...viewport, scale: screen / dpr };
+      if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
+      clip = viewport;
+    } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
+    const from = (tries.hiddenFrom ??= Date.now());
+    let r: { data: string; rescaled?: boolean };
+    try {
+      // The image's size in CSS pixels is the view's (innerWidth x innerHeight). The page reports
+      // those rounded down, while the device pixels times the factor can end in a fraction (719
+      // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
+      const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
+      r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}) }, 60_000);
+    } finally {
+      if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
+    }
+    // Only an image of the view itself depends on its size at capture time (a clip carries its
+    // own size).
+    const sized = !opts.target && !opts.fullPage;
+    const after = sized ? await this.cdp<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>(tabId, 'Page.getLayoutMetrics').catch(() => null) : null;
+    const viewportHeld = !after || (after.cssVisualViewport.clientWidth === m.cssVisualViewport.clientWidth && after.cssVisualViewport.clientHeight === m.cssVisualViewport.clientHeight);
+    const bytes = Buffer.from(r.data, 'base64');
+    // Nothing is saved for an image that is taken again.
+    if (!viewportHeld && !tries.last) return null;
+    let savedTo: string | undefined;
+    if (opts.path || bytes.length > 4_500_000) {
+      if (opts.path && isAbsolute(opts.path)) {
+        writeHostFile(opts.path, bytes, !!opts.overwrite);
+        savedTo = opts.path;
+      } else {
+        savedTo = writeCaptureFile(`overtake-${tabId}-${Date.now()}.${format}`, bytes);
+      }
+    }
+    return {
+      data: bytes.length <= 4_500_000 ? r.data : undefined,
+      mimeType: `image/${format}`,
+      bytes: bytes.length,
+      savedTo,
+      viewport: { width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight },
+      contentSize: m.cssContentSize,
+      clip,
+      fullPage: !!opts.fullPage,
+      // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it).
+      scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
+      ...(viewportHeld ? {} : { note: 'The window kept changing size during the capture, so the image may not match the viewport given here. Take it again once the window is still.' }),
+    };
   }
 
   // -------------------------------------------------------------------------
