@@ -2828,6 +2828,19 @@ export class Engine {
 
   async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }) {
     return this.action(tabId, async (t) => {
+      // The view's size is read before the capture. A window that changes size in between (the
+      // "debugging this browser" bar sliding in after the first attach, a window manager settling
+      // a new window) would leave an image that does not match the viewport reported with it:
+      // take it again, now that the size is known to have changed. A few tries, then the last one.
+      for (let attempt = 1; ; attempt++) {
+        const shot = await this.#screenshotOnce(tabId, t, opts, attempt >= 3);
+        if (shot) return shot;
+      }
+    });
+  }
+
+  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }, last: boolean) {
+    {
       // Refused before the capture, so a bad path costs nothing; the write checks again.
       if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
       const format = opts.format || 'png';
@@ -2922,7 +2935,14 @@ export class Engine {
       } finally {
         if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
       }
+      // Only an image of the view itself depends on its size at capture time (a clip carries its
+      // own size).
+      const sized = !opts.target && !opts.fullPage;
+      const after = sized ? await this.cdp<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>(tabId, 'Page.getLayoutMetrics').catch(() => null) : null;
+      const viewportHeld = !after || (after.cssVisualViewport.clientWidth === m.cssVisualViewport.clientWidth && after.cssVisualViewport.clientHeight === m.cssVisualViewport.clientHeight);
       const bytes = Buffer.from(r.data, 'base64');
+      // Nothing is saved for an image that is taken again.
+      if (!viewportHeld && !last) return null;
       let savedTo: string | undefined;
       if (opts.path || bytes.length > 4_500_000) {
         if (opts.path && isAbsolute(opts.path)) {
@@ -2944,7 +2964,7 @@ export class Engine {
         // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it).
         scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
       };
-    });
+    }
   }
 
   // -------------------------------------------------------------------------
