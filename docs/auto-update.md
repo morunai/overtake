@@ -48,7 +48,9 @@ the version in `package.json` (and `extension/manifest.json`, `shared/version.ts
 keeps the three equal). It has four jobs, so that no npm code runs where anything can be signed
 or published:
 
-- **build** (`contents: read`): `npm ci --ignore-scripts`, typecheck, unit tests,
+- **build** (`contents: read`): first checks that the tagged commit is an ancestor of `origin/main`
+  (full checkout, fresh fetch of main, fails closed; an annotated tag is resolved to its commit),
+  then `npm ci --ignore-scripts`, typecheck, unit tests,
   `node scripts/build-release.mjs --out dist/release` (writes `overtake-X.Y.Z.tar.gz`,
   reproducible on one machine: fixed order and mtime, paths relative to the checkout), and
   uploads the tarball as a workflow artifact.
