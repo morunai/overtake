@@ -100,18 +100,52 @@ const FIELD_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', '
 const CONTENT_NAMED = new Set(['button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option', 'treeitem', 'heading', 'checkbox', 'radio', 'switch']);
 const UNINFORMATIVE = new Set(['', 'none', 'presentation', 'generic', 'genericcontainer', 'div', 'section']);
 
+/** Whether a match's name comes from its content, so what is inside it must be checked
+ *  before the name is shown (see holdsField). */
+export function namedFromContent(n: AXNode): boolean {
+  const role = str(n.role).toLowerCase();
+  return CONTENT_NAMED.has(role) && (n.name?.sources ?? []).some((s) => !s.superseded && s.value?.value && s.type === 'contents');
+}
+
+export interface DomNode { nodeName?: string; attributes?: string[]; childNodeCount?: number; children?: DomNode[]; shadowRoots?: DomNode[]; contentDocument?: DomNode; templateContent?: DomNode }
+
+/** Whether an element (a DOM.describeNode tree with depth and pierce, shadow roots and frames
+ *  included) is, or holds, a form field or an editable element: true when it does, and also
+ *  when that cannot be ruled out (the tree is cut short, or a frame is not visible in it). */
+export function holdsField(root: DomNode, maxNodes = 400): boolean {
+  let seen = 0;
+  const walk = (n: DomNode): boolean => {
+    if (++seen > maxNodes) return true;
+    const name = (n.nodeName || '').toLowerCase();
+    if (['input', 'textarea', 'select', 'iframe', 'frame', 'object', 'embed'].includes(name) && !(n.contentDocument && (name === 'iframe' || name === 'frame'))) return true;
+    const a = n.attributes ?? [];
+    for (let i = 0; i + 1 < a.length; i += 2) {
+      const k = a[i].toLowerCase();
+      if (k === 'contenteditable' && a[i + 1].toLowerCase() !== 'false') return true;
+      if (k === 'role' && /^(textbox|searchbox|combobox|spinbutton|slider|listbox)$/i.test(a[i + 1].trim())) return true;
+    }
+    const kids = [...(n.children ?? []), ...(n.shadowRoots ?? []), ...(n.contentDocument ? [n.contentDocument] : []), ...(n.templateContent ? [n.templateContent] : [])];
+    // Children the tree does not show (cut by depth) are unknown.
+    if ((n.childNodeCount ?? 0) > (n.children?.length ?? 0)) return true;
+    return kids.some(walk);
+  };
+  return walk(root);
+}
+
 /** Role and name of a match, for an ambiguity error, from its accessibility node: never more
  *  than a snapshot line shows for it. A field is named only by a label (never by its title,
  *  placeholder or content, which can mirror its value) and never by its value; a container
  *  named from its content gives only its role (or tag). The role is validated, and the name
  *  has control and bidirectional characters removed: both are page-controlled. */
-export function describeMatch(n: AXNode, tag: string): { role: string; name: string } {
+export function describeMatch(n: AXNode, tag: string, holdsField = true): { role: string; name: string } {
   const safeTag = /^[a-z][a-z0-9-]{0,23}$/.test(tag) ? tag : 'element';
   let role = str(n.role).toLowerCase();
   if (UNINFORMATIVE.has(role) || !/^[a-z0-9-]{1,24}$/.test(role)) role = safeTag;
   const src = (n.name?.sources ?? []).find((s) => !s.superseded && s.value?.value);
   let name = n.ignored ? '' : str(n.name);
-  if (src?.type === 'contents' && !CONTENT_NAMED.has(role)) name = '';
+  // A name from content includes the text of any field or editable inside: unless that is
+  // ruled out (holdsField false), give only the role.
+  if (src?.type === 'contents' && (!CONTENT_NAMED.has(role) || holdsField)) name = '';
   if (FIELD_ROLES.has(role) || (['input', 'textarea', 'select'].includes(tag) && !['button', 'checkbox', 'radio', 'switch'].includes(role))) {
     const label = src && (src.type === 'relatedElement' || (src.type === 'attribute' && src.attribute === 'aria-label'));
     if (!label || name === str(n.value)) name = '';

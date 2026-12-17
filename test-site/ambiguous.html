@@ -19,6 +19,13 @@
   <input type="text" class="mirror" title="mirror-secret-value" value="mirror-secret-value">
   <div class="wrap"><div contenteditable="true">draft-secret-words</div></div>
   <div class="wrap"><div contenteditable="true">draft-secret-words</div></div>
+  <div role="button" class="wb" tabindex="0">Edit <span contenteditable="true">wrapped-draft-text</span></div>
+  <div role="button" class="wb" tabindex="0">Edit <span contenteditable="true">wrapped-draft-text</span></div>
+  <div role="link" class="wl" tabindex="0">Name <input value="wrapped-input-value"></div>
+  <div role="link" class="wl" tabindex="0">Name <input value="wrapped-input-value"></div>
+  <div role="tab" class="wsr" tabindex="0"></div>
+  <div role="tab" class="wsr" tabindex="0"></div>
+  <script>for (const e of document.querySelectorAll('.wsr')) e.attachShadow({ mode: 'open' }).innerHTML = 'Tab <span contenteditable="true">shadow-draft-text</span>';</script>
   <div id="host"></div>
   <iframe id="inner" srcdoc="<button class=dup onclick=&quot;parent.document.body.dataset.picked='frame-a'&quot;>Frame dup</button><button class=dup onclick=&quot;parent.document.body.dataset.picked='frame-b'&quot;>Frame dup</button>"></iframe>
   <script>

@@ -346,6 +346,14 @@ test('an ambiguous target lists a few matches with refs that work, and no secret
   assert.equal(code(wrap), 'ELEMENT_AMBIGUOUS');
   assert.match((wrap as Error).message, /@\d+ div[;.]/);
   assert.ok(!(wrap as Error).message.includes('draft-secret-words'), (wrap as Error).message);
+  // A button, link or tab named from its content holds the text of a field or editor inside it
+  // (in a shadow root too): the error gives only the role, where a snapshot would print the text.
+  for (const [sel, role, leak] of [['.wb', 'button', 'wrapped-draft-text'], ['.wl', 'link', 'wrapped-input-value'], ['.wsr', 'tab', 'shadow-draft-text']]) {
+    const e = await click(sel).then(() => null, (x: Error) => x);
+    assert.equal(code(e), 'ELEMENT_AMBIGUOUS', sel);
+    assert.match((e as Error).message, new RegExp(`@\\d+ ${role}[;.]`), (e as Error).message);
+    assert.ok(!(e as Error).message.includes(leak), (e as Error).message);
+  }
 });
 
 const frameHits = async () => {

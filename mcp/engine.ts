@@ -8,7 +8,7 @@ import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
-import { buildSnapshot, describeMatch, frameKey, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
+import { buildSnapshot, describeMatch, frameKey, holdsField, namedFromContent, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSummary } from '../shared/protocol.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
@@ -1903,7 +1903,8 @@ export class Engine {
 
   /** An ambiguous finder result (an array: the count, then the first few matches) read into its
    *  count, with those matches described (backend node ids, in `sid`'s session) added to
-   *  `cands` up to the listing limit (none when `where` is null: a match no ref could reach). Frees everything the finder made in its object group. */
+   *  `cands` up to the listing limit (none when `where` is null: a match no ref could reach).
+   *  Frees everything the finder made in its object group. */
   async #readAmbiguous(t: TabState, arrayId: string, sid: string | undefined, group: string, where: Partial<Cand> | null, cands: Cand[]): Promise<number> {
     const tabId = t.tabId;
     try {
@@ -1937,7 +1938,16 @@ export class Engine {
       try {
         const ax = await this.cdp<{ nodes: AXNode[] }>(t.tabId, 'Accessibility.getPartialAXTree', { backendNodeId: c.backendNodeId, fetchRelatives: false }, c.sessionId, left);
         const n = ax.nodes.find((x) => x.backendDOMNodeId === c.backendNodeId) ?? ax.nodes[0];
-        if (n) items.push({ c, ...describeMatch(n, c.tag) });
+        if (n) {
+          // A name from content includes any field or editable inside: look at what is inside
+          // (from the DOM tree, not page script); if that cannot be told, the name is dropped.
+          let holds = true;
+          if (namedFromContent(n)) {
+            const d = await this.cdp<{ node: DomNode }>(t.tabId, 'DOM.describeNode', { backendNodeId: c.backendNodeId, depth: 6, pierce: true }, c.sessionId, Math.max(deadline - Date.now(), 1)).catch(() => null);
+            holds = !d || holdsField(d.node);
+          }
+          items.push({ c, ...describeMatch(n, c.tag, holds) });
+        }
       } catch {
         // skipped; it stays in the count
       }
