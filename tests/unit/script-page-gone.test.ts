@@ -77,8 +77,8 @@ test('TAB_NOT_IN_SPACE from the extension is returned as it is (the tab may have
 });
 
 test('the page answers, then the debugger ends with target_closed, then the close event: TAB_CLOSED', async (t) => {
-  // Answer at 5 ms, detach at 30 ms, close event at 80 ms.
-  const { engine } = setup({ probe: async () => { await sleep(5); return page(); }, onScript: (c) => { later(30, () => detach(c)); later(80, () => closeEvent(c)); } });
+  // Answer at 5 ms, detach at 30 ms, close event after the settle time: only the hint holds the answer.
+  const { engine } = setup({ probe: async () => { await sleep(5); return page(); }, onScript: (c) => { later(30, () => detach(c)); later(700, () => closeEvent(c)); } });
   const { e } = await failure(t, engine);
   assert.ok(isClosed(e) && /closed by the user/.test(e.message), e.message);
 });
@@ -102,7 +102,7 @@ test('detach with target_closed, the tab refuses the debugger but exists: a navi
     const { engine } = setup({ probe: () => new OvertakeError(code, 'Chrome does not allow extensions to debug this page.'), onScript: (c) => later(10, () => detach(c)) });
     const { e, ms } = await failure(t, engine);
     assert.equal(e.code, ErrorCode.PAGE_NAVIGATED, code);
-    assert.ok(ms < 6000);
+    assert.ok(ms < 1500, `answered in ${ms} ms, not at the deadline`);
     t.mock.timers.reset();
   }
 });
@@ -132,6 +132,13 @@ test('a plain navigation under a script stays PAGE_NAVIGATED with the new locati
   assert.equal(e.code, ErrorCode.PAGE_NAVIGATED);
   assert.match(e.message, /example\.test/);
   assert.ok(ms >= 300 && ms < 1000, `${ms} ms`);
+});
+
+test('no probe is left over after the page answered (it could swallow a later LOCAL_FILE notice)', async (t) => {
+  let probes = 0;
+  const { engine } = setup({ probe: () => { probes++; return page(); } });
+  assert.equal((await failure(t, engine)).e.code, ErrorCode.PAGE_NAVIGATED);
+  assert.equal(probes, 1);
 });
 
 test('a page that never answers is PAGE_NAVIGATED at the one deadline, and no probe starts that cannot finish before it', async (t) => {

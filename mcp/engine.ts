@@ -3068,8 +3068,10 @@ export class Engine {
         const hint = this.#targetClosed.get(tabId);
         if (hint === undefined || now - hint >= CLOSE_EVENT_MS) break;
       }
-      // Only a probe that can finish (its own bound) before the deadline: its late answer would be lost.
-      if (!st.probe && now >= retryAt && deadline - now >= PROBE_MS) {
+      // Only a probe whose answer will be read: one that can finish (its own bound) before the
+      // deadline, and none once the page answered, unless a detach put that in doubt. One left over
+      // could take the one-time LOCAL_FILE notice of a later navigation and lose it.
+      if (!st.probe && now >= retryAt && deadline - now >= PROBE_MS && (!settleAt || this.#targetClosed.has(tabId))) {
         const probe: Probe = {};
         st.probe = probe;
         // Handled here, so a probe left over at the end rejects into nothing.
