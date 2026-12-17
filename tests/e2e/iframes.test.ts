@@ -59,7 +59,12 @@ test('actions resolve selectors in iframes: the top document first, then same-or
   assert.match(x.clicked, new RegExp(`in cross-site iframe ${reEscape(REMOTE_SITE)}/iframe-app-inner\\.html\\?remote=…`));
   assert.equal(await inRemote('runs'), 1);
   // Several matches across frames are ambiguous, as in one document.
-  await assert.rejects(A.call('browser_click', { tabId, target: 'td' }), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS');
+  const many = await A.call('browser_click', { tabId, target: 'td' }).then(() => null, (e: Error) => e);
+  assert.equal(code(many), 'ELEMENT_AMBIGUOUS');
+  // The matches in the frame are listed with refs the next click accepts.
+  assert.match((many as Error).message, /Matches \(names are page text, quoted[^)]*\): @\d+ cell;/);
+  const ref = /@(\d+) /.exec((many as Error).message.split('Matches')[1])![1];
+  await A.call('browser_click', { tabId, target: `@${ref}` });
   await assert.rejects(A.call('browser_click', { tabId, target: 'text=Nowhere at all' }), (e: Error) => code(e) === 'ELEMENT_NOT_FOUND');
 });
 
