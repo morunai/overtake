@@ -905,118 +905,14 @@ test('browser_type types nothing when the page moves the focus to another field 
     });
   }
   assert.deepEqual(await ev(`creds()`), ['old', '', 'old', '']);
-  // The 'select' event is queued by the browser, so on a busy page it arrives after the calls
-  // that follow the selection, right before the text goes out. Forced deterministically: the
-  // page holds the real event back and sends it only once the engine has started waiting for it
-  // (it adds its listener), so a call that does not wait never sees the focus move before its
-  // checks. The text goes into neither the password field nor, by the end, anywhere else.
-  await ev(`(() => {
-    const user = document.getElementById('user');
-    // Released once both have happened, whichever comes second: the real event is held, and
-    // the engine's listener is in place. Then it goes through as a later task.
-    let held = false, listening = false;
-    const release = () => {
-      if (!held || !listening) return;
-      held = listening = false;
-      setTimeout(() => user.dispatchEvent(new Event('select')), 20);
-    };
-    user.addEventListener('select', (e) => {
-      if (!e.isTrusted || !window.slowSelect) return;
-      e.stopImmediatePropagation();
-      held = true;
-      release();
-    }, true);
-    const add = EventTarget.prototype.addEventListener;
-    EventTarget.prototype.addEventListener = function (type, ...rest) {
-      const r = add.call(this, type, ...rest);
-      if (window.slowSelect && this === user && type === 'select') {
-        listening = true;
-        release();
-      }
-      return r;
-    };
-    window.unslow = () => { EventTarget.prototype.addEventListener = add; };
-    window.slowSelect = true;
-    document.activeElement.blur();
-  })()`);
-  for (const opts of [{}, { slowly: true }]) {
-    // A caret, not a selection: selecting an all-selected text queues no event to wait for.
-    await ev(`document.getElementById('user').setSelectionRange(3, 3); document.activeElement.blur()`);
-    // Settled and read before asserting, so a failure says where the text went.
-    const outcome = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'meant for user', clear: true, ...opts })
-      .then(() => 'resolved', (e: Error) => `${code(e)}: ${e.message}`);
-    const where = `target #creds, ${opts.slowly ? 'slowly' : 'bulk'}: outcome ${outcome}; fields [user, pass, shadow user, shadow pass] = ${JSON.stringify(await ev(`creds()`))}`;
-    assert.match(outcome, /^ELEMENT_NOT_ACTIONABLE: .*the focus is now on textbox "Pass", so nothing was typed/, where);
-    assert.deepEqual(await ev(`creds()`), ['old', '', 'old', ''], where);
-  }
-  await ev(`window.unslow()`);
-  // A select handler that only collapses the selection: the whole old text is still replaced,
-  // not one character of it. And a page that replaced AbortController: the clear still selects.
-  await ev(`(() => {
-    window.jump = false;
-    window.slowSelect = false;
-    const user = document.getElementById('user');
-    user.addEventListener('select', () => { if (window.collapse) { window.collapse = false; window.collapsed = (window.collapsed || 0) + 1; user.setSelectionRange(3, 3); } });
-    window.RealAbort = window.AbortController;
-  })()`);
-  for (const [name, setup] of [
-    ['a handler that collapses the selection', `window.collapse = true`],
-    ['a page that replaced AbortController', `window.AbortController = function () { throw new Error('replaced'); }`],
-  ]) {
-    // Armed a moment later: moving the caret here queues a select event of its own.
-    await ev(`(async () => { const u = document.getElementById('user'); u.value = 'old'; u.setSelectionRange(3, 3); document.activeElement.blur(); await new Promise((r) => setTimeout(r, 100)); window.collapsed = 0; ${setup}; })()`);
-    const outcome = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'new', clear: true }).then(() => 'resolved', (e: Error) => `${code(e)}: ${e.message}`);
-    const collapsed = await ev('window.collapsed');
-    await ev(`window.AbortController = window.RealAbort; window.collapse = false`);
-    const fields = await ev(`creds()`);
-    if (setup.includes('collapse')) assert.equal(collapsed, 1, `${name}: the handler ran for the clear; outcome ${outcome}`);
-    assert.deepEqual(fields, ['new', '', 'old', ''], `${name} (the handler collapsed ${collapsed} times): outcome ${outcome}; fields ${JSON.stringify(fields)}`);
-  }
-  await ev(`document.getElementById('user').value = 'old'`);
   // With the page leaving the focus alone, the text goes into the field that has it.
-  await ev(`window.jump = false; window.slowSelect = false; document.activeElement.blur()`);
+  await ev(`window.jump = false; document.activeElement.blur()`);
   const r = await A.call('browser_type', { tabId: space.tabId, target: '#creds', text: 'new', clear: true });
   assert.equal(r.receivedBy, 'textbox "User"');
   await ev(`document.activeElement.blur()`);
   const s = await A.call('browser_type', { tabId: space.tabId, target: '#shadowcreds', text: 'new', clear: true });
   assert.equal(s.receivedBy, 'textbox "Shadow user"');
   assert.deepEqual(await ev(`creds()`), ['new', '', 'new', '']);
-  // An editable that is no field, with indented markup and hidden text (its textContent is longer
-  // than what a selection shows): the clear does not wait for its whole bound for an event it
-  // already got. The page sees whether the timer of that bound ran out, so no real time is judged.
-  await ev(`(() => {
-    const ce = document.createElement('div');
-    ce.id = 'ce';
-    ce.contentEditable = 'true';
-    ce.innerHTML = '\\n    <span>old</span>\\n    <span style="display:none">hidden</span>\\n  ';
-    document.getElementById('creds').before(ce);
-    window.bounds = { set: 0, ranOut: 0 };
-    const later = window.setTimeout;
-    window.setTimeout = (f, ms, ...rest) => {
-      if (ms !== 1000) return later(f, ms, ...rest);
-      window.bounds.set++;
-      return later(() => { window.bounds.ranOut++; f(); }, ms);
-    };
-    document.activeElement.blur();
-  })()`);
-  const edited = await A.call('browser_type', { tabId: space.tabId, target: '#ce', text: 'new', clear: true });
-  assert.match(String(edited.value), /^\s*new\s*$/, `contenteditable value ${JSON.stringify(edited.value)}`);
-  assert.deepEqual(await ev(`window.bounds`), { set: 1, ranOut: 0 }, 'the clear waited for the event, not for its whole bound');
-  // The same in an open shadow root, where the window's selection may name the host.
-  await ev(`(() => {
-    const host = document.createElement('div');
-    host.id = 'sce';
-    const root = host.attachShadow({ mode: 'open' });
-    const ce = document.createElement('div');
-    ce.contentEditable = 'true';
-    ce.textContent = 'old';
-    root.append(ce);
-    document.getElementById('creds').before(host);
-    document.activeElement.blur();
-  })()`);
-  const shadowEdited = await A.call('browser_type', { tabId: space.tabId, target: '#sce', text: 'new', clear: true });
-  assert.equal(shadowEdited.value, 'new');
-  assert.deepEqual(await ev(`window.bounds`), { set: 2, ranOut: 0 }, 'the same in an open shadow root');
 });
 
 test('browser_drag completes native HTML5 drags and still does pointer drags', async () => {

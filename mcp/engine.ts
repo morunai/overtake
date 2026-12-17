@@ -433,7 +433,7 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
         }
         break;
       }
-      if (!e) return { result: op.startsWith('clear') ? false : null };
+      if (!e) return { result: op === 'clear' ? false : null };
       const d = e.ownerDocument;
       if (op === 'describe') {
         if (e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: null };
@@ -449,73 +449,22 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
       const editable = field || (e as HTMLElement).isContentEditable;
       // Not a text field: focus may be past a closed shadow root this document cannot follow
       // (an iframe inside it, say), so let the caller ask the other documents too.
-      if (!editable || e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: op.startsWith('clear') ? false : null };
+      if (!editable || e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: op === 'clear' ? false : null };
       if (op === 'secret') {
         const names = ['type', 'name', 'id', 'autocomplete', 'aria-label', 'placeholder'].map((a) => e!.getAttribute(a) || '');
         names.push(...Array.from((e as HTMLInputElement).labels || [], (l) => l.textContent || ''));
         return { result: names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
       }
-      if (op === 'clear' || op === 'clear-after-select') {
-        const selectAll = () => {
-          if (field) (e as HTMLInputElement).select();
-          else {
-            const r = d.createRange();
-            r.selectNodeContents(e!);
-            const s = d.defaultView!.getSelection()!;
-            s.removeAllRanges();
-            s.addRange(r);
-          }
-        };
-        const input = e as HTMLInputElement;
-        // A selection inside this element, as far as the API tells.
-        const inside = () => {
+      if (op === 'clear') {
+        if (field) (e as HTMLInputElement).select();
+        else {
+          const r = d.createRange();
+          r.selectNodeContents(e);
           const s = d.defaultView!.getSelection()!;
-          return s.rangeCount > 0 && e!.contains(s.getRangeAt(0).startContainer);
-        };
-        // Whether a page's handler left the selection broken: no longer all of a field's text,
-        // or collapsed, or gone from the element.
-        const broken = () => {
-          if (field) return typeof input.selectionStart === 'number' && !(input.selectionStart === 0 && input.selectionEnd === input.value.length);
-          const s = d.defaultView!.getSelection()!;
-          return !inside() || s.isCollapsed;
-        };
-        // 'clear-after-select': the page's handlers for the selection run in a task the browser
-        // queues, not inside this call (a 'select' handler that moves the focus, say). Answer
-        // only after it ran, so the focus checks that follow see where the page put the focus.
-        // Only for a caller that guards its later steps with such a check; plain 'clear' is as
-        // it was. Nothing is waited for when no event can come: an empty field, a text that is
-        // all selected already, a type that fires no select event. KNOWN LIMIT: the wait is
-        // bounded and goes on when it runs out (a page may stop the event, and must keep
-        // working), so a handler later than the bound can still act after the last check.
-        const silent = field && /^(date|time|month|week|datetime-local|color|range)$/.test(input.type);
-        const selected = field && input.value !== '' && typeof input.selectionStart === 'number' && !broken();
-        if (op !== 'clear-after-select' || silent || selected || (field ? input.value === '' : (e.textContent ?? '') === '')) {
-          selectAll();
-          return { result: true };
+          s.removeAllRanges();
+          s.addRange(r);
         }
-        let off = () => {};
-        const seen = new Promise<void>((done) => {
-          const finish = () => { clearTimeout(timer); off(); done(); };
-          const timer = setTimeout(finish, 1000);
-          // Another task after the event, so that every listener of the same dispatch has run.
-          const after = () => { clearTimeout(timer); setTimeout(finish, 0); };
-          // For an editable that is no field: the selection just made, inside this element.
-          const handler = field ? after : () => { if (inside()) after(); };
-          const on: EventTarget = field ? e! : d;
-          const type = field ? 'select' : 'selectionchange';
-          try {
-            on.addEventListener(type, handler);
-            off = () => on.removeEventListener(type, handler);
-          } catch { finish(); }
-        });
-        // The selection comes first, whatever the waiting does.
-        selectAll();
-        return seen.then(() => {
-          // A handler that only collapsed the selection must not turn the clear into one
-          // Backspace: select once more, without waiting again.
-          if (broken() && (e!.getRootNode() as Document | ShadowRoot).activeElement === e) selectAll();
-          return { result: true };
-        });
+        return { result: true };
       }
       if (field && (e as HTMLInputElement).type === 'password') return { result: `(password, ${(e as HTMLInputElement).value.length} chars)` };
       const v = field ? (e as HTMLInputElement).value : (e as HTMLElement).innerText;
@@ -2865,10 +2814,7 @@ export class Engine {
       }
       const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
-      // The wait for the page's select handlers only where the steps that follow are guarded by the
-      // focus check (a target that holds the focus); otherwise the clear is as it was.
-      const guarded = !!(held && field && focusedNodeId !== null);
-      const clearSteps: InputStep[] = opts.clear && (await this.#onFocused(t, guarded ? 'clear-after-select' : 'clear')) ? chordSteps('Backspace') : [];
+      const clearSteps: InputStep[] = opts.clear && (await this.#onFocused(t, 'clear')) ? chordSteps('Backspace') : [];
       const textSteps: InputStep[] = opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [];
       // The page can still move the focus after the check above (on a timer, in an effect after a
       // re-render, in a select handler): the extension checks again right before the clearing
@@ -2970,11 +2916,11 @@ export class Engine {
 
   /** Run FOCUSED_OP where focus is: the page (with its same-origin iframes), or the cross-site
    *  iframe that has focus. */
-  async #onFocused(t: TabState, op: 'clear' | 'clear-after-select' | 'value' | 'secret' | 'describe'): Promise<unknown> {
+  async #onFocused(t: TabState, op: 'clear' | 'value' | 'secret' | 'describe'): Promise<unknown> {
     type R = { result: { value?: { remote?: boolean; result?: unknown } } };
     const call = `(${FOCUSED_OP})(${JSON.stringify(op)}${op === 'describe' ? `, ${NAME_FN}` : ''})`;
     const run = (sid?: string, guard = '') => this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-      expression: `(() => { ${guard} return ${call}; })()`, returnByValue: true, ...(op === 'clear-after-select' ? { awaitPromise: true } : {}),
+      expression: `(() => { ${guard} return ${call}; })()`, returnByValue: true,
     }, sid).catch(() => null);
     const top = (await run())?.result.value;
     if (!top?.remote) return top?.result ?? null;
@@ -2984,7 +2930,7 @@ export class Engine {
     // focused frame have focus too, and answer remote.
     for (const o of this.#otherDocs(t)) {
       const r = await this.cdp<R>(t.tabId, 'Runtime.evaluate', {
-        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return ${call}; })()`, returnByValue: true, ...(op === 'clear-after-select' ? { awaitPromise: true } : {}), ...(o.contextId ? { contextId: o.contextId } : {}),
+        expression: `(() => { if (!document.hasFocus()${o.guard ? ` || (${REACHABLE_FROM_TOP})` : ''}) return { away: true }; return ${call}; })()`, returnByValue: true, ...(o.contextId ? { contextId: o.contextId } : {}),
       }, o.sid).catch(() => null);
       const v = r?.result.value as { remote?: boolean; result?: unknown; away?: boolean } | undefined;
       if (v && !v.away && !v.remote) return v.result ?? null;
