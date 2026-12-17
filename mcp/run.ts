@@ -210,7 +210,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     select: (target: string, values: string | string[], opts: Opts) => acting(() => engine.select(tabId, need('select', target), values, opts ?? {})),
     press: (keys: string, opts: Opts) => acting(() => engine.press(tabId, keys, Number(opts?.repeat ?? 1))),
     hover: (target: string, opts: Opts) => acting(() => engine.hover(tabId, need('hover', target), opts?.label as string | undefined)),
-    scroll: (opts: Opts) => acting(() => engine.scroll(tabId, { dx: 0, dy: 600, ...opts, ...(opts?.target === undefined ? {} : { target: need('scroll', opts.target) }) })),
+    scroll: (opts: Opts) => acting(() => engine.scroll(tabId, { dx: 0, dy: 600, ...opts, target: need('scroll', opts?.target, 'target', true) ?? undefined })),
     drag: (from: string, to: string, opts: Opts) => acting(() => engine.drag(tabId, need('drag', from, 'from target'), need('drag', to, 'to target'), opts?.label as string | undefined)),
     upload: (target: string, files: string[]) => acting(() => engine.upload(tabId, need('upload', target), files)),
     dialog: (accept: boolean, promptText?: string) => engine.dialog(tabId, !!accept, promptText),
@@ -218,9 +218,11 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     reload: (opts: Opts) => acting(() => engine.reload(tabId, opts ?? {})),
     wait: (cond: unknown) => {
       if (typeof cond === 'number') return engine.wait(tabId, { delayMs: cond });
-      if (typeof cond === 'string') return engine.wait(tabId, { selector: cond, state: 'visible' });
+      if (typeof cond === 'string') return engine.wait(tabId, { selector: need('wait', cond, 'selector'), state: 'visible' });
       if (!cond || typeof cond !== 'object') throw new OvertakeError(ErrorCode.BAD_REQUEST, 'wait takes a selector string, a number of ms, or a condition object.');
-      return engine.wait(tabId, cond as Parameters<Engine['wait']>[1]);
+      const c = cond as Parameters<Engine['wait']>[1];
+      if (c.selector !== undefined && c.selector !== null) need('wait', c.selector, 'selector');
+      return engine.wait(tabId, c.selector === null ? { ...c, selector: undefined } : c);
     },
     sleep: (ms: number) => engine.wait(tabId, { delayMs: Math.max(0, Number(ms) || 0) }),
     snapshot: async (opts: Opts) => {

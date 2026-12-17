@@ -449,7 +449,7 @@ test('a script stuck in a loop dies with a server that is killed hard', async ()
 test('a missing or wrong-typed target fails with a plain message before reaching the engine', async () => {
   let reached = 0;
   const hit = async () => (reached++, {});
-  const engine = fakeEngine({ click: hit, type: hit, select: hit, hover: hit, drag: hit, upload: hit, scroll: hit });
+  const engine = fakeEngine({ click: hit, wait: hit, type: hit, select: hit, hover: hit, drag: hit, upload: hit, scroll: hit });
   const calls = (op: string) => ['null', 'undefined', "''", "'  '", '5', '{}', '[]'].map((v) => [op, v] as const);
   const cases = [
     ...calls('click').map(([, v]) => [`click(${v})`, 'click']),
@@ -462,18 +462,18 @@ test('a missing or wrong-typed target fails with a plain message before reaching
     ["type(5, 'x')", 'type'],
     ["type({}, 'x')", 'type'],
     ["type('', 'x')", 'type'],
-    ['scroll({ target: null })', 'scroll'],
     ["scroll({ target: '' })", 'scroll'],
   ];
+  cases.push(["wait({ selector: 5 })", 'wait'], ["wait({ selector: '' })", 'wait'], ["wait({ selector: {} })", 'wait'], ["wait('')", 'wait']);
   for (const [code, op] of cases) {
     const r = await runScript(engine, fakeClient, { tabId: 1, code: `await ${code};`, filename: 'a.js', timeoutMs: 20000, maxSteps: 50 });
     assert.equal(r.ok, false, code);
     assert.equal(r.error?.code, 'BAD_REQUEST', code);
-    assert.match(r.error?.message ?? '', new RegExp(`^${op}\\(\\) needs a .*target`), code);
+    assert.match(r.error?.message ?? '', new RegExp(`^${op}\\(\\) needs a .*(target|selector)`), code);
   }
   assert.equal(reached, 0);
   // Allowed: type with no target types into the focused element; scroll without a target.
-  const ok = await runScript(engine, fakeClient, { tabId: 1, code: `await type(null, 'x'); await type(undefined, 'x'); await scroll({}); await click('#a');`, filename: 'a.js', timeoutMs: 20000, maxSteps: 50 });
+  const ok = await runScript(engine, fakeClient, { tabId: 1, code: `await type(null, 'x'); await type(undefined, 'x'); await scroll({}); await scroll({ target: null }); await wait({ selector: null, delayMs: 1 }); await click('#a');`, filename: 'a.js', timeoutMs: 20000, maxSteps: 50 });
   assert.equal(ok.ok, true, JSON.stringify(ok.error));
-  assert.equal(reached, 4);
+  assert.equal(reached, 6);
 });
