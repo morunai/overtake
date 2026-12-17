@@ -1,6 +1,6 @@
 // A script's page went away under browser_evaluate: the agent is told what happened to it
 // (tab closed, local file stopped, or a navigation), whichever signal reaches the engine first.
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { Engine } from '../../mcp/engine.ts';
@@ -38,81 +38,109 @@ function setup(opts: { probe: (n: number) => Promise<unknown> | unknown; onScrip
 const later = (ms: number, fn: () => void) => { setTimeout(fn, ms); };
 const closeEvent = (client: EventEmitter, reason = 'Tab 7 was closed by the user.') => client.emit('event', { type: 'tab-closed', tabId: 7, spaceId: 1, code: ErrorCode.TAB_CLOSED, reason });
 const detach = (client: EventEmitter, reason = 'target_closed') => client.emit('event', { type: 'debugger-detached', tabId: 7, reason });
+const attached = (client: EventEmitter) => client.emit('event', { type: 'debugger-attached', tabId: 7 });
 const isClosed = (e: OvertakeError) => e.code === ErrorCode.TAB_CLOSED;
-/** Rejects with the error, and how long it took. */
-async function failure(engine: Engine): Promise<{ e: OvertakeError; ms: number }> {
+const tabMissing = () => new OvertakeError(ErrorCode.TAB_NOT_FOUND, 'Tab 7 does not exist.');
+
+/** Runs the script on virtual time (the engine's clock and timers are faked, so the order of
+ *  events and the bounds are exact on any host). Rejects with the error and the virtual ms it took. */
+async function failure(t: TestContext, engine: Engine): Promise<{ e: OvertakeError; ms: number }> {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const t0 = Date.now();
-  try {
-    await engine.evaluate(7, 'await 1');
-  } catch (e) {
-    return { e: e as OvertakeError, ms: Date.now() - t0 };
+  let result: { e: OvertakeError } | undefined;
+  engine.evaluate(7, 'await 1').then(() => { throw new Error('evaluate did not fail'); }, (e) => { result = { e }; });
+  for (let i = 0; i < 2000 && !result; i++) {
+    for (let k = 0; k < 20; k++) await new Promise((r) => setImmediate(r));
+    t.mock.timers.tick(5);
   }
-  throw new Error('evaluate did not fail');
+  assert.ok(result, 'evaluate did not finish');
+  return { e: result.e, ms: Date.now() - t0 };
 }
 
-test('the close event arriving while the probe fails gives TAB_CLOSED with its reason', async () => {
-  const { engine } = setup({ probe: async () => { await sleep(50); return cdpError('No tab with given id'); }, onScript: (c) => later(20, () => closeEvent(c)) });
-  const { e } = await failure(engine);
+test('the close event arriving while the probe fails gives TAB_CLOSED with its reason', async (t) => {
+  const { engine } = setup({ probe: async () => { await sleep(50); return cdpError('busy'); }, onScript: (c) => later(20, () => closeEvent(c)) });
+  const { e } = await failure(t, engine);
   assert.ok(isClosed(e) && /closed by the user/.test(e.message), e.message);
 });
 
-test('the extension answering that the tab is gone is TAB_CLOSED', async () => {
-  for (const code of [ErrorCode.TAB_NOT_IN_SPACE, ErrorCode.TAB_CLOSED]) {
-    const { engine } = setup({ probe: () => new OvertakeError(code, 'Tab 7 is not in any agent Space.') });
-    assert.ok(isClosed((await failure(engine)).e), code);
+test('a tab that does not exist, as the probe finds it, is TAB_CLOSED', async (t) => {
+  for (const err of [tabMissing(), cdpError('Runtime.evaluate: No tab with given id 7')]) {
+    const { engine } = setup({ probe: () => err });
+    assert.ok(isClosed((await failure(t, engine)).e), err.message);
+    t.mock.timers.reset();
   }
 });
 
-test('detach with target_closed, a probe that was answered, then the close event: TAB_CLOSED', async () => {
-  // The review's ordering: the page answered, then the detach and the close event came.
-  const { engine } = setup({ probe: async () => { await sleep(30); return page(); }, onScript: (c) => { later(10, () => detach(c)); later(80, () => closeEvent(c)); } });
-  const { e } = await failure(engine);
+test('TAB_NOT_IN_SPACE from the extension is returned as it is (the tab may have left the Space alive)', async (t) => {
+  const { engine } = setup({ probe: () => new OvertakeError(ErrorCode.TAB_NOT_IN_SPACE, 'Tab 7 is not in any agent Space.') });
+  assert.equal((await failure(t, engine)).e.code, ErrorCode.TAB_NOT_IN_SPACE);
+});
+
+test('the page answers, then the debugger ends with target_closed, then the close event: TAB_CLOSED', async (t) => {
+  // Answer at 5 ms, detach at 30 ms, close event at 80 ms.
+  const { engine } = setup({ probe: async () => { await sleep(5); return page(); }, onScript: (c) => { later(30, () => detach(c)); later(80, () => closeEvent(c)); } });
+  const { e } = await failure(t, engine);
   assert.ok(isClosed(e) && /closed by the user/.test(e.message), e.message);
 });
 
-test('detach with target_closed and no close event: TAB_CLOSED after a short bound', async () => {
-  const { engine } = setup({ probe: () => cdpError('No tab with given id'), onScript: (c) => later(10, () => detach(c)) });
-  const { e, ms } = await failure(engine);
+test('detach first, a probe started after it answers, the close event much later: TAB_CLOSED', async (t) => {
+  const { engine } = setup({ probe: async () => page('https://example.test/next'), onScript: (c) => { later(10, () => detach(c)); later(150, () => closeEvent(c)); } });
+  const { e } = await failure(t, engine);
+  assert.ok(isClosed(e) && /closed by the user/.test(e.message), e.message);
+});
+
+test('detach with target_closed and no close event: TAB_CLOSED once the tab is found missing, within a bound', async (t) => {
+  const { engine } = setup({ probe: () => tabMissing(), onScript: (c) => later(10, () => detach(c)) });
+  const { e, ms } = await failure(t, engine);
   assert.ok(isClosed(e));
   assert.ok(ms < 3000, `answered in ${ms} ms`);
 });
 
-test('detach with target_closed that the debugger attaching again answers is a navigation', async () => {
-  // Same reason on a cross-process navigation: the extension attaches again.
-  const { engine } = setup({ probe: async () => { await sleep(40); return page('https://example.test/next'); }, onScript: (c) => { later(5, () => detach(c)); later(15, () => c.emit('event', { type: 'debugger-attached', tabId: 7 })); } });
-  const { e } = await failure(engine);
+test('detach with target_closed, the tab refuses the debugger but exists: a navigation, not a close', async (t) => {
+  // A page the extension may not access ends the session with the same reason.
+  for (const code of [ErrorCode.PROTECTED_PAGE, ErrorCode.DEBUGGER_ATTACH_FAILED]) {
+    const { engine } = setup({ probe: () => new OvertakeError(code, 'Chrome does not allow extensions to debug this page.'), onScript: (c) => later(10, () => detach(c)) });
+    const { e, ms } = await failure(t, engine);
+    assert.equal(e.code, ErrorCode.PAGE_NAVIGATED, code);
+    assert.ok(ms < 6000);
+    t.mock.timers.reset();
+  }
+});
+
+test('the same reason followed by the debugger attaching again is a navigation, answered after the settle time', async (t) => {
+  const { engine } = setup({ probe: async () => page('https://example.test/next'), onScript: (c) => { later(5, () => detach(c)); later(15, () => attached(c)); } });
+  const { e, ms } = await failure(t, engine);
   assert.equal(e.code, ErrorCode.PAGE_NAVIGATED);
   assert.match(e.message, /example\.test\/next/);
+  assert.ok(ms < 1000, `a navigation costs the settle time only: ${ms} ms`);
 });
 
-test('a probe answered after an older detach shows the tab was not closed', async () => {
-  const { engine } = setup({ probe: async () => page('https://example.test/next'), onScript: (c) => detach(c) });
-  const { e, ms } = await failure(engine);
-  assert.equal(e.code, ErrorCode.PAGE_NAVIGATED);
-  assert.ok(ms < 3000);
-});
-
-test('a local file stopped under a script is LOCAL_FILE: the probe does not swallow it', async () => {
+test('a local file stopped under a script is LOCAL_FILE: the probe does not swallow it', async (t) => {
   const { engine } = setup({ probe: (n) => (n === 0 ? new OvertakeError(ErrorCode.LOCAL_FILE, 'Tab 7 started to open a local file') : page('about:blank')) });
-  assert.equal((await failure(engine)).e.code, ErrorCode.LOCAL_FILE);
+  assert.equal((await failure(t, engine)).e.code, ErrorCode.LOCAL_FILE);
 });
 
-test('a LOCAL_FILE that comes late, after the first second, is still seen', async () => {
+test('a LOCAL_FILE that comes late, after the first second, is still seen', async (t) => {
   // The probe waited behind a pause and took the one-shot notice after more than 1 s.
   const { engine } = setup({ probe: async (n) => { if (n > 0) return page('about:blank'); await sleep(1300); return new OvertakeError(ErrorCode.LOCAL_FILE, 'Tab 7 started to open a local file'); } });
-  assert.equal((await failure(engine)).e.code, ErrorCode.LOCAL_FILE);
+  assert.equal((await failure(t, engine)).e.code, ErrorCode.LOCAL_FILE);
 });
 
-test('a plain navigation under a script stays PAGE_NAVIGATED with the new location', async () => {
+test('a plain navigation under a script stays PAGE_NAVIGATED with the new location, for the settle time', async (t) => {
   const { engine } = setup({ probe: () => page() });
-  const { e } = await failure(engine);
+  const { e, ms } = await failure(t, engine);
   assert.equal(e.code, ErrorCode.PAGE_NAVIGATED);
   assert.match(e.message, /example\.test/);
+  assert.ok(ms >= 300 && ms < 1000, `${ms} ms`);
 });
 
-test('a page that never answers is PAGE_NAVIGATED within one absolute deadline', async () => {
-  const { engine } = setup({ probe: () => cdpError('busy') });
-  const { e, ms } = await failure(engine);
+test('a page that never answers is PAGE_NAVIGATED at the one deadline, and no probe starts that cannot finish before it', async (t) => {
+  const started: number[] = [];
+  const { engine } = setup({ probe: () => { started.push(Date.now()); return cdpError('busy'); } });
+  const { e, ms } = await failure(t, engine);
   assert.equal(e.code, ErrorCode.PAGE_NAVIGATED);
-  assert.ok(ms < 6500, `answered in ${ms} ms`);
+  assert.ok(ms >= 5000 && ms <= 5100, `deadline ${ms} ms`);
+  assert.ok(started.length > 3);
+  // The first probe starts at once: the offsets are from the start of the examination.
+  assert.ok(Math.max(...started) - started[0] <= 4000, `last probe started at ${Math.max(...started) - started[0]} ms`);
 });

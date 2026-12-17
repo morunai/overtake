@@ -174,8 +174,14 @@ function within<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
   return Promise.race([p, late]).finally(() => clearTimeout(timer));
 }
 
+/** How long a script's page change is examined (see Engine.#navigatedError), and its parts. */
+const NAVIGATED_DEADLINE_MS = 5000;
+/** After the new page answered: how long the signals are still watched before it is a navigation. */
+const SETTLE_MS = 300;
 /** How long the engine waits for the close event after the debugger ended with the page target. */
 const CLOSE_EVENT_MS = 1000;
+/** Bound of one page probe. */
+const PROBE_MS = 1000;
 
 function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
@@ -887,6 +893,7 @@ export class Engine {
           this.#spaces.clear();
           this.#tabSpace.clear();
           this.#gone.clear();
+          this.#targetClosed.clear();
           this.#screencasts.clear();
           this.#overlayHidden.clear();
           for (const w of this.#controlWaiters) w();
@@ -3011,64 +3018,67 @@ export class Engine {
     });
   }
 
-  /** The close of the tab as far as the engine knows from events, if it is: the extension's close
-   *  reason, or (after the debugger ended with the page target) none arriving within CLOSE_EVENT_MS. */
-  #closedNow(tabId: number): OvertakeError | null {
+  /** Why the tab is gone, if the close event said. */
+  #closedByEvent(tabId: number): OvertakeError | null {
     const g = this.#gone.get(tabId);
-    if (g) return new OvertakeError(g.code, `${g.message} Tab ${tabId} is gone; check spaces_list or create a new Space if the user wants you to continue.`);
-    const at = this.#targetClosed.get(tabId);
-    if (at !== undefined && Date.now() - at >= CLOSE_EVENT_MS) return new OvertakeError(ErrorCode.TAB_CLOSED, `Tab ${tabId} was closed while the script ran.`);
-    return null;
+    return g ? new OvertakeError(g.code, `${g.message} Tab ${tabId} is gone; check spaces_list or create a new Space if the user wants you to continue.`) : null;
   }
 
   /** A script's page went away under it: the tab closed, a local file was stopped, or the page
-   *  navigated. Say which, within one absolute deadline. The signals are the close event, the
-   *  debugger ending with the page target, and the answer of one page probe kept outstanding
-   *  across rounds (a tab that is gone gets TAB_CLOSED or TAB_NOT_IN_SPACE from the extension; a
-   *  stopped local file is told once, to the first command after it, which may be this probe). */
+   *  navigated. Say which, within one absolute deadline (DEADLINE_MS). Signals: the close event;
+   *  the debugger ending with the page target (a hint only: a page the extension may not access
+   *  ends it too); and one page probe kept outstanding across rounds, whose error says what the
+   *  extension found (a tab that does not exist is closed; LOCAL_FILE is told once, to the first
+   *  command after the stop, which may be this probe; any other hard error is the answer).
+   *  A complete answer is not final: for SETTLE_MS more (the whole cost of a plain navigation)
+   *  the signals are watched, and a detach hint holds the answer until its close event or
+   *  CLOSE_EVENT_MS have passed. */
   async #navigatedError(tabId: number): Promise<OvertakeError> {
     type Info = { url: string; title: string; readyState: string };
-    const deadline = Date.now() + 5000;
-    type Probe = { startedAt: number; result?: { info: Info } | { error: unknown } };
+    type Probe = { result?: { info: Info } | { error: unknown } };
+    const deadline = Date.now() + NAVIGATED_DEADLINE_MS;
     const st: { probe: Probe | null; info: Info | null } = { probe: null, info: null };
-    const start = () => {
-      const p: Probe = { startedAt: Date.now() };
-      st.probe = p;
-      // Handled here, so a probe left over at the end rejects into nothing.
-      this.pageInfo(tabId, 1000).then((v) => { p.result = { info: v }; }, (error) => { p.result = { error }; });
-    };
+    const closedMsg = `Tab ${tabId} was closed while the script ran.`;
     let retryAt = 0;
+    let settleAt = 0;
     for (;;) {
-      const closed = this.#closedNow(tabId);
-      if (closed) return closed;
+      const byEvent = this.#closedByEvent(tabId);
+      if (byEvent) return byEvent;
       const p = st.probe;
       if (p?.result) {
         st.probe = null;
         const r = p.result;
+        retryAt = Date.now() + 200;
         if ('info' in r) {
-          // Answered after the session ended, so the tab was not closed: a later detach is another one.
-          const at = this.#targetClosed.get(tabId);
-          if (at !== undefined && at < p.startedAt) this.#targetClosed.delete(tabId);
-          const info = (st.info = r.info);
-          if (info.readyState !== 'loading') {
-            // Settle on what the signals say now: a close may still be on its way.
-            if (this.#targetClosed.has(tabId) && Date.now() < deadline) { await sleep(25); continue; }
-            break;
-          }
-          retryAt = Date.now() + 200;
+          st.info = r.info;
+          if (r.info.readyState !== 'loading' && !settleAt) settleAt = Date.now() + SETTLE_MS;
         } else {
           const e = r.error;
-          if (e instanceof OvertakeError && e.code === ErrorCode.TAB_NOT_IN_SPACE) return new OvertakeError(ErrorCode.TAB_CLOSED, `Tab ${tabId} was closed while the script ran.`);
-          if (e instanceof OvertakeError && (e.code === ErrorCode.LOCAL_FILE || HARD_STOP.has(e.code))) return e;
-          retryAt = Date.now() + 200;
+          if (e instanceof OvertakeError) {
+            if (e.code === ErrorCode.LOCAL_FILE || HARD_STOP.has(e.code)) return e;
+            if (e.code === ErrorCode.TAB_NOT_FOUND || /No tab with given id/i.test(e.message)) return new OvertakeError(ErrorCode.TAB_CLOSED, closedMsg);
+            // A refused attach proves the tab exists: it is a page the extension may not access.
+            if ((e.code === ErrorCode.PROTECTED_PAGE || e.code === ErrorCode.DEBUGGER_ATTACH_FAILED) && !settleAt) settleAt = Date.now() + SETTLE_MS;
+          }
         }
       }
-      if (Date.now() >= deadline) break;
-      if (!st.probe && Date.now() >= retryAt) start();
+      const now = Date.now();
+      if (now >= deadline) break;
+      if (settleAt && now >= settleAt) {
+        const hint = this.#targetClosed.get(tabId);
+        if (hint === undefined || now - hint >= CLOSE_EVENT_MS) break;
+      }
+      // Only a probe that can finish (its own bound) before the deadline: its late answer would be lost.
+      if (!st.probe && now >= retryAt && deadline - now >= PROBE_MS) {
+        const probe: Probe = {};
+        st.probe = probe;
+        // Handled here, so a probe left over at the end rejects into nothing.
+        this.pageInfo(tabId, PROBE_MS).then((v) => { probe.result = { info: v }; }, (error) => { probe.result = { error }; });
+      }
       await sleep(25);
     }
-    const closed = this.#closedNow(tabId);
-    if (closed) return closed;
+    const byEvent = this.#closedByEvent(tabId);
+    if (byEvent) return byEvent;
     const { info } = st;
     const where = info ? `It is now at ${info.url} (readyState ${info.readyState}).` : 'The new page did not answer yet.';
     return new OvertakeError(ErrorCode.PAGE_NAVIGATED,
