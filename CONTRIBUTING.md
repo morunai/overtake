@@ -67,7 +67,8 @@ Running the full suite locally (`npm run test:e2e`) takes a few minutes and is r
   `--dev` keeps the development layout (extension from `dist/extension`, MCP server from `mcp/`,
   no auto-update); without it the checkout is installed as a release (docs/auto-update.md).
 - A release is published by pushing the tag `vX.Y.Z` that matches `package.json`;
-  `.github/workflows/release.yml` builds, attests and uploads it.
+  `.github/workflows/release.yml` builds, attests and uploads it. The tagged commit must be on
+  `main`; the workflow fails before building otherwise.
 - Window and focus behaviour on Linux depends on the window manager. CI covers openbox (X11)
   and headless mutter (Wayland); a real desktop can behave differently.
 

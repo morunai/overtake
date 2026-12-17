@@ -8,7 +8,7 @@ name: Release
 # (docs/auto-update.md).
 #
 # Four jobs, so that no npm code runs where anything can be signed or published:
-#   build    contents: read. npm ci --ignore-scripts, typecheck, unit tests, build; uploads the
+#   build    contents: read. Checks the tagged commit is on main, then npm ci --ignore-scripts, typecheck, unit tests, build; uploads the
 #            tarball as a workflow artifact.
 #   attest   id-token + attestations. Attests the tarball and saves the Sigstore bundle. No
 #            checkout, no Node, no npm: the attest action and jq only.
@@ -42,9 +42,25 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
+      # Full history: the check below needs the tagged commit's ancestry, and a tag checkout is
+      # shallow by default.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      # First, before anything is installed or built: a release is cut only from a commit that
+      # is on main. The tag may be annotated, so the commit is the run's SHA, not the tag object.
+      # Fails closed: if main cannot be fetched or the ancestry cannot be decided, nothing is built.
+      - name: Check the tagged commit is on main
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          git fetch --no-tags --quiet origin '+refs/heads/main:refs/remotes/origin/main' || { echo "cannot fetch origin/main"; exit 1; }
+          commit="$(git rev-parse --verify "$SHA^{commit}")" || { echo "$SHA is not a commit"; exit 1; }
+          git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null || { echo "origin/main is missing"; exit 1; }
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/main || { echo "commit $commit is not on main: a release is tagged from main only"; exit 1; }
 
       # No dependency cache: a release is built from a clean install of the lockfile.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

@@ -2,7 +2,9 @@
 // release before publishing it, and uses no dependency cache.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const yml = readFileSync(join(import.meta.dirname, '..', '..', '.github', 'workflows', 'release.yml'), 'utf8');
@@ -58,4 +60,97 @@ test('publish uploads only the files build made and attest signed, checked by di
   const check = jobs.publish.indexOf('sha256sum -c -');
   assert.ok(check > 0, 'publish checks the digests');
   assert.ok(check < jobs.publish.indexOf('gh release create'), 'before it publishes');
+});
+
+// The check that the tagged commit is on main: the step's own shell script is extracted from the
+// workflow and run against a temporary local git remote.
+const step = jobs.build.match(/- name: Check the tagged commit is on main\n[\s\S]*?run: \|\n((?: {10}.*\n|\n)+)/);
+const script = step ? step[1].replace(/^ {10}/gm, '') : '';
+
+test('the on-main check is the first step after checkout, before any install or build', () => {
+  assert.ok(script.length > 0, 'step found');
+  const check = jobs.build.indexOf('Check the tagged commit is on main');
+  assert.ok(check > jobs.build.indexOf('actions/checkout'));
+  assert.ok(check < jobs.build.indexOf('setup-node'));
+  assert.ok(check < jobs.build.indexOf('npm ci'));
+  assert.match(jobs.build, /fetch-depth: 0/);
+  assert.match(jobs.build, /persist-credentials: false/);
+  assert.match(jobs.build, /permissions:\n {6}contents: read\n/);
+});
+
+const quiet = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', env: quiet }).trim();
+}
+
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), 'ov-onmain-'));
+  const remote = join(root, 'remote.git');
+  const seed = join(root, 'seed');
+  const clone = join(root, 'clone');
+  git(root, 'init', '-q', '--bare', '-b', 'main', remote);
+  git(root, 'init', '-q', '-b', 'main', seed);
+  for (const [k, v] of [['user.name', 't'], ['user.email', 't@example.invalid'], ['commit.gpgsign', 'false'], ['tag.gpgsign', 'false']]) git(seed, 'config', k, v);
+  git(seed, 'remote', 'add', 'origin', remote);
+  git(seed, 'commit', '-q', '--allow-empty', '-m', 'one');
+  const older = git(seed, 'rev-parse', 'HEAD');
+  git(seed, 'commit', '-q', '--allow-empty', '-m', 'two');
+  const head = git(seed, 'rev-parse', 'HEAD');
+  git(seed, 'push', '-q', 'origin', 'main');
+  git(seed, 'checkout', '-q', '-b', 'side');
+  git(seed, 'commit', '-q', '--allow-empty', '-m', 'off main');
+  const off = git(seed, 'rev-parse', 'HEAD');
+  git(seed, 'push', '-q', 'origin', 'side');
+  git(seed, 'tag', '-a', '-m', 'annotated', 'v9.9.9', head);
+  git(root, 'clone', '-q', '--no-checkout', remote, clone);
+  git(clone, 'fetch', '-q', 'origin', 'side');
+  git(clone, 'checkout', '-q', '--detach', head);
+  return { root, remote, clone, seed, older, head, off };
+}
+
+function run(clone: string, sha: string) {
+  return spawnSync('bash', ['-c', script], { cwd: clone, encoding: 'utf8', env: { ...quiet, SHA: sha } });
+}
+
+test('on-main check: main head and an older main commit pass; an off-main commit fails', () => {
+  const t = setup();
+  try {
+    assert.equal(run(t.clone, t.head).status, 0);
+    assert.equal(run(t.clone, t.older).status, 0);
+    const bad = run(t.clone, t.off);
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stdout + bad.stderr, /not on main/);
+  } finally { rmSync(t.root, { recursive: true, force: true }); }
+});
+
+test('on-main check: an annotated tag object resolves to its commit', () => {
+  const t = setup();
+  try {
+    git(t.seed, 'push', '-q', 'origin', 'v9.9.9');
+    git(t.clone, 'fetch', '-q', 'origin', 'tag', 'v9.9.9');
+    const tagObject = git(t.clone, 'rev-parse', 'refs/tags/v9.9.9');
+    assert.notEqual(tagObject, t.head);
+    assert.equal(run(t.clone, tagObject).status, 0);
+  } finally { rmSync(t.root, { recursive: true, force: true }); }
+});
+
+test('on-main check fails closed when main cannot be fetched or the sha is unknown', () => {
+  const t = setup();
+  try {
+    assert.notEqual(run(t.clone, 'f'.repeat(40)).status, 0);
+    git(t.clone, 'remote', 'set-url', 'origin', join(t.root, 'missing.git'));
+    const r = run(t.clone, t.head);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stdout + r.stderr, /cannot fetch/);
+  } finally { rmSync(t.root, { recursive: true, force: true }); }
+});
+
+test('on-main check fails closed when the remote has no main', () => {
+  const t = setup();
+  try {
+    git(t.seed, 'push', '-q', 'origin', 'side:other');
+    git(t.remote, 'symbolic-ref', 'HEAD', 'refs/heads/other');
+    git(t.remote, 'update-ref', '-d', 'refs/heads/main');
+    assert.notEqual(run(t.clone, t.head).status, 0);
+  } finally { rmSync(t.root, { recursive: true, force: true }); }
 });
