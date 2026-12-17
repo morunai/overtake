@@ -152,7 +152,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
    *  stays on the event's target, which a page cannot move by changing what is inside a host. */
   function innerTarget(e: Event, target: EventTarget): EventTarget {
     if (!(target instanceof Element) || !(e instanceof MouseEvent)) return target;
-    return innerTargetAt(target, { x: e.clientX, y: e.clientY });
+    // Recording the press never depends on the lookup: if it fails, the event's own target stands.
+    try {
+      return innerTargetAt(target, { x: e.clientX, y: e.clientY });
+    } catch {
+      return target;
+    }
   }
 
   function followClick(e: Event, admitted: boolean) {
@@ -164,7 +169,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     }
     if (e.type === 'click') {
       // Any click the page saw after the agent's release counts, wherever it went.
-      if (admitted && agentPress?.up) agentPress.clicked = true;
+      // Not one on the host of a press and release that ended on different elements inside it,
+      // after a human button event: Chrome may have made it of the human's press and the agent's
+      // release (their common ancestor in there), and it is not known to be the agent's.
+      if (admitted && agentPress?.up && !(agentPress.disturbed && agentPress.down === agentPress.up && agentPress.downIn !== agentPress.upIn)) agentPress.clicked = true;
       return;
     }
     const pointerEvent = e.type === 'pointerdown' || e.type === 'pointerup';

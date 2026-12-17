@@ -160,16 +160,24 @@ function unscaled(s: Styles): boolean {
 
 /**
  * The element at `point` inside `target`'s shadow roots, closed ones included, or `target` itself
- * when the one found is not surely below it (a pointer captured by another element, say).
+ * when the descent from the document does not pass through it (a pointer captured by another
+ * element, say). It reads page elements through the platform's own functions only: a form in the
+ * page can shadow its own methods and properties (DOM clobbering), and the page's shadow roots
+ * and the document are no objects to ask by name either.
  */
 export function innerTargetAt(target: Element, point: Point): Element {
-  const inner = targetAt(point);
-  for (let n: Element | null = inner; n; ) {
-    if (n === target) return inner ?? target;
-    const root = n.getRootNode();
-    n = root instanceof ShadowRoot ? root.host : null;
+  let el: Element | null = Document.prototype.elementFromPoint.call(document, point.x, point.y);
+  let found = false;
+  let last: Element | null = null;
+  for (let i = 0; el && i < 64; i++) {
+    last = el;
+    if (el === target) found = true;
+    const root = el instanceof HTMLElement ? chrome.dom.openOrClosedShadowRoot(el) : null;
+    const inner: Element | null = root ? ShadowRoot.prototype.elementFromPoint.call(root, point.x, point.y) : null;
+    if (!inner || inner === el) break;
+    el = inner;
   }
-  return target;
+  return found && last ? last : target;
 }
 
 /**

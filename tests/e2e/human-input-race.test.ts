@@ -214,6 +214,48 @@ for (const [moves, what, pattern] of [
   });
 }
 
+// A form in a closed shadow root with a control named like one of its methods: the page can shadow
+// the form's own getRootNode, which must not stop the press from being followed.
+test('a click on the padding of a form with a control named getRootNode, closed shadow root: a human press between is still reported', async () => {
+  const page = await openPage('clobbered');
+  await h.eval(page, `(() => {
+    const host = document.createElement('div');
+    host.id = 'shost';
+    host.style.cssText = 'position: fixed; left: 40px; bottom: 40px; width: 160px; height: 50px;';
+    host.attachShadow({ mode: 'closed' }).innerHTML = '<form style="position:absolute;inset:0;padding:20px;background:#fc0"><input name="getRootNode" style="position:absolute;right:0;top:0;width:20px"></form>';
+    document.body.append(host);
+  })()`);
+  const away = await center(page, '#fetch');
+  const r = await race('after', 'mousePressed', () => A.call('browser_click', { tabId: space.tabId, target: '#shost' }), () => human(page, away, 'press'));
+  assert.equal(r.status, 'rejected', 'the human press was seen');
+  const e = (r as PromiseRejectedResult).reason as Error;
+  assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
+  await human(page, away, 'release');
+});
+
+// Inside one closed host the agent presses A, a human presses B and the agent releases over C: Chrome
+// may click their common ancestor inside, which shows as a click on the host. It is not the agent's.
+test('a human press on another element of the same closed shadow root between press and release: the click is in doubt, not done', async () => {
+  const page = await openPage('closed-abc');
+  await h.eval(page, `(() => {
+    const host = document.createElement('div');
+    host.id = 'shost';
+    host.style.cssText = 'position: fixed; left: 40px; bottom: 40px; width: 160px; height: 50px;';
+    const root = host.attachShadow({ mode: 'closed' });
+    // C below everything, B a strip on the left, A over all of it and gone once it is pressed.
+    root.innerHTML = '<div style="position:absolute;inset:0"><div style="position:absolute;inset:0;background:#0cf"></div><div id="b" style="position:absolute;left:0;top:0;bottom:0;width:30px;background:#0f6"></div><div id="a" style="position:absolute;inset:0;background:#fc0"></div></div>';
+    root.getElementById('a').addEventListener('pointerdown', () => { root.getElementById('a').style.display = 'none'; });
+    document.body.append(host);
+  })()`);
+  const r0 = await h.eval<{ x: number; y: number }>(page, `(() => { const r = document.getElementById('shost').getBoundingClientRect(); return { x: r.x + 10, y: r.y + r.height / 2 }; })()`);
+  const r = await race('after', 'mousePressed', () => A.call('browser_click', { tabId: space.tabId, target: '#shost' }), () => human(page, r0, 'press'));
+  assert.equal(r.status, 'rejected', 'a click that may be the human\'s is not reported as the agent\'s');
+  const e = (r as PromiseRejectedResult).reason as Error;
+  assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
+  assert.match(e.message, /ended on different elements, so whether the page got a click is not known/);
+  await human(page, r0, 'release');
+});
+
 test('a double click keeps both clicks and the dblclick when the human clicks before it', async () => {
   const page = await openPage('double');
   const away = await center(page, '#fetch');
