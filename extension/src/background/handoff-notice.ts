@@ -26,15 +26,37 @@ const INVISIBLE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2
 // Where a URL starts inside a word: a scheme, www., or host.tld followed by a path, query or fragment.
 // Also an IPv4 address or localhost, with or without a port, and a bare authority at the end of a word
 // (user:secret@host.test).
-const URL_START = /(?:[a-z][a-z0-9+.-]*:\/\/|www\.|(?:(?:[a-z0-9-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|localhost)(?::\d+)?(?=[/?#]|$))/i;
+// Every repetition is bounded (DNS limits for labels and names), so each position costs a bounded
+// time and a search over a long word stays linear.
+const URL_START = /(?:[a-z][a-z0-9+.-]{0,31}:\/\/|www\.|(?:(?:[a-z0-9-]{1,63}\.){1,127}[a-z]{2,63}|(?:\d{1,3}\.){3}\d{1,3}|localhost)(?::\d{1,5})?(?=[/?#]|$))/i;
 
 /** Quotes, brackets and sentence punctuation that can open or close a URL in text. */
-const WRAP = new Set(['(', ')', '[', ']', '"', "'", '`', '\u201c', '\u201d', '\u2018', '\u2019', ',', '.', ';', ':', '!']);
+const WRAP = new Set(['(', ')', '[', ']', '<', '>', '"', "'", '`', '\u201c', '\u201d', '\u2018', '\u2019', ',', '.', ';', ':', '!', '\u2026']);
+/** What can open a part of a word before a user name. */
+const OPEN = new Set(['(', '[', '{', '<', '"', "'", '`', '\u201c', '\u2018']);
+
+/** Every user:password@ of a word goes, wherever it is and whatever follows it (a host of any
+ *  form, or nothing). In each part of the word between slashes, a colon before its last @ marks
+ *  credentials: all from the start of the part (after opening punctuation) to that @ goes, so a
+ *  password with punctuation or an @ in it goes whole. An address (a@b.com, mailto:a@b.com) has
+ *  no other colon and stays; anything else with a colon before an @ goes, as it may be secret. */
+function dropUserinfo(w: string): string {
+  if (!w.includes('@')) return w;
+  return w.split('/').map((part) => {
+    const at = part.lastIndexOf('@');
+    if (at < 0) return part;
+    let a = 0;
+    while (a < at && OPEN.has(part[a])) a++;
+    const user = part.slice(a, at);
+    return (/^mailto:/i.test(user) ? user.slice(7) : user).includes(':') ? part.slice(0, a) + part.slice(at + 1) : part;
+  }).join('/');
+}
 
 /** One word of the text: a URL loses its user:password@, query string and fragment (tokens, codes
  *  and ids travel there). redactUrl in mcp/redact.ts only masks known-sensitive parameters and
  *  keeps the rest, which is not enough for text the person reads in a system notification. */
 function cleanWord(w: string): string {
+  w = dropUserinfo(w);
   // Punctuation around a URL, as in "(user:secret@host.test)," is not part of it: set it aside
   // and put it back. Scanned by hand, so a long run of it costs linear time.
   let a = 0;
@@ -48,15 +70,14 @@ function cleanCore(w: string): string {
   if (!w) return w;
   const m = URL_START.exec(w);
   if (!m) return w;
-  let head = w.slice(0, m.index);
+  const head = w.slice(0, m.index);
   let url = w.slice(m.index);
   const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(url)?.[0] ?? '';
   const rest = url.slice(scheme.length);
-  // With a scheme, userinfo is what precedes the last @ of the authority. Scheme-less, only
-  // user:password@ counts (it sits before the host that was found), so an address stays.
+  // With a scheme, userinfo is what precedes the last @ of the authority (a user name without a
+  // password too). Scheme-less, user:password@ is gone already (dropUserinfo), so an address stays.
   const auth = /^[^/?#]*@/.exec(rest)?.[0];
   url = scheme + (scheme && auth ? rest.slice(auth.length) : rest);
-  if (!scheme && !/^mailto:/i.test(head)) head = head.replace(/[^\s@:/]+:[^\s@/]*@$/, '');
   const cut = url.search(/[?#]/);
   return head + (cut < 0 ? url : url.slice(0, cut));
 }

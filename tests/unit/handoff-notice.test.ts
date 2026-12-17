@@ -254,6 +254,32 @@ test('cleaning: punctuation around a URL does not keep its credentials, and stay
   for (const s of ['Hello, world! (see "notes"): done.', 'Write to (a@b.com), or [mailto:a@b.com].', 'e.g. this; i.e. that: file.txt, ok!', '(...) [] "" \'\' ,.;:!']) assert.equal(cleanText(s, 200), s);
 });
 
+test('cleaning: user:password@ goes wherever it is in a word, whatever follows it', () => {
+  const cases: [string, string][] = [
+    ['Sign in <user:secret@host.test>', 'Sign in <host.test>'],
+    ['(user:secret@host.test)\u2026', '(host.test)\u2026'],
+    ['user:p@ss:w0rd!@host.test/x', 'host.test/x'], // a password with punctuation and an @
+    ['user:pa(s)s,;@host.test', 'host.test'],
+    ['u:a@h1.test,v:b@h2.test', 'h2.test'], // two in one word: when unsure, removed
+    ['https://u:p@a.test/x and x/v:q@b.test/y', 'https://a.test/x and x/b.test/y'],
+    ['user:pw@[::1]:8080/x', '[::1]:8080/x'], // a host form the URL matcher does not know
+    ['user:pw@intranet', 'intranet'],
+    ['user:pw@', ''],
+    ['mailto:user:pw@host.test', 'host.test'],
+    ['<https://h.test/a?t=1>', '<https://h.test/a>'],
+    ['https://h.test/a?t=1\u2026 (https://h.test/b#f)...', 'https://h.test/a\u2026 (https://h.test/b)...'],
+  ];
+  for (const [input, want] of cases) assert.equal(cleanText(input, 200), want, input);
+  // Addresses, times and colons without an @ stay.
+  for (const s of ['mailto:a@b.com', 'a@b.com', '<a@b.com>', 'see <mailto:a@b.com>.', 'at 12:30, ratio 3:2', 'Note: a:b c:d']) assert.equal(cleanText(s, 200), s);
+});
+
+test('cleaning: long words that look like host names take linear time', () => {
+  const t0 = Date.now();
+  for (const s of ['1.'.repeat(50_000), 'a-'.repeat(50_000) + '.', 'a.b'.repeat(30_000), 'ab.'.repeat(40_000) + '!', 'a:'.repeat(50_000) + '@', 'a/'.repeat(50_000) + 'u:p@', '@'.repeat(100_000)]) cleanText(s, 200);
+  assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0} ms`);
+});
+
 test('cleaning: long runs of punctuation take linear time', () => {
   const t0 = Date.now();
   for (const s of ['('.repeat(100_000) + 'user:secret@host.test' + ')'.repeat(100_000), ','.repeat(100_000) + 'a', 'a' + '.'.repeat(100_000) + 'a', '!:'.repeat(50_000)]) cleanText(s, 200);
