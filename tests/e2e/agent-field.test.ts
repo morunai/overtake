@@ -73,10 +73,27 @@ for (const variant of ['webgl', 'canvas', 'shader-failure', 'canvas-late'] as co
         window.pendingFrames = 0; // field frames requested and not yet run
         window.rafDelay = 0;
         const raf = window.requestAnimationFrame;
+        const caf = window.cancelAnimationFrame;
         window.rawRaf = raf.bind(window);
+        // Each request gets its own nonzero handle, also while it waits for rafDelay: the field
+        // takes 0 for "no frame scheduled" and would start a second loop.
+        let lastHandle = 0;
+        const requested = new Map(); // handle -> { timer } while delayed, then { frame }
+        window.cancelAnimationFrame = handle => {
+          const r = requested.get(handle);
+          if (!r) return;
+          requested.delete(handle);
+          pendingFrames--;
+          if (r.timer !== undefined) clearTimeout(r.timer);
+          if (r.frame !== undefined) caf.call(window, r.frame);
+        };
         window.requestAnimationFrame = callback => {
           pendingFrames++;
-          const request = () => raf.call(window, time => {
+          const handle = ++lastHandle;
+          const r = {};
+          requested.set(handle, r);
+          const request = () => { r.timer = undefined; r.frame = raf.call(window, time => {
+          requested.delete(handle);
           pendingFrames--;
           callback(time);
           if (!dirty || !window.field) return;
@@ -96,9 +113,9 @@ for (const variant of ['webgl', 'canvas', 'shader-failure', 'canvas-late'] as co
             if (a > 10) lit++;
           }
           probe = {webgl:!!gl, frames:probe.frames + 1, fingerprint, alpha, lit};
-          });
-          if (rafDelay) setTimeout(request, rafDelay); else request();
-          return 0;
+          }); };
+          if (rafDelay) r.timer = setTimeout(request, rafDelay); else request();
+          return handle;
         };
       })()`);
       await h.eval(sessionId, bundle);
