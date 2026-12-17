@@ -71,3 +71,12 @@ test('aria-owns, a browser shadow tree and a password field', () => {
   assert.equal(describeMatch(ax('textbox', 'PW', 'attribute', {}, 'aria-label'), 'input', { password: true }).name, '');
   assert.equal(describeMatch(ax('textbox', 'Name', 'attribute', {}, 'aria-label'), 'input').name, 'Name');
 });
+
+test('a password or masked field has no name from a label or aria-labelledby either', () => {
+  // The label can mirror what was typed; the masked value in the tree cannot be compared with it.
+  const masked = { value: { type: 'string', value: '\u2022\u2022\u2022' } };
+  assert.equal(describeMatch(ax('textbox', 'hunter2', 'relatedElement', {}, undefined, [7]), 'input', { labelsPlain: true, password: true }).name, '');
+  assert.equal(describeMatch(ax('textbox', 'hunter2', 'relatedElement', masked, undefined, [7]), 'input', { labelsPlain: true }).name, '');
+  assert.equal(describeMatch(ax('textbox', 'hunter2', 'relatedElement', masked, undefined, [7]), 'div', { labelsPlain: true }).name, '');
+  assert.equal(describeMatch(ax('textbox', 'Email', 'relatedElement', {}, undefined, [7]), 'input', { labelsPlain: true }).name, 'Email', 'other fields keep a plain label');
+});
