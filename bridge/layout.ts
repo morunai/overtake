@@ -396,6 +396,7 @@ export function refreshRecoverScript(home: string, version: string, hooks: { fsy
   if (!parseVersion(version)) throw new Error(`not a release version: ${version}`);
   const dir = layout(home).versionDir(version);
   const manifest = JSON.parse(readFileSync(join(dir, MANIFEST_NAME), 'utf8')) as ReleaseManifest;
+  if (manifest.version !== version) throw new Error(`versions/${version} holds ${manifest.version}`);
   const expected = manifest.files?.[RECOVER_IN_RELEASE];
   if (!expected) return 'absent';
   const data = readRegularNoFollow(join(dir, RECOVER_IN_RELEASE));

@@ -221,6 +221,8 @@ export interface UpdaterOptions {
   trustedRoot?: unknown;
   /** Tests: replaces layout.activate to make a switch fail. */
   activate?: typeof activate;
+  /** Tests: hooks into the bin/recover.mjs refresh (failing fsync, say). */
+  recoverHooks?: Parameters<typeof refreshRecoverScript>[2];
   /** Tests: the Node version to judge (process.versions.node). */
   nodeVersion?: string;
 }
@@ -370,11 +372,20 @@ export class Updater {
     // An unreadable or corrupt state file is not a confirmation: read it strictly.
     const strict = loadStateStrict(this.#o.home);
     const sw = strict?.switch;
-    const confirmed = strict !== null && (!sw || (sw.phase === 'applied' && sw.to === this.#o.version));
+    // loadStateStrict drops a malformed switch record to null, which would read as "no switch":
+    // here a record that is present but malformed is not a confirmation either.
+    let malformedSwitch = false;
+    try {
+      const raw = JSON.parse(readFileSync(layout(this.#o.home).state, 'utf8'));
+      malformedSwitch = raw?.switch != null && !sw;
+    } catch (e) {
+      malformedSwitch = (e as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+    const confirmed = strict !== null && !malformedSwitch && (!sw || (sw.phase === 'applied' && sw.to === this.#o.version));
     if (!confirmed || extensionVersion !== this.#o.version) return;
     try {
       if (installedLayout(this.#o.home) !== 'release' || currentVersion(this.#o.home) !== this.#o.version) return;
-      const r = refreshRecoverScript(this.#o.home, this.#o.version);
+      const r = refreshRecoverScript(this.#o.home, this.#o.version, this.#o.recoverHooks);
       if (r === 'updated') this.#o.log('update: refreshed bin/recover.mjs from', this.#o.version);
     } catch (e) {
       if (e instanceof RecoverDurabilityError) this.#o.log('update: bin/recover.mjs was replaced with', this.#o.version + "'s, but", String(e));

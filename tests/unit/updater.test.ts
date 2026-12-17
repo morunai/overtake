@@ -1146,20 +1146,23 @@ test('a failing directory sync after the rename is reported as installed, a fail
     assert.throws(() => refreshRecoverScript(home, NEW, { fsync: () => { throw new Error('EIO'); } }), (e) => !(e instanceof RecoverDurabilityError));
     assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
 
-    // Through the updater: the two messages differ.
+    // Through the updater: a failing sync of bin/ after the rename says so and keeps the new file.
+    writeFileSync(recoverPath(home), '// recover old\n');
     const logs: string[] = [];
-    writeVersion(home, NEW, releaseFiles(NEW, { recover: '// recover new\n' }));
     activate(home, NEW);
-    const s = loadState(home);
-    s.switch = { from: OLD, to: NEW, at: Date.now(), phase: 'applied' };
-    saveState(home, s);
-    chmodSync(join(home, 'bin'), 0o500);
-    try {
-      await updater(home, NEW, { log: (...a) => logs.push(a.join(' ')) }).u.onExtensionReady(NEW, true);
-    } finally {
-      chmodSync(join(home, 'bin'), 0o700);
-    }
-    if (process.getuid?.() !== 0) assert.ok(logs.some((l) => /could not refresh bin\/recover\.mjs; the old one stays/.test(l)), logs.join('\n'));
+    const st = loadState(home);
+    st.switch = { from: OLD, to: NEW, at: Date.now(), phase: 'applied' };
+    saveState(home, st);
+    let n = 0;
+    await updater(home, NEW, { log: (...a) => logs.push(a.join(' ')), recoverHooks: { fsync: () => { if (++n === 2) throw new Error('EIO'); } } }).u.onExtensionReady(NEW, true);
+    assert.ok(logs.some((l) => /was replaced with 0\.3\.0's, but .*EIO/.test(l)), logs.join('\n'));
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover new\n');
+    // And a failure before the rename says the old one stays.
+    writeFileSync(recoverPath(home), '// recover old\n');
+    logs.length = 0;
+    await updater(home, NEW, { log: (...a) => logs.push(a.join(' ')), recoverHooks: { fsync: () => { throw new Error('EIO'); } } }).u.onExtensionReady(NEW, true);
+    assert.ok(logs.some((l) => /could not refresh bin\/recover\.mjs; the old one stays/.test(l)), logs.join('\n'));
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -1198,6 +1201,27 @@ test('the refreshed bin/recover.mjs restores a missing extension folder after a 
     assert.equal(readFileSync(join(home, 'watchdog-ran'), 'utf8'), '--update-watchdog');
     assert.equal(readFileSync(join(layout(home).extension, 'background.js'), 'utf8'), `// background ${OLD}\n`, 'the extension folder is back');
     assert.equal(existsSync(copy), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a switch record that is present but malformed is not a confirmation, and a manifest of another version is refused', async () => {
+  const home = homeWithRecover('// recover old\n');
+  try {
+    writeVersion(home, NEW, releaseFiles(NEW, { recover: '// recover new\n' }));
+    activate(home, NEW);
+    // Valid JSON, a switch record whose version is invalid: strict loading drops it to null.
+    writeFileSync(layout(home).state, JSON.stringify({ status: 'switching', switch: { from: 'x', to: NEW, at: Date.now(), phase: 'switched' } }));
+    await updater(home, NEW).u.onExtensionReady(NEW, true);
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
+
+    // A version folder whose manifest names another version (a partly restored folder).
+    const dir = layout(home).versionDir(NEW);
+    const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ...m, version: '0.2.5' }));
+    assert.throws(() => refreshRecoverScript(home, NEW), /holds 0\.2\.5/);
+    assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

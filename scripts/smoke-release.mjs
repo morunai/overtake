@@ -55,6 +55,7 @@ for (const [path, data] of files) {
 }
 const manifest = JSON.parse(files.get('manifest.json').toString('utf8'));
 if (!files.has('bin/recover.mjs') || !manifest.files['bin/recover.mjs']) fail('the release does not carry bin/recover.mjs');
+if (!files.get('bin/recover.mjs').equals(readFileSync(join(root, 'bridge', 'recover.mjs')))) fail('bin/recover.mjs in the release is not bridge/recover.mjs');
 const recoverCheck = spawnSync(process.execPath, ['--check', join(release, 'bin', 'recover.mjs')]);
 if (recoverCheck.status !== 0) fail(`bin/recover.mjs does not parse: ${recoverCheck.stderr}`);
 const extensionId = readFileSync(join(root, 'keys', 'extension-id.txt'), 'utf8').trim();

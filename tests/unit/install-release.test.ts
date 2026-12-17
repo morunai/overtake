@@ -48,6 +48,9 @@ test('the default install builds this checkout as a release under versions/, own
     assert.ok(existsSync(join(home, 'versions', v, f)), f);
     assert.equal(mode(join(home, 'versions', v, f)), 0o600, f);
   }
+  const shipped = readFileSync(new URL('../../bridge/recover.mjs', import.meta.url));
+  assert.ok(readFileSync(join(home, 'versions', v, 'bin', 'recover.mjs')).equals(shipped), 'the release carries bridge/recover.mjs byte for byte');
+  assert.ok(readFileSync(join(home, 'bin', 'recover.mjs')).equals(shipped), 'the installed script is bridge/recover.mjs byte for byte');
   for (const d of ['', 'versions', `versions/${v}`, `versions/${v}/mcp`, 'extension']) assert.equal(mode(join(home, d)), 0o700, d || 'home');
   assert.equal(JSON.parse(readFileSync(join(home, 'extension', 'manifest.json'), 'utf8')).version, v);
   assert.deepEqual(JSON.parse(readFileSync(join(home, 'extension', 'release.json'), 'utf8')), { version: v });
