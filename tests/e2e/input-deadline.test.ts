@@ -168,6 +168,8 @@ async function waitFor(expression: string, what: string, action: Promise<unknown
   assert.fail(`timed out waiting for ${what}`);
 }
 
+const LATE_REPLY_DEADLINE_MS = 4000;
+
 test('a press whose reply comes after the deadline is reported as dispatched, not as TIMEOUT', async () => {
   const { spaceId, tabs: [{ tabId }] } = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>(
     'spaces.create', { name: 'late reply', url: `${SITE}/?late-reply=1` },
@@ -184,9 +186,12 @@ test('a press whose reply comes after the deadline is reported as dispatched, no
         return result;
       }
       return send(...args);`);
+    // The deadline must leave the press time to go out before it passes: arming the page and
+    // opening the gate take a second or more on a loaded macOS runner, and a press that never
+    // goes out is the other case (TIMEOUT, nothing dispatched), not the one this test is about.
     const pending = client.request('cdp', {
       tabId, method: 'Input.dispatchMouseEvent',
-      params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: 1000,
+      params: { type: 'mousePressed', x: 240, y: 220, button: 'left', clickCount: 1 }, deadlineMs: LATE_REPLY_DEADLINE_MS,
     });
     void pending.catch(() => {});
     await waitFor('!!hooked.done', 'the press to be sent', pending);
