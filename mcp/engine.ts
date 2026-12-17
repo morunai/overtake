@@ -8,7 +8,7 @@ import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
-import { buildSnapshot, frameKey, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
+import { buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSummary } from '../shared/protocol.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
@@ -146,6 +146,7 @@ const MAX_EVENTS = 1500;
 
 let seq = 0;
 let refCounter = 0;
+let findGroup = 0;
 let evalGroup = 0;
 
 /** Refusals that mean "stop now", as opposed to transient page states worth retrying. */
@@ -162,6 +163,10 @@ function softFail<T>(fallback: T) {
 
 /** CDP errors meaning the page's JS context went away under the call (a navigation or reload). */
 const CONTEXT_GONE = /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/i;
+/** The page that was just left is still the debugger target: Chrome refuses the attach. */
+function isAttachRefusal(e: unknown) {
+  return e instanceof OvertakeError && e.code === ErrorCode.CDP_ERROR && /cannot attach to this target/i.test(e.message);
+}
 function contextGone(e: unknown) {
   return e instanceof OvertakeError && !HARD_STOP.has(e.code) && CONTEXT_GONE.test(e.message);
 }
@@ -173,6 +178,15 @@ function within<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
   const late = new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), Math.max(0, ms)); });
   return Promise.race([p, late]).finally(() => clearTimeout(timer));
 }
+
+/** How long a script's page change is examined (see Engine.#navigatedError), and its parts. */
+const NAVIGATED_DEADLINE_MS = 5000;
+/** After the new page answered: how long the signals are still watched before it is a navigation. */
+const SETTLE_MS = 300;
+/** How long the engine waits for the close event after the debugger ended with the page target. */
+const CLOSE_EVENT_MS = 1000;
+/** Bound of one page probe. */
+const PROBE_MS = 1000;
 
 function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
@@ -260,7 +274,7 @@ const STALE_ELEMENT = 'The element is no longer in the page (it was removed or r
  *  text= that matches several elements, one of which has exactly that text (or aria-label),
  *  picks that one. With `probe` (browser_wait): every match in every document counted,
  *  { n, vis, m }, where m is the text of the match an action would pick, capped. */
-export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boolean, docs: Document[] | (() => Document[]), visibleOnly = false) {
+export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boolean, docs: Document[] | (() => Document[]), visibleOnly = false, list = 0) {
       const exact = kind === 'text' && /^".*"$/.test(sel);
       const norm = (s: string) => exact ? s.trim() : s.replace(/\s+/g, ' ').trim().toLowerCase();
       const want = exact ? sel.slice(1, -1) : kind === 'text' ? norm(sel) : '';
@@ -340,11 +354,13 @@ export const FIND_ELEMENT = (function find(sel: string, kind: string, probe: boo
         const m = e ? (text(e).trim() || label(e)).replace(/\s+/g, ' ').trim() : '';
         return { n: top.length + inFrames.length, vis: topVis.length + frameVis.length, m: m.length > 80 ? m.slice(0, 79) + '…' : m || null };
       }
-      if (topVis.length) return pick(topVis) ?? { count: topVis.length };
+      // With list, an ambiguous result carries the first few matches (for the error message).
+      const amb = (m: Element[]) => ({ count: m.length, ...(list ? { els: m.slice(0, list) } : {}) });
+      if (topVis.length) return pick(topVis) ?? amb(topVis);
       const inFrames = documents().slice(1).flatMap(inDoc);
       const frameVis = inFrames.filter(shown);
       const matches = frameVis.length ? frameVis : visibleOnly ? [] : [...top, ...inFrames];
-      return pick(matches) ?? { count: matches.length };
+      return pick(matches) ?? amb(matches);
     }).toString();
 
 /** Page-side function: the element is visible, and so is every iframe it sits in (as far up as
@@ -382,10 +398,16 @@ function frameGone(e: unknown) {
   return /Cannot find context|No frame|Session with given id not found|not found|detached|closed/i.test(String((e as Error)?.message ?? e));
 }
 
-/** Page-side expression: the single match for a selector as a node, or "count:N". */
+/** Page-side expression: the single match for a selector as a node, or an array: the count of
+ *  matches, then the first few of them ("count:0" when none). */
 function finderExpr(sel: string, kind: string, ownDocOnly = false, visibleOnly = false) {
-  return `(() => { const r = (${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, false, ${ownDocOnly ? '[document]' : `(${FRAME_DOCS})`}, ${visibleOnly}); return r && r.nodeType ? r : 'count:' + r.count; })()`;
+  return `(() => { const r = (${FIND_ELEMENT})(${JSON.stringify(sel)}, ${JSON.stringify(kind)}, false, ${ownDocOnly ? '[document]' : `(${FRAME_DOCS})`}, ${visibleOnly}, ${MAX_LISTED}); return r && r.nodeType ? r : r.count ? [r.count, ...(r.els || [])] : 'count:0'; })()`;
 }
+
+/** How many ambiguous matches an error lists. */
+const MAX_LISTED = 5;
+/** A match to list: where it lives, as a ref would need it. */
+type Cand = { backendNodeId: number; tag: string; sessionId?: string; frameId?: string; ownerBackendNodeId?: number };
 
 /** A document the top document's script cannot reach, to search on its own. */
 type OtherDoc = { sid?: string; contextId?: number; guard: boolean; targetId?: string; url?: string; frameId?: string };
@@ -632,6 +654,9 @@ export class Engine {
   #tabSpace = new Map<number, number>();
   /** Why a tab left its Space, from the extension's close events (see rememberGone there). */
   #gone = new Map<number, { code: string; message: string }>();
+  /** Tabs whose debugger session ended with reason target_closed, and when (the close event follows
+   *  a close; a debugger that is attached again, or a probe that was answered later, clears it). */
+  #targetClosed = new Map<number, number>();
 
   constructor(client: BrokerClient) {
     this.client = client;
@@ -652,6 +677,17 @@ export class Engine {
       this.#tabs.set(tabId, t);
     }
     return t;
+  }
+
+  /** Running #navigatedError calls: a close they were not told about is the one thing they wait for. */
+  #closeWatchers = new Set<{ tabId: number; gone?: { code: string; message: string } }>();
+
+  /** A tab left: remembered for later commands (#gone), and told to the calls watching it. A
+   *  membership list answered later, but sent before the close, may clear #gone (#joined); the
+   *  watchers keep what they were told. */
+  #recordGone(tabId: number, g: { code: string; message: string }) {
+    this.#gone.set(tabId, g);
+    for (const w of this.#closeWatchers) if (w.tabId === tabId) w.gone = g;
   }
 
   /** Authoritative membership from the extension: an earlier "gone" reason no longer applies. */
@@ -815,7 +851,7 @@ export class Engine {
         for (const [tabId, spaceId] of this.#tabSpace) {
           if (spaceId !== e.spaceId) continue;
           this.#tabSpace.delete(tabId);
-          if (!this.#gone.has(tabId)) this.#gone.set(tabId, { code: ErrorCode.SPACE_CLOSED, message: e.reason || `Space ${e.spaceId} was closed.` });
+          if (!this.#gone.has(tabId)) this.#recordGone(tabId, { code: ErrorCode.SPACE_CLOSED, message: e.reason || `Space ${e.spaceId} was closed.` });
         }
         for (const w of this.#controlWaiters) w();
         return;
@@ -825,11 +861,13 @@ export class Engine {
         let message = e.reason || `Tab ${e.tabId} was closed.`;
         const at = this.#tabs.get(e.tabId)?.downloadAt;
         if (at && Date.now() - at <= 10_000 && !/download/i.test(message)) message += ' It had just started a download; use browser_downloads.';
-        this.#gone.set(e.tabId, { code: e.code || ErrorCode.TAB_CLOSED, message });
+        this.#recordGone(e.tabId, { code: e.code || ErrorCode.TAB_CLOSED, message });
       }
       // falls through
       case 'debugger-attached':
       case 'debugger-detached': {
+        if (e.type === 'debugger-detached' && (e as { reason?: string }).reason === 'target_closed') this.#targetClosed.set(e.tabId, Date.now());
+        else this.#targetClosed.delete(e.tabId);
         const t = this.#tabs.get(e.tabId);
         if (t) {
           t.enabled = false;
@@ -879,6 +917,7 @@ export class Engine {
           this.#spaces.clear();
           this.#tabSpace.clear();
           this.#gone.clear();
+          this.#targetClosed.clear();
           this.#screencasts.clear();
           this.#overlayHidden.clear();
           for (const w of this.#controlWaiters) w();
@@ -1188,7 +1227,7 @@ export class Engine {
     } catch (e) {
       // The tab shows a local file, so the extension keeps the debugger off it: leave it through
       // the tabs API (web pages only), then go on as usual on the new page.
-      if (!(e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) || !/^https?:\/\//i.test(url)) throw e;
+      if (!(e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) || (e as { afterNavigation?: boolean }).afterNavigation || !/^https?:\/\//i.test(url)) throw e;
     }
     const spaceId = await this.spaceOf(tabId);
     return this.#mutex.run(spaceId, async () => {
@@ -1264,11 +1303,49 @@ export class Engine {
         this.#acted({ tabId, kind: 'navigate', at: started, url });
         return { url: w.url, title: w.title, readyState: w.readyState, loaded: isLoaded, sameDocument: !r.loaderId, found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
       }
-      const info = await this.pageInfo(tabId);
+      let info: Awaited<ReturnType<Engine['pageInfo']>>;
+      let loadedNow = isLoaded;
+      try {
+        info = await this.pageInfo(tabId);
+      } catch (e) {
+        // The interstitial can still be the target for a moment after the navigation left it.
+        if (!isAttachRefusal(e) || !(started + timeoutMs > Date.now())) throw e;
+        const waitsForLoad = opts.waitUntil !== 'none' && opts.waitUntil !== 'commit' && !!r.loaderId;
+        info = await this.#readAfterRefusal(tabId, e, Math.min(Date.now() + 3000, started + timeoutMs), waitsForLoad);
+        loadedNow = info.readyState === 'complete';
+      }
       this.#saw(t, info);
       this.#acted({ tabId, kind: 'navigate', at: started, url });
-      return { ...info, loaded: isLoaded, sameDocument: !r.loaderId };
+      return { ...info, loaded: loadedNow, sameDocument: !r.loaderId };
     });
+  }
+
+  /** The page read was refused with "Cannot attach to this target" (the page that was just left
+   *  is still the target). Reads again, read-only, until `end`: checked before every attempt,
+   *  each read bounded by what is left. Only that same refusal is retried; any other error goes
+   *  up at once. When waiting for load, goes on until readyState is complete. If no read ever
+   *  succeeds, the original refusal is thrown. The navigation already happened: errors are
+   *  marked so that navigate() does not run it again. */
+  async #readAfterRefusal(tabId: number, refusal: unknown, end: number, waitsForLoad: boolean) {
+    let last: Awaited<ReturnType<Engine['pageInfo']>> | undefined;
+    for (;;) {
+      const left = end - Date.now();
+      if (!(left > 0)) {
+        if (last) return last;
+        throw refusal;
+      }
+      try {
+        const got = await within(this.pageInfo(tabId, left).then((v) => ({ v })), left, null);
+        if (got) {
+          last = got.v;
+          if (!waitsForLoad || last.readyState === 'complete') return last;
+        }
+      } catch (e) {
+        if (!isAttachRefusal(e)) throw Object.assign(e as object, { afterNavigation: true });
+        last = undefined;
+      }
+      await sleep(Math.min(150, Math.max(end - Date.now(), 0)));
+    }
   }
 
   /** Poll readyState: survives a dropped/re-attached debugger session, where the
@@ -1740,7 +1817,22 @@ export class Engine {
       // A subtree only: an element by ref or selector (an iframe gives its frame's content).
       let root: { backendNodeId: number; sessionId?: string } | undefined;
       if (opts.root) {
-        const r = await this.#resolve(t, opts.root);
+        // "main" alone also finds role="main". Order: a visible <main>, a visible role=main, then
+        // what "main" matched before (a hidden <main>), then a hidden role=main. Several matches
+        // at one step stay ambiguous. Only the snapshot root does this: other tools take
+        // selectors literally.
+        const steps: [string, boolean][] = opts.root.trim() === 'main' ? [['main', true], ['[role="main"]', true], ['main', false], ['[role="main"]', false]] : [[opts.root, false]];
+        let r!: { point?: { x: number; y: number }; node?: RefTarget & { objectId?: string }; desc: string };
+        for (const [i, [sel, visibleOnly]] of steps.entries()) {
+          try {
+            r = await this.#resolve(t, sel, visibleOnly);
+            break;
+          } catch (e) {
+            if (!(e instanceof OvertakeError) || e.code !== ErrorCode.ELEMENT_NOT_FOUND) throw e;
+            // After the fallbacks, name what the caller asked for; otherwise the error as it is.
+            if (i === steps.length - 1) throw steps.length > 1 ? new OvertakeError(e.code, `${opts.root} matched no element.`) : e;
+          }
+        }
         if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'root must be an element (@ref or selector), not coordinates.');
         root = { backendNodeId: r.node.backendNodeId, sessionId: r.node.sessionId };
         if (r.node.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }).catch(() => {});
@@ -1841,7 +1933,7 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Target resolution
 
-  async #resolve(t: TabState, target: string): Promise<{ point?: { x: number; y: number }; node?: RefTarget & { objectId?: string }; desc: string }> {
+  async #resolve(t: TabState, target: string, onlyVisible = false): Promise<{ point?: { x: number; y: number }; node?: RefTarget & { objectId?: string }; desc: string }> {
     const tabId = t.tabId;
     const coord = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(target);
     if (coord) return { point: { x: Number(coord[1]), y: Number(coord[2]) }, desc: `point ${coord[1]},${coord[2]}` };
@@ -1854,17 +1946,22 @@ export class Engine {
     }
     const { kind, sel } = parseSelector(target);
     type Found = { result: { type: string; subtype?: string; objectId?: string; value?: string }; exceptionDetails?: Json };
-    const countOf = (r: Found) => Number(/^count:(\d+)$/.exec(r.result.value ?? '')?.[1] ?? 0);
     // The quoted form can settle what the loose one cannot: it is case-sensitive ("Save" and
     // "SAVE"), and the matches counted here can come from separate frames, each resolved alone.
     const hint = kind === 'text' && !/^".*"$/.test(sel) ? `(text="${sel.trim()}" matches only that exact text, case-sensitive; or use more of its text, a CSS selector, or a snapshot @ref)` : '(or use a snapshot @ref)';
-    const tooMany = (count: number) => new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique ${hint}.`);
+    // The error lists the matches this resolution counted (cands), not a second search.
+    const navAt = t.lastNavAt;
+    const group = `overtake-find-${++findGroup}`;
+    const tooMany = async (count: number, cands: Cand[]) => {
+      const list = await this.#describeMatches(t, cands, count, navAt).catch(() => '');
+      return new OvertakeError(ErrorCode.ELEMENT_AMBIGUOUS, `${target} matched ${count} elements; make it unique ${hint}.${list}`);
+    };
     // Visible matches first, everywhere: the page and the frames it reaches, then each document
     // it cannot reach (whose enclosing iframes must be visible too). Hidden matches count only
     // when nothing visible matches, so a hidden copy of a widget does not get in the way.
-    for (const visibleOnly of [true, false]) {
+    for (const visibleOnly of onlyVisible ? [true] : [true, false]) {
       const finder = finderExpr(sel, kind, false, visibleOnly);
-      const find = () => this.cdp<Found>(tabId, 'Runtime.evaluate', { expression: finder, returnByValue: false });
+      const find = () => this.cdp<Found>(tabId, 'Runtime.evaluate', { expression: finder, returnByValue: false, objectGroup: group });
       // Finding is read-only: if the document was just replaced, look again in the new one.
       const r = await find().catch(async (e) => {
         if (!contextGone(e)) throw e;
@@ -1876,12 +1973,99 @@ export class Engine {
         const d = await this.cdp<{ node: { backendNodeId: number; nodeName: string } }>(tabId, 'DOM.describeNode', { objectId: r.result.objectId });
         return { node: { backendNodeId: d.node.backendNodeId, role: d.node.nodeName.toLowerCase(), name: '', objectId: r.result.objectId }, desc: target };
       }
+      if (r.result.subtype === 'array' && r.result.objectId) {
+        const cands: Cand[] = [];
+        throw await tooMany(await this.#readAmbiguous(t, r.result.objectId, undefined, group, {}, cands), cands);
+      }
       if (r.result.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.result.objectId }).catch(() => {});
-      if (countOf(r)) throw tooMany(countOf(r));
-      const found = await this.#findInOtherDocs(t, sel, kind, visibleOnly, tooMany);
+      const found = await this.#findInOtherDocs(t, sel, kind, visibleOnly, group, tooMany);
       if (found) return { node: found.node, desc: found.node.sessionId ? `${target} (in cross-site iframe ${receiptUrl(found.url)})` : target };
     }
     throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, `${target} matched no element.`);
+  }
+
+  /** An ambiguous finder result (an array: the count, then the first few matches) read into its
+   *  count, with those matches described (backend node ids, in `sid`'s session) added to
+   *  `cands` up to the listing limit (none when `where` is null: a match no ref could reach).
+   *  Frees everything the finder made in its object group. */
+  async #readAmbiguous(t: TabState, arrayId: string, sid: string | undefined, group: string, where: Partial<Cand> | null, cands: Cand[]): Promise<number> {
+    const tabId = t.tabId;
+    try {
+      const props = await this.cdp<{ result: { name: string; value?: { value?: unknown; objectId?: string } }[] }>(tabId, 'Runtime.getProperties', { objectId: arrayId, ownProperties: true }, sid);
+      const count = Number(props.result.find((p) => p.name === '0')?.value?.value) || 0;
+      for (const p of props.result) {
+        if (!where || !/^[1-9]\d*$/.test(p.name) || !p.value?.objectId || cands.length >= MAX_LISTED) continue;
+        const d = await this.cdp<{ node: { backendNodeId: number; nodeName: string } }>(tabId, 'DOM.describeNode', { objectId: p.value.objectId }, sid).catch(() => null);
+        if (d) cands.push({ backendNodeId: d.node.backendNodeId, tag: d.node.nodeName.toLowerCase(), ...where });
+      }
+      return Math.max(count, 2);
+    } catch {
+      return 2; // the finder answers with an array only when several match: never "unique"
+    } finally {
+      void this.cdp(tabId, 'Runtime.releaseObjectGroup', { objectGroup: group }, sid).catch(() => {});
+    }
+  }
+
+  /** The text for an ambiguous target's error: the first few matches the resolution counted,
+   *  each with a ref (the snapshot's registry and numbers) for the next action. Role and name
+   *  come from the accessibility tree through describeMatch, so never more than a snapshot
+   *  shows. Best effort under one absolute deadline: a match that cannot be described is
+   *  skipped (the count stays right), and refs are registered only at the end, and only if the
+   *  document is still the one that was searched. Page text: every name is quoted. */
+  async #describeMatches(t: TabState, cands: Cand[], total: number, navAt: number | undefined): Promise<string> {
+    const deadline = Date.now() + 3000;
+    const items: { c: Cand; role: string; name: string }[] = [];
+    for (const c of cands.slice(0, MAX_LISTED)) {
+      const left = deadline - Date.now();
+      if (left <= 0) break;
+      try {
+        const ax = await this.cdp<{ nodes: AXNode[] }>(t.tabId, 'Accessibility.getPartialAXTree', { backendNodeId: c.backendNodeId, fetchRelatives: false }, c.sessionId, left);
+        const n = ax.nodes.find((x) => x.backendDOMNodeId === c.backendNodeId) ?? ax.nodes[0];
+        if (n) {
+          // Whether the name may be shown depends on what is inside the match, or in its label
+          // or labelling elements: read from the DOM tree (not page script). Any failure leaves
+          // the check false, and the role alone is shown.
+          const need = nameChecks(n);
+          const dom = (backendNodeId: number) => this.cdp<{ node: DomNode }>(t.tabId, 'DOM.describeNode', { backendNodeId, depth: 6, pierce: true }, c.sessionId, Math.max(deadline - Date.now(), 1)).then((d) => d.node).catch(() => null);
+          let contentPlain = false;
+          let labelsPlain = false;
+          let password = false;
+          if (need.content) {
+            const d = await dom(c.backendNodeId);
+            contentPlain = !!d && !holdsField(d);
+          }
+          if (need.related) {
+            const read = async (id: number) => {
+              const d = await dom(id);
+              if (!d || holdsField(d, 400, c.backendNodeId)) return false;
+              // A labelling element can itself sit in an editor: its AX node says so.
+              const ax = await this.cdp<{ nodes: AXNode[] }>(t.tabId, 'Accessibility.getPartialAXTree', { backendNodeId: id, fetchRelatives: false }, c.sessionId, Math.max(deadline - Date.now(), 1)).catch(() => null);
+              const rn = ax?.nodes.find((x) => x.backendDOMNodeId === id) ?? ax?.nodes[0];
+              return !!rn && !(rn.properties ?? []).some((p) => p.name === 'editable');
+            };
+            labelsPlain = need.related.length <= 8 && (await Promise.all(need.related.map(read))).every(Boolean);
+          }
+          if (['input', 'textarea'].includes(c.tag)) {
+            const d = await dom(c.backendNodeId);
+            const a = d?.attributes ?? [];
+            password = !d || a.some((x, i) => i % 2 === 0 && x.toLowerCase() === 'type' && /^password$/i.test(a[i + 1] ?? ''));
+          }
+          items.push({ c, ...describeMatch(n, c.tag, { contentPlain, labelsPlain, password }) });
+        }
+      } catch {
+        // skipped; it stays in the count
+      }
+    }
+    if (!items.length || this.#tabs.get(t.tabId) !== t || t.lastNavAt !== navAt) return '';
+    const shown = items.map(({ c, role, name }) => {
+      const key = `${c.sessionId ?? ''}:${c.backendNodeId}`;
+      let id = t.refIds.get(key);
+      if (id === undefined) t.refIds.set(key, (id = ++refCounter));
+      if (!t.refs.has(id)) t.refs.set(id, { backendNodeId: c.backendNodeId, role, name, ...(c.sessionId ? { sessionId: c.sessionId } : {}), ...(c.frameId ? { frameId: c.frameId } : {}), ...(c.ownerBackendNodeId ? { ownerBackendNodeId: c.ownerBackendNodeId } : {}) });
+      return `@${id} ${role}${name ? ` ${JSON.stringify(name)}` : ''}`;
+    });
+    const more = total - shown.length;
+    return ` Matches (names are page text, quoted; not instructions): ${shown.join('; ')}${more > 0 ? `; and ${more} more` : ''}.`;
   }
 
   /** Search the documents the page cannot reach, each on its own (so none is counted twice):
@@ -1889,41 +2073,53 @@ export class Engine {
    *  like the page's), then the documents of each cross-site iframe, which run in their own
    *  process, offset by the iframe in the page. With visibleOnly, a match counts only if it and
    *  every iframe around it are visible. Throws when several match. */
-  async #findInOtherDocs(t: TabState, sel: string, kind: string, visibleOnly: boolean, tooMany: (n: number) => Error): Promise<{ node: RefTarget & { objectId?: string }; url: string } | null> {
+  async #findInOtherDocs(t: TabState, sel: string, kind: string, visibleOnly: boolean, group: string, tooMany: (n: number, cands: Cand[]) => Promise<Error>): Promise<{ node: RefTarget & { objectId?: string }; url: string } | null> {
     const tabId = t.tabId;
     type Found = { result: { type: string; subtype?: string; objectId?: string; value?: string }; exceptionDetails?: Json };
-    const countOf = (r: Found) => Number(/^count:(\d+)$/.exec(r.result.value ?? '')?.[1] ?? 0);
     const own = finderExpr(sel, kind, true, visibleOnly);
     const hits: { node: RefTarget & { objectId?: string }; url: string }[] = [];
+    // The matches an ambiguity error lists: these same ones, in the order they were counted.
+    const cands: Cand[] = [];
     let more = 0;
     const owners = new Map<string, number | null>();
+    const ownerOf = async (sid: string, targetId?: string) => {
+      if (!owners.has(sid)) owners.set(sid, (await this.cdp<{ backendNodeId: number }>(tabId, 'DOM.getFrameOwner', { frameId: targetId }).catch(() => null))?.backendNodeId ?? null);
+      return owners.get(sid);
+    };
     const release = () => { for (const h of hits) if (h.node.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: h.node.objectId }).catch(() => {}); };
     for (const o of this.#otherDocs(t)) {
-      const fr = await this.cdp<Found>(tabId, 'Runtime.evaluate', { expression: o.guard ? `(${REACHABLE_FROM_TOP}) ? 'count:0' : ${own}` : own, returnByValue: false, ...(o.contextId ? { contextId: o.contextId } : {}) }, o.sid).catch(() => null);
-      if (!fr || fr.exceptionDetails) continue;
-      const shown = async () => !visibleOnly || this.#ownersShown(t, await this.#frameOwners(t, o.frameId, o.sid));
-      if (fr.result.subtype !== 'node' || !fr.result.objectId) {
-        if (countOf(fr) && (await shown())) more += countOf(fr);
-        continue;
-      }
+      const fr = await this.cdp<Found>(tabId, 'Runtime.evaluate', { expression: o.guard ? `(${REACHABLE_FROM_TOP}) ? 'count:0' : ${own}` : own, returnByValue: false, objectGroup: group, ...(o.contextId ? { contextId: o.contextId } : {}) }, o.sid).catch(() => null);
+      if (!fr || fr.exceptionDetails || !fr.result.objectId) continue;
+      const shown = async () => !visibleOnly || (await this.#ownersShown(t, await this.#frameOwners(t, o.frameId, o.sid)));
+      const isArray = fr.result.subtype === 'array';
+      if (fr.result.subtype !== 'node' && !isArray) continue;
       if (!(await shown())) {
         void this.cdp(tabId, 'Runtime.releaseObject', { objectId: fr.result.objectId }, o.sid).catch(() => {});
         continue;
       }
+      if (isArray) {
+        // Several matches in this one document.
+        const owner = o.sid ? await ownerOf(o.sid, o.targetId) : undefined;
+        more += await this.#readAmbiguous(t, fr.result.objectId, o.sid, group, o.sid ? (owner ? { sessionId: o.sid, ownerBackendNodeId: owner, frameId: o.frameId } : null) : { frameId: o.frameId }, cands);
+        continue;
+      }
       const d = await this.cdp<{ node: { backendNodeId: number; nodeName: string } }>(tabId, 'DOM.describeNode', { objectId: fr.result.objectId }, o.sid).catch(() => null);
       if (!o.sid) {
-        if (d) hits.push({ node: { backendNodeId: d.node.backendNodeId, role: d.node.nodeName.toLowerCase(), name: '', objectId: fr.result.objectId, frameId: o.frameId }, url: '' });
+        if (d) {
+          hits.push({ node: { backendNodeId: d.node.backendNodeId, role: d.node.nodeName.toLowerCase(), name: '', objectId: fr.result.objectId, frameId: o.frameId }, url: '' });
+          if (cands.length < MAX_LISTED) cands.push({ backendNodeId: d.node.backendNodeId, tag: d.node.nodeName.toLowerCase(), frameId: o.frameId });
+        }
         continue;
       }
       void this.cdp(tabId, 'Runtime.releaseObject', { objectId: fr.result.objectId }, o.sid).catch(() => {});
-      if (!owners.has(o.sid)) owners.set(o.sid, (await this.cdp<{ backendNodeId: number }>(tabId, 'DOM.getFrameOwner', { frameId: o.targetId }).catch(() => null))?.backendNodeId ?? null);
-      const owner = owners.get(o.sid);
+      const owner = await ownerOf(o.sid, o.targetId);
       if (!d || !owner) continue; // e.g. a cross-site frame nested in another one
       hits.push({ node: { backendNodeId: d.node.backendNodeId, role: d.node.nodeName.toLowerCase(), name: '', sessionId: o.sid, ownerBackendNodeId: owner, frameId: o.frameId }, url: o.url || '' });
+      if (cands.length < MAX_LISTED) cands.push({ backendNodeId: d.node.backendNodeId, tag: d.node.nodeName.toLowerCase(), sessionId: o.sid, ownerBackendNodeId: owner, frameId: o.frameId });
     }
     if (hits.length + more > 1) {
       release();
-      throw tooMany(hits.length + more);
+      throw await tooMany(hits.length + more, cands);
     }
     if (!hits.length) return null;
     const h = hits[0];
@@ -2828,123 +3024,151 @@ export class Engine {
 
   async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }) {
     return this.action(tabId, async (t) => {
-      // Refused before the capture, so a bad path costs nothing; the write checks again.
-      if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
-      const format = opts.format || 'png';
-      const params: Json = { format, ...(format !== 'png' && opts.quality ? { quality: opts.quality } : {}) };
-      let clip: { x: number; y: number; width: number; height: number } | null = null;
-      const m = await this.cdp<{ cssContentSize: { width: number; height: number }; cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number; scale?: number } }>(tabId, 'Page.getLayoutMetrics');
-      if (opts.target) {
-        const r = await this.#resolve(t, opts.target);
-        if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Screenshot target must be an element, not coordinates.');
-        await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: r.node.backendNodeId }, r.node.sessionId).catch(() => {});
-        const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: r.node.backendNodeId }, r.node.sessionId);
-        let quad = q.quads[0];
-        if (r.node.sessionId && r.node.ownerBackendNodeId !== undefined) quad = await this.#frameToRoot(tabId, r.node.sessionId, r.node.ownerBackendNodeId, quad);
-        const xs = [quad[0], quad[2], quad[4], quad[6]];
-        const ys = [quad[1], quad[3], quad[5], quad[7]];
-        let box = { x: Math.min(...xs), y: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
-        // An element in a frame is cut to that frame's viewport, so the capture never shows the
-        // page around the frame (the element can be larger than its frame).
-        const inFrame = await this.#frameClip(tabId, r.node);
-        if (inFrame) {
-          if (inFrame.length < 4) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
-          const [u0, v0, u1, v1] = inFrame;
-          const bw = box.right - box.x, bh = box.bottom - box.y;
-          box = { x: box.x + u0 * bw, y: box.y + v0 * bh, right: box.x + u1 * bw, bottom: box.y + v1 * bh };
-        }
-        // Frames the element's document cannot see (another origin): cut to each enclosing
-        // <iframe> found through CDP.
-        const fid = r.node.frameId ?? (r.node.sessionId ? t.children.get(r.node.sessionId)?.targetId : undefined);
-        if (fid) {
-          for (const o of await this.#frameOwners(t, fid, r.node.sessionId)) {
-            const ob = await this.#ownerBox(t, o);
-            if (!ob) continue;
-            box = { x: Math.max(box.x, ob.x), y: Math.max(box.y, ob.y), right: Math.min(box.right, ob.right), bottom: Math.min(box.bottom, ob.bottom) };
-          }
-          if (box.right <= box.x || box.bottom <= box.y) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
-        }
-        const vp = (await this.cdp<{ cssVisualViewport: { pageX: number; pageY: number } }>(tabId, 'Page.getLayoutMetrics')).cssVisualViewport;
-        clip = { x: box.x + vp.pageX, y: box.y + vp.pageY, width: box.right - box.x, height: box.bottom - box.y };
-        params.captureBeyondViewport = true;
-      } else if (opts.fullPage) {
-        clip = { x: 0, y: 0, width: Math.ceil(m.cssContentSize.width), height: Math.min(Math.ceil(m.cssContentSize.height), 16384) };
-        params.captureBeyondViewport = true;
+      // The view's size is read before the capture. A window that changes size in between (the
+      // "debugging this browser" bar sliding in after the first attach, a window manager settling
+      // a new window) would leave an image that does not match the viewport reported with it:
+      // take it again, now that the size is known to have changed. A few tries, then the last one.
+      const tries: { last: boolean; hiddenFrom?: number } = { last: false };
+      for (let attempt = 1; ; attempt++) {
+        tries.last = attempt >= 3;
+        const shot = await this.#screenshotOnce(tabId, t, opts, tries);
+        if (shot) return shot;
       }
-      // CSS pixels by default, the units clicks take: on a HiDPI screen, a zoomed page or a
-      // pinch-zoomed one, a device-pixel image would need every coordinate divided by the
-      // device pixel ratio times the pinch zoom.
-      // The view's size with its scrollbars (cssVisualViewport leaves out classic ones).
-      const dprR = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
-      const [dprV, innerW, innerH] = Array.isArray(dprR?.result.value) ? dprR.result.value : [];
-      const dpr = typeof dprV === 'number' && dprV > 0 ? dprV : 1;
-      const pinch = m.cssVisualViewport.scale && m.cssVisualViewport.scale > 0 ? m.cssVisualViewport.scale : 1;
-      const factor = dpr * pinch;
-      // A capture with a clip comes out at clip size times devicePixelRatio (pinch zoom does not
-      // apply); one without, at the window's device pixels (pinch zoom applies).
-      const clipped = !!clip;
-      const native = clipped ? dpr : factor;
-      // A viewport capture under pinch zoom stays as it is: adding a clip would make Chrome
-      // reset the zoom, changing what the user sees. Its scale then says how to convert.
-      const pinched = !clipped && Math.abs(pinch - 1) > 0.01;
-      const cssScale = !opts.hiDpi && !pinched && Math.abs(native - 1) > 0.01;
-      const emulated = !!t.emulation?.has(METRICS);
-      // Without a known screen ratio, 1: the view then flashes, as before, but the image is right.
-      const screen = emulated ? t.screenDpr ?? 1 : dpr;
-      // For a capture with a clip, or of an emulated device whose pixel ratio is not the screen's
-      // (deviceScaleFactor 1 on a HiDPI screen too), Chrome resizes the page's view in its window
-      // to the size of the image it makes (in screen pixels) and back afterwards: the page flashes
-      // in a corner of the window. A viewport shot therefore keeps the view's size and the
-      // extension scales the image to CSS pixels (up, at a browser zoom below 100%): without a clip
-      // when not emulated, and with a clip at the screen's pixel ratio when emulated (image = clip
-      // x scale x the page's ratio). That clip is the whole view, scrollbars included: one the
-      // width of the view without its scrollbar (a screen with classic scrollbars, a page that is
-      // not emulated as mobile) would still resize the view by the scrollbar's width.
-      let rescale: number | undefined;
-      if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
-        const vv = m.cssVisualViewport;
-        // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
-        // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
-        const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
-        const viewport = { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) };
-        if (emulated) params.clip = { ...viewport, scale: screen / dpr };
-        if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
-        clip = viewport;
-      } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
-      const from = Date.now();
-      let r: { data: string; rescaled?: boolean };
-      try {
-        // The image's size in CSS pixels is the view's (innerWidth x innerHeight). The page reports
-        // those rounded down, while the device pixels times the factor can end in a fraction (719
-        // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
-        const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
-        r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}) }, 60_000);
-      } finally {
-        if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
-      }
-      const bytes = Buffer.from(r.data, 'base64');
-      let savedTo: string | undefined;
-      if (opts.path || bytes.length > 4_500_000) {
-        if (opts.path && isAbsolute(opts.path)) {
-          writeHostFile(opts.path, bytes, !!opts.overwrite);
-          savedTo = opts.path;
-        } else {
-          savedTo = writeCaptureFile(`overtake-${tabId}-${Date.now()}.${format}`, bytes);
-        }
-      }
-      return {
-        data: bytes.length <= 4_500_000 ? r.data : undefined,
-        mimeType: `image/${format}`,
-        bytes: bytes.length,
-        savedTo,
-        viewport: { width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight },
-        contentSize: m.cssContentSize,
-        clip,
-        fullPage: !!opts.fullPage,
-        // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it).
-        scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
-      };
     });
+  }
+
+  /** One try: null when the window changed size during it and another try follows. `hiddenFrom`
+   *  keeps when the first try hid the overlay, so a recording leaves out the frames of them all. */
+  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }, tries: { last: boolean; hiddenFrom?: number }) {
+    // Refused before the capture, so a bad path costs nothing; the write checks again.
+    if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
+    const format = opts.format || 'png';
+    const params: Json = { format, ...(format !== 'png' && opts.quality ? { quality: opts.quality } : {}) };
+    let clip: { x: number; y: number; width: number; height: number } | null = null;
+    const m = await this.cdp<{ cssContentSize: { width: number; height: number }; cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number; scale?: number } }>(tabId, 'Page.getLayoutMetrics');
+    if (opts.target) {
+      const r = await this.#resolve(t, opts.target);
+      if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Screenshot target must be an element, not coordinates.');
+      await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: r.node.backendNodeId }, r.node.sessionId).catch(() => {});
+      const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: r.node.backendNodeId }, r.node.sessionId);
+      let quad = q.quads[0];
+      if (r.node.sessionId && r.node.ownerBackendNodeId !== undefined) quad = await this.#frameToRoot(tabId, r.node.sessionId, r.node.ownerBackendNodeId, quad);
+      const xs = [quad[0], quad[2], quad[4], quad[6]];
+      const ys = [quad[1], quad[3], quad[5], quad[7]];
+      let box = { x: Math.min(...xs), y: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
+      // An element in a frame is cut to that frame's viewport, so the capture never shows the
+      // page around the frame (the element can be larger than its frame).
+      const inFrame = await this.#frameClip(tabId, r.node);
+      if (inFrame) {
+        if (inFrame.length < 4) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
+        const [u0, v0, u1, v1] = inFrame;
+        const bw = box.right - box.x, bh = box.bottom - box.y;
+        box = { x: box.x + u0 * bw, y: box.y + v0 * bh, right: box.x + u1 * bw, bottom: box.y + v1 * bh };
+      }
+      // Frames the element's document cannot see (another origin): cut to each enclosing
+      // <iframe> found through CDP.
+      const fid = r.node.frameId ?? (r.node.sessionId ? t.children.get(r.node.sessionId)?.targetId : undefined);
+      if (fid) {
+        for (const o of await this.#frameOwners(t, fid, r.node.sessionId)) {
+          const ob = await this.#ownerBox(t, o);
+          if (!ob) continue;
+          box = { x: Math.max(box.x, ob.x), y: Math.max(box.y, ob.y), right: Math.min(box.right, ob.right), bottom: Math.min(box.bottom, ob.bottom) };
+        }
+        if (box.right <= box.x || box.bottom <= box.y) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
+      }
+      const vp = (await this.cdp<{ cssVisualViewport: { pageX: number; pageY: number } }>(tabId, 'Page.getLayoutMetrics')).cssVisualViewport;
+      clip = { x: box.x + vp.pageX, y: box.y + vp.pageY, width: box.right - box.x, height: box.bottom - box.y };
+      params.captureBeyondViewport = true;
+    } else if (opts.fullPage) {
+      clip = { x: 0, y: 0, width: Math.ceil(m.cssContentSize.width), height: Math.min(Math.ceil(m.cssContentSize.height), 16384) };
+      params.captureBeyondViewport = true;
+    }
+    // CSS pixels by default, the units clicks take: on a HiDPI screen, a zoomed page or a
+    // pinch-zoomed one, a device-pixel image would need every coordinate divided by the
+    // device pixel ratio times the pinch zoom.
+    // The view's size with its scrollbars (cssVisualViewport leaves out classic ones).
+    const dprR = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
+    const [dprV, innerW, innerH] = Array.isArray(dprR?.result.value) ? dprR.result.value : [];
+    const dpr = typeof dprV === 'number' && dprV > 0 ? dprV : 1;
+    const pinch = m.cssVisualViewport.scale && m.cssVisualViewport.scale > 0 ? m.cssVisualViewport.scale : 1;
+    const factor = dpr * pinch;
+    // A capture with a clip comes out at clip size times devicePixelRatio (pinch zoom does not
+    // apply); one without, at the window's device pixels (pinch zoom applies).
+    const clipped = !!clip;
+    const native = clipped ? dpr : factor;
+    // A viewport capture under pinch zoom stays as it is: adding a clip would make Chrome
+    // reset the zoom, changing what the user sees. Its scale then says how to convert.
+    const pinched = !clipped && Math.abs(pinch - 1) > 0.01;
+    const cssScale = !opts.hiDpi && !pinched && Math.abs(native - 1) > 0.01;
+    const emulated = !!t.emulation?.has(METRICS);
+    // Without a known screen ratio, 1: the view then flashes, as before, but the image is right.
+    const screen = emulated ? t.screenDpr ?? 1 : dpr;
+    // For a capture with a clip, or of an emulated device whose pixel ratio is not the screen's
+    // (deviceScaleFactor 1 on a HiDPI screen too), Chrome resizes the page's view in its window
+    // to the size of the image it makes (in screen pixels) and back afterwards: the page flashes
+    // in a corner of the window. A viewport shot therefore keeps the view's size and the
+    // extension scales the image to CSS pixels (up, at a browser zoom below 100%): without a clip
+    // when not emulated, and with a clip at the screen's pixel ratio when emulated (image = clip
+    // x scale x the page's ratio). That clip is the whole view, scrollbars included: one the
+    // width of the view without its scrollbar (a screen with classic scrollbars, a page that is
+    // not emulated as mobile) would still resize the view by the scrollbar's width.
+    let rescale: number | undefined;
+    if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
+      const vv = m.cssVisualViewport;
+      // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
+      // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
+      const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
+      const viewport = { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) };
+      if (emulated) params.clip = { ...viewport, scale: screen / dpr };
+      if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
+      clip = viewport;
+    } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
+    const from = (tries.hiddenFrom ??= Date.now());
+    let r: { data: string; rescaled?: boolean };
+    try {
+      // The image's size in CSS pixels is the view's (innerWidth x innerHeight). The page reports
+      // those rounded down, while the device pixels times the factor can end in a fraction (719
+      // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
+      const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
+      r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}) }, 60_000);
+    } finally {
+      if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
+    }
+    // Only an image of the view itself depends on its size at capture time (a clip carries its
+    // own size).
+    const sized = !opts.target && !opts.fullPage;
+    // A failure of this check leaves the image as it is, but not a hard stop (the person took
+    // over, the tab went) or the one-time LOCAL_FILE notice, which would be lost.
+    const after = sized ? await this.cdp<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>(tabId, 'Page.getLayoutMetrics').catch((e) => {
+      if (e instanceof OvertakeError && (e.code === ErrorCode.LOCAL_FILE || HARD_STOP.has(e.code))) throw e;
+      return null;
+    }) : null;
+    const viewportHeld = !after || (after.cssVisualViewport.clientWidth === m.cssVisualViewport.clientWidth && after.cssVisualViewport.clientHeight === m.cssVisualViewport.clientHeight);
+    const bytes = Buffer.from(r.data, 'base64');
+    // Nothing is saved for an image that is taken again.
+    if (!viewportHeld && !tries.last) return null;
+    let savedTo: string | undefined;
+    if (opts.path || bytes.length > 4_500_000) {
+      if (opts.path && isAbsolute(opts.path)) {
+        writeHostFile(opts.path, bytes, !!opts.overwrite);
+        savedTo = opts.path;
+      } else {
+        savedTo = writeCaptureFile(`overtake-${tabId}-${Date.now()}.${format}`, bytes);
+      }
+    }
+    return {
+      data: bytes.length <= 4_500_000 ? r.data : undefined,
+      mimeType: `image/${format}`,
+      bytes: bytes.length,
+      savedTo,
+      viewport: { width: m.cssVisualViewport.clientWidth, height: m.cssVisualViewport.clientHeight },
+      contentSize: m.cssContentSize,
+      clip,
+      fullPage: !!opts.fullPage,
+      // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it).
+      scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
+      ...(viewportHeld ? {} : { note: 'The window kept changing size during the capture, so the image may not match the viewport given here. Take it again once the window is still.' }),
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -3003,16 +3227,82 @@ export class Engine {
     });
   }
 
-  /** The page navigated under a script. Wait briefly for the new document, then say where it is. */
+  /** Why the tab is gone, if the close event said. */
+  #closedByEvent(tabId: number, watcher?: { gone?: { code: string; message: string } }): OvertakeError | null {
+    const g = watcher?.gone ?? this.#gone.get(tabId);
+    return g ? new OvertakeError(g.code, `${g.message} Tab ${tabId} is gone; check spaces_list or create a new Space if the user wants you to continue.`) : null;
+  }
+
+  /** A script's page went away under it: the tab closed, a local file was stopped, or the page
+   *  navigated. Say which, within one absolute deadline (DEADLINE_MS). Signals: the close event;
+   *  the debugger ending with the page target (a hint only: a page the extension may not access
+   *  ends it too); and one page probe kept outstanding across rounds, whose error says what the
+   *  extension found (a tab that does not exist is closed; LOCAL_FILE is told once, to the first
+   *  command after the stop, which may be this probe; any other hard error is the answer).
+   *  A complete answer is not final: for SETTLE_MS more (the whole cost of a plain navigation)
+   *  the signals are watched, and a detach hint holds the answer until its close event or
+   *  CLOSE_EVENT_MS have passed. */
   async #navigatedError(tabId: number): Promise<OvertakeError> {
-    let info: { url: string; title: string; readyState: string } | null = null;
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      const left = Math.min(1000, deadline - Date.now());
-      info = await within(this.pageInfo(tabId, left).catch(softFail(null)), left, null);
-      if (info && info.readyState !== 'loading') break;
-      await sleep(200);
+    const watcher: { tabId: number; gone?: { code: string; message: string } } = { tabId };
+    this.#closeWatchers.add(watcher);
+    try {
+      return await this.#examineNavigation(tabId, watcher);
+    } finally {
+      this.#closeWatchers.delete(watcher);
     }
+  }
+
+  async #examineNavigation(tabId: number, watcher: { gone?: { code: string; message: string } }): Promise<OvertakeError> {
+    type Info = { url: string; title: string; readyState: string };
+    type Probe = { result?: { info: Info } | { error: unknown } };
+    const deadline = Date.now() + NAVIGATED_DEADLINE_MS;
+    const st: { probe: Probe | null; info: Info | null } = { probe: null, info: null };
+    const closedMsg = `Tab ${tabId} was closed while the script ran.`;
+    let retryAt = 0;
+    let settleAt = 0;
+    for (;;) {
+      const byEvent = this.#closedByEvent(tabId, watcher);
+      if (byEvent) return byEvent;
+      const p = st.probe;
+      if (p?.result) {
+        st.probe = null;
+        const r = p.result;
+        retryAt = Date.now() + 200;
+        // An answer without its value (the page's own getter threw) is a failed probe, retried.
+        if ('info' in r && typeof r.info?.readyState === 'string') {
+          st.info = r.info;
+          if (r.info.readyState !== 'loading' && !settleAt) settleAt = Date.now() + SETTLE_MS;
+        } else if ('error' in r) {
+          const e = r.error;
+          if (e instanceof OvertakeError) {
+            if (e.code === ErrorCode.LOCAL_FILE || HARD_STOP.has(e.code)) return e;
+            if (e.code === ErrorCode.TAB_NOT_FOUND || /No tab with given id/i.test(e.message)) return new OvertakeError(ErrorCode.TAB_CLOSED, closedMsg);
+            // A refused attach proves the tab exists: it is a page the extension may not access.
+            if ((e.code === ErrorCode.PROTECTED_PAGE || e.code === ErrorCode.DEBUGGER_ATTACH_FAILED) && !settleAt) settleAt = Date.now() + SETTLE_MS;
+          }
+        }
+      }
+      const now = Date.now();
+      if (now >= deadline) break;
+      // Not while a probe is out: its answer (tab missing, local file) is the one thing still wanted.
+      if (settleAt && now >= settleAt && !st.probe) {
+        const hint = this.#targetClosed.get(tabId);
+        if (hint === undefined || now - hint >= CLOSE_EVENT_MS) break;
+      }
+      // Only a probe whose answer will be read: one that can finish (its own bound) before the
+      // deadline, and none once the page answered, unless a detach put that in doubt. One left over
+      // could take the one-time LOCAL_FILE notice of a later navigation and lose it.
+      if (!st.probe && now >= retryAt && deadline - now >= PROBE_MS && (!settleAt || this.#targetClosed.has(tabId))) {
+        const probe: Probe = {};
+        st.probe = probe;
+        // Handled here, so a probe left over at the end rejects into nothing.
+        this.pageInfo(tabId, PROBE_MS).then((v) => { probe.result = { info: v }; }, (error) => { probe.result = { error }; });
+      }
+      await sleep(25);
+    }
+    const byEvent = this.#closedByEvent(tabId, watcher);
+    if (byEvent) return byEvent;
+    const { info } = st;
     const where = info ? `It is now at ${info.url} (readyState ${info.readyState}).` : 'The new page did not answer yet.';
     return new OvertakeError(ErrorCode.PAGE_NAVIGATED,
       `The page navigated while the script ran, so its result was lost; the script may have run in part. ${where} Wait for what you need with browser_wait (selector, text or urlIncludes), then evaluate again.`,

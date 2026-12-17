@@ -328,7 +328,7 @@ server.registerTool('browser_wait', {
 // Observation
 
 server.registerTool('browser_snapshot', {
-  description: 'Accessibility snapshot of the page (includes iframe content) with @refs for interactive elements. Default scope is the viewport; use full_page for everything, or root for one part (an element or an iframe, by @ref or selector), which keeps big pages small. An element keeps its @ref across snapshots until the page navigates.',
+  description: 'Accessibility snapshot of the page (includes iframe content) with @refs for interactive elements. Default scope is the viewport; use full_page for everything, or root for one part (an element or an iframe, by @ref or selector; root "main" also finds role=main, after a visible <main>), which keeps big pages small. An element keeps its @ref across snapshots until the page navigates.',
   inputSchema: {
     tabId, scope: z.enum(['viewport', 'full_page']).default('viewport'), maxLines: z.number().int().min(50).max(5000).optional(),
     root: z.string().optional().describe('Only this element\'s subtree, by @ref or selector, e.g. the main panel or an iframe ("iframe#editor"). The whole subtree, not just the viewport.'),
@@ -348,7 +348,7 @@ server.registerTool('browser_screenshot', {
   },
 }, wrap(async (a: { tabId: number; fullPage: boolean; target?: string; format: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; inline?: boolean; includeOverlay: boolean; hiDpi: boolean }) => {
   const r = await engine.screenshot(a.tabId, a);
-  const meta = { mimeType: r.mimeType, bytes: r.bytes, savedTo: r.savedTo, viewport: r.viewport, contentSize: r.contentSize, clip: r.clip, fullPage: r.fullPage, scale: r.scale };
+  const meta = { mimeType: r.mimeType, bytes: r.bytes, savedTo: r.savedTo, viewport: r.viewport, contentSize: r.contentSize, clip: r.clip, fullPage: r.fullPage, scale: r.scale, note: r.note };
   const content: Content[] = [{ type: 'text', text: JSON.stringify(meta) }];
   if (r.data && (a.inline ?? !a.path)) content.unshift({ type: 'image', data: r.data, mimeType: r.mimeType });
   return { content };
@@ -370,7 +370,7 @@ server.registerTool('browser_run', {
   description: [
     'Run a whole flow from one script in this tab, so you are in the loop only at the start and the end. The preferred way to do multi-step tasks: one call, and only the result you return comes back. Write the script to a file once (file), then re-run it after fixes; or pass a short one inline (script).',
     'The script is the body of an async function. Each call uses the same real input and checks as the tools:',
-    'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
+    'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText), (a target or selector must be a non-empty string: an empty, missing or non-string one fails with BAD_REQUEST; only type() and scroll() accept null for none),',
     'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
     'assert(condition, message), log(...values), console.log, args (your input), step(title, {how, expect}) to mark a step of a browser_report started on this tab. Targets are the same as the tools: @refs, CSS, "text=...", "xpath=...".',
     'Errors are thrown into the script (e.code, e.message) and may be caught. Uncaught ones fail the run with the step, the script line and a snapshot of the page.',

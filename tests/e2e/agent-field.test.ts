@@ -32,8 +32,12 @@ interface Probe {
   lit: number;
 }
 
-for (const renderer of ['webgl', 'canvas', 'shader-failure'] as const) {
-  test(`dot waves animate, freeze, restart and clear (${renderer})`, async () => {
+// 'canvas-late' is the canvas path with every field frame requested after a change delayed by
+// 1.3 s, which forces the late final frame that slow runners produce by chance.
+for (const variant of ['webgl', 'canvas', 'shader-failure', 'canvas-late'] as const) {
+  const renderer = variant === 'canvas-late' ? 'canvas' : variant;
+  const late = variant === 'canvas-late';
+  test(`dot waves animate, freeze, restart and clear (${variant})`, async () => {
     const { targetId } = await h.browser.send('Target.createTarget', { url: `${SITE}/?field=${renderer}` });
     const { sessionId } = await h.browser.send('Target.attachToTarget', { targetId, flatten: true });
     try {
@@ -66,8 +70,31 @@ for (const renderer of ['webgl', 'canvas', 'shader-failure'] as const) {
           proto[method] = function(...args) { const result = original.apply(this, args); dirty = true; return result; };
         }
         window.probe = {frames:0};
+        window.pendingFrames = 0; // field frames requested and not yet run
+        window.rafDelay = 0;
         const raf = window.requestAnimationFrame;
-        window.requestAnimationFrame = callback => raf.call(window, time => {
+        const caf = window.cancelAnimationFrame;
+        window.rawRaf = raf.bind(window);
+        // Each request gets its own nonzero handle, also while it waits for rafDelay: the field
+        // takes 0 for "no frame scheduled" and would start a second loop.
+        let lastHandle = 0;
+        const requested = new Map(); // handle -> { timer } while delayed, then { frame }
+        window.cancelAnimationFrame = handle => {
+          const r = requested.get(handle);
+          if (!r) return;
+          requested.delete(handle);
+          pendingFrames--;
+          if (r.timer !== undefined) clearTimeout(r.timer);
+          if (r.frame !== undefined) caf.call(window, r.frame);
+        };
+        window.requestAnimationFrame = callback => {
+          pendingFrames++;
+          const handle = ++lastHandle;
+          const r = {};
+          requested.set(handle, r);
+          const request = () => { r.timer = undefined; r.frame = raf.call(window, time => {
+          requested.delete(handle);
+          pendingFrames--;
           callback(time);
           if (!dirty || !window.field) return;
           dirty = false;
@@ -86,12 +113,36 @@ for (const renderer of ['webgl', 'canvas', 'shader-failure'] as const) {
             if (a > 10) lit++;
           }
           probe = {webgl:!!gl, frames:probe.frames + 1, fingerprint, alpha, lit};
-        });
+          }); };
+          if (rafDelay) r.timer = setTimeout(request, rafDelay); else request();
+          return handle;
+        };
       })()`);
       await h.eval(sessionId, bundle);
       await h.eval(sessionId, `field.setSurface(false); field.setVisible(true)`);
       const read = () => h.eval<Probe>(sessionId, 'probe');
-      await sleep(1300);
+      const until = async (cond: () => Promise<boolean>, what: string) => {
+        for (let i = 0; i < 200; i++) {
+          if (await cond()) return;
+          await sleep(50);
+        }
+        assert.fail(`timed out waiting: ${what}`);
+      };
+      // Settled: no field frame is queued and nothing was drawn across two animation frames.
+      // A frame that is merely late is therefore waited for, while a loop that never stops
+      // (frames keep changing) still times out.
+      const settled = async () => {
+        await until(
+          () => h.eval<boolean>(sessionId, `new Promise(resolve => {
+            const before = probe.frames;
+            rawRaf(() => rawRaf(() => resolve(pendingFrames === 0 && probe.frames === before)));
+          })`),
+          'the field to stop drawing',
+        );
+      };
+      // Software WebGL can need seconds for its first frames, and the dots fade in over the
+      // first ones: wait (bounded) until they are visible instead of reading at a fixed time.
+      await until(() => read().then((p) => p.lit > 100), 'dots appear before the first pointer action');
       const first = await read();
       assert.equal(first.webgl, renderer === 'webgl', 'the requested rendering path is available');
       assert.ok(first.lit > 100, 'dots appear before the first pointer action');
@@ -103,30 +154,30 @@ for (const renderer of ['webgl', 'canvas', 'shader-failure'] as const) {
       await h.screenshot(sessionId, join(OUT, `${renderer}-wave-b.png`));
 
       await h.eval(sessionId, `field.setTone('paused')`);
-      await sleep(1400);
+      await settled();
       const paused = await read();
       await sleep(200);
       assert.deepEqual(await read(), paused, 'Pause stops drawing and freezes the field');
       await h.eval(sessionId, `field.setTone('agent')`);
-      await sleep(500);
-      assert.ok((await read()).frames > paused.frames + 3, 'Resume restarts animation');
+      await until(async () => (await read()).frames > paused.frames + 3, 'Resume restarts animation');
 
+      if (late) await h.eval(sessionId, 'rafDelay = 1300');
       await h.browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] }, sessionId);
-      await sleep(1200);
+      await settled();
+      if (late) await h.eval(sessionId, 'rafDelay = 0');
       const reduced = await read();
       assert.ok(reduced.lit > 0, 'reduced motion retains a static presence');
       await sleep(200);
       assert.deepEqual(await read(), reduced, 'reduced motion stops the animation');
       await h.browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] }, sessionId);
-      await sleep(300);
-      assert.ok((await read()).frames > reduced.frames + 3, 'changing motion preference wakes an idle field');
+      await until(async () => (await read()).frames > reduced.frames + 3, 'changing motion preference wakes an idle field');
 
       // Light pages use neutral grey so the white field stays legible there.
       await h.eval(sessionId, `document.body.style.background='#f5f6fa'; document.body.style.color='#191b22'; document.querySelectorAll('.card').forEach(c => c.style.background='white'); field.setSurface(true); field.pointer(220, 180, 'mousePressed')`);
       await sleep(60);
       await h.screenshot(sessionId, join(OUT, `${renderer}-light-click.png`));
       await h.eval(sessionId, 'field.setVisible(false)');
-      await sleep(1500);
+      await settled();
       const hidden = await read();
       assert.equal(hidden.alpha, 0, 'human takeover clears every sampled dot');
       await sleep(200);

@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Frame</title>
+</head>
+<body>
+  <script>
+    const n = new URLSearchParams(location.search).get('n');
+    document.body.innerHTML = `<button class="fp" onclick="document.body.dataset.hit = 'frame-${n}'">Frame pick</button>`;
+  </script>
+</body>
+</html>

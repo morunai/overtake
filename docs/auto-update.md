@@ -11,14 +11,16 @@ unverified source, and can be turned off.
 ```
 ~/.overtake/
   versions/0.2.0/          broker.mjs, mcp/server.mjs, mcp/run-worker.mjs,
-                           mcp/recording-player.html, extension/, manifest.json
+                           mcp/recording-player.html, bin/recover.mjs (releases after 0.3.0),
+                           extension/, manifest.json
   versions/0.2.1/
   current -> versions/0.2.1     a relative symlink, switched atomically (a new link renamed over it)
   extension/               the folder Chrome loads unpacked: a stable path, contents replaced on
                            update; holds release.json, which tells the extension it runs from here
   bin/overtake-broker      native host launcher: runs bin/recover.mjs, then
                            exec node ~/.overtake/current/broker.mjs
-  bin/recover.mjs          undoes a switch whose watchdog is gone (installed, not updated)
+  bin/recover.mjs          undoes a switch whose watchdog is gone (written by the installer, then
+                           refreshed from each confirmed version, see "bin/recover.mjs" below)
   update.json              updater state: last check, failures, bad versions, a switch in
                            progress; written with fsync
   settings.json            {"autoUpdate": false} turns updates off (on by default)
@@ -48,7 +50,9 @@ the version in `package.json` (and `extension/manifest.json`, `shared/version.ts
 keeps the three equal). It has four jobs, so that no npm code runs where anything can be signed
 or published:
 
-- **build** (`contents: read`): `npm ci --ignore-scripts`, typecheck, unit tests,
+- **build** (`contents: read`): first checks that the tagged commit is an ancestor of `origin/main`
+  (full checkout, fresh fetch of main, fails closed; an annotated tag is resolved to its commit),
+  then `npm ci --ignore-scripts`, typecheck, unit tests,
   `node scripts/build-release.mjs --out dist/release` (writes `overtake-X.Y.Z.tar.gz`,
   reproducible on one machine: fixed order and mtime, paths relative to the checkout), and
   uploads the tarball as a workflow artifact.
@@ -88,6 +92,7 @@ broker.mjs
 mcp/server.mjs
 mcp/run-worker.mjs
 mcp/recording-player.html
+bin/recover.mjs                  (releases after 0.3.0; not required by the updater)
 extension/manifest.json
 extension/background.js ... (the built extension, with source maps)
 ```
@@ -201,10 +206,10 @@ checked. Every installed broker, socket or not, confirms a switch to its own ver
    A rollback stopped this way is redone at the next start. If a crash does fall between them (no `extension/`, only its copies
    `extension.tmp-*`), the recovery script and every broker start put back the copy that matches
    `current` (or else the newest), taking only a copy whose extension files all match that
-   version's manifest, and pruning keeps those copies while `extension/` is missing. (The
-   recovery script is the one the installer wrote, since updates do not replace
-   `bin/recover.mjs`: an install that began on 0.2.0 keeps 0.2.0's script, which does not put
-   back `extension/`. See [Known limits](#known-limits).) The broker that meets an extension of the other version after a rollback
+   version's manifest, and pruning keeps those copies while `extension/` is missing. (A
+   release that carries `bin/recover.mjs` refreshes the installed script once it is confirmed,
+   see below; an install that began on 0.2.0 keeps 0.2.0's script, which does not put back
+   `extension/`, until it has updated to such a release. See [Known limits](#known-limits).) The broker that meets an extension of the other version after a rollback
    asks it to reload, once no agent holds a Space; a rolled-back broker that is still connected
    notices at its next scheduled round. A declined reload is asked again; one without effect
    after two minutes, at most three times. A version that a live MCP server runs from is kept on
@@ -215,6 +220,40 @@ checked. Every installed broker, socket or not, confirms a switch to its own ver
    without this the pages that stayed open would have no shield, no dock and no input
    acknowledgements until they navigate. This applies to a reload by hand as well. If the extension itself cannot start, Chrome loads the
    restored folder at its next start.
+
+### bin/recover.mjs
+
+`bin/recover.mjs` is the one file of `~/.overtake/bin/` that updates refresh; the launcher
+(`bin/overtake-broker`) is not touched, because it holds this install's own paths (the node
+binary, the home, the log). Releases carry the script as `bin/recover.mjs` (listed in
+`manifest.json`, so 0.2.0 and 0.3.0 updaters, which accept any listed safe path and do not
+require it, unpack such a release as before; it is not a required file, so a release without
+it is still valid).
+
+- When: in the broker that runs the active version, under the update lock, when its extension
+  has connected and the version is confirmed: its switch record is `applied` (or there is none).
+  A version still on trial (`switched`), one that was rolled back or superseded, a broker that is
+  not the `current` version, and a development install (launcher not pointing at
+  `current/broker.mjs`) never touch `bin/`.
+- What: the script is read from the version folder (no symlink followed), checked against the
+  version's manifest, and written to a temporary file in `bin/` (created exclusively, owner-only
+  0600, fsynced), renamed over the old one, and the folder fsynced. Identical content is not
+  rewritten. A link or a non-file at the destination, a `bin/` that is not a plain folder of the
+  user, or any error before the rename is logged ("could not refresh bin/recover.mjs; the old one
+  stays") and changes nothing; the old script keeps working. The source is limited to 256 KB and
+  opened without blocking, every byte is written (short writes are completed), the temporary
+  file is hashed against the manifest before the rename, and a corrupt or unreadable
+  `update.json` counts as not confirmed. If only the final sync of `bin/` fails, the new script
+  is already in place and the log says so. A crash leaves the old or the new file, plus at
+  most a `recover.mjs.tmp-*`, which the next refresh that writes the script removes.
+- Old script with a new version: works as before (it needs no new feature), but lacks later
+  fixes until the new version is confirmed.
+- New script with an old version: the script depends only on things that exist since 0.2.0 (the
+  `switch` record in `update.json`, `versions/<v>/broker.mjs --update-watchdog`, the manifest's
+  extension file list), so a rollback to an older version, or a new script left by a version that
+  was later rolled back, still runs. Because only confirmed versions write it, a version that
+  fails to start never leaves its script behind. A change to the script must keep these
+  dependencies, which a unit test checks against a state written the old way.
 
 The overview's details panel (Bridge) shows the version and one line about updates: up to date
 and when it last checked, an update waiting for agents to finish, "updated to X (from Y). What's
@@ -308,9 +347,10 @@ releases signed under the new key verify only on installs whose trust root has i
 - If Chrome starts while a crash has left `extension/` missing (before any broker or recovery
   script ran), Chrome cannot load the extension and so starts no broker. On an install made
   with 0.3.0 or later, running `node ~/.overtake/bin/recover.mjs` and reloading Overtake in
-  `chrome://extensions` repairs it. `bin/recover.mjs` is written only by the installer (release
-  tarballs do not carry it, and updates do not replace it), so an install that began on 0.2.0
-  still has 0.2.0's script, which cannot put `extension/` back. For those installs the repair is
+  `chrome://extensions` repairs it. `bin/recover.mjs` is written by the installer and, from the
+  first release after 0.3.0, refreshed by each confirmed update (see "bin/recover.mjs" above), so
+  an install that began on 0.2.0 and has not yet updated to such a release still has 0.2.0's
+  script, which cannot put `extension/` back. For those installs the repair is
   `npm run install:host` from a checkout (`git pull && npm install && npm run install:host`),
   then reloading Overtake in `chrome://extensions`; that also installs the current
   `bin/recover.mjs`.

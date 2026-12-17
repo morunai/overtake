@@ -2,6 +2,8 @@
 // An agent may only aim them at the site of the tab it owns (evaluation report A-1).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Harness, REMOTE_SITE, SITE, sleep, type Agent } from './harness.ts';
 
 const h = new Harness();
@@ -84,4 +86,26 @@ test('raw CDP cannot load another site with its credentials or clear profile-wid
 
   const r = await A.call('browser_cdp', { tabId: own.tabId, method: 'Network.loadNetworkResource', params: { frameId, url: `${SITE}/`, options } });
   assert.equal(r.resource.success, true, 'the tab\'s own origin still loads');
+});
+
+test('a Space whose page is slow to commit is ready for a scoped call and for page script once spaces_create returns', async () => {
+  // The response headers come late, so the tab sits on its empty initial document for a while.
+  // A slow browser does the same with an ordinary page; here the delay is forced.
+  const slow = createServer((_req, res) => {
+    setTimeout(() => { res.setHeader('content-type', 'text/html'); res.end('<!doctype html><title>slow</title><p>slow page</p>'); }, 1500);
+  });
+  await new Promise<void>((r) => slow.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${(slow.address() as AddressInfo).port}`;
+  try {
+    const own = await A.call('spaces_create', { name: 'slow commit', url: `${origin}/` });
+    // At once, as an agent would: no wait in between.
+    const set = await A.call('browser_cdp', { tabId: own.tabId, method: 'Network.setCookie', params: { name: 'slow', value: '1', url: `${origin}/` } });
+    assert.equal(set.success, true, 'the cookie of the tab\'s own site is set');
+    const r = await A.call('browser_evaluate', { tabId: own.tabId, expression: `localStorage.setItem('slow', '1'); location.href` });
+    assert.equal(r.ok, true, `evaluate ran in the page, not its empty initial document: ${r.exception}`);
+    assert.equal(r.value, `${origin}/`);
+  } finally {
+    slow.closeAllConnections();
+    await new Promise((r) => slow.close(r));
+  }
 });

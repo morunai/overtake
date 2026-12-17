@@ -7,6 +7,7 @@
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqqHPVVdUQZf3Bb5QQ3COnk3+oaqzoOACZQOIkyub1jB1PH/8mhECN+IvkQqwNVD61OKehtpOGmB96W7H9xxYVHFh4j2jluEFu9NhqDfJSp/B0esT74AOjACKX/c6aJ028fr4/TmPrn+j8ptHCqBrD/hZOzJmWHodPJk7pUXP2se7C8U+Obi3d9cKBDtkSaKEWA8hWAq5cOST5W/ts2gYCK2TmfFeku6LX/E4hWF+pG3wN+EslLuV0XbV2z6l6+SSogXhW1PQ37/VkZlM5lWtX1kbeptoK4nSNBAF9+5tLW0d1JM2/xXQK4h6lutZjZZBQE7BChALXTqlknWc05jxHwIDAQAB",
   "minimum_chrome_version": "125",
   "permissions": ["debugger", "tabs", "tabGroups", "storage", "nativeMessaging", "scripting", "webNavigation", "alarms", "downloads", "sidePanel"],
+  "optional_permissions": ["notifications"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js", "type": "module" },
   "content_scripts": [

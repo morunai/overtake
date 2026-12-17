@@ -128,7 +128,7 @@ if (dev) {
 const launcher = join(home, 'bin', 'overtake-broker');
 const stderrLog = shellQuote(join(home, 'logs', 'broker.stderr.log'));
 // Release layout: before each start, bin/recover.mjs undoes an update switch that was never
-// confirmed and whose watchdog is gone (bridge/recover.mjs). Updates do not replace it.
+// confirmed and whose watchdog is gone (bridge/recover.mjs). Later it is refreshed only from a confirmed version.
 let recover = '';
 if (!dev) {
   const recoverScript = join(home, 'bin', 'recover.mjs');
