@@ -1,38 +1,33 @@
-// A tab's committed URL, read right after a navigation was started. chrome.tabs reports a page
-// that is still loading with url '' or 'about:blank' and the target in pendingUrl, so a check
-// made at that moment sees a tab that is on no site, and a "load" check passes on the empty
-// initial document. Both wait briefly for the commit of a navigation that is known to be
-// pending, and never act on pendingUrl itself: only a committed url counts.
+// Waiting for the first navigation of a new tab to commit. chrome.tabs reports a tab that is
+// still loading its first page with url '' or 'about:blank' (the empty initial document, which
+// already counts as "loaded" to a readyState check) and the target in pendingUrl. Only a
+// committed url counts here, never pendingUrl.
 
-export interface TabLike { url?: string; pendingUrl?: string }
+export interface TabLike { url?: string; pendingUrl?: string; status?: string }
 export type GetTab = () => Promise<TabLike | undefined>;
 export interface WaitOpts { timeoutMs?: number; stepMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number }
+/** committed: the URL is on the tab. ended: the navigation finished without a commit (a 204, a
+ *  download). timeout: still pending when the bound ran out. gone: the tab no longer exists. */
+export type FirstCommit = 'committed' | 'ended' | 'timeout' | 'gone';
 
 const blank = (u: string | undefined) => !u || u === 'about:blank';
-const isWeb = (u: string | undefined) => !!u && /^https?:/i.test(u);
 
-async function until(get: GetTab, done: (t: TabLike | undefined) => boolean, o: WaitOpts): Promise<TabLike | undefined> {
+export async function waitForFirstCommit(get: GetTab, target: string | undefined, o: WaitOpts = {}): Promise<FirstCommit> {
+  if (blank(target)) return 'committed';
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = o.now ?? Date.now;
   const deadline = now() + (o.timeoutMs ?? 5000);
+  let idle = 0;
   for (;;) {
-    const t = await get().catch(() => undefined);
-    if (done(t) || now() >= deadline) return t;
+    let t: TabLike | undefined;
+    try { t = await get(); } catch { return 'gone'; }
+    if (!t) return 'gone';
+    if (!blank(t.url) && !t.pendingUrl) return 'committed';
+    // Nothing pending and not loading, twice in a row: the navigation is over without a commit.
+    // One read is not enough, as the navigation may not have started yet.
+    idle = !t.pendingUrl && t.status === 'complete' ? idle + 1 : 0;
+    if (idle >= 2) return 'ended';
+    if (now() >= deadline) return 'timeout';
     await sleep(o.stepMs ?? 50);
   }
-}
-
-/** The URL the tab has committed, for a site-scope check. When the tab is not on a web page yet
- *  but a navigation is pending, wait (bounded) for it to commit. A pending URL is never
- *  returned; if nothing commits in time, the committed URL (possibly blank) is. */
-export async function committedUrlForScope(get: GetTab, o: WaitOpts = {}): Promise<string | undefined> {
-  const t = await until(get, (x) => !x || isWeb(x.url) || !x.pendingUrl, o);
-  return t?.url;
-}
-
-/** After opening a tab at `target`: wait (bounded) until it has committed something other than
- *  the empty initial document, so a following load wait is not satisfied by that document. */
-export async function waitForFirstCommit(get: GetTab, target: string | undefined, o: WaitOpts = {}): Promise<void> {
-  if (blank(target)) return;
-  await until(get, (x) => !x || (!blank(x.url) && !x.pendingUrl), o);
 }

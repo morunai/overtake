@@ -8,7 +8,7 @@ import { isLocalUrl, localPageMessage } from '../../../shared/local-url.ts';
 import { downloadCloseMessage, matchesDownload, type RecentDownload } from './download-close.ts';
 import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
-import { committedUrlForScope, waitForFirstCommit } from './tab-commit.ts';
+import { waitForFirstCommit } from './tab-commit.ts';
 import { PanelHub } from './panel-hub.ts';
 import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
@@ -1312,7 +1312,14 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
   emit(null, { type: 'control', space: summary(s) });
   // The first document is the empty initial one until the URL commits: a load wait or a scoped
   // call made before that would see no page. Brave on Linux can be slow to commit.
-  if (tab?.id !== undefined && url) await waitForFirstCommit(() => chrome.tabs.get(tab.id!), url);
+  // No lock is held: the Space is already registered, so a take-over or a close during the wait
+  // is seen by its handlers as usual, and a close is reported below.
+  if (tab?.id !== undefined && url) {
+    const first = await waitForFirstCommit(() => chrome.tabs.get(tab.id!), url);
+    if (first === 'gone' || spaces.get(s.id) !== s || !s.tabs.has(tab.id)) {
+      throw new OvertakeError(ErrorCode.SPACE_CLOSED, `Space ${s.id} was closed before its first page loaded.`);
+    }
+  }
   return s;
 }
 
@@ -2035,7 +2042,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       return gated(space, agentKey, method, async (_deadlineAt, deadline) => {
         takeLocalNotice(tabId);
         // Checked against the tab's URL at send time, after any queued navigation ran.
-        const sent = policy.scoped ? checkCdpScope(method, params, await committedUrlForScope(() => chrome.tabs.get(tabId))) : params;
+        const sent = policy.scoped ? checkCdpScope(method, params, (await chrome.tabs.get(tabId)).url) : params;
         if (policy.input) {
           deadline.shapeValue(() => ({}));
           await runInputBurst(space, agentKey, tabId, [{ method: method as InputStep['method'], params, sessionId }], deadline);
