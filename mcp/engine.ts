@@ -1914,9 +1914,9 @@ export class Engine {
         const d = await this.cdp<{ node: { backendNodeId: number; nodeName: string } }>(tabId, 'DOM.describeNode', { objectId: p.value.objectId }, sid).catch(() => null);
         if (d) cands.push({ backendNodeId: d.node.backendNodeId, tag: d.node.nodeName.toLowerCase(), ...where });
       }
-      return count;
+      return Math.max(count, 2);
     } catch {
-      return 0;
+      return 2; // the finder answers with an array only when several match: never "unique"
     } finally {
       void this.cdp(tabId, 'Runtime.releaseObjectGroup', { objectGroup: group }, sid).catch(() => {});
     }
