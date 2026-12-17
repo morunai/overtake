@@ -1740,7 +1740,13 @@ export class Engine {
       // A subtree only: an element by ref or selector (an iframe gives its frame's content).
       let root: { backendNodeId: number; sessionId?: string } | undefined;
       if (opts.root) {
-        const r = await this.#resolve(t, opts.root);
+        // "main" alone also finds role="main", but only when no <main> matches anywhere (a page
+        // with a <main> keeps its result; two matches stay ambiguous). Only the snapshot root
+        // does this: other tools take selectors literally.
+        const r = await this.#resolve(t, opts.root).catch((e) => {
+          if (opts.root!.trim() !== 'main' || !(e instanceof OvertakeError) || e.code !== ErrorCode.ELEMENT_NOT_FOUND) throw e;
+          return this.#resolve(t, '[role="main"]');
+        });
         if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'root must be an element (@ref or selector), not coordinates.');
         root = { backendNodeId: r.node.backendNodeId, sessionId: r.node.sessionId };
         if (r.node.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }).catch(() => {});

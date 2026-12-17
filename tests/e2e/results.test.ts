@@ -46,6 +46,31 @@ test('a snapshot of one part, and refs that keep their numbers', async () => {
   await assert.rejects(A.call('browser_snapshot', { tabId, root: '#nope' }), (e: Error) => code(e) === 'ELEMENT_NOT_FOUND');
 });
 
+test('snapshot root "main" also finds role=main, but a <main> element wins', async () => {
+  const setBody = (html: string) => A.call('browser_evaluate', { tabId, expression: `(() => { document.body.innerHTML = ${JSON.stringify(html)}; return 1; })()` });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/console.html` });
+  // Only role=main.
+  await setBody('<button>Outside</button><div role="main"><button>Inside role</button></div>');
+  let part = await A.call('browser_snapshot', { tabId, root: 'main' });
+  assert.match(part, /button "Inside role"/);
+  assert.doesNotMatch(part, /Outside/);
+  // Both: the <main> element keeps winning.
+  await setBody('<div role="main"><button>Role one</button></div><main><button>Tag one</button></main>');
+  part = await A.call('browser_snapshot', { tabId, root: 'main' });
+  assert.match(part, /button "Tag one"/);
+  assert.doesNotMatch(part, /Role one/);
+  // Two role=main elements stay ambiguous; other tools and other selectors are not widened.
+  await setBody('<div role="main"><button>A</button></div><div role="main"><button>B</button></div>');
+  await assert.rejects(A.call('browser_snapshot', { tabId, root: 'main' }), (e: Error) => code(e) === 'ELEMENT_AMBIGUOUS');
+  await setBody('<div role="main"><button id="inrole">Inside role</button></div>');
+  await assert.rejects(A.call('browser_click', { tabId, target: 'main' }), (e: Error) => code(e) === 'ELEMENT_NOT_FOUND');
+  await assert.rejects(A.call('browser_snapshot', { tabId, root: 'main > div' }), (e: Error) => code(e) === 'ELEMENT_NOT_FOUND');
+  // Nothing at all.
+  await setBody('<button>x</button>');
+  await assert.rejects(A.call('browser_snapshot', { tabId, root: 'main' }), (e: Error) => code(e) === 'ELEMENT_NOT_FOUND');
+  await A.call('browser_navigate', { tabId, url: `${SITE}/console.html` });
+});
+
 test('wait for text to go away', async () => {
   await A.call('browser_click', { tabId, target: '#run', waitForText: 'Running...' });
   await A.call('browser_wait', { tabId, textGone: 'Running...', timeoutMs: 5000 });
