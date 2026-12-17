@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ambiguous across frames</title>
+</head>
+<body>
+  <script>
+    const q = new URLSearchParams(location.search);
+    const add = (html) => document.body.insertAdjacentHTML('beforeend', html);
+    // ?top=1: two matching buttons in the page itself, which the frames' matches must not join.
+    if (q.get('top')) add('<button class="fp" onclick="document.body.dataset.hit = \'top-a\'">Frame pick</button><button class="fp" onclick="document.body.dataset.hit = \'top-b\'">Frame pick</button>');
+    // #ready appears when every frame has loaded and shown its button.
+    const total = q.get('hidden') ? 3 : 2;
+    let loaded = 0;
+    const onload = () => { if (++loaded === total) setTimeout(() => add('<p id="ready">ready</p>'), 100); };
+    const frame = (n, style = '') => {
+      const f = document.createElement('iframe');
+      f.style.cssText = style;
+      f.onload = onload;
+      f.src = `http://localhost:__SITE_PORT__/ambiguous-frame.html?n=${n}`;
+      document.body.append(f);
+    };
+    for (const n of [1, 2]) frame(n);
+    // ?hidden=1: a third matching frame that is not shown, which must not count.
+    if (q.get('hidden')) frame(3, 'display:none');
+  </script>
+</body>
+</html>

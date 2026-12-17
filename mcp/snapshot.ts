@@ -1,6 +1,6 @@
 // Accessibility snapshot: compact role/name text with @refs bound to backend DOM nodes.
 
-export interface AXValue { type: string; value?: unknown }
+export interface AXValue { type: string; value?: unknown; sources?: { type: string; attribute?: string; superseded?: boolean; value?: AXValue }[] }
 export interface AXNode {
   nodeId: string;
   ignored: boolean;
@@ -93,6 +93,31 @@ export function shortHref(href: string, pageUrl?: string): string {
 function str(v?: AXValue): string {
   if (!v || v.value === undefined || v.value === null) return '';
   return String(v.value).replace(/\s+/g, ' ').trim();
+}
+
+const FIELD_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider', 'listbox', 'textarea']);
+/** Roles whose accessible name from their content is the label a person reads. */
+const CONTENT_NAMED = new Set(['button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option', 'treeitem', 'heading', 'checkbox', 'radio', 'switch']);
+const UNINFORMATIVE = new Set(['', 'none', 'presentation', 'generic', 'genericcontainer', 'div', 'section']);
+
+/** Role and name of a match, for an ambiguity error, from its accessibility node: never more
+ *  than a snapshot line shows for it. A field is named only by a label (never by its title,
+ *  placeholder or content, which can mirror its value) and never by its value; a container
+ *  named from its content gives only its role (or tag). The role is validated, and the name
+ *  has control and bidirectional characters removed: both are page-controlled. */
+export function describeMatch(n: AXNode, tag: string): { role: string; name: string } {
+  const safeTag = /^[a-z][a-z0-9-]{0,23}$/.test(tag) ? tag : 'element';
+  let role = str(n.role).toLowerCase();
+  if (UNINFORMATIVE.has(role) || !/^[a-z0-9-]{1,24}$/.test(role)) role = safeTag;
+  const src = (n.name?.sources ?? []).find((s) => !s.superseded && s.value?.value);
+  let name = n.ignored ? '' : str(n.name);
+  if (src?.type === 'contents' && !CONTENT_NAMED.has(role)) name = '';
+  if (FIELD_ROLES.has(role) || (['input', 'textarea', 'select'].includes(tag) && !['button', 'checkbox', 'radio', 'switch'].includes(role))) {
+    const label = src && (src.type === 'relatedElement' || (src.type === 'attribute' && src.attribute === 'aria-label'));
+    if (!label || name === str(n.value)) name = '';
+  }
+  name = name.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+  return { role, name };
 }
 
 /** The visible text under a node, from its StaticText descendants. */
