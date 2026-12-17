@@ -250,10 +250,24 @@ export class Harness {
     }
   }
 
-  async quitChrome() {
-    const exited = new Promise<void>((resolve) => this.chrome.once('exit', () => resolve()));
-    await this.browser.send('Browser.close').catch(() => {}); // Chrome may go before it answers
-    await exited;
+  /** Close Chrome through DevTools and wait, within a bound, for it to exit. Browser.close can
+   *  fail because Chrome went before it answered; its error is reported if Chrome is still
+   *  running a moment later. */
+  async quitChrome(timeoutMs = 20_000) {
+    const chrome = this.chrome;
+    const gone = () => chrome.exitCode !== null || chrome.signalCode !== null;
+    const exited = new Promise<void>((resolve) => { if (gone()) resolve(); else chrome.once('exit', () => resolve()); });
+    let closeError: Error | null = null;
+    if (!gone()) await this.browser.send('Browser.close', {}, undefined, timeoutMs).catch((e: Error) => { closeError = e; });
+    // After a failed Browser.close, only the moment Chrome takes to go.
+    const bound = closeError ? Math.min(5000, timeoutMs) : timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const inTime = await Promise.race([exited.then(() => true), new Promise<boolean>((r) => { timer = setTimeout(() => r(gone()), bound); })]);
+    clearTimeout(timer);
+    if (!inTime) {
+      const why = closeError ? `; Browser.close failed: ${(closeError as Error).message}` : '';
+      throw new Error(`Chrome (pid ${chrome.pid}) did not exit within ${bound} ms of Browser.close${why}`);
+    }
     this.browser.close();
     await sleep(300);
   }
