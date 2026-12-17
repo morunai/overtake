@@ -50,28 +50,39 @@ const WRAP = new Set(['(', ')', '[', ']', '<', '>', '"', "'", '`', '\u201c', '\u
 /** What can open a part of a word before a user name. */
 const OPEN = new Set(['(', '[', '{', '<', '"', "'", '`', '\u201c', '\u2018']);
 
+/** Shown instead of a word whose secret part cannot be told apart. */
+const HIDDEN = '[link]';
+
 /** Every user:password@ of a word goes, wherever it is and whatever follows it (a host of any
  *  form, or nothing). In each part of the word between slashes, a colon before its last @ marks
  *  credentials: all from the start of the part (after opening punctuation) to that @ goes, so a
  *  password with punctuation or an @ in it goes whole. An address (a@b.com, mailto:a@b.com) has
- *  no other colon and stays; anything else with a colon before an @ goes, as it may be secret. */
-function dropUserinfo(w: string): string {
+ *  no other colon and stays; anything else with a colon before an @ goes, as it may be secret.
+ *  Null when a ? or # comes before that @: a password with one in it (u:p?w@host) and a query
+ *  with an address in it (host:8443?mail=a@b.com&token=x) look the same, and cutting at either
+ *  place could show the other's secret. */
+function dropUserinfo(w: string): string | null {
   if (!w.includes('@')) return w;
-  return w.split('/').map((part) => {
+  let unclear = false;
+  const out = w.split('/').map((part) => {
     const at = part.lastIndexOf('@');
     if (at < 0) return part;
     let a = 0;
     while (a < at && OPEN.has(part[a])) a++;
     const user = part.slice(a, at);
-    return (/^mailto:/i.test(user) ? user.slice(7) : user).includes(':') ? part.slice(0, a) + part.slice(at + 1) : part;
+    if (!(/^mailto:/i.test(user) ? user.slice(7) : user).includes(':')) return part;
+    if (/[?#]/.test(user)) unclear = true;
+    return part.slice(0, a) + part.slice(at + 1);
   }).join('/');
+  return unclear ? null : out;
 }
 
 /** One word of the text: a URL loses its user:password@, query string and fragment (tokens, codes
  *  and ids travel there). redactUrl in mcp/redact.ts only masks known-sensitive parameters and
  *  keeps the rest, which is not enough for text the person reads in a system notification. */
-function cleanWord(w: string): string {
-  w = dropUserinfo(w);
+function cleanWord(word: string): string {
+  const w = dropUserinfo(word);
+  if (w === null) return HIDDEN;
   // Punctuation around a URL, as in "(user:secret@host.test)," is not part of it: set it aside
   // and put it back. Scanned by hand, so a long run of it costs linear time.
   let a = 0;

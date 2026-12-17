@@ -234,10 +234,13 @@ test('a call that never finishes blocks nothing, and nothing is kept for Spaces 
   const show = host.show;
   let calls = 0;
   host.enabled = () => (calls++ === 0 ? new Promise(() => {}) : Promise.resolve(true));
-  host.show = (id, m) => (m === 'B' ? new Promise(() => {}) : show(id, m));
+  let stalled = false;
+  host.show = (id, m) => { if (m !== 'B') return show(id, m); stalled = true; return new Promise(() => {}); };
   host.list = () => new Promise(() => {});
   n.onControl(handoff('A')); // its enabled check never answers
   n.onControl(handoff('B')); // its create never answers
+  await settle();
+  assert.ok(stalled, "B's create has started");
   n.onControl(handoff('C'));
   await settle();
   assert.deepEqual(f.shown(), [[1, 'C']]);
@@ -494,6 +497,16 @@ test('cleaning: user:password@ goes wherever it is in a word, whatever follows i
   for (const [input, want] of cases) assert.equal(cleanText(input, 200), want, input);
   // Addresses, times and colons without an @ stay.
   for (const s of ['mailto:a@b.com', 'a@b.com', '<a@b.com>', 'see <mailto:a@b.com>.', 'at 12:30, ratio 3:2', 'Note: a:b c:d']) assert.equal(cleanText(s, 200), s);
+});
+
+test('cleaning: an @ inside a query cannot bring the rest of the query back', () => {
+  // A port gives the colon, an address in the query the @; a password may hold a ? or # too.
+  for (const w of ['https://login.test:8443?email=alice@example.org&token=SECRET', 'login.test:8443?email=a@b.org&token=SECRET', '(https://login.test:8443#e=a@b.org&token=SECRET)', 'SECRET:SEC?RET@host.test', 'https://u:SEC#RET@host.test/a']) {
+    assert.equal(cleanText(`Open ${w} now`, 200), 'Open [link] now', w);
+  }
+  assert.equal(cleanText('https://login.test:8443/cb?email=a@b.org&token=SECRET', 200), 'https://login.test:8443/cb');
+  assert.equal(cleanText('https://login.test:8443/cb?t=1:2&email=a@b.org&token=SECRET', 200), '[link]');
+  assert.equal(cleanText('https://u:p@login.test:8443/cb?token=SECRET', 200), 'https://login.test:8443/cb');
 });
 
 test('cleaning: long words that look like host names take linear time', () => {
