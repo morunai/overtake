@@ -936,7 +936,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   deadline.onExpire(() => {
     if (failure) return { error: failure };
     if (ledger.complete()) return { value: result() };
-    return ledger.sent ? { error: ledger.cutOff('deadline', deadline.ms) } : undefined;
+    return ledger.sent ? { error: ledger.cutOff('deadline', deadline.ms, true) } : undefined;
   });
   // A step of this burst that may have changed the page already went out (see inputBlocked).
   let actedBefore = false;
@@ -1048,6 +1048,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       const armedAt = Date.now();
       const synthetic = isSyntheticGesture(step);
       try {
+        ledger.stage = `the page to acknowledge step ${index + 1} of ${steps.length}`;
         if (shield && step.method === 'Input.dispatchDragEvent') {
           if (isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit, burstId });
         } else if (routing) {
@@ -1091,6 +1092,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page moved the focus off the target before the input went out.', { focusMoved: true });
         }
         checkControl();
+        ledger.stage = 'Chrome to open the input gate';
         await setNativeIgnore(tabId, false);
         checkControl();
         // Opening the gate can stall too: the permits must still be live as the step goes out.
@@ -1101,6 +1103,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         // Counted from the moment Chrome has the command (nothing awaits since the check above):
         // an answer given before its reply must still say this input may have reached the page.
         ledger.sending(index);
+        const sentType = (step.params as { type?: unknown }).type;
+        ledger.stage = `Chrome's reply to ${step.method}${typeof sentType === 'string' ? ` (${sentType})` : ''}`;
         try {
           await dbg.send(tabId, step.method, mouseDispatch ? { ...step.params, ...mouseDispatch.point } : step.params,
             mouseDispatch?.sessionId ?? step.sessionId);
@@ -1110,6 +1114,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           throw e;
         }
         answered = true;
+        ledger.stage = 'the page after the step';
         // Before Chrome ignores input again and before the next step finds its route (see afterWheel).
         if (step.method === 'Input.dispatchMouseEvent' && step.params.type === 'mouseWheel' && route) await routing?.afterWheel(route, sentAt, deadline.at);
         // The legacy CDP method returns before its compositor callback forwards the event, and
@@ -1147,6 +1152,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         }
       } finally {
         stopRenewing?.();
+        ledger.stage = 'Chrome and the page to release the step';
         // Not when the human got the page meanwhile (Take over lets input through already): the
         // burst gives the gate back in its end anyway.
         if (ownsGate() && !humanHasPage(s)) await setNativeIgnore(tabId, true).catch(() => {});
@@ -1171,6 +1177,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       if (answered && mayHaveActed(step)) actedBefore = true;
       // Arrived as far as the page can tell: the step counts as confirmed only now.
       ledger.verified();
+      ledger.stage = undefined;
       checkBetween();
     }
   } catch (e) {

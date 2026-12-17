@@ -200,6 +200,7 @@ test('a press whose reply comes after the deadline is reported as dispatched, no
     await assert.rejects(pending, (e: Error) => {
       assert.equal(code(e), 'INPUT_INTERRUPTED', e.message);
       assert.match(e.message, /input step had been dispatched/);
+      assert.match(e.message, /It was waiting for Chrome's reply to Input\.dispatchMouseEvent \(mousePressed\)\./);
       assert.doesNotMatch(e.message, /before dispatch/);
       return true;
     });

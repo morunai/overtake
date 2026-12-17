@@ -133,6 +133,8 @@ export class InputLedger {
   #failed = false;
   /** Chrome confirmed the last step, but whether it reached the page is still being checked. */
   #checking = false;
+  /** What the burst is waiting on, in words, for the answer when its time runs out. */
+  stage: string | undefined;
 
   constructor(steps: InputStep[], path: () => DragPath = () => ({ native: false, cancelled: false })) {
     this.#steps = steps;
@@ -197,8 +199,9 @@ export class InputLedger {
   }
 
   /** The burst may not start another step: its time ran out, or the tab's debugger session
-   *  it ran in ended. */
-  cutOff(why: 'deadline' | 'session', ms?: number): OvertakeError {
+   *  it ran in ended. `stalled`: the timer ended it while the burst was still awaiting `stage`
+   *  (not a check between steps that found the deadline passed). */
+  cutOff(why: 'deadline' | 'session', ms?: number, stalled = false): OvertakeError {
     if (this.sent === 0) {
       return new OvertakeError(ErrorCode.TIMEOUT, why === 'deadline'
         ? 'The input burst expired before dispatch.'
@@ -207,9 +210,11 @@ export class InputLedger {
     const reason = why === 'deadline'
       ? `the action ran out of time${ms === undefined ? '' : ` (${ms} ms)`}`
       : 'the debugger session for the tab ended';
+    // Where it stalled, so a step that never got its reply is told apart from one that was never sent.
+    const waiting = stalled && this.stage ? ` It was waiting for ${this.stage}.` : '';
     return new OvertakeError(ErrorCode.INPUT_INTERRUPTED,
-      `${this.#count()} when ${reason}. The page may already have reacted: check it before you retry.`,
-      { dispatched: this.sent, steps: this.total });
+      `${this.#count()} when ${reason}.${waiting} The page may already have reacted: check it before you retry.`,
+      { dispatched: this.sent, steps: this.total, ...(waiting ? { stage: this.stage } : {}) });
   }
 
   /** An error that ends the burst, with the dispatched count added once input went out. A
