@@ -124,6 +124,8 @@ export class Cdp {
   /** `timeoutMs` bounds the answer (E2E_CDP_MS, 2 minutes by default: longer than any wait the
    *  suite makes in one request); the error names the method. */
   send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = CDP_TIMEOUT_MS): Promise<T> {
+    // A closed socket drops what is sent on it without an error.
+    if (this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error(`${method} was not sent: the DevTools connection is closed`));
     const id = ++this.#id;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
