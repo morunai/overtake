@@ -28,7 +28,7 @@ interface OverlayState {
   recording?: 'live' | 'clean' | null;
 }
 
-import { childAt, installFrameOwnerLookup, nearPath, pressLands, targetAt } from './frame-input.ts';
+import { childAt, innerTargetAt, installFrameOwnerLookup, nearPath, pressLands, targetAt } from './frame-input.ts';
 import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
@@ -140,10 +140,23 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   // the agent's press and release ends the agent's click, although both were let through. Follow
   // the agent's left button from press to click, to tell the worker what the page saw.
   // `burst`: the burst whose permit admitted the release; only its revocation reads the outcome.
-  let agentPress: { down: EventTarget; up?: EventTarget; burst?: string; disturbed: boolean; clicked: boolean } | null = null;
+  // A page may cancel the agent's pointerdown, which makes Chrome drop the compatibility mousedown
+  // and mouseup of that press. The press is therefore followed through the pointer events too (mouse
+  // and pen, left button); the mouse events of the same press add nothing to it: `pointer` marks a
+  // press begun by its pointerdown, `mouse` one begun by its mousedown.
+  let agentPress: { down: EventTarget; up?: EventTarget; downIn: EventTarget; upIn?: EventTarget; burst?: string; disturbed: boolean; clicked: boolean; pointer?: boolean; mouse?: boolean } | null = null;
+
+  /** The element a press or release hit, going into shadow roots, closed ones too, as far as the
+   *  element at the event's point surely is below the event's own target. Only the outcome uses it
+   *  (same host, different elements inside: not sure the page lost the click); what Chrome pairs
+   *  stays on the event's target, which a page cannot move by changing what is inside a host. */
+  function innerTarget(e: Event, target: EventTarget): EventTarget {
+    if (!(target instanceof Element) || !(e instanceof MouseEvent)) return target;
+    return innerTargetAt(target, { x: e.clientX, y: e.clientY });
+  }
 
   function followClick(e: Event, admitted: boolean) {
-    if (!agentPress && e.type !== 'mousedown') return;
+    if (!agentPress && e.type !== 'mousedown' && e.type !== 'pointerdown') return;
     if (e.type === 'dragstart') {
       // The press became a native drag: its release is not a click any more.
       if (admitted) agentPress = null;
@@ -154,8 +167,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       if (admitted && agentPress?.up) agentPress.clicked = true;
       return;
     }
-    if ((e.type !== 'mousedown' && e.type !== 'mouseup') || (e as MouseEvent).button !== 0) return;
+    const pointerEvent = e.type === 'pointerdown' || e.type === 'pointerup';
+    if (!pointerEvent && e.type !== 'mousedown' && e.type !== 'mouseup') return;
+    if ((e as MouseEvent).button !== 0) return;
+    // A touch press is followed by its compatibility mouse events only.
+    if (pointerEvent && (e as PointerEvent).pointerType !== 'mouse' && (e as PointerEvent).pointerType !== 'pen') return;
     const target = e.composedPath()[0];
+    const inner = innerTarget(e, target);
     if (!admitted) {
       if (agentPress && !agentPress.up && !agentPress.disturbed) {
         agentPress.disturbed = true;
@@ -163,9 +181,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         // the human was in the way, and that the click is in doubt.
         void chrome.runtime.sendMessage({ type: 'overtake:click-disturbed' }).catch(() => {});
       }
-    } else if (e.type === 'mousedown') agentPress = { down: target, disturbed: false, clicked: false };
-    else if (agentPress) {
+    } else if (e.type === 'pointerdown') agentPress = { down: target, downIn: inner, disturbed: false, clicked: false, pointer: true };
+    else if (e.type === 'mousedown') {
+      if (agentPress?.pointer && !agentPress.mouse && !agentPress.up) agentPress.mouse = true; // the same press
+      else agentPress = { down: target, downIn: inner, disturbed: false, clicked: false, mouse: true };
+    } else if (agentPress && !agentPress.up) {
       agentPress.up = target;
+      agentPress.upIn = inner;
       agentPress.burst = permit?.burstId;
     }
   }
@@ -193,7 +215,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (!agentPress?.up || agentPress.burst !== burstId) return undefined;
     const p = agentPress;
     agentPress = null;
-    return !p.disturbed || p.clicked ? undefined : p.down === p.up ? 'lost' : 'unclear';
+    return !p.disturbed || p.clicked ? undefined : p.down === p.up && p.downIn === p.upIn ? 'lost' : 'unclear';
   }
 
   const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];

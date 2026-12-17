@@ -159,6 +159,20 @@ function unscaled(s: Styles): boolean {
 }
 
 /**
+ * The element at `point` inside `target`'s shadow roots, closed ones included, or `target` itself
+ * when the one found is not surely below it (a pointer captured by another element, say).
+ */
+export function innerTargetAt(target: Element, point: Point): Element {
+  const inner = targetAt(point);
+  for (let n: Element | null = inner; n; ) {
+    if (n === target) return inner ?? target;
+    const root = n.getRootNode();
+    n = root instanceof ShadowRoot ? root.host : null;
+  }
+  return target;
+}
+
+/**
  * Whether a press at `point` (layout viewport coordinates, like the element's rects) is sure to
  * cause a pointerdown on `el`, the element at that point: not when it is on one of its scrollbars,
  * which Chrome may take on the compositor. Its client area is: a border is left out with the
