@@ -120,7 +120,7 @@ export function nameChecks(n: AXNode): { content: boolean; related: number[] | n
   };
 }
 
-export interface DomNode { backendNodeId?: number; nodeName?: string; attributes?: string[]; childNodeCount?: number; children?: DomNode[]; shadowRoots?: DomNode[]; contentDocument?: DomNode; templateContent?: DomNode }
+export interface DomNode { backendNodeId?: number; shadowRootType?: string; nodeName?: string; attributes?: string[]; childNodeCount?: number; children?: DomNode[]; shadowRoots?: DomNode[]; contentDocument?: DomNode; templateContent?: DomNode }
 
 /** Whether an element (a DOM.describeNode tree with depth and pierce, shadow roots included) is,
  *  or holds, a form field or an editable element, other than `except` itself (a field's own
@@ -132,6 +132,8 @@ export function holdsField(root: DomNode, maxNodes = 400, except?: number): bool
     if (++seen > maxNodes) return true;
     const name = (n.nodeName || '').toLowerCase();
     const self = except !== undefined && n.backendNodeId === except;
+    // aria-owns moves other nodes (a field, an editor) under this one in the accessibility tree.
+    if ((n.attributes ?? []).some((x, i) => i % 2 === 0 && x.toLowerCase() === 'aria-owns')) return true;
     if (!self && ['input', 'textarea', 'select', 'iframe', 'frame', 'object', 'embed', 'slot'].includes(name)) return true;
     const a = n.attributes ?? [];
     for (let i = 0; !self && i + 1 < a.length; i += 2) {
@@ -141,7 +143,8 @@ export function holdsField(root: DomNode, maxNodes = 400, except?: number): bool
     }
     // Children the tree does not show (cut by depth) are unknown.
     if ((n.childNodeCount ?? 0) > (n.children?.length ?? 0)) return true;
-    const kids = [...(n.children ?? []), ...(n.shadowRoots ?? []), ...(n.contentDocument ? [n.contentDocument] : []), ...(n.templateContent ? [n.templateContent] : [])];
+    // A browser's own shadow tree (a <select>'s, say) is not page content.
+    const kids = [...(n.children ?? []), ...(n.shadowRoots ?? []).filter((r) => r.shadowRootType !== 'user-agent'), ...(n.contentDocument ? [n.contentDocument] : []), ...(n.templateContent ? [n.templateContent] : [])];
     return kids.some(walk);
   };
   return walk(root);
@@ -154,11 +157,11 @@ export function holdsField(root: DomNode, maxNodes = 400, except?: number): bool
  *    its value);
  *  - its content, for a link, button, heading and the like that is not editable and holds no
  *    field (`contentPlain`, from holdsField);
- *  - a label or labelling elements (`labelsPlain`: all were read and hold no field but the
- *    match itself).
+ *  - a label or labelling elements (`labelsPlain`: all were read, are not editable, and hold no field
+ *    but the match itself).
  *  Any other source, or any doubt, gives the role alone. The role is validated and the name has
  *  control and bidirectional characters removed. */
-export function describeMatch(n: AXNode, tag: string, checks: { contentPlain?: boolean; labelsPlain?: boolean } = {}): { role: string; name: string } {
+export function describeMatch(n: AXNode, tag: string, checks: { contentPlain?: boolean; labelsPlain?: boolean; password?: boolean } = {}): { role: string; name: string } {
   const safeTag = /^[a-z][a-z0-9-]{0,23}$/.test(tag) ? tag : 'element';
   let role = str(n.role).toLowerCase();
   if (UNINFORMATIVE.has(role) || !/^[a-z0-9-]{1,24}$/.test(role)) role = safeTag;
@@ -168,7 +171,12 @@ export function describeMatch(n: AXNode, tag: string, checks: { contentPlain?: b
   let show = false;
   if (src && !n.ignored) {
     const fromLabel = src.type === 'attribute' && src.attribute === 'aria-label';
-    if (field) show = (fromLabel || (src.type === 'relatedElement' && !!checks.labelsPlain)) && !(str(n.value) && str(n.name).includes(str(n.value)));
+    if (field) {
+      // A password's value is masked in the tree, so a name repeating it cannot be told apart:
+      // no aria-label for one (by its DOM type, or by a masked value).
+      const masked = /^[\u2022\u25cf*\u00b7]+$/.test(str(n.value));
+      show = ((fromLabel && !checks.password && !masked) || (src.type === 'relatedElement' && !!checks.labelsPlain)) && !(str(n.value) && str(n.name).includes(str(n.value)));
+    }
     else if (!editable) show = fromLabel || (src.type === 'contents' && CONTENT_NAMED.has(role) && !!checks.contentPlain) || (src.type === 'relatedElement' && !!checks.labelsPlain);
   }
   const name = show ? str(n.name).replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) : '';

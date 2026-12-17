@@ -44,6 +44,12 @@
   <label for="tf1">Email address</label><input id="tf1" class="tf"><label for="tf2">Email address</label><input id="tf2" class="tf">
   <label>Phone number <input class="tw"></label><label>Phone number <input class="tw"></label>
   <label>Fax <input class="tv" value="FAX-VALUE"></label><label>Fax <input class="tv" value="FAX-VALUE"></label>
+  <div contenteditable="true"><span id="edspan1">LABELED-EDITOR-DRAFT</span></div><button class="lbed" aria-labelledby="edspan1">x</button>
+  <div contenteditable="true"><span id="edspan2">LABELED-EDITOR-DRAFT</span></div><button class="lbed" aria-labelledby="edspan2">x</button>
+  <button class="own" aria-owns="own1">Own</button><input id="own1" value="OWNED-VALUE">
+  <button class="own" aria-owns="own2">Own</button><input id="own2" value="OWNED-VALUE">
+  <input type="password" class="pwl" aria-label="PW-REPEAT" value="PW-REPEAT"><input type="password" class="pwl" aria-label="PW-REPEAT" value="PW-REPEAT">
+  <select><option class="nopt">Alpha</option><option class="nopt">Beta</option></select>
   <script>
     customElements.define('x-slotted', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<div role="button" class="slotbtn">Edit <slot name="s"></slot></div>'; } });
     for (const f of document.querySelectorAll('.dm')) f.onload = () => { f.contentDocument.designMode = 'on'; };

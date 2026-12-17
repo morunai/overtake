@@ -1946,15 +1946,28 @@ export class Engine {
           const dom = (backendNodeId: number) => this.cdp<{ node: DomNode }>(t.tabId, 'DOM.describeNode', { backendNodeId, depth: 6, pierce: true }, c.sessionId, Math.max(deadline - Date.now(), 1)).then((d) => d.node).catch(() => null);
           let contentPlain = false;
           let labelsPlain = false;
+          let password = false;
           if (need.content) {
             const d = await dom(c.backendNodeId);
             contentPlain = !!d && !holdsField(d);
           }
           if (need.related) {
-            const nodes = await Promise.all(need.related.slice(0, 8).map(dom));
-            labelsPlain = need.related.length <= 8 && nodes.every((d) => !!d && !holdsField(d, 400, c.backendNodeId));
+            const read = async (id: number) => {
+              const d = await dom(id);
+              if (!d || holdsField(d, 400, c.backendNodeId)) return false;
+              // A labelling element can itself sit in an editor: its AX node says so.
+              const ax = await this.cdp<{ nodes: AXNode[] }>(t.tabId, 'Accessibility.getPartialAXTree', { backendNodeId: id, fetchRelatives: false }, c.sessionId, Math.max(deadline - Date.now(), 1)).catch(() => null);
+              const rn = ax?.nodes.find((x) => x.backendDOMNodeId === id) ?? ax?.nodes[0];
+              return !!rn && !(rn.properties ?? []).some((p) => p.name === 'editable');
+            };
+            labelsPlain = need.related.length <= 8 && (await Promise.all(need.related.map(read))).every(Boolean);
           }
-          items.push({ c, ...describeMatch(n, c.tag, { contentPlain, labelsPlain }) });
+          if (['input', 'textarea'].includes(c.tag)) {
+            const d = await dom(c.backendNodeId);
+            const a = d?.attributes ?? [];
+            password = !d || a.some((x, i) => i % 2 === 0 && x.toLowerCase() === 'type' && /^password$/i.test(a[i + 1] ?? ''));
+          }
+          items.push({ c, ...describeMatch(n, c.tag, { contentPlain, labelsPlain, password }) });
         }
       } catch {
         // skipped; it stays in the count

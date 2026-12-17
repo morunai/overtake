@@ -60,3 +60,14 @@ test('holdsField: fields, editors, slots, frames and cut-short trees; not the ma
   assert.equal(holdsField(label, 400, 5), false, 'a field\'s own wrapping label');
   assert.equal(holdsField(label, 400, 6), true, 'another field in the label');
 });
+
+test('aria-owns, a browser shadow tree and a password field', () => {
+  assert.equal(holdsField({ nodeName: 'BUTTON', attributes: ['aria-owns', 'x'] }), true);
+  assert.equal(holdsField({ nodeName: 'LABEL', backendNodeId: 5, attributes: ['aria-owns', 'x'] }, 400, 5), true);
+  const ua = { nodeName: '#document-fragment', shadowRootType: 'user-agent', childNodeCount: 1, children: [{ nodeName: 'SLOT' }] };
+  assert.equal(holdsField({ nodeName: 'OPTION', childNodeCount: 1, children: [{ nodeName: '#text' }], shadowRoots: [ua] }), false);
+  assert.equal(holdsField({ nodeName: 'DIV', childNodeCount: 1, children: [{ nodeName: '#text' }], shadowRoots: [{ ...ua, shadowRootType: 'open' }] }), true);
+  assert.equal(describeMatch(ax('textbox', 'PW', 'attribute', { value: { type: 'string', value: '\u2022\u2022' } }, 'aria-label'), 'input').name, '', 'masked value');
+  assert.equal(describeMatch(ax('textbox', 'PW', 'attribute', {}, 'aria-label'), 'input', { password: true }).name, '');
+  assert.equal(describeMatch(ax('textbox', 'Name', 'attribute', {}, 'aria-label'), 'input').name, 'Name');
+});

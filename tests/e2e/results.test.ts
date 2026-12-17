@@ -336,7 +336,7 @@ test('an ambiguous target lists a few matches with refs that work, and no secret
   // A password field is named by its label, never by its value.
   const pw = await click('input[type=password]').then(() => null, (e: Error) => e);
   assert.equal(code(pw), 'ELEMENT_AMBIGUOUS');
-  assert.match((pw as Error).message, /@\d+ textbox "Password"/);
+  assert.match((pw as Error).message, /@\d+ textbox[;.]/, 'a password field is never named by its aria-label');
   assert.ok(!(pw as Error).message.includes('hunter2'), (pw as Error).message);
   // A field whose title mirrors its value, and a wrapper around an editable draft: role only.
   const mirror = await click('.mirror').then(() => null, (e: Error) => e);
@@ -367,6 +367,7 @@ test('ambiguity names carry no field value or draft, and keep the plain names', 
   for (const [sel, role, leak] of [
     ['.ed-h', 'heading', 'EDITOR-HEADING-DRAFT'], ['.ed-a', 'link', 'EDITOR-LINK-DRAFT'], ['.dmh', 'heading', 'DESIGNMODE-DRAFT'],
     ['.slotbtn', 'button', 'SLOT-INPUT-VALUE'], ['.slotbtn', 'button', 'SLOT-EDITOR-DRAFT'], ['.lb', 'button', 'LABELLEDBY-VALUE'], ['.lf', 'button', 'LABELFOR-VALUE'],
+    ['.lbed', 'button', 'LABELED-EDITOR-DRAFT'], ['.own', 'button', 'OWNED-VALUE'], ['.pwl', 'textbox', 'PW-REPEAT'],
   ]) {
     const m = await msgOf(sel);
     assert.match(m, new RegExp(`@\\d+ ${role}[;.]`), m);
@@ -377,7 +378,7 @@ test('ambiguity names carry no field value or draft, and keep the plain names', 
   assert.match(fax, /@\d+ textbox "Fax"/);
   assert.ok(!fax.includes('FAX-VALUE'), fax);
   // Names that stay: an icon button, a plain link, an aria-label, and a field's label (for and wrapping).
-  for (const [sel, shown] of [['.icon', 'button "Save icon"'], ['.plain', 'link "Plain link"'], ['.al', 'button "Buy now"'], ['.tf', 'textbox "Email address"'], ['.tw', 'textbox "Phone number"']]) {
+  for (const [sel, shown] of [['.icon', 'button "Save icon"'], ['.plain', 'link "Plain link"'], ['.al', 'button "Buy now"'], ['.tf', 'textbox "Email address"'], ['.tw', 'textbox "Phone number"'], ['.nopt', 'option "Alpha"']]) {
     const m = await msgOf(sel);
     assert.ok(m.includes(`@`) && new RegExp(`@\\d+ ${shown}`).test(m), m);
   }
