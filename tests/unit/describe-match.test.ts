@@ -79,4 +79,11 @@ test('a password or masked field has no name from a label or aria-labelledby eit
   assert.equal(describeMatch(ax('textbox', 'hunter2', 'relatedElement', masked, undefined, [7]), 'input', { labelsPlain: true }).name, '');
   assert.equal(describeMatch(ax('textbox', 'hunter2', 'relatedElement', masked, undefined, [7]), 'div', { labelsPlain: true }).name, '');
   assert.equal(describeMatch(ax('textbox', 'Email', 'relatedElement', {}, undefined, [7]), 'input', { labelsPlain: true }).name, 'Email', 'other fields keep a plain label');
+  // Whatever role the page gives it.
+  for (const role of ['button', 'checkbox', 'link']) {
+    assert.equal(describeMatch(ax(role, 'hunter2', 'relatedElement', {}, undefined, [7]), 'input', { labelsPlain: true, password: true }).name, '', role);
+    assert.equal(describeMatch(ax(role, 'hunter2', 'attribute', {}, 'aria-label'), 'input', { password: true }).name, '', role);
+    assert.equal(describeMatch(ax(role, 'hunter2', 'relatedElement', masked, undefined, [7]), 'input', { labelsPlain: true }).name, '', role);
+  }
+  assert.equal(describeMatch(ax('button', 'Show', 'relatedElement', {}, undefined, [7]), 'input', { labelsPlain: true }).name, 'Show', 'not a password');
 });

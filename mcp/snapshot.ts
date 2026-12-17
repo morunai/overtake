@@ -159,8 +159,8 @@ export function holdsField(root: DomNode, maxNodes = 400, except?: number): bool
  *    field (`contentPlain`, from holdsField);
  *  - a label or labelling elements (`labelsPlain`: all were read, are not editable, and hold no field
  *    but the match itself).
- *  A password field, or one whose value is masked, gets no name from any source: a label can
- *  repeat what was typed, and the masked value cannot be compared with it.
+ *  A password field, or a match whose value is masked, gets no name, whatever its role or
+ *  source: a label can repeat what was typed, and the masked value cannot be compared with it.
  *  Any other source, or any doubt, gives the role alone. The role is validated and the name has
  *  control and bidirectional characters removed. */
 export function describeMatch(n: AXNode, tag: string, checks: { contentPlain?: boolean; labelsPlain?: boolean; password?: boolean } = {}): { role: string; name: string } {
@@ -171,13 +171,13 @@ export function describeMatch(n: AXNode, tag: string, checks: { contentPlain?: b
   const field = FIELD_ROLES.has(role) || (['input', 'textarea', 'select'].includes(tag) && !['button', 'checkbox', 'radio', 'switch'].includes(role));
   const editable = isEditable(n);
   let show = false;
-  if (src && !n.ignored) {
+  // A password's value is masked in the tree, so a name repeating it cannot be told apart: no
+  // name at all for one (by its DOM type, or by a masked value), whatever its role or source.
+  const masked = /^[\u2022\u25cf*\u00b7]+$/.test(str(n.value));
+  if (src && !n.ignored && !checks.password && !masked) {
     const fromLabel = src.type === 'attribute' && src.attribute === 'aria-label';
     if (field) {
-      // A password's value is masked in the tree, so a name repeating it cannot be told apart:
-      // no name at all for one (by its DOM type, or by a masked value), whatever its source.
-      const masked = /^[\u2022\u25cf*\u00b7]+$/.test(str(n.value));
-      show = !checks.password && !masked && (fromLabel || (src.type === 'relatedElement' && !!checks.labelsPlain)) && !(str(n.value) && str(n.name).includes(str(n.value)));
+      show = (fromLabel || (src.type === 'relatedElement' && !!checks.labelsPlain)) && !(str(n.value) && str(n.name).includes(str(n.value)));
     }
     else if (!editable) show = fromLabel || (src.type === 'contents' && CONTENT_NAMED.has(role) && !!checks.contentPlain) || (src.type === 'relatedElement' && !!checks.labelsPlain);
   }
