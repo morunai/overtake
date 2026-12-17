@@ -54,6 +54,9 @@ export function envInt(name: string, fallback: number, min: number, max: number)
   return n;
 }
 
+/** How long one DevTools request may wait for its answer. */
+const CDP_TIMEOUT_MS = envInt('E2E_CDP_MS', 120_000, 1000, 3_600_000);
+
 export const SITE_PORT = envPort('E2E_SITE_PORT', 8765);
 export const SITE = `http://127.0.0.1:${SITE_PORT}`;
 /** The test site under another host name: another site to the browser, same server. */
@@ -85,7 +88,7 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export class Cdp {
   ws: WebSocket;
   #id = 0;
-  #pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  #pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   listeners = new Set<(m: any) => void>();
   constructor(ws: WebSocket) {
     this.ws = ws;
@@ -94,9 +97,14 @@ export class Cdp {
       if (m.id && this.#pending.has(m.id)) {
         const p = this.#pending.get(m.id)!;
         this.#pending.delete(m.id);
+        clearTimeout(p.timer);
         if (m.error) p.reject(new Error(`${m.error.message} ${m.error.data || ''}`));
         else p.resolve(m.result);
       } else for (const l of this.listeners) l(m);
+    };
+    // A request nobody can answer any more must fail, not wait for the job's timeout.
+    ws.onclose = () => {
+      for (const [id, p] of this.#pending) (clearTimeout(p.timer), this.#pending.delete(id), p.reject(new Error('the DevTools connection closed with a request unanswered')));
     };
   }
   static async connect(url: string, timeoutMs = 10_000) {
@@ -113,10 +121,18 @@ export class Cdp {
     }
     return new Cdp(ws);
   }
-  send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+  /** `timeoutMs` bounds the answer (E2E_CDP_MS, 2 minutes by default: longer than any wait the
+   *  suite makes in one request); the error names the method. */
+  send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = CDP_TIMEOUT_MS): Promise<T> {
+    // A closed socket drops what is sent on it without an error.
+    if (this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error(`${method} was not sent: the DevTools connection is closed`));
     const id = ++this.#id;
     return new Promise<T>((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new Error(`no answer to ${method} within ${timeoutMs} ms (set E2E_CDP_MS to wait longer)`));
+      }, timeoutMs);
+      this.#pending.set(id, { resolve, reject, timer });
       this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     });
   }
@@ -233,7 +249,7 @@ export class Harness {
 
   async quitChrome() {
     const exited = new Promise<void>((resolve) => this.chrome.once('exit', () => resolve()));
-    await this.browser.send('Browser.close');
+    await this.browser.send('Browser.close').catch(() => {}); // Chrome may go before it answers
     await exited;
     this.browser.close();
     await sleep(300);

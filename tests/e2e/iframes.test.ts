@@ -667,7 +667,7 @@ test('iframe permits work on an insecure HTTP page', async () => {
       requestId: event.params.requestId, responseCode: 200,
       responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
       body: Buffer.from(html).toString('base64'),
-    }, root);
+    }, root).catch(() => {});
   };
   h.browser.listeners.add(fulfill);
   try {
