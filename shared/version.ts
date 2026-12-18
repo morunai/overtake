@@ -1,6 +1,6 @@
 // The Overtake release version. One value for the broker, the MCP server and the extension;
 // package.json and extension/manifest.json carry the same (tests/unit/version.test.ts checks).
-export const OVERTAKE_VERSION = '0.3.0';
+export const OVERTAKE_VERSION = '0.3.1';
 
 /** Parses "1.2.3" (a release version, no prerelease or build suffix). */
 export function parseVersion(v: unknown): [number, number, number] | null {
