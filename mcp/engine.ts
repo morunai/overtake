@@ -3817,9 +3817,12 @@ export class Engine {
   async dialog(tabId: number, accept: boolean, promptText?: string) {
     const t = this.#tab(tabId);
     if (!t.dialog) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'No JavaScript dialog is open on this tab.');
-    await this.cdp(tabId, 'Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) });
+    // Read before the command: the event that says the dialog closed can arrive before the
+    // command's reply, and it clears t.dialog.
     const was = t.dialog;
-    t.dialog = null;
+    await this.cdp(tabId, 'Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) });
+    // Only this dialog: the page may have opened the next one already.
+    if (t.dialog === was) t.dialog = null;
     this.#acted({ tabId, kind: 'dialog', at: Date.now(), accept, desc: was.type });
     return { handled: was, accepted: accept };
   }
