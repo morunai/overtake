@@ -2968,7 +2968,12 @@ export class Engine {
       const at = Date.now();
       await this.#input({ tabId, steps, label: opts.label || 'scroll' });
       this.#acted({ tabId, kind: 'scroll', at, point: pt, desc: dy > 0 ? 'down' : dy < 0 ? 'up' : dx > 0 ? 'right' : 'left' });
-      await sleep(250);
+      // Until the page has stopped scrolling (smooth scrolling, a nested scroller), at most the
+      // 250 ms this used to wait every time. The page's timers can be slowed in a window that is
+      // not shown, so the limit is kept on this side.
+      const still = `new Promise((done) => { let t = setTimeout(done, 60); const on = () => { clearTimeout(t); t = setTimeout(done, 60); };
+        addEventListener('scroll', on, { capture: true, passive: true }); setTimeout(() => removeEventListener('scroll', on, { capture: true }), 300); })`;
+      await Promise.race([this.cdp(tabId, 'Runtime.evaluate', { expression: still, awaitPromise: true }, undefined, 1000).catch(() => {}), sleep(250)]);
       const pos = await this.cdp<{ result: { value: { x: number; y: number; maxY: number } } }>(tabId, 'Runtime.evaluate', {
         expression: '({x: scrollX, y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight})', returnByValue: true,
       });

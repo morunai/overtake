@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { BrokerClient } from './broker-client.ts';
-import { Engine, DEVICES } from './engine.ts';
+import { Engine, DEVICES, isHardStop } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { readScriptFile, runScript, scriptName } from './run.ts';
 import { checkHostPath, checkPageUrl } from './path-guard.ts';
@@ -33,7 +33,8 @@ Rules:
 - Selectors (CSS, text=, xpath=) and snapshots reach into iframes: the top document is searched first, then iframes. ${textSelectors}
 - Pages often keep changing after load. To wait for an element, pass waitFor to browser_navigate or use browser_wait with a selector; do not guess with fixed delays.
 - SPACE_CLOSED or TAB_CLOSED means the Space or tab is gone (the message says who closed it). Do not retry on it; tell the user or create a new Space. A tab that closed itself after starting a download says so: get the file with browser_downloads.
-- For many steps or repeated flows (test suites, filling many forms, checking many pages, or a multi-step task in a heavy web app), write a script file once and run it with browser_run instead of one tool call per step; it returns only what the script returns. Re-run the same file after fixing it.
+- Every tool call costs a model turn, which is far slower than the browser: do as much per call as you can predict. When you can tell the next steps from what you see (fill a form and submit, choose then confirm then continue), send them as one browser_batch; it returns the page once at the end.
+- When the steps depend on values read from the page, or repeat (many questions, rows, forms or pages, a test suite, a multi-step task in a heavy web app), use browser_run as soon as you have seen one round of the pattern: the script reads the page with evaluate and acts in a loop, and returns only what it returns. Write a script file once and re-run it after fixing it.
 - Use browser_select for native <select> dropdowns, not browser_evaluate.
 - Pass snapshot: true to browser_click, browser_type, browser_select, browser_press, browser_drag, browser_navigate or browser_wait when you need to see the page after the action, instead of a separate browser_snapshot call. On big pages, pass root to browser_snapshot (the panel or iframe you work in) to keep it small; refs keep their numbers across snapshots.
 - To wait for something to finish when you do not know the final wording, use browser_wait with textGone (e.g. "Running...").
@@ -364,6 +365,111 @@ server.registerTool('browser_evaluate', {
   if (!!a.expression === !!a.file) throw new OvertakeError('BAD_REQUEST', 'Pass exactly one of expression or file.');
   if (a.file && isAbsolute(a.file)) checkHostPath(a.file, 'read');
   return engine.evaluate(a.tabId, a.file ? readScriptFile(a.file) : a.expression!, a);
+}));
+
+const batchStep = z.object({
+  do: z.enum(['click', 'type', 'press', 'select', 'hover', 'scroll', 'wait', 'navigate']),
+  target: target.optional().describe('click, type, select, hover, scroll: the element. wait: a selector that must become visible. type without a target types into the focused element.'),
+  text: z.string().optional().describe('type: the text. select: the option label or value. wait: text that must show on the page.'),
+  keys: z.string().optional().describe('press: e.g. "Enter", "Control+a".'),
+  clear: z.boolean().optional().describe('type: replace what the field holds.'),
+  submit: z.boolean().optional().describe('type: press Enter afterwards.'),
+  dy: z.number().optional().describe('scroll: pixels down (negative: up). Default 600.'),
+  dx: z.number().optional(),
+  textGone: z.string().optional().describe('wait: text that must no longer show.'),
+  ms: z.number().int().min(0).max(10_000).optional().describe('wait: a plain pause. Rarely needed: every step already waits for the page to settle.'),
+  url: z.string().optional().describe('navigate: where to go.'),
+  timeoutMs: z.number().int().min(100).max(60_000).optional().describe('wait, navigate: the limit.'),
+});
+type BatchStep = z.infer<typeof batchStep>;
+
+function runBatchStep(tabId: number, s: BatchStep): Promise<unknown> {
+  const need = <K extends keyof BatchStep>(k: K): NonNullable<BatchStep[K]> => {
+    if (s[k] === undefined || s[k] === '') throw new OvertakeError('BAD_REQUEST', `A "${s.do}" step needs ${String(k)}.`);
+    return s[k] as NonNullable<BatchStep[K]>;
+  };
+  switch (s.do) {
+    case 'click': return engine.click(tabId, need('target'));
+    case 'type': return engine.type(tabId, { target: s.target, text: need('text'), clear: s.clear, submit: s.submit });
+    case 'press': return engine.press(tabId, need('keys'));
+    case 'select': return engine.select(tabId, need('target'), need('text'));
+    case 'hover': return engine.hover(tabId, need('target'));
+    case 'scroll': return engine.scroll(tabId, { target: s.target, dx: s.dx ?? 0, dy: s.dy ?? 600 });
+    case 'navigate': checkPageUrl(need('url')); return engine.navigate(tabId, s.url!, { timeoutMs: s.timeoutMs });
+    case 'wait': {
+      if (s.target === undefined && s.text === undefined && s.textGone === undefined && s.ms === undefined) throw new OvertakeError('BAD_REQUEST', 'A "wait" step needs target, text, textGone or ms.');
+      return engine.wait(tabId, { ...(s.target !== undefined ? { selector: s.target, state: 'visible' as const } : {}), text: s.text, textGone: s.textGone, delayMs: s.ms, timeoutMs: s.timeoutMs ?? 10_000 });
+    }
+  }
+}
+
+server.registerTool('browser_batch', {
+  description: [
+    'Do several steps in this tab in one call, in order, and get the page back once at the end. Use it whenever you can already tell the next steps from what you see: fill a form and submit it, pick an option then confirm then go on, open a menu and choose an item. One call instead of one per step.',
+    'Each step uses the same real input and checks as browser_click, browser_type, browser_press, browser_select, browser_hover, browser_scroll, browser_wait and browser_navigate. After each step the page is given time to settle (its requests finish, the DOM goes quiet), so the next step sees what the step before caused; a "wait" step is only for something slower than that.',
+    'Targets are the same: @refs from your last snapshot, CSS, "text=...", "xpath=...", or "x,y". For an element that only appears after an earlier step of the same call, use "text=..." or a selector, since it has no @ref yet.',
+    'If a step fails, the steps after it do not run: the result says which step failed and why, with the page as it is then. USER_IN_CONTROL, STOPPED and SPACE_CLOSED come back as a tool error that says how many steps ran.',
+    'To loop, branch or read values along the way, use browser_run.',
+  ].join(' '),
+  inputSchema: {
+    tabId,
+    steps: z.array(batchStep).min(1).max(50),
+    observe: z.enum(['snapshot', 'screenshot', 'none']).default('snapshot').describe('What to return of the page at the end: an accessibility snapshot with fresh @refs (default), a JPEG screenshot (for canvas-like pages; 1 image pixel = 1 coordinate unit), or nothing.'),
+    snapshotScope: snapshotOpts.snapshotScope,
+  },
+}, wrap(async (a: { tabId: number; steps: BatchStep[]; observe: 'snapshot' | 'screenshot' | 'none'; snapshotScope: 'viewport' | 'full_page' }) => {
+  const prev = actChains.get(a.tabId) ?? Promise.resolve();
+  const mine = prev.catch(() => {}).then(async () => {
+    const t0 = Date.now();
+    let done = 0;
+    let since: number | undefined;
+    let error: { step: number; do: string; code: string; message: string } | undefined;
+    const notes: { step: number; note: string }[] = [];
+    for (const s of a.steps) {
+      const started = Date.now();
+      try {
+        const r = (await runBatchStep(a.tabId, s)) as { note?: string; dialog?: unknown } | undefined;
+        done++;
+        if (r?.note) notes.push({ step: done, note: r.note });
+        if (s.do === 'wait') continue;
+        since = started;
+        // A JavaScript dialog blocks the page: the steps after it would only time out.
+        if (r?.dialog || engine.pendingDialog(a.tabId)) {
+          if (done < a.steps.length) error = { step: done + 1, do: a.steps[done].do, code: 'DIALOG_OPEN', message: 'A JavaScript dialog opened; handle it with browser_dialog, then go on.' };
+          break;
+        }
+        // What this step set off (a fetch, a render) finishes before the next step looks at the page.
+        if (done < a.steps.length) await engine.settle(a.tabId, started, { quietMs: 60 });
+      } catch (e) {
+        const w = toWireError(e);
+        if (isHardStop(w.code)) throw new OvertakeError(w.code, `${w.message} browser_batch stopped at step ${done + 1} of ${a.steps.length}; ${done ? `the ${done} before it ran` : 'no step ran'}.`);
+        error = { step: done + 1, do: s.do, code: w.code, message: w.message };
+        break;
+      }
+    }
+    const net = since === undefined ? null : await engine.requestsSince(a.tabId, t0, 1000, reports.active(a.tabId)).catch(() => null);
+    const receipt = { done, of: a.steps.length, ...(error ? { error } : {}), ...(notes.length ? { notes } : {}), ...(net?.requests.length ? { requests: net.requests } : {}), ms: Date.now() - t0 };
+    return { receipt, since };
+  });
+  actChains.set(a.tabId, mine);
+  let out: Awaited<typeof mine>;
+  try {
+    out = await mine;
+  } finally {
+    if (actChains.get(a.tabId) === mine) actChains.delete(a.tabId);
+  }
+  if (a.observe === 'none') return out.receipt;
+  if (a.observe === 'snapshot') return afterAction(a.tabId, out.receipt, { snapshot: true, snapshotScope: a.snapshotScope }, out.since);
+  const head = text(out.receipt);
+  if (engine.pendingDialog(a.tabId)) return head;
+  try {
+    if (out.since !== undefined) await engine.settle(a.tabId, out.since);
+    const shot = await engine.screenshot(a.tabId, { format: 'jpeg', quality: 70 });
+    return shot.data ? { content: [...head.content, { type: 'image', data: shot.data, mimeType: shot.mimeType }] } : head;
+  } catch (e) {
+    const w = toWireError(e);
+    return { content: [...head.content, { type: 'text', text: `screenshot skipped: ${w.code}: ${w.message}` }] };
+  }
 }));
 
 server.registerTool('browser_run', {

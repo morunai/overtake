@@ -184,6 +184,79 @@ test('browser_run runs a whole flow from one script with real input', async () =
   await A.call('browser_evaluate', { tabId: space.tabId, expression: `document.getElementById('name').value = ''` });
 });
 
+test('browser_batch runs steps in order with real input and returns the page once', async () => {
+  const n = await count();
+  const r = await A.callRaw('browser_batch', { tabId: space.tabId, steps: [
+    { do: 'type', target: '#name', text: 'Bea', clear: true },
+    { do: 'click', target: '#btn' },
+    { do: 'click', target: 'text=Click me' },
+    { do: 'wait', text: `clicks: ${n + 2}` },
+  ] });
+  assert.ok(!r.isError, r.content[0].text);
+  const out = JSON.parse(r.content[0].text);
+  assert.equal(out.done, 4);
+  assert.equal(out.of, 4);
+  assert.equal(out.error, undefined);
+  assert.equal(r.content.length, 2, 'the receipt, then one snapshot');
+  assert.match(r.content[1].text, new RegExp(`clicks: ${n + 2}`));
+  assert.match(r.content[1].text, /button "Click me" @\d+/);
+  assert.equal(await count(), n + 2);
+  assert.equal(await h.eval(human, `document.getElementById('name').value`), 'Bea');
+  assert.equal(await h.eval<boolean>(human, `window.__lastPointer?.trusted`), true, 'real input, as browser_click');
+
+  // A step waits for what the step before it set off: the second button only exists after a
+  // request that takes 300 ms.
+  await A.call('browser_evaluate', { tabId: space.tabId, expression: `(() => {
+    const b = document.createElement('button'); b.id = 'mk'; b.textContent = 'Make the next one';
+    b.onclick = () => fetch('/api/data?delay=300').then(() => { const c = document.createElement('button'); c.id = 'late-step'; c.textContent = 'Late step'; c.onclick = () => { window.__late = (window.__late || 0) + 1; }; b.after(c); });
+    document.body.prepend(b);
+  })()` });
+  const chained = JSON.parse((await A.callRaw('browser_batch', { tabId: space.tabId, observe: 'none', steps: [{ do: 'click', target: '#mk' }, { do: 'click', target: 'text=Late step' }] })).content[0].text);
+  assert.equal(chained.error, undefined, JSON.stringify(chained.error));
+  assert.equal(chained.done, 2);
+  assert.equal(await h.eval(human, `window.__late`), 1);
+  await A.call('browser_evaluate', { tabId: space.tabId, expression: `document.getElementById('mk').remove(), document.getElementById('late-step').remove()` });
+
+  // A failing step stops the batch there; the result names it and still shows the page.
+  const before = await count();
+  const f = await A.callRaw('browser_batch', { tabId: space.tabId, steps: [{ do: 'click', target: '#btn' }, { do: 'click', target: '#no-such-thing' }, { do: 'click', target: '#btn' }] });
+  assert.ok(!f.isError);
+  const failed = JSON.parse(f.content[0].text);
+  assert.equal(failed.done, 1);
+  assert.equal(failed.error.step, 2);
+  assert.equal(failed.error.code, 'ELEMENT_NOT_FOUND');
+  assert.equal(await count(), before + 1, 'the step after the failed one did not run');
+  assert.match(f.content[1].text, new RegExp(`clicks: ${before + 1}`));
+  const bad = JSON.parse((await A.callRaw('browser_batch', { tabId: space.tabId, observe: 'none', steps: [{ do: 'click' }, { do: 'click', target: '#btn' }] })).content[0].text);
+  assert.equal(bad.done, 0);
+  assert.equal(bad.error.code, 'BAD_REQUEST');
+  assert.equal(await count(), before + 1);
+
+  // The page as a picture instead, or nothing.
+  const shot = await A.callRaw('browser_batch', { tabId: space.tabId, observe: 'screenshot', steps: [{ do: 'press', keys: 'Shift' }] });
+  assert.equal(shot.content[1].type, 'image');
+  assert.equal(shot.content[1].mimeType, 'image/jpeg');
+  const none = await A.callRaw('browser_batch', { tabId: space.tabId, observe: 'none', steps: [{ do: 'press', keys: 'Shift' }] });
+  assert.equal(none.content.length, 1);
+  await A.call('browser_evaluate', { tabId: space.tabId, expression: `document.getElementById('name').value = ''` });
+});
+
+test('browser_batch stops with a tool error when the human stops the agent between steps', async () => {
+  const s = await A.call('spaces_create', { name: 'batch stop', url: `${SITE}/?batch-stop=1` });
+  await A.call('browser_wait', { tabId: s.tabId, load: true });
+  const page = await h.humanSession('?batch-stop=1');
+  const clicks = () => h.eval<string>(page, `document.getElementById('count').dataset.count`).then((n) => Number(n) || 0);
+  const run = A.callRaw('browser_batch', { tabId: s.tabId, observe: 'none', steps: [{ do: 'click', target: '#btn' }, { do: 'wait', ms: 2000 }, { do: 'click', target: '#btn' }] });
+  for (let end = Date.now() + 15_000; (await clicks()) < 1 && Date.now() < end;) await sleep(50);
+  await h.humanAction(ext, 'stop', s.spaceId);
+  const r = await run;
+  assert.ok(r.isError, 'a hard stop is a tool error');
+  assert.match(r.content[0].text, /^STOPPED: .*browser_batch stopped at step \d of 3/);
+  await sleep(500);
+  assert.equal(await clicks(), 1, 'the click after the stop did not run');
+  await h.humanAction(ext, 'close', s.spaceId);
+});
+
 test('browser_select chooses native <select> options by value or label, with checks and events', async () => {
   await A.call('browser_evaluate', { tabId: space.tabId, expression: `(() => {
     const box = document.createElement('div'); box.id = 'sel-box';

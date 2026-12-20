@@ -221,6 +221,7 @@ profile's cookies and saved passwords out of the Keychain, so isolated mode refu
 | Observation | `browser_snapshot` `browser_screenshot` `browser_evaluate` `browser_network` `browser_console` `browser_events` `browser_frames` |
 | Input | `browser_click` `browser_hover` `browser_type` `browser_select` `browser_press` `browser_scroll` `browser_drag` `browser_dialog` |
 | Files and popups | `browser_upload` `browser_downloads` (popups opened by a click join the agent's Space) |
+| Several steps in one call | `browser_batch` (a list of steps run in order, the page returned once at the end; stops at the first step that fails) |
 | Scripts | `browser_run` (a whole flow from one script file; each call uses the same real input and checks) |
 | Repro reports | `browser_report` (steps, captured requests, screenshots and notes, exported as Markdown) |
 | Recordings | `browser_record` (the page as the agent drives it, exported as a player page, MP4 or GIF) |
