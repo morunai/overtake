@@ -140,6 +140,11 @@ const EMULATION_METHODS = [METRICS, 'Emulation.setUserAgentOverride', 'Emulation
 /** Other names Chrome has for the same settings. */
 const EMULATION_ALIASES: Record<string, string> = { 'Network.setUserAgentOverride': 'Emulation.setUserAgentOverride' };
 
+/** After wheel input: the page counts as still after this long without a scroll event... */
+const SCROLL_QUIET_MS = 60;
+/** ...and the wait for that never takes longer than this. */
+const SCROLL_SETTLE_MS = 250;
+
 const MAX_NET = 400;
 const MAX_CONSOLE = 400;
 const MAX_EVENTS = 1500;
@@ -2965,10 +2970,41 @@ export class Engine {
       const dy = opts.dy ?? 600;
       const n = Math.max(1, Math.min(20, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 200)));
       for (let i = 0; i < n; i++) steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: pt.x, y: pt.y, deltaX: dx / n, deltaY: dy / n }, delayMs: 24 });
-      const at = Date.now();
-      await this.#input({ tabId, steps, label: opts.label || 'scroll' });
-      this.#acted({ tabId, kind: 'scroll', at, point: pt, desc: dy > 0 ? 'down' : dy < 0 ? 'up' : dx > 0 ? 'right' : 'left' });
-      await sleep(250);
+      // A watcher in the page records scroll events, from before the wheel input so that none is
+      // missed. It only records: the waiting is done on this side, because a command that waits
+      // inside the page holds up every command queued behind it, and a page's timers can be
+      // slowed in a window that is not shown.
+      const watch = `(() => { const o = { seen: false, last: 0 }; const on = () => { o.seen = true; o.last = performance.now(); };
+        addEventListener('scroll', on, { capture: true, passive: true });
+        o.idle = () => (o.seen ? performance.now() - o.last : -1);
+        o.stop = () => removeEventListener('scroll', on, { capture: true });
+        setTimeout(o.stop, 5000); return o; })()`;
+      const watcher = (await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.evaluate', { expression: watch }, undefined, 2000).catch(softFail(null)))?.result.objectId;
+      try {
+        const at = Date.now();
+        await this.#input({ tabId, steps, label: opts.label || 'scroll' });
+        this.#acted({ tabId, kind: 'scroll', at, point: pt, desc: dy > 0 ? 'down' : dy < 0 ? 'up' : dx > 0 ? 'right' : 'left' });
+        // Until the page has stopped scrolling: 60 ms without a scroll event. Never longer than
+        // the 250 ms this used to wait every time, which is also what it still waits when the
+        // top document saw no scroll at all (the wheel scrolled inside an iframe, or nothing
+        // could scroll). Each look at the watcher gets only the time that is left.
+        const until = Date.now() + SCROLL_SETTLE_MS;
+        for (let left: number; watcher && (left = until - Date.now()) > 0;) {
+          const idle = await within(
+            this.cdp<{ result: { value?: number } }>(tabId, 'Runtime.callFunctionOn', { objectId: watcher, functionDeclaration: 'function () { return this.idle(); }', returnByValue: true }, undefined, 1000)
+              .then((r) => r.result.value ?? null, softFail(null)),
+            left, undefined);
+          if (idle === undefined) break; // out of time
+          if (idle === null || idle >= SCROLL_QUIET_MS) break; // the document went away, or the page is still
+          await sleep(Math.max(1, Math.min(20, until - Date.now())));
+        }
+        if (!watcher) await sleep(SCROLL_SETTLE_MS);
+      } finally {
+        if (watcher) {
+          void this.cdp(tabId, 'Runtime.callFunctionOn', { objectId: watcher, functionDeclaration: 'function () { this.stop(); }' }).catch(() => {});
+          void this.cdp(tabId, 'Runtime.releaseObject', { objectId: watcher }).catch(() => {});
+        }
+      }
       const pos = await this.cdp<{ result: { value: { x: number; y: number; maxY: number } } }>(tabId, 'Runtime.evaluate', {
         expression: '({x: scrollX, y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight})', returnByValue: true,
       });
