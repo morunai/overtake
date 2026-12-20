@@ -6,9 +6,10 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { BrokerClient } from './broker-client.ts';
-import { Engine, DEVICES } from './engine.ts';
+import { Engine, DEVICES, isHardStop } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { readScriptFile, runScript, scriptName } from './run.ts';
+import { runLoop, type LoopStep } from './agent-loop.ts';
 import { checkHostPath, checkPageUrl } from './path-guard.ts';
 import { isAbsolute } from 'node:path';
 import { Reports } from './report.ts';
@@ -33,7 +34,8 @@ Rules:
 - Selectors (CSS, text=, xpath=) and snapshots reach into iframes: the top document is searched first, then iframes. ${textSelectors}
 - Pages often keep changing after load. To wait for an element, pass waitFor to browser_navigate or use browser_wait with a selector; do not guess with fixed delays.
 - SPACE_CLOSED or TAB_CLOSED means the Space or tab is gone (the message says who closed it). Do not retry on it; tell the user or create a new Space. A tab that closed itself after starting a download says so: get the file with browser_downloads.
-- For many steps or repeated flows (test suites, filling many forms, checking many pages, or a multi-step task in a heavy web app), write a script file once and run it with browser_run instead of one tool call per step; it returns only what the script returns. Re-run the same file after fixing it.
+- Every tool call costs a model turn, which is far slower than the browser: do as much per call as you can predict. When you can tell the next steps from what you see (fill a form and submit, choose then confirm then continue), send them as one browser_batch; it returns the page once at the end.
+- When the steps depend on values read from the page, or repeat (many questions, rows, forms or pages, a test suite, a multi-step task in a heavy web app), use browser_run as soon as you have seen one round of the pattern: the script reads the page with evaluate and acts in a loop, and returns only what it returns. Write a script file once and re-run it after fixing it.
 - Use browser_select for native <select> dropdowns, not browser_evaluate.
 - Pass snapshot: true to browser_click, browser_type, browser_select, browser_press, browser_drag, browser_navigate or browser_wait when you need to see the page after the action, instead of a separate browser_snapshot call. On big pages, pass root to browser_snapshot (the panel or iframe you work in) to keep it small; refs keep their numbers across snapshots.
 - To wait for something to finish when you do not know the final wording, use browser_wait with textGone (e.g. "Running...").
@@ -365,6 +367,207 @@ server.registerTool('browser_evaluate', {
   if (a.file && isAbsolute(a.file)) checkHostPath(a.file, 'read');
   return engine.evaluate(a.tabId, a.file ? readScriptFile(a.file) : a.expression!, a);
 }));
+
+const batchStep = z.object({
+  do: z.enum(['click', 'type', 'press', 'select', 'hover', 'scroll', 'wait', 'navigate']),
+  target: target.optional().describe('click, type, select, hover, scroll: the element. wait: a selector that must become visible. type without a target types into the focused element.'),
+  text: z.string().optional().describe('type: the text. select: the option label or value. wait: text that must show on the page.'),
+  keys: z.string().optional().describe('press: e.g. "Enter", "Control+a".'),
+  clear: z.boolean().optional().describe('type: replace what the field holds.'),
+  submit: z.boolean().optional().describe('type: press Enter afterwards.'),
+  dy: z.number().optional().describe('scroll: pixels down (negative: up). Default 600.'),
+  dx: z.number().optional(),
+  textGone: z.string().optional().describe('wait: text that must no longer show.'),
+  ms: z.number().int().min(0).max(10_000).optional().describe('wait: a plain pause. Rarely needed: every step already waits for the page to settle.'),
+  url: z.string().optional().describe('navigate: where to go.'),
+  timeoutMs: z.number().int().min(100).max(60_000).optional().describe('wait, navigate: the limit.'),
+});
+type BatchStep = z.infer<typeof batchStep>;
+
+/** Refuses a step the batch could not carry out as written, before any step runs. */
+function checkBatchStep(s: BatchStep, n: number) {
+  const bad = (why: string) => new OvertakeError('BAD_REQUEST', `Step ${n} ("${s.do}") ${why}. No step ran.`);
+  const blank = (v: string | undefined) => v === undefined || !v.trim();
+  if (s.target !== undefined && blank(s.target)) throw bad('has an empty target');
+  if ((s.do === 'click' || s.do === 'select' || s.do === 'hover') && s.target === undefined) throw bad('needs target');
+  // An empty text is a value: it clears a field, or chooses the option whose value is empty.
+  if ((s.do === 'type' || s.do === 'select') && s.text === undefined) throw bad('needs text');
+  if (s.do === 'press' && blank(s.keys)) throw bad('needs keys');
+  if (s.do === 'navigate') {
+    if (blank(s.url)) throw bad('needs url');
+    checkPageUrl(s.url);
+  }
+  if (s.do === 'wait') {
+    const conds = [s.target, s.text, s.textGone].filter((v) => v !== undefined);
+    if (conds.some((v) => blank(v))) throw bad('has an empty condition');
+    if (!conds.length && s.ms === undefined) throw bad('needs target, text, textGone or ms');
+    // A pause that ends while the human has paused the agent returns without checking anything
+    // else, so a pause is never combined with a condition.
+    if (conds.length && s.ms !== undefined) throw bad('takes either ms or a condition, not both');
+  }
+}
+
+function runBatchStep(tabId: number, s: BatchStep): Promise<unknown> {
+  switch (s.do) {
+    case 'click': return engine.click(tabId, s.target!);
+    case 'type': return engine.type(tabId, { target: s.target, text: s.text!, clear: s.clear, submit: s.submit });
+    case 'press': return engine.press(tabId, s.keys!);
+    case 'select': return engine.select(tabId, s.target!, s.text!);
+    case 'hover': return engine.hover(tabId, s.target!);
+    case 'scroll': return engine.scroll(tabId, { target: s.target, dx: s.dx ?? 0, dy: s.dy ?? 600 });
+    case 'navigate': return engine.navigate(tabId, s.url!, { timeoutMs: s.timeoutMs });
+    case 'wait':
+      if (s.ms !== undefined) return engine.wait(tabId, { delayMs: s.ms });
+      return engine.wait(tabId, { ...(s.target !== undefined ? { selector: s.target, state: 'visible' as const } : {}), text: s.text, textGone: s.textGone, timeoutMs: s.timeoutMs ?? 10_000 });
+  }
+}
+
+server.registerTool('browser_batch', {
+  description: [
+    'Do several steps in this tab in one call, in order, and get the page back once at the end. Use it whenever you can already tell the next steps from what you see: fill a form and submit it, pick an option then confirm then go on, open a menu and choose an item. One call instead of one per step.',
+    'Each step uses the same real input and checks as browser_click, browser_type, browser_press, browser_select, browser_hover, browser_scroll, browser_wait and browser_navigate. After each step the page is given time to settle (its requests finish, the DOM goes quiet), so the next step sees what the step before caused; a "wait" step is only for something slower than that.',
+    'Targets are the same: @refs from your last snapshot, CSS, "text=...", "xpath=...", or "x,y". For an element that only appears after an earlier step of the same call, use "text=..." or a selector, since it has no @ref yet.',
+    'If a step fails, the steps after it do not run: the result says which step failed and why, with the page as it is then. USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the batch for good, also if control comes back before the next step, and come back as a tool error that says how many steps completed.',
+    'To loop, branch or read values along the way, use browser_run.',
+  ].join(' '),
+  inputSchema: {
+    tabId,
+    steps: z.array(batchStep).min(1).max(50),
+    observe: z.enum(['snapshot', 'screenshot', 'none']).default('snapshot').describe('What to return of the page at the end: an accessibility snapshot with fresh @refs (default), a JPEG screenshot (for canvas-like pages; 1 image pixel = 1 coordinate unit), or nothing.'),
+    snapshotScope: snapshotOpts.snapshotScope,
+  },
+}, wrap(async (a: { tabId: number; steps: BatchStep[]; observe: 'snapshot' | 'screenshot' | 'none'; snapshotScope: 'viewport' | 'full_page' }) => {
+  a.steps.forEach((s, i) => checkBatchStep(s, i + 1));
+  const space = await engine.spaceOf(a.tabId);
+  // Once the human takes over, stops the agent or closes the Space, the batch is over for good:
+  // giving control back before the next step must not let the rest run on a page the human has
+  // changed. Latched from the moment the batch is submitted, also while it waits its turn.
+  let lost: OvertakeError | null = null;
+  let onLost: (() => void) | null = null;
+  const unsubscribe = engine.subscribe((e) => {
+    if (lost) return;
+    if (e.type === 'extension' && !e.connected) lost = new OvertakeError('EXTENSION_NOT_CONNECTED', 'The Overtake extension disconnected.');
+    else if (e.type === 'space-closed' && e.spaceId === space) lost = new OvertakeError('SPACE_CLOSED', e.reason || `Space ${space} was closed.`);
+    else if (e.type === 'control' && e.space.spaceId === space) lost = engine.controlLost(space);
+    if (lost) onLost?.();
+  });
+  const total = a.steps.length;
+  const prev = actChains.get(a.tabId) ?? Promise.resolve();
+  const mine = prev.catch(() => {}).then(async (): Promise<ToolResult> => {
+    const t0 = Date.now();
+    let done = 0;
+    let since: number | undefined;
+    let error: { step: number; do: string; code: string; message: string } | undefined;
+    let shown: { url?: string; title?: string } = {};
+    const notes: { step: number; note: string }[] = [];
+    const stopped = (w: { code: string; message: string }) =>
+      new OvertakeError(w.code, `${w.message} browser_batch stopped at step ${done + 1} of ${total}: ${done} completed before it, and that step may have partly run.`);
+    for (const s of a.steps) {
+      if (lost) throw stopped(lost);
+      // A JavaScript dialog blocks the page: a step sent now would only time out.
+      if (engine.pendingDialog(a.tabId)) {
+        error = { step: done + 1, do: s.do, code: 'DIALOG_OPEN', message: 'A JavaScript dialog is open; handle it with browser_dialog, then go on.' };
+        break;
+      }
+      const started = Date.now();
+      try {
+        const step = runBatchStep(a.tabId, s);
+        step.catch(() => {}); // when the batch ends first, the step's own failure has nowhere to go
+        const r = (await Promise.race([step, new Promise<never>((_, reject) => {
+          onLost = () => reject(lost);
+          if (lost) reject(lost);
+        })])) as { note?: string; loaded?: boolean; url?: string; title?: string } | undefined;
+        onLost = null;
+        if (s.do !== 'wait') since = started;
+        if (s.do === 'navigate' && r?.loaded === false) {
+          error = { step: done + 1, do: s.do, code: 'TIMEOUT', message: 'The navigation started, but the page had not finished loading within timeoutMs.' };
+          break;
+        }
+        done++;
+        if (r?.note) notes.push({ step: done, note: r.note });
+        // Where a step took the page: the snapshot at the end leaves out a url the engine has
+        // already reported, and these step results are not passed on.
+        if (r?.url !== undefined) shown = { url: r.url, title: r.title ?? shown.title };
+        if (s.do === 'wait' || done === total) continue;
+        // What this step set off (a fetch, a render) finishes before the next step looks at the
+        // page. The limit counts from now: a slow step has not used it up.
+        await engine.settle(a.tabId, started, { quietMs: 60, maxMs: Date.now() - started + 1500 });
+      } catch (e) {
+        onLost = null;
+        const w = toWireError(lost ?? e);
+        if (lost || isHardStop(w.code)) throw stopped(w);
+        error = { step: done + 1, do: s.do, code: w.code, message: w.message };
+        break;
+      }
+    }
+    const net = since === undefined ? null : await engine.requestsSince(a.tabId, t0, 1000, reports.active(a.tabId)).catch(() => null);
+    const dialog = engine.pendingDialog(a.tabId) ? { dialog: 'A JavaScript dialog is open; handle it with browser_dialog.' } : {};
+    const receipt = { done, of: total, ...(error ? { error } : {}), ...shown, ...dialog, ...(notes.length ? { notes } : {}), ...(net?.requests.length ? { requests: net.requests } : {}), ms: Date.now() - t0 };
+    // The page is read before the next queued action on this tab may start, so it shows what
+    // this batch did and nothing after it.
+    if (a.observe === 'none') return text(receipt);
+    if (a.observe === 'snapshot') return afterAction(a.tabId, receipt, { snapshot: true, snapshotScope: a.snapshotScope }, since);
+    const head = text(receipt);
+    if ('dialog' in dialog) return head;
+    try {
+      if (since !== undefined) await engine.settle(a.tabId, since, { maxMs: Date.now() - since + 1500 });
+      const shot = await engine.screenshot(a.tabId, { format: 'jpeg', quality: 70 });
+      return shot.data ? { content: [...head.content, { type: 'image', data: shot.data, mimeType: shot.mimeType }] } : head;
+    } catch (e) {
+      const w = toWireError(e);
+      return { content: [...head.content, { type: 'text', text: `screenshot skipped: ${w.code}: ${w.message}` }] };
+    }
+  }).finally(unsubscribe);
+  actChains.set(a.tabId, mine);
+  try {
+    return await mine;
+  } finally {
+    if (actChains.get(a.tabId) === mine) actChains.delete(a.tabId);
+  }
+}));
+
+// Experimental, off unless OVERTAKE_AGENT=1: it starts the claude CLI (the user's own login and
+// usage) from this server, which the other tools never do.
+if (process.env.OVERTAKE_AGENT === '1') {
+  server.registerTool('browser_agent', {
+    description: [
+      'Hand a whole sub-task on this tab to a fast inner loop and get the result back in one call: a model reads the page, writes commands that run the moment they are written, looks again, and repeats until the sub-task is done. Much faster than doing the same steps yourself one call at a time, because no step costs you a turn.',
+      'Use it for work that needs many looks at the page: answer every question of a quiz, fill a long or multi-page form, click through a wizard, work through a list. Say exactly what to do and what to return, with every value it needs (names, texts to type): the inner model sees only your task and the page, not this conversation.',
+      'It acts only on this tab with click, type, select, press and scroll, through the same real input and checks as the other tools; it cannot navigate by URL, run scripts or use other tabs. Navigate to the right page first.',
+      'Returns ok, the answer (or the reason it gave up), the commands it ran, and a snapshot of the page at the end. USER_IN_CONTROL, STOPPED and SPACE_CLOSED come back as a tool error.',
+    ].join(' '),
+    inputSchema: {
+      tabId,
+      task: z.string().min(1).max(4000).describe('What to do on this page and what to return, with every value needed.'),
+      model: z.string().max(60).optional().describe('Model for the inner loop (default: OVERTAKE_AGENT_MODEL, or "sonnet").'),
+      maxTurns: z.number().int().min(1).max(100).default(40).describe('Limit on looks at the page.'),
+      timeoutMs: z.number().int().min(5000).max(600_000).default(180_000),
+      ...snapshotOpts,
+    },
+  }, wrap(async (a: { tabId: number; task: string; model?: string; maxTurns: number; timeoutMs: number } & SnapshotOpts) => {
+    const prev = actChains.get(a.tabId) ?? Promise.resolve();
+    let since: number | undefined;
+    const mine = prev.catch(() => {}).then(() => runLoop({
+      run: async (s: LoopStep) => {
+        const started = Date.now();
+        await runBatchStep(a.tabId, s as BatchStep);
+        since = started;
+        if (engine.pendingDialog(a.tabId)) throw new OvertakeError('DIALOG_OPEN', 'A JavaScript dialog opened and blocks the page.');
+        await engine.settle(a.tabId, started, { quietMs: 60 });
+      },
+      observe: async () => snapshotText(await engine.snapshot(a.tabId, { scope: 'full_page', maxLines: 600 })),
+      isHardStop,
+    }, { task: a.task, model: a.model || process.env.OVERTAKE_AGENT_MODEL || 'sonnet', maxTurns: a.maxTurns, timeoutMs: a.timeoutMs, command: process.env.OVERTAKE_AGENT_CMD }));
+    actChains.set(a.tabId, mine);
+    let r: Awaited<typeof mine>;
+    try {
+      r = await mine;
+    } finally {
+      if (actChains.get(a.tabId) === mine) actChains.delete(a.tabId);
+    }
+    return afterAction(a.tabId, r, { snapshot: a.snapshot || !r.ok, snapshotScope: a.snapshotScope }, since);
+  }));
+}
 
 server.registerTool('browser_run', {
   description: [
