@@ -186,6 +186,9 @@ test('browser_run runs a whole flow from one script with real input', async () =
 
 test('browser_batch runs steps in order with real input and returns the page once', async () => {
   const n = await count();
+  // Trust is recorded for the button's own clicks, from now on: a pointer event from an earlier
+  // test or from the typing step proves nothing about these two.
+  await h.eval(human, `(window.__batchClicks = [], document.getElementById('btn').addEventListener('click', (e) => window.__batchClicks.push(e.isTrusted)), 1)`);
   const r = await A.callRaw('browser_batch', { tabId: space.tabId, steps: [
     { do: 'type', target: '#name', text: 'Bea', clear: true },
     { do: 'click', target: '#btn' },
@@ -202,7 +205,10 @@ test('browser_batch runs steps in order with real input and returns the page onc
   assert.match(r.content[1].text, /button "Click me" @\d+/);
   assert.equal(await count(), n + 2);
   assert.equal(await h.eval(human, `document.getElementById('name').value`), 'Bea');
-  assert.equal(await h.eval<boolean>(human, `window.__lastPointer?.trusted`), true, 'real input, as browser_click');
+  assert.deepEqual(await h.eval(human, `window.__batchClicks`), [true, true], 'both clicks were real input, as browser_click');
+  // An empty text is a value: it clears the field.
+  await A.call('browser_batch', { tabId: space.tabId, observe: 'none', steps: [{ do: 'type', target: '#name', text: '', clear: true }] });
+  assert.equal(await h.eval(human, `document.getElementById('name').value`), '');
 
   // A step waits for what the step before it set off: the second button only exists after a
   // request that takes 300 ms.
@@ -227,10 +233,25 @@ test('browser_batch runs steps in order with real input and returns the page onc
   assert.equal(failed.error.code, 'ELEMENT_NOT_FOUND');
   assert.equal(await count(), before + 1, 'the step after the failed one did not run');
   assert.match(f.content[1].text, new RegExp(`clicks: ${before + 1}`));
-  const bad = JSON.parse((await A.callRaw('browser_batch', { tabId: space.tabId, observe: 'none', steps: [{ do: 'click' }, { do: 'click', target: '#btn' }] })).content[0].text);
-  assert.equal(bad.done, 0);
-  assert.equal(bad.error.code, 'BAD_REQUEST');
-  assert.equal(await count(), before + 1);
+  // A step that cannot run as written is refused before anything runs, wherever it is in the list.
+  for (const steps of [
+    [{ do: 'click', target: '#btn' }, { do: 'click' }],
+    [{ do: 'click', target: '#btn' }, { do: 'type', target: '  ', text: 'x' }],
+    [{ do: 'click', target: '#btn' }, { do: 'wait', ms: 10, target: '#btn' }],
+    [{ do: 'click', target: '#btn' }, { do: 'wait' }],
+  ]) await assert.rejects(A.call('browser_batch', { tabId: space.tabId, observe: 'none', steps }), (e: Error) => code(e) === 'BAD_REQUEST' && /Step 2 .*No step ran/.test(e.message));
+  assert.equal(await count(), before + 1, 'no step of a refused batch ran');
+
+  // A JavaScript dialog ends the batch at the next step, and the result says it is open.
+  await A.call('browser_evaluate', { tabId: space.tabId, expression: `(() => { const b = document.createElement('button'); b.id = 'alerter'; b.textContent = 'Alert me'; b.onclick = () => setTimeout(() => alert('hi'), 0); document.body.prepend(b); })()` });
+  const dlg = JSON.parse((await A.callRaw('browser_batch', { tabId: space.tabId, observe: 'none', steps: [{ do: 'click', target: '#alerter' }, { do: 'click', target: '#btn' }] })).content[0].text);
+  assert.equal(dlg.done, 1);
+  assert.equal(dlg.error.code, 'DIALOG_OPEN');
+  assert.equal(dlg.error.step, 2);
+  assert.match(dlg.dialog, /browser_dialog/);
+  await A.call('browser_dialog', { tabId: space.tabId, accept: true });
+  assert.equal(await count(), before + 1, 'the click behind the dialog did not run');
+  await A.call('browser_evaluate', { tabId: space.tabId, expression: `document.getElementById('alerter').remove()` });
 
   // The page as a picture instead, or nothing.
   const shot = await A.callRaw('browser_batch', { tabId: space.tabId, observe: 'screenshot', steps: [{ do: 'press', keys: 'Shift' }] });
@@ -251,10 +272,29 @@ test('browser_batch stops with a tool error when the human stops the agent betwe
   await h.humanAction(ext, 'stop', s.spaceId);
   const r = await run;
   assert.ok(r.isError, 'a hard stop is a tool error');
-  assert.match(r.content[0].text, /^STOPPED: .*browser_batch stopped at step \d of 3/);
+  assert.match(r.content[0].text, /^STOPPED: .*browser_batch stopped at step 2 of 3: 1 completed before it/);
   await sleep(500);
   assert.equal(await clicks(), 1, 'the click after the stop did not run');
   await h.humanAction(ext, 'close', s.spaceId);
+});
+
+test('browser_batch does not go on when the human takes over and gives control back between steps', async () => {
+  const s = await A.call('spaces_create', { name: 'batch takeover', url: `${SITE}/?batch-takeover=1` });
+  await A.call('browser_wait', { tabId: s.tabId, load: true });
+  const page = await h.humanSession('?batch-takeover=1');
+  const clicks = () => h.eval<string>(page, `document.getElementById('count').dataset.count`).then((n) => Number(n) || 0);
+  const run = A.callRaw('browser_batch', { tabId: s.tabId, observe: 'none', steps: [{ do: 'click', target: '#btn' }, { do: 'wait', ms: 2500 }, { do: 'click', target: '#btn' }] });
+  for (let end = Date.now() + 15_000; (await clicks()) < 1 && Date.now() < end;) await sleep(50);
+  // The agent is in control again well before the pause ends.
+  await h.humanAction(ext, 'takeover', s.spaceId);
+  await sleep(200);
+  await h.humanAction(ext, 'giveback', s.spaceId);
+  const r = await run;
+  assert.ok(r.isError, 'a take-over ends the batch even though control came back');
+  assert.match(r.content[0].text, /^USER_IN_CONTROL: .*browser_batch stopped at step 2 of 3: 1 completed before it/);
+  await sleep(3000);
+  assert.equal(await clicks(), 1, 'the click after the take-over never ran');
+  await A.call('spaces_close', { spaceId: s.spaceId });
 });
 
 test('browser_select chooses native <select> options by value or label, with checks and events', async () => {

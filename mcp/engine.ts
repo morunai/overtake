@@ -2965,15 +2965,36 @@ export class Engine {
       const dy = opts.dy ?? 600;
       const n = Math.max(1, Math.min(20, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 200)));
       for (let i = 0; i < n; i++) steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: pt.x, y: pt.y, deltaX: dx / n, deltaY: dy / n }, delayMs: 24 });
+      // Watches for scroll events from before the wheel input, so none is missed. It only records:
+      // the waiting is done from this side, because a command that waits inside the page would
+      // hold up the commands queued behind it, and the page's timers can be slowed in a window
+      // that is not shown.
+      const watch = `(() => { const o = { seen: false, last: 0 }; const on = () => { o.seen = true; o.last = performance.now(); };
+        addEventListener('scroll', on, { capture: true, passive: true });
+        o.idle = () => (o.seen ? performance.now() - o.last : -1);
+        o.stop = () => removeEventListener('scroll', on, { capture: true });
+        setTimeout(o.stop, 5000); return o; })()`;
+      const watcher = (await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.evaluate', { expression: watch }, undefined, 2000).catch(() => null))?.result.objectId;
       const at = Date.now();
       await this.#input({ tabId, steps, label: opts.label || 'scroll' });
       this.#acted({ tabId, kind: 'scroll', at, point: pt, desc: dy > 0 ? 'down' : dy < 0 ? 'up' : dx > 0 ? 'right' : 'left' });
-      // Until the page has stopped scrolling (smooth scrolling, a nested scroller), at most the
-      // 250 ms this used to wait every time. The page's timers can be slowed in a window that is
-      // not shown, so the limit is kept on this side.
-      const still = `new Promise((done) => { let t = setTimeout(done, 60); const on = () => { clearTimeout(t); t = setTimeout(done, 60); };
-        addEventListener('scroll', on, { capture: true, passive: true }); setTimeout(() => removeEventListener('scroll', on, { capture: true }), 300); })`;
-      await Promise.race([this.cdp(tabId, 'Runtime.evaluate', { expression: still, awaitPromise: true }, undefined, 1000).catch(() => {}), sleep(250)]);
+      // Until the page has stopped scrolling: 60 ms without a scroll event. At most the 250 ms
+      // this used to wait every time, which is also what it waits when the top document saw no
+      // scroll at all (the wheel scrolled inside an iframe, or nothing could scroll).
+      const until = Date.now() + 250;
+      try {
+        while (watcher && Date.now() < until) {
+          const r = await this.cdp<{ result: { value?: number } }>(tabId, 'Runtime.callFunctionOn', { objectId: watcher, functionDeclaration: 'function () { return this.idle(); }', returnByValue: true }, undefined, 1000).catch(() => null);
+          if (r?.result.value === undefined || r.result.value >= 60) break; // still, or the document went away
+          await sleep(Math.max(1, Math.min(20, until - Date.now())));
+        }
+        if (!watcher) await sleep(250);
+      } finally {
+        if (watcher) {
+          void this.cdp(tabId, 'Runtime.callFunctionOn', { objectId: watcher, functionDeclaration: 'function () { this.stop(); }' }).catch(() => {});
+          void this.cdp(tabId, 'Runtime.releaseObject', { objectId: watcher }).catch(() => {});
+        }
+      }
       const pos = await this.cdp<{ result: { value: { x: number; y: number; maxY: number } } }>(tabId, 'Runtime.evaluate', {
         expression: '({x: scrollX, y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight})', returnByValue: true,
       });
@@ -3822,8 +3843,10 @@ export class Engine {
   async dialog(tabId: number, accept: boolean, promptText?: string) {
     const t = this.#tab(tabId);
     if (!t.dialog) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'No JavaScript dialog is open on this tab.');
-    await this.cdp(tabId, 'Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) });
+    // Read before the command: its reply can arrive after the event that says the dialog closed,
+    // which clears t.dialog.
     const was = t.dialog;
+    await this.cdp(tabId, 'Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) });
     t.dialog = null;
     this.#acted({ tabId, kind: 'dialog', at: Date.now(), accept, desc: was.type });
     return { handled: was, accepted: accept };
