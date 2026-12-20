@@ -9,6 +9,7 @@ import { BrokerClient } from './broker-client.ts';
 import { Engine, DEVICES, isHardStop } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { readScriptFile, runScript, scriptName } from './run.ts';
+import { runLoop, type LoopStep } from './agent-loop.ts';
 import { checkHostPath, checkPageUrl } from './path-guard.ts';
 import { isAbsolute } from 'node:path';
 import { Reports } from './report.ts';
@@ -524,6 +525,49 @@ server.registerTool('browser_batch', {
     if (actChains.get(a.tabId) === mine) actChains.delete(a.tabId);
   }
 }));
+
+// Experimental, off unless OVERTAKE_AGENT=1: it starts the claude CLI (the user's own login and
+// usage) from this server, which the other tools never do.
+if (process.env.OVERTAKE_AGENT === '1') {
+  server.registerTool('browser_agent', {
+    description: [
+      'Hand a whole sub-task on this tab to a fast inner loop and get the result back in one call: a model reads the page, writes commands that run the moment they are written, looks again, and repeats until the sub-task is done. Much faster than doing the same steps yourself one call at a time, because no step costs you a turn.',
+      'Use it for work that needs many looks at the page: answer every question of a quiz, fill a long or multi-page form, click through a wizard, work through a list. Say exactly what to do and what to return, with every value it needs (names, texts to type): the inner model sees only your task and the page, not this conversation.',
+      'It acts only on this tab with click, type, select, press and scroll, through the same real input and checks as the other tools; it cannot navigate by URL, run scripts or use other tabs. Navigate to the right page first.',
+      'Returns ok, the answer (or the reason it gave up), the commands it ran, and a snapshot of the page at the end. USER_IN_CONTROL, STOPPED and SPACE_CLOSED come back as a tool error.',
+    ].join(' '),
+    inputSchema: {
+      tabId,
+      task: z.string().min(1).max(4000).describe('What to do on this page and what to return, with every value needed.'),
+      model: z.string().max(60).optional().describe('Model for the inner loop (default: OVERTAKE_AGENT_MODEL, or "sonnet").'),
+      maxTurns: z.number().int().min(1).max(100).default(40).describe('Limit on looks at the page.'),
+      timeoutMs: z.number().int().min(5000).max(600_000).default(180_000),
+      ...snapshotOpts,
+    },
+  }, wrap(async (a: { tabId: number; task: string; model?: string; maxTurns: number; timeoutMs: number } & SnapshotOpts) => {
+    const prev = actChains.get(a.tabId) ?? Promise.resolve();
+    let since: number | undefined;
+    const mine = prev.catch(() => {}).then(() => runLoop({
+      run: async (s: LoopStep) => {
+        const started = Date.now();
+        await runBatchStep(a.tabId, s as BatchStep);
+        since = started;
+        if (engine.pendingDialog(a.tabId)) throw new OvertakeError('DIALOG_OPEN', 'A JavaScript dialog opened and blocks the page.');
+        await engine.settle(a.tabId, started, { quietMs: 60 });
+      },
+      observe: async () => snapshotText(await engine.snapshot(a.tabId, { scope: 'full_page', maxLines: 600 })),
+      isHardStop,
+    }, { task: a.task, model: a.model || process.env.OVERTAKE_AGENT_MODEL || 'sonnet', maxTurns: a.maxTurns, timeoutMs: a.timeoutMs, command: process.env.OVERTAKE_AGENT_CMD }));
+    actChains.set(a.tabId, mine);
+    let r: Awaited<typeof mine>;
+    try {
+      r = await mine;
+    } finally {
+      if (actChains.get(a.tabId) === mine) actChains.delete(a.tabId);
+    }
+    return afterAction(a.tabId, r, { snapshot: a.snapshot || !r.ok, snapshotScope: a.snapshotScope }, since);
+  }));
+}
 
 server.registerTool('browser_run', {
   description: [
