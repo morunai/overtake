@@ -144,6 +144,41 @@ const EMULATION_ALIASES: Record<string, string> = { 'Network.setUserAgentOverrid
 const SCROLL_QUIET_MS = 60;
 /** ...and the wait for that never takes longer than this. */
 const SCROLL_SETTLE_MS = 250;
+/** Longest wait for the motion to an element while recording. */
+const GLIDE_LIMIT_MS = 700;
+/** Runs on the element: see #glideTo. Answers once the motion ended, or at once when there is
+ *  nothing to scroll. */
+const GLIDE_FN = `function () {
+  if (!this.isConnected || typeof this.scrollIntoViewIfNeeded !== 'function' || document.hidden) return false;
+  const boxes = [];
+  for (let n = this; n; n = n.assignedSlot || n.parentNode || n.host) if (n.nodeType === 1) boxes.push(n);
+  const root = document.scrollingElement;
+  if (root && !boxes.includes(root)) boxes.push(root);
+  const from = boxes.map((b) => [b.scrollLeft, b.scrollTop]);
+  this.scrollIntoViewIfNeeded(true);
+  const moves = [];
+  boxes.forEach((b, i) => {
+    const [x, y] = from[i], dx = b.scrollLeft - x, dy = b.scrollTop - y;
+    if (dx || dy) moves.push({ b, x, y, dx, dy });
+  });
+  const far = Math.max(0, ...moves.map((m) => Math.hypot(m.dx, m.dy)));
+  if (far < 40) return false;
+  const to = (u) => { for (const m of moves) m.b.scrollTo({ left: m.x + m.dx * u, top: m.y + m.dy * u, behavior: 'instant' }); };
+  to(0);
+  const ms = Math.min(450, 220 + far / 8), start = performance.now();
+  return new Promise((done) => {
+    const frame = () => {
+      const u = (performance.now() - start) / ms;
+      // Painting stopped for a while and went on: the caller has jumped there long ago.
+      if (u > 3) return done(false);
+      const v = Math.min(1, u);
+      to(v < 0.5 ? 4 * v * v * v : 1 - Math.pow(-2 * v + 2, 3) / 2);
+      if (v < 1) requestAnimationFrame(frame);
+      else requestAnimationFrame(() => done(true));
+    };
+    requestAnimationFrame(frame);
+  });
+}`;
 
 const MAX_NET = 400;
 const MAX_CONSOLE = 400;
@@ -774,6 +809,12 @@ export class Engine {
   /** Whether actions on this tab should name their targets the way a person would (for a repro
    *  report). Costs one call per action targeted by a selector, so it is off unless asked for. */
   wantsActionNames: (tabId: number) => boolean = () => false;
+
+  /** Whether an action on an element out of view should scroll there in a visible motion instead
+   *  of a jump: a recording asks for it, so that a person can follow. */
+  wantsSmoothScroll: (tabId: number) => boolean = () => false;
+  /** The page is about to scroll, for at most ms (the recorder then keeps more frames). */
+  onMotion: (tabId: number, ms: number) => void = () => {};
 
   /** A person-readable name for an action's target: role and name for a ref (without the ref
    *  number); for a selector, when wanted, the element's role and visible name. Never throws. */
@@ -2160,10 +2201,31 @@ export class Engine {
     return out;
   }
 
+  /** Scroll the element into view in a motion of under half a second. The page works out where an
+   *  ordinary jump would end, goes back before anything is painted, and moves there. When that
+   *  does not work out (the page is not painting, say), nothing is lost: the caller jumps. */
+  async #glideTo(tabId: number, node: RefTarget & { objectId?: string }): Promise<void> {
+    const sid = node.sessionId;
+    // node.objectId belongs to the top session only (see #pointFor).
+    const own = !node.objectId || !!sid;
+    const objectId = own
+      ? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(softFail(null)))?.object.objectId
+      : node.objectId;
+    if (!objectId) return;
+    this.onMotion(tabId, GLIDE_LIMIT_MS);
+    try {
+      await within(this.cdp(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: GLIDE_FN, awaitPromise: true, returnByValue: true }, sid, GLIDE_LIMIT_MS + 1000).catch(softFail(null)), GLIDE_LIMIT_MS, null);
+    } finally {
+      if (own) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    }
+  }
+
   /** Scroll into view, verify the element is the top hit target, return root-viewport coordinates. */
   async #pointFor(t: TabState, node: RefTarget & { objectId?: string }, force = false): Promise<{ x: number; y: number }> {
     const tabId = t.tabId;
     const sid = node.sessionId;
+    // Only a prelude: the scroll and the checks below run as always, on the page as it is then.
+    if (this.wantsSmoothScroll(tabId)) await this.#glideTo(tabId, node);
     await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, sid).catch(() => {});
     let objectId = node.objectId;
     if (!objectId || sid) {
@@ -2982,6 +3044,7 @@ export class Engine {
       const watcher = (await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.evaluate', { expression: watch }, undefined, 2000).catch(softFail(null)))?.result.objectId;
       try {
         const at = Date.now();
+        this.onMotion(tabId, n * 24 + 800);
         await this.#input({ tabId, steps, label: opts.label || 'scroll' });
         this.#acted({ tabId, kind: 'scroll', at, point: pt, desc: dy > 0 ? 'down' : dy < 0 ? 'up' : dx > 0 ? 'right' : 'left' });
         // Until the page has stopped scrolling: 60 ms without a scroll event. Never longer than

@@ -2,6 +2,7 @@
 //
 // Two tracks, merged only on export:
 //   frames/      screencast frames (JPEG), written as the page changes, at most MAX_FPS
+//                (MOTION_FPS while the page scrolls)
 //   timeline.json  frame times, the agent's actions (with points) and, when a browser_report
 //                runs on the same tab, its steps and requests
 // While recording, the Overtake dock, dot field and edge light are hidden (the person watching can
@@ -27,6 +28,7 @@ import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
 import { agentIdentity } from '../extension/src/ui/identity.ts';
 
 const MAX_FPS = 10;
+const MOTION_FPS = 25; // while the page scrolls
 const MAX_BYTES = 400 * 1024 * 1024;
 const MAX_FRAME_PIXELS = 2560 * 1600;
 const MAX_VIDEO_WIDTH = 3840;
@@ -80,6 +82,8 @@ interface Rec {
   viewport: { w: number; h: number };
   scale: number;
   reduced: boolean;
+  smooth: boolean;
+  motionUntil: number;
   stopping: Promise<Timeline> | null;
 }
 
@@ -234,6 +238,14 @@ export class Recorder {
     this.root = root;
     const named = engine.wantsActionNames;
     engine.wantsActionNames = (tabId) => named(tabId) || this.#active.has(tabId);
+    engine.wantsSmoothScroll = (tabId) => {
+      const r = this.#active.get(tabId);
+      return !!r && !r.stopping && r.smooth;
+    };
+    engine.onMotion = (tabId, ms) => {
+      const r = this.#active.get(tabId);
+      if (r) r.motionUntil = Date.now() + ms;
+    };
     engine.onFrame((f) => this.#frame(f));
     engine.onAction((e) => {
       const r = this.#active.get(e.tabId);
@@ -255,7 +267,7 @@ export class Recorder {
     return this.#active.has(tabId);
   }
 
-  async start(tabId: number, o: { live?: boolean; maxMinutes?: number } = {}) {
+  async start(tabId: number, o: { live?: boolean; maxMinutes?: number; smoothScroll?: boolean } = {}) {
     if (this.#active.has(tabId)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is already being recorded (${this.#active.get(tabId)!.id}). Stop it first.`);
     const generation = this.#disconnectGeneration;
     let r: Rec | undefined;
@@ -280,7 +292,7 @@ export class Recorder {
       r = {
         id, tabId, dir, live, startedAt: Date.now(), frames: [], actions: [], bytes: 0, lastWritten: 0, pending: null, flushTimer: null, writing: Promise.resolve(),
         limitTimer: setTimeout(() => void this.#finish(tabId, `the ${minutes}-minute limit`).catch(() => {}), minutes * 60_000),
-        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, reduced: false, stopping: null,
+        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, reduced: false, smooth: o.smoothScroll ?? true, motionUntil: 0, stopping: null,
       };
       this.#active.set(tabId, r);
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
@@ -347,7 +359,7 @@ export class Recorder {
     const at = ts && Math.abs(ts - f.receivedAt) < 2000 ? ts : f.receivedAt;
     if (r.live && this.#engine.overlayHiddenAt(f.tabId, at)) return;
     const frame = { ...f, receivedAt: at };
-    const gap = 1000 / MAX_FPS;
+    const gap = 1000 / (at < r.motionUntil ? MOTION_FPS : MAX_FPS);
     if (at - r.lastWritten >= gap && !r.pending) {
       this.#write(r, frame);
       return;
@@ -490,7 +502,7 @@ export class Recorder {
     const chrome = findChrome();
     if (!chrome) throw new OvertakeError(ErrorCode.UNSUPPORTED, 'Rendering a video needs Google Chrome or Chromium installed in the usual place (or CHROME_PATH). Export format "html" instead.');
     const out = join(dir, `recording.${format}`);
-    const fps = format === 'gif' ? 8 : 15;
+    const fps = format === 'gif' ? 10 : 25;
     const page = join(dir, '.render.html');
     await writeFile(page, playerHtml(template, { ...base, frames: tl.frames.map((f) => ({ ...f, src: f.file })), render: true }), { mode: 0o600 });
     try {
