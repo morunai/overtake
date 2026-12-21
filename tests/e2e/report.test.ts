@@ -94,12 +94,14 @@ test('a note with a target boxes that element in a picture of the step, also in 
   const refused = await A.callRaw('browser_report', { tabId, action: 'note', target: '20,20', note: 'x' });
   assert.ok(refused.isError && /must be an element/.test(refused.content[0].text), JSON.stringify(refused.content));
 
+  // A window that is shown can be lower than a headless one.
+  const viewHeight = (await A.call('browser_evaluate', { tabId, expression: 'innerHeight' })).value;
   const r = await A.call('browser_report', { tabId, action: 'export', dir: out });
   const json = JSON.parse(readFileSync(join(r.dir, 'report.json'), 'utf8'));
   for (const [i, b] of [box, inner].entries()) {
     const m = json.steps[i].marks[0];
     const x = (b.left + b.right) / 2, y = (b.top + b.bottom) / 2;
-    const points: [number, number][] = [[2, 700], [b.left + 6, y], [b.left - 6, y], [b.right + 6, y], [x, b.top - 6], [x, b.bottom + 6]];
+    const points: [number, number][] = [[2, viewHeight - 20], [b.left + 6, y], [b.left - 6, y], [b.right + 6, y], [x, b.top - 6], [x, b.bottom + 6]];
     const marked = await colours(join(r.dir, m.picture), points), plain = await colours(join(r.dir, m.plain), points);
     assert.deepEqual(marked.size, plain.size);
     assert.deepEqual(marked.at.slice(2), Array(4).fill([229, 36, 59]), `a red line on each side of the element: ${JSON.stringify([i, marked, b])}`);
