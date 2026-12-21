@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { captureScale, ffmpegArgs, frameSize, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
+import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
 
 test('idle gaps are shortened, and times map both ways', () => {
   const m = timeMap([100, 5100, 5200], 6000, 1000);
@@ -87,6 +87,75 @@ test('render mode draws a still frame after asynchronous image decoding', async 
   assert.equal(drawn, 1);
   assert.equal(window.__overtake.seek(0), false, 'a loaded unchanged frame can still be cached');
   assert.equal(drawn, 1);
+});
+
+/** The player in render mode on a canvas that keeps the text drawn since the last seek. */
+async function player(data: Record<string, unknown>) {
+  const template = readFileSync(new URL('../../mcp/recording-player.html', import.meta.url), 'utf8');
+  const html = playerHtml(template, { render: true, live: true, durationMs: 10_000, viewport: { w: 1280, h: 720 }, moments: [0, 10_000], trim: { skipIdle: false }, frames: [{ t: 0, w: 1280, h: 720, src: 'f' }], actions: [], steps: [], ...data });
+  let texts: { text: string; x: number; y: number }[] = [];
+  const ctx: any = new Proxy({ font: '', measureText: (t: string) => ({ width: t.length * 7 }), fillText: (text: string, x: number, y: number) => { texts.push({ text, x, y }); } } as any,
+    { get: (o, k) => (k in o ? o[k] : () => {}), set: (o, k, v) => { o[k] = v; return true; } });
+  const cv: any = { getContext: () => ctx };
+  const window: any = {};
+  runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)![1], {
+    window, document: { getElementById: () => cv, body: { classList: { add() {} } } }, location: { hash: '#render' }, Path2D: class {},
+    Image: class { complete = true; naturalWidth = 1280; naturalHeight = 720; async decode() {} },
+  });
+  await window.__overtake.preload();
+  return { cv, at(t: number) { const before = texts; texts = []; const changed = window.__overtake.seek(t); if (!changed) texts = before; return { changed, texts, all: texts.map((x) => x.text).join('\n') }; } };
+}
+const column = { layout: { col: 320, ui: 1 } };
+
+test('a video shows the steps beside the page, and a request status only once the answer came', async () => {
+  const p = await player({ ...column, report: { bugId: 'BUG-1', title: 'Cart stays empty' }, steps: [
+    { n: 1, title: 'Open the page', how: 'As a guest', notes: [], t: 0, requests: [] },
+    { n: 2, title: 'Add to cart', how: 'Click once', notes: [], t: 1000, requests: [{ request: 'POST /cart', status: '500', t: 1100, ms: 900, failed: true }] },
+    { n: 3, title: 'Reload', notes: [], t: 5000, requests: [] },
+  ] });
+  assert.equal(p.cv.width, 1600, 'the column widens the picture');
+  assert.match(p.at(500).all, /BUG-1[\s\S]*Cart stays empty[\s\S]*As a guest/);
+  assert.doesNotMatch(p.at(1050).all, /POST/, 'not sent yet');
+  const sent = p.at(1500);
+  assert.match(sent.all, /POST \/cart/);
+  assert.match(sent.all, /\.\.\./);
+  assert.doesNotMatch(sent.all, /500/, 'sent, not answered yet');
+  const answered = p.at(2100);
+  assert.equal(answered.changed, true, 'the answer alone is a new picture');
+  assert.match(answered.all, /500/);
+  const later = p.at(6000);
+  assert.match(later.all, /500/, 'a failed request stays when the step is over');
+  assert.doesNotMatch(later.all, /Click once/, 'details only for the current step');
+  assert.ok([...sent.texts, ...later.texts].every((x) => x.x >= 1280), 'nothing is drawn over the page');
+});
+
+test('the column follows the current step of a long report', async () => {
+  const steps = Array.from({ length: 40 }, (_, i) => ({ n: i + 1, title: `Step number ${i + 1}`, how: 'Do it', notes: [], t: i * 200, requests: [] }));
+  const p = await player({ ...column, steps });
+  for (const k of [0, 15, 38, 39]) {
+    const { texts } = p.at(k * 200 + 10);
+    const now = texts.find((x) => x.text === `Step number ${k + 1}`);
+    const how = texts.find((x) => x.text === 'Do it');
+    assert.ok(now && now.y >= 0 && how && how.y < 720 - 18, `step ${k + 1} is in view: ${JSON.stringify([now, how])}`);
+  }
+});
+
+test('without steps the column lists the actions, and without a column only the page is drawn', async () => {
+  const a = (kind: any, t: number, says: string, desc?: string) => ({ kind, t, tEnd: t + 10, says, desc });
+  const list = actionList([a('hover', 0, 'Hover over Save', 'Save'), a('click', 100, 'Click Save', 'Save'), a('scroll', 200, 'Scroll down', 'down'), a('scroll', 300, 'Scroll down', 'down'), a('press', 400, 'Press Enter')]);
+  assert.deepEqual(list, [{ title: 'Click Save', t: 100 }, { title: 'Scroll down', t: 200 }, { title: 'Press Enter', t: 400 }]);
+  assert.match((await player({ ...column, list })).at(250).all, /Click Save[\s\S]*Scroll down[\s\S]*Press Enter/);
+  const bare = await player({ layout: { col: 0, ui: 1 }, list });
+  assert.equal(bare.cv.width, 1280);
+  assert.equal(bare.at(250).all, '');
+});
+
+test('the column fits the page: narrow for a phone, larger text in a GIF', () => {
+  assert.deepEqual(columnLayout({ w: 390, h: 844 }, 'mp4'), { col: 280, ui: 1 });
+  assert.deepEqual(columnLayout({ w: 1280, h: 720 }, 'mp4'), { col: 320, ui: 1 });
+  assert.equal(columnLayout({ w: 1920, h: 1080 }, 'mp4').col, 420);
+  const gif = columnLayout({ w: 1920, h: 1080 }, 'gif');
+  assert.ok(gif.ui > columnLayout({ w: 1920, h: 1080 }, 'mp4').ui && gif.col > 420, JSON.stringify(gif));
 });
 
 test('disconnect finalizes captured recording frames without reconnecting to any page', async () => {

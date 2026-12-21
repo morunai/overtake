@@ -656,6 +656,7 @@ export class Reports {
     const purposeOf = purposes(r);
     return {
       title: r.bugId ? `${r.bugId} · ${r.title}` : r.title,
+      report: { title: r.title, bugId: r.bugId, expected: r.expected, actual: r.actual, attempts: r.attempts },
       steps: r.steps.map((s) => {
         const rows = s.endedAt ? s.requests : this.#engine.requestEntries(tabId).filter((e) => e.startedAt >= s.startedAt && isRelevant(e)).map(rowOf);
         return {

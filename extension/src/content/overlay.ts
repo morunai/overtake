@@ -325,6 +325,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   .rec-hide .edge, .rec-hide .field { visibility: hidden !important; }
   .rec-hide:not(.peek) .dock, .rec-hide:not(.peek) .stash { visibility: hidden !important; }
   .clean .cursor { visibility: hidden !important; }
+  /* The label says what the agent targets (a selector, say): noise in a recording. */
+  .rec-hide .label { visibility: hidden !important; }
   /* No idle motion while recording: every repaint becomes a frame. */
   .rec-hide .cursor.idle .arrow, .rec-hide .cursor.idle .label { animation: none !important; }
   .rec { display: none; flex: none; align-items: center; gap: 5px; margin-right: 2px; font-size: 11px; font-weight: 600; letter-spacing: .04em; color: rgb(var(--red-text)); }

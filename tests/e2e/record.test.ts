@@ -50,6 +50,9 @@ test('a clean recording keeps frames, actions and report steps, and exports a pl
   const page = readFileSync(html.file, 'utf8');
   assert.match(page, /data:image\/jpeg;base64,/);
   assert.doesNotMatch(page, /\/\*__OVERTAKE_DATA__\*\/null/, 'data filled in');
+  assert.match(page, /"layout":\{"col":[1-9]/, 'the steps have a column');
+  const bare = await A.call('browser_record', { action: 'export', recording: stopped.recording, sidebar: false, credits: false });
+  assert.match(readFileSync(bare.file, 'utf8'), /"layout":\{"col":0,[\s\S]*"credits":false/, 'the page alone');
 
   const stoppedTwice = await A.callRaw('browser_record', { tabId, action: 'stop' });
   assert.ok(stoppedTwice.isError, 'nothing to stop');
@@ -58,6 +61,7 @@ test('a clean recording keeps frames, actions and report steps, and exports a pl
 test('a live recording and an MP4 export (when ffmpeg is installed)', async (t) => {
   const r = await A.call('browser_record', { tabId, action: 'start' });
   assert.equal(r.live, true);
+  assert.match(r.next, /browser_report step/);
   await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
   await A.call('browser_hover', { tabId, target: '#add' });
   const stopped = await A.call('browser_record', { tabId, action: 'stop' });
