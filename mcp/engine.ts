@@ -1239,8 +1239,8 @@ export class Engine {
       } catch (e) {
         // A step that failed because of an open dialog may have been read as something else (a
         // check of the page that got no answer): name the dialog.
-        if (!t.dialog || !(e instanceof OvertakeError) || endsPolling(e) || (e.data as { dialog?: unknown } | undefined)?.dialog) throw e;
-        throw new OvertakeError(e.code, `${e.message} ${dialogOpenText(t.dialog)}`, e.data);
+        if (t.dialog && e instanceof OvertakeError && !endsPolling(e) && !(e.data as { dialog?: unknown } | undefined)?.dialog) e.message += ` ${dialogOpenText(t.dialog)}`;
+        throw e;
       }
     });
   }
