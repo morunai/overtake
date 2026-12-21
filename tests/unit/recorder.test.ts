@@ -420,6 +420,40 @@ test('frames are not held back while a command waits for the end of a pause', as
   assert.deepEqual(p.frames, ['1280x717']);
 });
 
+test('frames are held back for 1.5 s at most while the commands wait behind a long one', async () => {
+  const p = await phone();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  p.answer.on = (m) => (m === 'Emulation.setDeviceMetricsOverride' ? gate : undefined);
+  p.frame(1280, 717);
+  await wait(1000);
+  p.frame(1280, 700);
+  assert.deepEqual(p.frames, []);
+  assert.equal(p.engine.holdsFrame(1), true);
+  await wait(700);
+  assert.deepEqual(p.frames, ['1280x700'], 'the latest');
+  assert.equal(p.engine.holdsFrame(1), false);
+  assert.equal(p.engine.takeMisfit(1), null, 'it is recorded already');
+  await p.engine.stopScreencast(1);
+
+  await p.engine.startScreencast(1, { format: 'jpeg' });
+  p.frames.length = 0;
+  p.frame(1280, 717);
+  await wait(1700);
+  p.frame(1280, 710);
+  assert.deepEqual(p.frames, ['1280x717', '1280x710'], 'recorded as they come');
+  const n = p.metrics();
+  release();
+  await wait(200);
+  assert.ok(p.metrics() > n, 'tried again once the long command is done');
+  p.frame(390, 844);
+  assert.equal(p.frames.at(-1), '390x844');
+  const sent = p.sent.length;
+  await wait(300);
+  assert.equal(p.sent.length, sent, 'nothing is sent once it fits');
+  assert.equal(p.frames.length, 3, 'no frame twice');
+});
+
 test('a screencast that could not be started again is started when the agent has control again', async () => {
   const p = await phone();
   p.frame(1280, 717);

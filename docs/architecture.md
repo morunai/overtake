@@ -103,7 +103,8 @@ window layout, without telling the page. It holds that frame back and tries ever
 It stops when a frame fits, when the recording ends, when the tab, its debugger session or the
 browser connection goes, and when the agent no longer has control (a pause included). It waits while
 a change of the emulation is on its way, and stops after a reset. The held frame is recorded if no
-better one comes.
+better one comes, and no frame is held for more than 1.5 s: the commands can wait behind a long one
+(a script of several seconds), and what the page does meanwhile is recorded as it is.
 Commands that resolve work the
 queue head is waiting on bypass the FIFO but are still ownership-gated. These are
 `Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,

@@ -821,8 +821,9 @@ export class Engine {
     }
   }
 
-  /** The latest frame of a tab whose view has the wrong size, while that is being put right. */
-  #misfits = new Map<number, { frame: ScreencastFrame }>();
+  /** The latest frame of a tab whose view has the wrong size, while that is being put right. `late`:
+   *  that takes too long, and the frames are no longer held back. */
+  #misfits = new Map<number, { frame: ScreencastFrame; late: boolean }>();
 
   /** The emulated device's size, and the screen's pixel ratio under it; null without one. */
   emulatedView(tabId: number): { w: number; h: number; screenDpr: number | null } | null {
@@ -857,7 +858,7 @@ export class Engine {
     const held = this.#misfits.get(f.tabId);
     if (held) {
       held.frame = f;
-      return true;
+      return !held.late;
     }
     const u = t.unfit;
     if (u && u.cast === cast && u.metrics === t.emulation?.get(METRICS) && u.navAt === t.lastNavAt) return false;
@@ -876,8 +877,15 @@ export class Engine {
    *  still be changing its layout. A still page may send no frame of its new size, so the
    *  screencast is started again too: that sends one. */
   async #refit(t: TabState, cast: Json, frame: ScreencastFrame) {
-    const held = { frame };
+    const held = { frame, late: false };
     this.#misfits.set(t.tabId, held);
+    // The commands can wait behind a long one (a script of several seconds): nothing is held back
+    // for longer than the tries take without that. They go on once it is done.
+    const limit = setTimeout(() => {
+      if (this.#misfits.get(t.tabId) !== held) return;
+      held.late = true;
+      this.#deliverFrame(held.frame);
+    }, 1500);
     // Checked before every command. Not held any more: a right-sized frame came, or the recording,
     // the tab or the connection ended.
     const wanted = () => this.#misfits.get(t.tabId) === held && this.#screencasts.get(t.tabId) === cast && this.#mayRefit(t) && !this.#fits(held.frame);
@@ -897,6 +905,7 @@ export class Engine {
       }
       await sleep(120);
     }
+    clearTimeout(limit);
     if (this.#misfits.get(t.tabId) !== held) return;
     this.#releaseMisfit(t.tabId);
   }
@@ -909,14 +918,14 @@ export class Engine {
 
   /** Whether a frame is held back (it is handed on in the end if no better one comes). */
   holdsFrame(tabId: number): boolean {
-    return this.#misfits.has(tabId);
+    return this.#misfits.get(tabId)?.late === false;
   }
 
   /** The held frame of a recording that ends now, if any; the view is left as it is. */
   takeMisfit(tabId: number): ScreencastFrame | null {
     const held = this.#misfits.get(tabId);
     this.#misfits.delete(tabId);
-    return held?.frame ?? null;
+    return held && !held.late ? held.frame : null;
   }
 
   /** Tell the extension a recording runs on this tab: the dock and effects hide, and clean also
