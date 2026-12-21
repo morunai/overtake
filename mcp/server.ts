@@ -447,7 +447,7 @@ server.registerTool('browser_report', {
   description: [
     'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
     'start: begin on this tab with title (and bugId, environment, preconditions, expected, actual). step: call BEFORE doing each step, with step (a short title) and how (what a person does, in plain words, with the details that matter, e.g. "normal reload, not a hard reload"); without how, the report lists your actions. The previous step is closed with its requests (with requestIds) and a screenshot, and returned.',
-    'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step.',
+    'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step; with target too, the report shows the page as it is now with a box around that element, the rest dimmed and your note beside it. Use target for the one thing the reader has to see (usually once per report), while it is on screen, and keep that note to one short sentence.',
     'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder, not inside any "." folder under the home folder, ~/Library or the Overtake state folder; default ~/.overtake/reports).',
     'Refer to requests by requestId; never type request details yourself. The report labels your words as yours and the requests and screenshots as captured.',
   ].join(' '),
@@ -465,6 +465,7 @@ server.registerTool('browser_report', {
     step: z.string().max(200).optional().describe('step: the step title, e.g. "Reload the product page".'),
     how: z.string().max(1000).optional().describe('step: what a person does in this step.'),
     expect: z.string().max(500).optional().describe('step: what should happen after it.'),
+    target: z.string().optional().describe('note: the element the note is about (@ref, CSS, "text=..." or "xpath=..."; not coordinates). Scrolls it into view. Not with requestId.'),
     requestId: z.string().optional().describe('note: a requestId from a closed step, browser_report get, an action result or browser_network.'),
     purpose: z.string().max(300).optional().describe('note: what this API does, in a few words.'),
     fields: z.array(field).max(20).optional().describe('note: values compared, expected vs actual.'),
@@ -473,14 +474,14 @@ server.registerTool('browser_report', {
   },
 }, wrap(async (a: {
   tabId: number; action: 'start' | 'step' | 'note' | 'update' | 'get' | 'export'; title?: string; bugId?: string; environment?: string; preconditions?: string[]; expected?: string; actual?: string;
-  attempts?: { reproduced: number; total: number }; hypothesis?: string; step?: string; how?: string; expect?: string; requestId?: string; purpose?: string; fields?: z.infer<typeof field>[]; note?: string; dir?: string;
+  attempts?: { reproduced: number; total: number }; hypothesis?: string; step?: string; how?: string; expect?: string; target?: string; requestId?: string; purpose?: string; fields?: z.infer<typeof field>[]; note?: string; dir?: string;
 }) => {
   const fields = { title: a.title, bugId: a.bugId, environment: a.environment, preconditions: a.preconditions, expected: a.expected, actual: a.actual, attempts: a.attempts, hypothesis: a.hypothesis };
   switch (a.action) {
     case 'start': await engine.spaceOf(a.tabId); return reports.start(a.tabId, fields);
     case 'update': return reports.update(a.tabId, fields);
     case 'step': return reports.step(a.tabId, { title: a.step, how: a.how, expect: a.expect });
-    case 'note': return reports.note(a.tabId, { requestId: a.requestId, purpose: a.purpose, fields: a.fields, note: a.note });
+    case 'note': return reports.note(a.tabId, { target: a.target, requestId: a.requestId, purpose: a.purpose, fields: a.fields, note: a.note });
     case 'get': return reports.get(a.tabId);
     case 'export': return reports.export(a.tabId, a.dir);
   }

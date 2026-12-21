@@ -235,3 +235,73 @@ test('a pending report start cannot replace frozen evidence or enable steps afte
   assert.equal(reports.get(1).steps.length, 1);
   await assert.rejects(reports.step(1, { title: 'Must not append' }), /browser connection was lost/);
 });
+
+/** Reports on an engine that answers a note's target with `shot`, with one open step. */
+async function marking(shot: Record<string, unknown>, after: string) {
+  const { Reports } = await import('../../mcp/report.ts');
+  const calls: unknown[][] = [];
+  const png = (s: string) => Buffer.from(s).toString('base64');
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, subscribe: () => {}, requestEntries: () => [], panelData: async () => {}, settle: async () => {},
+    evaluate: async () => ({ ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: 'https://shop.test/' } }),
+    markedShot: async (...a: unknown[]) => { calls.push(a); return { element: 'button "Save"', box: { x: 1, y: 2, w: 30, h: 10 }, at: 5, data: png('page'), ...shot }; },
+    screenshot: async () => ({ data: png(after) }),
+  };
+  const reports = new Reports(engine as any, () => 'test');
+  await reports.start(1, { title: 'Marks' });
+  await reports.step(1, { title: 'Save' });
+  return { reports, calls };
+}
+
+async function exported(reports: any) {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'report-mark-unit-'));
+  try {
+    const x = await reports.export(1, dir);
+    const read = (f: string) => readFile(join(x.dir, f), 'utf8');
+    return { files: x.files, md: await read('report.md'), json: JSON.parse(await read('report.json')), pictures: Object.fromEntries(await Promise.all(x.files.filter((f: string) => f.endsWith('.png')).map(async (f: string) => [f, await read(f)]))) };
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
+test('a note with a target adds a marked picture and keeps the original', async () => {
+  const marked = Buffer.from('page with a box').toString('base64');
+  const same = await marking({ marked }, 'page');
+  assert.deepEqual(await same.reports.note(1, { target: '#save', note: 'Stays disabled' }), { noted: 'step 1', pointsAt: 'button "Save"' });
+  assert.deepEqual(same.calls, [[1, '#save', 'Stays disabled']]);
+  await same.reports.note(1, { note: 'A plain note' });
+  const a = await exported(same.reports);
+  assert.deepEqual(a.pictures, { 'step-1.png': 'page', 'step-1-mark-1.png': 'page with a box' }, 'the step ended on the same picture: it is the original');
+  assert.match(a.md, /> Note: Stays disabled\n\n!\[[^\]]*\]\(step-1-mark-1\.png\)\n\n\[[^\]]*\]\(step-1\.png\)\n\n> Note: A plain note/);
+  assert.doesNotMatch(a.md, /After step 1/, 'not shown twice');
+  assert.deepEqual(a.json.steps[0].marks, [{ note: 'Stays disabled', element: 'button "Save"', box: { x: 1, y: 2, w: 30, h: 10 }, at: 5, picture: 'step-1-mark-1.png', plain: 'step-1.png' }]);
+
+  const changed = await marking({ marked }, 'the page later');
+  await changed.reports.note(1, { target: '#save', note: 'Stays disabled' });
+  const b = await exported(changed.reports);
+  assert.deepEqual(b.pictures, { 'step-1.png': 'the page later', 'step-1-mark-1-plain.png': 'page', 'step-1-mark-1.png': 'page with a box' });
+  assert.match(b.md, /!\[After step 1\]\(step-1\.png\)/);
+});
+
+test('when the box could not be drawn the report shows the picture without it, and says so to the agent', async () => {
+  const { reports } = await marking({}, 'the page later');
+  const r = await reports.note(1, { target: '#save', note: 'Stays disabled' }) as { warning?: string };
+  assert.match(r.warning!, /could not be drawn/);
+  const x = await exported(reports);
+  assert.deepEqual(Object.keys(x.pictures), ['step-1.png', 'step-1-mark-1-plain.png']);
+  assert.match(x.md, /\(step-1-mark-1-plain\.png\)/);
+});
+
+test('a note with a target needs an open step, a text and no requestId, and adds nothing when it fails', async () => {
+  const { reports, calls } = await marking({}, 'page');
+  await assert.rejects(reports.note(1, { target: '#save' }), /Give note/);
+  await assert.rejects(reports.note(1, { target: '#save', requestId: '1', note: 'x' }), /not both/);
+  assert.equal(calls.length, 0);
+  for (let i = 0; i < 20; i++) await reports.note(1, { target: '#save', note: `n${i}` });
+  await assert.rejects(reports.note(1, { target: '#save', note: 'one more' }), /at most 20/);
+  await exported(reports); // closes the step
+  await assert.rejects(reports.note(1, { target: '#save', note: 'late' }), /Step 1 is closed/);
+  assert.equal(calls.length, 20);
+  assert.equal((await exported(reports)).json.steps[0].notes.length, 20);
+});

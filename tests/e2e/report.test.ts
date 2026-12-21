@@ -67,6 +67,50 @@ test('a report groups requests by step, keeps the redirect hop and exports Markd
   assert.match(md, /written by Claude Code/);
 });
 
+/** The colours of a saved PNG at some points, and its size. */
+async function colours(file: string, points: [number, number][]): Promise<{ size: number[]; at: number[][] }> {
+  return (await A.call('browser_evaluate', { tabId, expression: `(async () => {
+    const bytes = Uint8Array.from(atob('${readFileSync(file).toString('base64')}'), (c) => c.charCodeAt(0));
+    const img = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const ctx = new OffscreenCanvas(img.width, img.height).getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    return { size: [img.width, img.height], at: ${JSON.stringify(points)}.map(([x, y]) => [...ctx.getImageData(Math.floor(x), Math.floor(y), 1, 1).data.slice(0, 3)]) };
+  })()` })).value;
+}
+
+test('a note with a target boxes that element in a picture of the step, also in an iframe', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_evaluate', { tabId, expression: `document.body.style.background = '#fff'; document.body.insertAdjacentHTML('beforeend', '<div style="height:1500px"></div><iframe id="f" style="width:300px;height:120px;border:7px solid #ccc" srcdoc="<body style=&quot;margin:20px&quot;><button id=in style=&quot;width:90px;height:30px&quot;>In frame</button>"></iframe><div style="height:900px"></div>'); true` });
+  await A.call('browser_wait', { tabId, selector: '#in' });
+  await A.call('browser_report', { tabId, action: 'start', title: 'Marked' });
+  await A.call('browser_report', { tabId, action: 'step', step: 'Look at the button' });
+  const noted = await A.call('browser_report', { tabId, action: 'note', target: '#add', note: 'It stays disabled' });
+  assert.deepEqual(noted, { noted: 'step 1', pointsAt: 'button "Add to cart"' });
+  const box = (await A.call('browser_evaluate', { tabId, expression: `(({ left, top, right, bottom }) => ({ left, top, right, bottom }))(document.querySelector('#add').getBoundingClientRect())` })).value;
+  await A.call('browser_report', { tabId, action: 'step', step: 'Look into the frame' });
+  await A.call('browser_report', { tabId, action: 'note', target: '#in', note: 'This one too' });
+  const inner = (await A.call('browser_evaluate', { tabId, expression: `(() => { const f = document.querySelector('#f'), o = f.getBoundingClientRect(), r = f.contentDocument.querySelector('#in').getBoundingClientRect(); const x = o.left + 7, y = o.top + 7; return { left: x + r.left, top: y + r.top, right: x + r.right, bottom: y + r.bottom }; })()` })).value;
+  assert.ok(inner.top > 0 && inner.bottom < 720, `scrolled into view: ${JSON.stringify(inner)}`);
+  const refused = await A.callRaw('browser_report', { tabId, action: 'note', target: '20,20', note: 'x' });
+  assert.ok(refused.isError && /must be an element/.test(refused.content[0].text), JSON.stringify(refused.content));
+
+  const r = await A.call('browser_report', { tabId, action: 'export', dir: out });
+  const json = JSON.parse(readFileSync(join(r.dir, 'report.json'), 'utf8'));
+  for (const [i, b] of [box, inner].entries()) {
+    const m = json.steps[i].marks[0];
+    const x = (b.left + b.right) / 2, y = (b.top + b.bottom) / 2;
+    const points: [number, number][] = [[2, 700], [b.left + 6, y], [b.left - 6, y], [b.right + 6, y], [x, b.top - 6], [x, b.bottom + 6]];
+    const marked = await colours(join(r.dir, m.picture), points), plain = await colours(join(r.dir, m.plain), points);
+    assert.deepEqual(marked.size, plain.size);
+    assert.deepEqual(marked.at.slice(2), Array(4).fill([229, 36, 59]), `a red line on each side of the element: ${JSON.stringify([i, marked, b])}`);
+    assert.ok(plain.at.slice(2).every(([red, green]) => red === green), `not in the original: ${JSON.stringify(plain)}`);
+    assert.deepEqual(marked.at[1], plain.at[1], 'the element is not dimmed');
+    assert.deepEqual(plain.at[0], [255, 255, 255]);
+    assert.ok(marked.at[0].every((c) => c > 90 && c < 150), `the rest is: ${JSON.stringify(marked)}`);
+  }
+  assert.match(readFileSync(join(r.dir, 'report.md'), 'utf8'), /> Note: It stays disabled\n\n!\[[^\]]*\]\(step-1-mark-1\.png\)/);
+});
+
 test('browser_run scripts mark report steps with step()', async () => {
   await A.call('browser_report', { tabId, action: 'start', title: 'Scripted repro' });
   const run = await A.call('browser_run', { tabId, script: `await step('Open the shop', { how: 'Open /shop' }); await navigate(${JSON.stringify(`${SITE}/shop`)}, { waitFor: '#add' }); await step('Add to cart'); await click('#add'); return 'done';` });

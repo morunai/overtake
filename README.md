@@ -269,9 +269,11 @@ make a repro report for QC"*. It calls `browser_report` as it goes:
    styles are only counted) and takes a screenshot when the step ends. Inside `browser_run`,
    scripts mark steps with `step(title, { how })`.
 3. `note` on the key requests, by `requestId`: what the API does, and fields compared as
-   expected vs actual.
+   expected vs actual. A `note` with a `target` points at an element of the page: the report gets
+   a picture with a box around it, the rest dimmed and the note beside it.
 4. `export` writes `report.md`, `report.json` and one PNG per step to
-   `~/.overtake/reports/<time>-<title>/` (or a folder you choose).
+   `~/.overtake/reports/<time>-<title>/` (or a folder you choose). A picture with a box is a file
+   of its own (`step-2-mark-1.png`); the original is kept next to it.
 
 The report keeps facts and claims apart. Requests, statuses, timings and screenshots come from
 Overtake's capture; the agent refers to requests by id and never types them. The step text, API

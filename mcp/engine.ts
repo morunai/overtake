@@ -3260,6 +3260,67 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Screenshots
 
+  /** An element's box in the view, cut to the frames around it (scrolls it into view). */
+  async #boxOf(t: TabState, node: RefTarget & { objectId?: string }): Promise<{ x: number; y: number; right: number; bottom: number }> {
+    const tabId = t.tabId;
+    await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, node.sessionId).catch(() => {});
+    const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: node.backendNodeId }, node.sessionId);
+    let pts = q.quads.flat(); // one quad, or one per line of a link that wraps
+    if (!pts.length) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element has no visible box.');
+    if (node.sessionId && node.ownerBackendNodeId !== undefined) pts = await this.#frameToRoot(tabId, node.sessionId, node.ownerBackendNodeId, pts);
+    const xs = pts.filter((_, i) => i % 2 === 0), ys = pts.filter((_, i) => i % 2 === 1);
+    let box = { x: Math.min(...xs), y: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
+    // An element in a frame is cut to that frame's viewport, so the capture never shows the
+    // page around the frame (the element can be larger than its frame).
+    const inFrame = await this.#frameClip(tabId, node);
+    if (inFrame) {
+      if (inFrame.length < 4) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
+      const [u0, v0, u1, v1] = inFrame;
+      const bw = box.right - box.x, bh = box.bottom - box.y;
+      box = { x: box.x + u0 * bw, y: box.y + v0 * bh, right: box.x + u1 * bw, bottom: box.y + v1 * bh };
+    }
+    // Frames the element's document cannot see (another origin): cut to each enclosing
+    // <iframe> found through CDP.
+    const fid = node.frameId ?? (node.sessionId ? t.children.get(node.sessionId)?.targetId : undefined);
+    if (fid) {
+      for (const o of await this.#frameOwners(t, fid, node.sessionId)) {
+        const ob = await this.#ownerBox(t, o);
+        if (!ob) continue;
+        box = { x: Math.max(box.x, ob.x), y: Math.max(box.y, ob.y), right: Math.min(box.right, ob.right), bottom: Math.min(box.bottom, ob.bottom) };
+      }
+      if (box.right <= box.x || box.bottom <= box.y) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
+    }
+    return box;
+  }
+
+  /** A screenshot of the view, and the same one with a box around an element, the rest dimmed and
+   *  `text` beside it (`marked`; absent when it could not be drawn). The element's box is read
+   *  before and after the capture: a box that moved in between would point at something else. */
+  async markedShot(tabId: number, target: string, text: string) {
+    return this.action(tabId, async (t) => {
+      const r = await this.#resolve(t, target);
+      if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The target of a note must be an element, not coordinates.');
+      const element = await this.#named(t, r);
+      if (this.wantsSmoothScroll(tabId)) await this.#glideTo(tabId, r.node);
+      const tries: { last: boolean; hiddenFrom?: number } = { last: false };
+      let b = await this.#boxOf(t, r.node);
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        const mark = { x: b.x, y: b.y, w: b.right - b.x, h: b.bottom - b.y, text };
+        const shot = await this.#screenshotOnce(tabId, t, { mark }, tries);
+        const at = Date.now(); // before the check: whatever moves the element from here on is later
+        const now = await this.#boxOf(t, r.node);
+        const held = ([['x', b.x], ['y', b.y], ['right', b.right], ['bottom', b.bottom]] as const).every(([k, v]) => Math.abs(now[k] - v) <= 1);
+        if (shot && held) {
+          const v = shot.viewport;
+          if (mark.w < 1 || mark.h < 1 || b.right <= 0 || b.bottom <= 0 || b.x >= v.width || b.y >= v.height) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${r.desc} is not in view, so nothing can point at it. Leave out target.`);
+          return { element, box: { x: mark.x, y: mark.y, w: mark.w, h: mark.h }, at, data: shot.data!, marked: shot.marked };
+        }
+        b = now;
+      }
+      throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${r.desc} keeps moving, so a box around it could end up on something else. Try again once the page is still, or leave out target.`);
+    });
+  }
+
   async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }) {
     return this.action(tabId, async (t) => {
       // The view's size is read before the capture. A window that changes size in between (the
@@ -3277,7 +3338,7 @@ export class Engine {
 
   /** One try: null when the window changed size during it and another try follows. `hiddenFrom`
    *  keeps when the first try hid the overlay, so a recording leaves out the frames of them all. */
-  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }, tries: { last: boolean; hiddenFrom?: number }) {
+  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; mark?: { x: number; y: number; w: number; h: number; text: string } }, tries: { last: boolean; hiddenFrom?: number }) {
     // Refused before the capture, so a bad path costs nothing; the write checks again.
     if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
     const format = opts.format || 'png';
@@ -3287,33 +3348,7 @@ export class Engine {
     if (opts.target) {
       const r = await this.#resolve(t, opts.target);
       if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Screenshot target must be an element, not coordinates.');
-      await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: r.node.backendNodeId }, r.node.sessionId).catch(() => {});
-      const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: r.node.backendNodeId }, r.node.sessionId);
-      let quad = q.quads[0];
-      if (r.node.sessionId && r.node.ownerBackendNodeId !== undefined) quad = await this.#frameToRoot(tabId, r.node.sessionId, r.node.ownerBackendNodeId, quad);
-      const xs = [quad[0], quad[2], quad[4], quad[6]];
-      const ys = [quad[1], quad[3], quad[5], quad[7]];
-      let box = { x: Math.min(...xs), y: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
-      // An element in a frame is cut to that frame's viewport, so the capture never shows the
-      // page around the frame (the element can be larger than its frame).
-      const inFrame = await this.#frameClip(tabId, r.node);
-      if (inFrame) {
-        if (inFrame.length < 4) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
-        const [u0, v0, u1, v1] = inFrame;
-        const bw = box.right - box.x, bh = box.bottom - box.y;
-        box = { x: box.x + u0 * bw, y: box.y + v0 * bh, right: box.x + u1 * bw, bottom: box.y + v1 * bh };
-      }
-      // Frames the element's document cannot see (another origin): cut to each enclosing
-      // <iframe> found through CDP.
-      const fid = r.node.frameId ?? (r.node.sessionId ? t.children.get(r.node.sessionId)?.targetId : undefined);
-      if (fid) {
-        for (const o of await this.#frameOwners(t, fid, r.node.sessionId)) {
-          const ob = await this.#ownerBox(t, o);
-          if (!ob) continue;
-          box = { x: Math.max(box.x, ob.x), y: Math.max(box.y, ob.y), right: Math.min(box.right, ob.right), bottom: Math.min(box.bottom, ob.bottom) };
-        }
-        if (box.right <= box.x || box.bottom <= box.y) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
-      }
+      const box = await this.#boxOf(t, r.node);
       const vp = (await this.cdp<{ cssVisualViewport: { pageX: number; pageY: number } }>(tabId, 'Page.getLayoutMetrics')).cssVisualViewport;
       clip = { x: box.x + vp.pageX, y: box.y + vp.pageY, width: box.right - box.x, height: box.bottom - box.y };
       params.captureBeyondViewport = true;
@@ -3362,13 +3397,15 @@ export class Engine {
       clip = viewport;
     } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
     const from = (tries.hiddenFrom ??= Date.now());
-    let r: { data: string; rescaled?: boolean };
+    // Image pixels per CSS pixel: 1 unless hiDpi or pinched.
+    const scale = rescale || cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000;
+    let r: { data: string; rescaled?: boolean; marked?: string };
     try {
       // The image's size in CSS pixels is the view's (innerWidth x innerHeight). The page reports
       // those rounded down, while the device pixels times the factor can end in a fraction (719
       // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
       const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
-      r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}) }, 60_000);
+      r = await this.client.request<{ data: string; rescaled?: boolean; marked?: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}), ...(opts.mark ? { mark: { ...opts.mark, scale } } : {}) }, 60_000);
     } finally {
       if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
     }
@@ -3386,7 +3423,9 @@ export class Engine {
     // Nothing is saved for an image that is taken again.
     if (!viewportHeld && !tries.last) return null;
     let savedTo: string | undefined;
-    if (opts.path || bytes.length > 4_500_000) {
+    // A marked picture goes into a report's files, not to the agent: no size limit.
+    const large = bytes.length > 4_500_000 && !opts.mark;
+    if (opts.path || large) {
       if (opts.path && isAbsolute(opts.path)) {
         writeHostFile(opts.path, bytes, !!opts.overwrite);
         savedTo = opts.path;
@@ -3395,7 +3434,8 @@ export class Engine {
       }
     }
     return {
-      data: bytes.length <= 4_500_000 ? r.data : undefined,
+      data: large ? undefined : r.data,
+      ...(r.marked ? { marked: r.marked } : {}),
       mimeType: `image/${format}`,
       bytes: bytes.length,
       savedTo,
@@ -3403,8 +3443,8 @@ export class Engine {
       contentSize: m.cssContentSize,
       clip,
       fullPage: !!opts.fullPage,
-      // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it).
-      scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
+      // Not scaled by an extension too old for it.
+      scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : scale,
       ...(viewportHeld ? {} : { note: 'The window kept changing size during the capture, so the image may not match the viewport given here. Take it again once the window is still.' }),
     };
   }
