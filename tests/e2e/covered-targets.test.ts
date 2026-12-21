@@ -107,12 +107,19 @@ test('a wrapped link is clicked on a line of it that is on top', async () => {
   assert.equal(await js('log.join()'), 'mousedown link,click link');
 });
 
-test('a link in the text of a wrapped label is not clicked in place of the label', async () => {
+test('a link or another control in the text of a wrapped label is not clicked in place of the label', async () => {
   // The first line of the label is covered; its second line is a link of its own.
   await page(`<div style="width:200px"><span>xxxxxxxxxxxxxxx</span> <label id="lab">yes <a id="terms" href="#t">terms</a><input type="checkbox" hidden></label></div>
     <div id="lid" style="position:fixed;left:140px;top:0;width:300px;height:19px;background:red"></div>`);
   await assert.rejects(click('#lab'), covered(/./));
   assert.equal(await js('log.join()'), '');
+  // The same with other controls there.
+  for (const attrs of ['role="radio"', 'role="tab"', 'role="menuitem"', 'role="option"', 'contenteditable']) {
+    await page(`<div style="width:200px"><span>xxxxxxxxxxxxxxx</span> <label id="lab">yes <span id="terms" tabindex="0" ${attrs}>terms</span></label></div>
+      <div id="lid" style="position:fixed;left:140px;top:0;width:300px;height:19px;background:red"></div>`);
+    await assert.rejects(click('#lab'), covered(/./), attrs);
+    assert.equal(await js('log.join()'), '', attrs);
+  }
   // The link in the middle of three lines, the other two covered: neither the link nor a cover.
   const lid = (y: number) => `<div id="lid${y}" style="position:fixed;left:0;top:${y}px;width:300px;height:19px;background:red"></div>`;
   await page(`<div style="width:100px"><label id="lab">aaaaaaaaa <a id="terms" href="#t">bbbbbbbbb</a> ccccccccc<input type="checkbox" hidden></label></div>${lid(0)}${lid(41)}`);

@@ -2347,7 +2347,7 @@ export class Engine {
           }
           const l = look(x, y);
           // Another control inside the element (a link in a label's text) would act on its own.
-          const own = l.ok && this.contains(l.top) && l.top.closest('a[href], button, input, select, textarea, summary, [onclick], [role=button], [role=link], [role=checkbox], [role=switch]');
+          const own = l.ok && this.contains(l.top) && l.top.closest('a[href], button, input, select, textarea, summary, [onclick], [contenteditable], [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]');
           if (l.ok && ((center && !i) || !own || own === this || !this.contains(own))) { at = l; line = i; }
           else if (center && !i) at = l; // the point an input goes to without a better line
         }
