@@ -176,6 +176,30 @@ for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
   });
 }
 
+test('a running screencast gets new settings: Chrome refuses a second start without a stop', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { Engine } = await import('../../mcp/engine.ts');
+  const client = new EventEmitter();
+  let active = false;
+  const sizes: number[] = [];
+  Object.assign(client, { request: async (_op: string, args: any) => {
+    if (args.method === 'Page.stopScreencast') active = false;
+    if (args.method === 'Page.startScreencast') {
+      if (active) throw new Error('Screencast is already active');
+      active = true;
+      sizes.push(args.params.maxWidth);
+    }
+    return {};
+  } });
+  const engine = new Engine(client as any);
+  engine.ensureTab = async () => ({}) as any;
+  await engine.startScreencast(1, { format: 'jpeg', maxWidth: 2880 });
+  await engine.startScreencast(1, { format: 'jpeg', maxWidth: 1440 });
+  assert.deepEqual(sizes, [2880, 1440]);
+  await engine.stopScreencast(1);
+  assert.equal(active, false, 'and it is stopped at the end');
+});
+
 test('screencast setup cannot continue after ensureTab spans a browser disconnect', async () => {
   const { EventEmitter } = await import('node:events');
   const { Engine } = await import('../../mcp/engine.ts');
