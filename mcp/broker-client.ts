@@ -33,7 +33,6 @@ export class BrokerClient extends EventEmitter {
   #ready: Promise<void> | null = null;
   #pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: ReturnType<typeof setTimeout> }>();
   #nextId = 1;
-  #buf = '';
   #closed = false;
   readonly #reconnectSecret = randomBytes(32).toString('base64url');
 
@@ -59,16 +58,20 @@ export class BrokerClient extends EventEmitter {
       const sockPath = this.#opts.socketPath || paths().socket;
       const sock = net.connect(sockPath);
       let welcomed = false;
+      // The start of a message still arriving, in the chunks it came in: joined once its end is here.
+      let parts: string[] = [];
       sock.setEncoding('utf8');
       sock.on('connect', () => {
         sock.write(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token, agentKey: this.agentKey, agentName: this.agentName, reconnectSecret: this.#reconnectSecret }) + '\n');
       });
       sock.on('data', (chunk: string) => {
-        this.#buf += chunk;
+        let from = 0;
         let nl: number;
-        while ((nl = this.#buf.indexOf('\n')) >= 0) {
-          const line = this.#buf.slice(0, nl);
-          this.#buf = this.#buf.slice(nl + 1);
+        while ((nl = chunk.indexOf('\n', from)) >= 0) {
+          parts.push(chunk.slice(from, nl));
+          const line = parts.join('');
+          parts = [];
+          from = nl + 1;
           if (!line) continue;
           let msg: { t: string } & Record<string, unknown>;
           try {
@@ -89,6 +92,7 @@ export class BrokerClient extends EventEmitter {
           } else if (msg.t === 'res') this.#onResponse(msg as unknown as ResponseMessage);
           else if (msg.t === 'evt') this.emit('event', msg.event as AgentEvent);
         }
+        if (from < chunk.length) parts.push(chunk.slice(from));
       });
       sock.on('error', (e: NodeJS.ErrnoException) => {
         if (!welcomed) {
@@ -102,7 +106,6 @@ export class BrokerClient extends EventEmitter {
         this.browser = null;
         this.#sock = null;
         this.#ready = null;
-        this.#buf = '';
         for (const [, p] of this.#pending) {
           clearTimeout(p.timer);
           p.reject(new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'Connection to the Overtake broker closed.'));
