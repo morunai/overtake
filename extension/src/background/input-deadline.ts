@@ -3,6 +3,7 @@
 // retried click is a second click. TIMEOUT therefore means nothing was dispatched.
 
 import { OvertakeError, ErrorCode, type InputStep } from '../../../shared/protocol.ts';
+import { dialogOpenText, type PageDialog } from '../../../shared/page-dialog.ts';
 
 /** What the timer answers instead of its plain TIMEOUT: an error, or the finished result of
  *  work whose effect was complete and whose cleanup ran over. */
@@ -15,7 +16,7 @@ export class CommandDeadline {
   readonly at: number;
   readonly ms: number;
   #expired = false;
-  #describe?: () => ExpiryAnswer | undefined;
+  #describe?: (dialog?: PageDialog) => ExpiryAnswer | undefined;
   #shape?: (value: unknown) => unknown;
 
   constructor(ms: number, now = Date.now()) {
@@ -29,7 +30,7 @@ export class CommandDeadline {
   }
 
   /** Work that may already have done something it cannot take back says what to report. */
-  onExpire(describe: () => ExpiryAnswer | undefined) {
+  onExpire(describe: (dialog?: PageDialog) => ExpiryAnswer | undefined) {
     this.#describe = describe;
   }
 
@@ -38,10 +39,11 @@ export class CommandDeadline {
     this.#shape = shape;
   }
 
-  /** The timer ends the command: from here on `passed()` holds. Returns the answer. */
-  expire(fallback: OvertakeError): ExpiryAnswer {
+  /** The timer, or a JavaScript `dialog` that opened in the page, ends the command: from here on
+   *  `passed()` holds. Returns the answer. */
+  expire(fallback: OvertakeError, dialog?: PageDialog): ExpiryAnswer {
     this.#expired = true;
-    const answer = this.#describe?.();
+    const answer = this.#describe?.(dialog);
     if (!answer) return { error: fallback };
     return 'value' in answer && this.#shape ? { value: this.#shape(answer.value) } : answer;
   }
@@ -215,6 +217,22 @@ export class InputLedger {
     return new OvertakeError(ErrorCode.INPUT_INTERRUPTED,
       `${this.#count()} when ${reason}.${waiting} The page may already have reacted: check it before you retry.`,
       { dispatched: this.sent, steps: this.total, ...(waiting ? { stage: this.stage } : {}) });
+  }
+
+  /** A JavaScript dialog opened in the page before the input was complete: no further step goes
+   *  out, not after the dialog is answered either. That it opened says nothing about the step in
+   *  flight: a timer of the page can open one too. So only what was sent is claimed. */
+  heldByDialog(dialog: PageDialog): OvertakeError {
+    const steps = this.total;
+    if (this.sent === 0) return new OvertakeError(ErrorCode.DIALOG_OPEN, `${dialogOpenText(dialog)} None of the input was dispatched.`, { dispatched: 0, steps, dialog });
+    const left = steps - this.sent;
+    const open = this.confirmed < this.sent || this.#checking;
+    return new OvertakeError(ErrorCode.INPUT_INTERRUPTED, [
+      dialogOpenText(dialog), `${this.#count()} when it opened.`,
+      open ? 'Whether the page got the last step is not confirmed: it may handle it only once the dialog is answered.' : '',
+      left ? `The other ${left === 1 ? 'step' : `${left} steps`} will not be sent.` : '',
+      'Answer the dialog, then check the page before you repeat anything.',
+    ].filter(Boolean).join(' '), { dispatched: this.sent, steps, dialog });
   }
 
   /** An error that ends the burst, with the dispatched count added once input went out. A

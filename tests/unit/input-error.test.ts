@@ -56,3 +56,11 @@ test('INPUT_BLOCKED from a batch that was the whole action says to retry, and ke
   const odd = new OvertakeError(ErrorCode.INPUT_BLOCKED, 'Held back.', { reached: false });
   assert.equal(inputFailure(odd), odd);
 });
+
+test('a dialog that kept back the text after the click of the same action says the click happened', () => {
+  const held = new OvertakeError(ErrorCode.DIALOG_OPEN, 'A JavaScript alert dialog is open. None of the input was dispatched.', { dispatched: 0 });
+  assert.equal(inputFailure(held), held);
+  const e = inputFailure(held, '#name was clicked') as OvertakeError;
+  assert.equal(e.code, ErrorCode.INPUT_INTERRUPTED);
+  assert.match(e.message, /^#name was clicked, but the rest of the input was not dispatched: A JavaScript alert dialog is open/);
+});

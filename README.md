@@ -596,6 +596,10 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   sign-in prompt, a warning that a submitted password appeared in a data breach). The agent then
   gets `INPUT_BLOCKED` instead of a click or a typed character that did nothing, and hands off so
   you close the dialog.
+- While a page shows a JavaScript dialog (`alert`, `confirm`, `prompt`, "Leave site?"), it answers
+  nothing else. The agent gets the dialog in the click's result, or `DIALOG_OPEN`, and answers it with
+  `browser_dialog`. Input the dialog cut short is not finished afterwards. A dialog that was open
+  before the agent's first command on the tab is not seen.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
 - macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)

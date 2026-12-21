@@ -21,7 +21,8 @@ export function inputFailure(e: unknown, earlier?: string): unknown {
       ? `, then ${data.dispatched - 1} of ${data.steps} input steps of the next batch` : '';
     return new OvertakeError(ErrorCode.INPUT_BLOCKED, `${cause} ${checkAfter(earlier + more)}`, { ...data, reached: 'partial' });
   }
-  if (!(e instanceof OvertakeError) || e.code !== ErrorCode.TIMEOUT) return e;
+  // DIALOG_OPEN: nothing of this batch was dispatched, as with TIMEOUT.
+  if (!(e instanceof OvertakeError) || (e.code !== ErrorCode.TIMEOUT && e.code !== ErrorCode.DIALOG_OPEN)) return e;
   const noReply = (e.data as { noReply?: boolean } | undefined)?.noReply === true;
   if (noReply) {
     // The extension did not answer at all, so nobody knows how much of the input went out.

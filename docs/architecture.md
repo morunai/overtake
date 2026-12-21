@@ -121,6 +121,22 @@ input is complete, a passed deadline or an ended session no longer fails it, and
 fires while only the gate is being restored, it answers with the input's result. Otherwise the
 timer answers `TIMEOUT` when nothing was sent and `INPUT_INTERRUPTED` when something was.
 
+A JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`) holds the page until it is
+answered, and Chrome holds back its reply to the input that opened it. The extension keeps the open
+dialog of each tab (`Page.javascriptDialogOpening` and `javascriptDialogClosed`). While one is open,
+a queued command that needs the page is refused with `DIALOG_OPEN`, which quotes the dialog;
+`Page.handleJavaScriptDialog` still bypasses the queue, and `Page.navigate`, `Page.reload` and
+`Page.navigateToHistoryEntry` still run, since leaving the page closes the dialog. A dialog that
+opens while a command runs ends it the way the deadline's timer does, at once: no further input
+step goes out, not after the dialog is answered either, and a mouse button the burst holds is not
+released (a person's release would go to the dialog too, and a late one could complete a click). The
+open dialog proves nothing about the step in flight, since a timer of the page can open one, so the
+answer rests on the same count as above: `DIALOG_OPEN` when nothing was sent, `INPUT_INTERRUPTED`
+with the count when something was, and the input's result only when Chrome had confirmed all of it.
+`browser_click` turns the case where every step was sent into a receipt with `dialog` and
+`unconfirmed`, which says that Chrome had not answered for the last step. A take-over or a pause
+is reported before the dialog.
+
 ## Input gate
 
 A native browser could block human input with a view above the page that CDP input bypasses.

@@ -43,6 +43,7 @@ Rules:
 - When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume.
 - A CERT_ERROR (untrusted certificate, Chrome's "Privacy error" page) cannot be bypassed from the extension: hand off so the user clicks "Proceed" once, then navigate again.
 - INPUT_BLOCKED means Chrome held the input back and the page did not get it, most likely because a browser dialog covers the tab (an HTTP sign-in prompt, a password breach warning), which page screenshots do not show. Hand off so the user closes it. Then retry if the message says to; when it says earlier input of the action went out first (or may have), check the page and do only what is missing.
+- An alert, confirm, prompt or "Leave site?" that an action opens is in its result (dialog), or in the error when only part of the input was sent. The page answers nothing until you answer it with browser_dialog: every other call on the tab but browser_navigate to a URL (which closes the dialog) fails with DIALOG_OPEN, which names it. Check the page afterwards instead of repeating the action; input that was not sent yet is never sent.
 - To show a person how to reproduce a bug (QC, another developer), build a report while you reproduce it: browser_report start, then step before each step (in plain words a person can follow), note the key requests by requestId (what the API does, expected vs actual), then export. It writes report.md with screenshots and cURL.
 - To show it as a video too, browser_report start and browser_record start before the first step, browser_report step before each step, and browser_record stop after the last. The export shows the steps and their requests in a column beside the page (mp4 or gif need ffmpeg: if it is missing, ask the user before installing anything). Never add captions or banners to the page itself: they cover it and change what is recorded.
 - Use browser_cdp for anything the higher-level tools do not cover. Profile-wide cookie/cache operations are denied by design.
@@ -186,7 +187,8 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
       token = await engine.markModals(a.tabId);
       started = Date.now();
       r = (await run()) as Record<string, unknown>;
-      if (watch) r = { ...r, ...(await engine.awaitText(a.tabId, watch, a.waitForText!, a.waitTimeoutMs ?? 10_000)) };
+      // With a JavaScript dialog open the page shows nothing new until it is answered.
+      if (watch) r = { ...r, ...(r.dialog ? { appeared: false } : await engine.awaitText(a.tabId, watch, a.waitForText!, a.waitTimeoutMs ?? 10_000)) };
     } finally {
       if (watch) await engine.unwatchText(a.tabId, watch);
     }
@@ -205,6 +207,9 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
       const modal = await engine.openedModal(a.tabId, token, ran + MODAL_SETTLE_MS);
       if (modal) r.modal = modal;
     }
+    // One that opened since the receipt was taken (a timer, a reply from the server).
+    const dialog = engine.pendingDialog(a.tabId);
+    if (dialog && !r.dialog) r.dialog = dialog;
     return { r, t0 };
   });
   actChains.set(a.tabId, mine);
@@ -524,7 +529,7 @@ server.registerTool('browser_record', {
 }));
 
 server.registerTool('browser_click', {
-  description: 'Click an element with real CDP mouse input (the visible agent cursor glides there). Verifies the element is the top hit target unless force. Returns navigation, popups and dialogs observed, and disabled: true when the element was disabled (the page most likely ignored the click).',
+  description: 'Click an element with real CDP mouse input (the visible agent cursor glides there). Verifies the element is the top hit target unless force. Returns navigation, popups and dialogs observed (unconfirmed: what is not known about the click when a dialog opened before Chrome confirmed it), and disabled: true when the element was disabled (the page most likely ignored the click).',
   inputSchema: {
     tabId, target, button: z.enum(['left', 'right', 'middle']).default('left'), clickCount: z.number().int().min(1).max(3).default(1), force: z.boolean().default(false),
     humanlike: z.boolean().default(false).describe('Also send real pointer moves along the path (slower; for pages that react to hover on the way).'),
@@ -573,7 +578,7 @@ server.registerTool('browser_downloads', {
   },
 }, wrap(async (a: { spaceId: number; action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs: number; path?: string; overwrite?: boolean }) => engine.downloads(a.spaceId, a)));
 
-server.registerTool('browser_dialog', { description: 'Accept or dismiss an open JavaScript alert/confirm/prompt.', inputSchema: { tabId, accept: z.boolean(), promptText: z.string().optional() } },
+server.registerTool('browser_dialog', { description: 'Accept or dismiss an open JavaScript alert/confirm/prompt, or the "Leave site?" question of a page with unsaved changes (accept leaves it).', inputSchema: { tabId, accept: z.boolean(), promptText: z.string().optional() } },
   wrap(async (a: { tabId: number; accept: boolean; promptText?: string }) => engine.dialog(a.tabId, a.accept, a.promptText)));
 
 // ---------------------------------------------------------------------------
