@@ -576,6 +576,12 @@ test('waitForText compares whitespace as rendered, on both sides', async () => {
 
 test('browser_scroll says what scrolled: a nested box with its position, the page, or nothing seen', async () => {
   const scroll = (dy: number, target?: string) => A.call('browser_scroll', { tabId, dy, ...(target ? { target } : {}) });
+  // `moved` is left out when a slow page does not answer in time: ask again, where that changes nothing.
+  const still = async (target: string) => {
+    let r = await scroll(400, target);
+    for (let i = 0; i < 5 && r.moved === undefined; i++) r = await scroll(400, target);
+    return r.moved;
+  };
   const box = async () => (await A.call('browser_evaluate', { tabId, expression: '({ y: Math.round(box.scrollTop), maxY: box.scrollHeight - box.clientHeight })' })).value;
   await page(`<main id="box" class="pane main wide" style="height:300px; overflow:auto"><div style="height:1500px">Rows</div></main>
     <div id="ticker" style="height:60px; overflow:auto"><div style="height:90000px">Ticker</div></div>`);
@@ -589,7 +595,7 @@ test('browser_scroll says what scrolled: a nested box with its position, the pag
   for (let i = 0; i < 5 && r.moved.y < r.moved.maxY; i++) r = await scroll(1000, '#box');
   assert.equal(r.moved.y, r.moved.maxY, 'at its end');
   assert.equal((await box()).y, r.moved.y);
-  assert.match((await scroll(400, '#box')).moved, /^nothing seen/);
+  assert.match(await still('#box'), /^nothing seen/);
   await page('<div style="height:4000px">Tall</div>');
   r = await scroll(400);
   assert.equal(r.moved, 'page', JSON.stringify(r));
@@ -597,7 +603,7 @@ test('browser_scroll says what scrolled: a nested box with its position, the pag
   // An editor that handles the wheel itself fires no scroll event: it must not read as the end only.
   await page('<div id="ed" style="height:300px; overflow:hidden"><div id="rows" style="height:3000px">Rows</div></div>');
   await A.call('browser_evaluate', { tabId, expression: `(() => { ed.addEventListener('wheel', (e) => { e.preventDefault(); rows.style.transform = 'translateY(-' + e.deltaY + 'px)'; }, { passive: false }); return 1; })()` });
-  assert.match((await scroll(400, '#ed')).moved, /^nothing seen.*the page moves its content itself/);
+  assert.match(await still('#ed'), /^nothing seen.*the page moves its content itself/);
   assert.match((await A.call('browser_evaluate', { tabId, expression: 'rows.style.transform' })).value, /^translateY\(-\d/);
 });
 
