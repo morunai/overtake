@@ -1309,34 +1309,39 @@ export class Engine {
     return this.action(tabId, async (t) => {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       const started = Date.now();
+      let onLoad!: () => void;
+      let timer: NodeJS.Timeout | undefined;
       const loaded = new Promise<boolean>((resolve) => {
-        const w = () => {
-          t.loadWaiters.delete(w);
-          resolve(true);
-        };
-        t.loadWaiters.add(w);
-        setTimeout(() => {
-          t.loadWaiters.delete(w);
-          resolve(false);
-        }, timeoutMs);
+        onLoad = () => resolve(true);
+        t.loadWaiters.add(onLoad);
+        timer = setTimeout(() => resolve(false), timeoutMs);
       });
+      const poll = { stop: false };
       let r: { frameId: string; loaderId?: string; errorText?: string };
-      try {
-        r = await this.cdp<{ frameId: string; loaderId?: string; errorText?: string }>(tabId, 'Page.navigate', { url }, undefined, timeoutMs + 5000);
-      } catch (e) {
-        // Chrome's error and warning pages (such as the certificate interstitial) cannot be
-        // driven over CDP, so leave them through the tabs API instead.
-        if (!/cannot attach to this target/i.test((e as Error).message) || !/^https?:\/\//i.test(url)) throw e;
-        await this.client.request('tabs.navigate', { tabId, url });
-        r = { frameId: '', loaderId: 'tabs-api' };
-      }
-      if (r.errorText) throw navigationError(url, r.errorText);
       let didLoad = false;
-      if (r.loaderId === 'tabs-api') {
-        // Load events from the warning page are unreliable here; poll until the new page is up.
-        didLoad = await this.#pollLoaded(tabId, url, timeoutMs);
-      } else if (opts.waitUntil !== 'none' && opts.waitUntil !== 'commit' && r.loaderId) {
-        didLoad = await Promise.race([loaded, this.#pollLoaded(tabId, url, timeoutMs)]);
+      try {
+        try {
+          r = await this.cdp<{ frameId: string; loaderId?: string; errorText?: string }>(tabId, 'Page.navigate', { url }, undefined, timeoutMs + 5000);
+        } catch (e) {
+          // Chrome's error and warning pages (such as the certificate interstitial) cannot be
+          // driven over CDP, so leave them through the tabs API instead.
+          if (!/cannot attach to this target/i.test((e as Error).message) || !/^https?:\/\//i.test(url)) throw e;
+          await this.client.request('tabs.navigate', { tabId, url });
+          r = { frameId: '', loaderId: 'tabs-api' };
+        }
+        if (r.errorText) throw navigationError(url, r.errorText);
+        if (r.loaderId === 'tabs-api') {
+          // Load events from the warning page are unreliable here; poll until the new page is up.
+          didLoad = await this.#pollLoaded(tabId, url, timeoutMs);
+        } else if (opts.waitUntil !== 'none' && opts.waitUntil !== 'commit' && r.loaderId) {
+          didLoad = await Promise.race([loaded, this.#pollLoaded(tabId, url, timeoutMs, poll)]);
+        }
+      } finally {
+        // After a redirect the poll never sees the URL it was given: left alone, it would go on
+        // asking the page until timeoutMs, long after this call has returned.
+        poll.stop = true;
+        t.loadWaiters.delete(onLoad);
+        clearTimeout(timer);
       }
       const isLoaded = didLoad || !r.loaderId;
       if (opts.waitFor) {
@@ -1394,8 +1399,6 @@ export class Engine {
     }
   }
 
-  /** Poll readyState: survives a dropped/re-attached debugger session, where the
-   *  load event can be lost. Resolves false on timeout. */
   /** Reload the tab, as a person pressing the reload button would, and wait for the new
    *  document to load. ignoreCache: like a hard reload. */
   async reload(tabId: number, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string; ignoreCache?: boolean } = {}) {
@@ -1435,11 +1438,13 @@ export class Engine {
     });
   }
 
-  async #pollLoaded(tabId: number, url: string, timeoutMs: number): Promise<boolean> {
+  /** Poll readyState: survives a dropped/re-attached debugger session, where the
+   *  load event can be lost. Resolves false on timeout, or once `poll.stop` is set. */
+  async #pollLoaded(tabId: number, url: string, timeoutMs: number, poll?: { stop: boolean }): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     const target = url.split('#')[0];
     await sleep(150);
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !poll?.stop) {
       const r = await this.cdp<{ result: { value?: { href: string; state: string } } }>(tabId, 'Runtime.evaluate', {
         expression: '({ href: location.href, state: document.readyState })', returnByValue: true,
       }, undefined, 5000).catch(softFail(null));

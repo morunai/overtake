@@ -219,6 +219,18 @@ test('reload loads a new document and reads as "Reload the page" in a report', a
   assert.deepEqual(rep.steps.at(-1).actions, ['Reload the page']);
 });
 
+test('a navigation that was redirected leaves the page alone once it has returned', async () => {
+  const nav = await A.call('browser_navigate', { tabId, url: `${SITE}/moved` });
+  assert.equal(nav.url, `${SITE}/?from=moved`);
+  assert.equal(nav.loaded, true);
+  // The load check reads document.readyState: count the reads from here on.
+  await A.call('browser_evaluate', { tabId, expression: `(() => { window.__reads = 0; Object.defineProperty(document, 'readyState', { configurable: true, get: () => { window.__reads++; return 'complete'; } }); return 1; })()` });
+  await new Promise((r) => setTimeout(r, 1500));
+  const reads = (await A.call('browser_evaluate', { tabId, expression: 'window.__reads' })).value;
+  assert.equal(reads, 0, 'nothing asks the page whether it has loaded');
+  await A.call('browser_navigate', { tabId, url: `${SITE}/console.html` });
+});
+
 test('Enter submits a form, and Space presses a focused button (the click Chrome makes passes the shield)', async () => {
   await A.call('browser_evaluate', { tabId, expression: `(() => {
     document.getElementById('kf')?.remove();
