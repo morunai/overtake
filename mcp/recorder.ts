@@ -28,6 +28,8 @@ import { agentIdentity } from '../extension/src/ui/identity.ts';
 
 const MAX_FPS = 10;
 const MAX_BYTES = 400 * 1024 * 1024;
+const MAX_FRAME_PIXELS = 2560 * 1600;
+const MAX_VIDEO_WIDTH = 3840;
 const KEEP_DAYS = 7;
 const EMBED_LIMIT = 60 * 1024 * 1024; // frames above this stay files next to recording.html
 const ID_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
@@ -49,6 +51,8 @@ export interface Timeline {
   title?: string;
   agent: string;
   viewport: { w: number; h: number };
+  /** Image pixels per CSS pixel in the frames (absent in older recordings: 1). */
+  scale?: number;
   frames: TimelineFrame[];
   actions: TimelineAction[];
   steps: TimelineStep[];
@@ -71,6 +75,8 @@ interface Rec {
   url?: string;
   title?: string;
   viewport: { w: number; h: number };
+  scale: number;
+  reduced: boolean;
   stopping: Promise<Timeline> | null;
 }
 
@@ -99,6 +105,14 @@ export function frameSize(frames: TimelineFrame[], fallback: { w: number; h: num
   if (!top) return fallback;
   const [w, h] = top.split('x').map((x) => Math.round(Number(x)));
   return w > 0 && h > 0 ? { w, h } : fallback;
+}
+
+/** Image pixels per CSS pixel to record at: the screen's own (text recorded at 1 on a high-density
+ *  screen is blurred), at most 2, and less for a viewport so large that its frames would fill the
+ *  size limit within minutes. */
+export function captureScale(viewport: { w: number; h: number }, dpr: number): number {
+  const wanted = Math.min(Math.max(dpr || 1, 1), 2);
+  return Math.min(wanted, Math.max(1, Math.sqrt(MAX_FRAME_PIXELS / (viewport.w * viewport.h))));
 }
 
 /** Output time for a recording with long idle gaps shortened: between two moments where
@@ -135,7 +149,7 @@ export function ffmpegArgs(format: 'mp4' | 'gif', fps: number, out: string): str
   if (format === 'gif') {
     return [...input, '-vf', `fps=${fps},scale='min(1280,iw)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4`, '-loop', '0', out];
   }
-  return [...input, '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out];
+  return [...input, '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out];
 }
 
 /** The player page with the recording's data. Frames are data: URIs when embedded, else paths
@@ -222,10 +236,11 @@ export class Recorder {
     };
     await this.#cleanup();
     checkStarting();
-    const env = await this.#engine.evaluate(tabId, '({ w: innerWidth, h: innerHeight, url: location.href, title: document.title })').catch(() => null);
+    const env = await this.#engine.evaluate(tabId, '({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, url: location.href, title: document.title })').catch(() => null);
     checkStarting();
-    const v = (env?.ok ? env.value : null) as { w: number; h: number; url: string; title: string } | null;
+    const v = (env?.ok ? env.value : null) as { w: number; h: number; dpr?: number; url: string; title: string } | null;
     const viewport = { w: v?.w || 1280, h: v?.h || 800 };
+    const scale = captureScale(viewport, v?.dpr ?? 1);
     const live = o.live ?? true;
     const id = `${stamp()}-${Math.random().toString(36).slice(2, 6).padEnd(4, '0')}`;
     const dir = join(this.root, id);
@@ -236,13 +251,12 @@ export class Recorder {
       r = {
         id, tabId, dir, live, startedAt: Date.now(), frames: [], actions: [], bytes: 0, lastWritten: 0, pending: null, flushTimer: null, writing: Promise.resolve(),
         limitTimer: setTimeout(() => void this.#finish(tabId, `the ${minutes}-minute limit`).catch(() => {}), minutes * 60_000),
-        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, stopping: null,
+        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, reduced: false, stopping: null,
       };
       this.#active.set(tabId, r);
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
       checkStarting();
-      // CSS pixels: sharp enough to read, small enough to keep minutes of it.
-      await this.#engine.startScreencast(tabId, { format: 'jpeg', quality: live ? 60 : 70, maxWidth: Math.min(viewport.w, 1920), maxHeight: Math.min(viewport.h, 1200) });
+      await this.#screencast(r, scale);
       checkStarting();
       // Chrome sends frames only when the page paints: a still page needs a first one.
       const started = r;
@@ -262,6 +276,10 @@ export class Recorder {
       note: live ? 'Your cursor is in the recording; the Overtake dock and effects are hidden while recording.' : 'The Overtake overlay is hidden while recording; export draws the cursor and clicks.',
       next: 'Do the steps (with browser_report steps for captions), then browser_record stop.',
     };
+  }
+
+  #screencast(r: Rec, scale: number) {
+    return this.#engine.startScreencast(r.tabId, { format: 'jpeg', quality: 75, maxWidth: Math.round(r.viewport.w * scale), maxHeight: Math.round(r.viewport.h * scale) });
   }
 
   status(tabId: number) {
@@ -331,6 +349,11 @@ export class Recorder {
     r.bytes += buf.length;
     r.frames.push({ file, t: Math.max(0, f.receivedAt - r.startedAt), w: f.metadata.deviceWidth, h: f.metadata.deviceHeight });
     r.writing = r.writing.then(() => writeFile(join(r.dir, file), buf, { mode: 0o600 })).catch(() => {});
+    // A page that never stops moving: go on with smaller frames rather than stop early.
+    if (r.scale > 1 && !r.reduced && !r.stopping && r.bytes > MAX_BYTES / 2) {
+      r.reduced = true;
+      void this.#screencast(r, 1).catch(() => {});
+    }
     if (r.bytes > MAX_BYTES) void this.#finish(r.tabId, `the ${MAX_BYTES / 1048576} MB limit`).catch(() => {});
   }
 
@@ -363,7 +386,7 @@ export class Recorder {
         }));
       const tl: Timeline = {
         version: 1, id: r.id, live: r.live, startedAt: r.startedAt, durationMs: endedAt - r.startedAt, stoppedBy: by, url: r.url, title: rep?.title ?? r.title,
-        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, frames: r.frames, actions: r.actions, steps,
+        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, scale: r.scale, frames: r.frames, actions: r.actions, steps,
       };
       await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
       this.#active.delete(tabId);
@@ -404,7 +427,9 @@ export class Recorder {
     const trim = { skipIdle: o.skipIdle ?? true, maxIdleMs: Math.min(Math.max(o.maxIdleMs ?? 1500, 300), 10_000) };
     const template = await readFile(new URL('./recording-player.html', import.meta.url), 'utf8');
     const canvas = frameSize(tl.frames, tl.viewport);
-    const base = { ...tl, canvas, moments: moments(tl), trim };
+    // Drawn at the resolution of the frames, up to what common video players take.
+    const scale = Math.max(1, Math.min(tl.scale ?? 1, MAX_VIDEO_WIDTH / canvas.w));
+    const base = { ...tl, scale, canvas, moments: moments(tl), trim };
     if (format === 'html') {
       const sizes = await Promise.all(tl.frames.map((f) => stat(join(dir, f.file)).then((s) => s.size, () => 0)));
       const total = sizes.reduce((a, b) => a + b, 0);
@@ -435,7 +460,7 @@ export class Recorder {
     const page = join(dir, '.render.html');
     await writeFile(page, playerHtml(template, { ...base, frames: tl.frames.map((f) => ({ ...f, src: f.file })), render: true }), { mode: 0o600 });
     try {
-      const n = await renderVideo(chrome, ffmpeg, page, canvas, fps, ffmpegArgs(format, fps, out));
+      const n = await renderVideo(chrome, ffmpeg, page, canvas, scale, fps, ffmpegArgs(format, fps, out));
       await chmod(out, 0o600);
       const size = (await stat(out)).size;
       return { file: out, megabytes: +(size / 1048576).toFixed(1), seconds: +(n / fps).toFixed(1), frames: n };
@@ -449,7 +474,7 @@ export class Recorder {
 // Video rendering: the player in a headless Chrome (temporary profile, controlled over a pipe,
 // no network port), each output frame captured and piped to ffmpeg.
 
-async function renderVideo(chromePath: string, ffmpegPath: string, page: string, viewport: { w: number; h: number }, fps: number, args: string[]): Promise<number> {
+async function renderVideo(chromePath: string, ffmpegPath: string, page: string, viewport: { w: number; h: number }, scale: number, fps: number, args: string[]): Promise<number> {
   const profile = await mkdtemp(join(tmpdir(), 'overtake-render-'));
   const chrome = spawn(chromePath, [
     '--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
@@ -489,7 +514,7 @@ async function renderVideo(chromePath: string, ffmpegPath: string, page: string,
     const { targetId } = await send<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
     const s = (m: string, p: Record<string, unknown> = {}) => send<Record<string, unknown>>(m, p, sessionId);
-    await s('Emulation.setDeviceMetricsOverride', { width: viewport.w, height: viewport.h, deviceScaleFactor: 1, mobile: false });
+    await s('Emulation.setDeviceMetricsOverride', { width: viewport.w, height: viewport.h, deviceScaleFactor: scale, mobile: false });
     await s('Page.enable');
     await s('Page.navigate', { url: `file://${page}#render` });
     const ev = async (expression: string) => {
@@ -519,7 +544,7 @@ async function renderVideo(chromePath: string, ffmpegPath: string, page: string,
       // The player draws synchronously; it says whether the picture changed since the last call.
       const changed = await ev(`window.__overtake.seek(${(i * 1000) / fps})`);
       if (changed || !last) {
-        const shot = await s('Page.captureScreenshot', { format: 'jpeg', quality: 88, captureBeyondViewport: false }) as { data: string };
+        const shot = await s('Page.captureScreenshot', { format: 'jpeg', quality: 92, captureBeyondViewport: false }) as { data: string };
         last = Buffer.from(shot.data, 'base64');
       }
       if (!sink.write(last)) await new Promise((r) => sink.once('drain', r));

@@ -45,7 +45,8 @@ export interface Permit {
 }
 
 export type OverlayMessage =
-  | { type: 'overtake:state'; state: OverlayState }
+  // paint: the top frame answers once it has painted the new state.
+  | { type: 'overtake:state'; state: OverlayState; paint?: boolean }
   | { type: 'overtake:pass'; pass: boolean; burstId: string; paint?: boolean } // agent burst in progress
   // A native drop, or a revocation. `expect`: the step went out and must have produced a page
   // event (a press, a key down); the answer is 'blocked' when no input reached the document

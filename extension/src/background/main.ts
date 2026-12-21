@@ -2120,13 +2120,17 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     }
 
     case 'record.state': {
-      const { space } = managedTab(agentKey, args.tabId);
+      const { space, tabId } = managedTab(agentKey, args.tabId);
       const mode = args.mode === 'live' || args.mode === 'clean' ? args.mode : null;
       space.recording = mode;
       space.recordingAt = mode && typeof args.startedAt === 'number' ? args.startedAt : undefined;
       pushOverlay(space);
       updateBadge();
       pushUi();
+      // The recording's first frame is the page as last painted: answer once the page has painted
+      // without the dock and effects, or they are in that frame. Sent like the broadcast above
+      // (frames looked up first), so an older state still on its way does not arrive after it.
+      if (mode) await sendAllFramesAcked(tabId, { type: 'overtake:state', state: overlayStateFor(space), paint: true });
       return { recording: mode };
     }
 

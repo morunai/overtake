@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { ffmpegArgs, frameSize, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
+import { captureScale, ffmpegArgs, frameSize, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
 
 test('idle gaps are shortened, and times map both ways', () => {
   const m = timeMap([100, 5100, 5200], 6000, 1000);
@@ -18,6 +18,16 @@ test('idle gaps are shortened, and times map both ways', () => {
   assert.equal(raw.duration, 6000);
   assert.equal(raw.toOut(3000), 3000);
   assert.equal(raw.toIn(4321), 4321);
+});
+
+test('frames are recorded at the pixels of the screen, within a size limit', () => {
+  assert.equal(captureScale({ w: 1280, h: 800 }, 1), 1);
+  assert.equal(captureScale({ w: 1280, h: 800 }, 2), 2);
+  assert.equal(captureScale({ w: 390, h: 844 }, 3), 2, 'at most 2');
+  const big = captureScale({ w: 1920, h: 1080 }, 2);
+  assert.ok(big > 1.3 && big < 1.5, `a large viewport gets less: ${big}`);
+  assert.equal(captureScale({ w: 3840, h: 2160 }, 2), 1, 'never under CSS pixels');
+  assert.equal(captureScale({ w: 1280, h: 800 }, 0.5), 1, 'a zoomed-out page');
 });
 
 test('ffmpeg reads JPEG frames from stdin and writes MP4 or GIF', () => {
