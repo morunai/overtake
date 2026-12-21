@@ -34,7 +34,7 @@ Rules:
 - Work inside a Space you own. Create one per user goal (spaces_create), keep using its spaceId, and close it with spaces_close when finished (user-opened tabs are protected and kept).
 - A TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none of its input reached the page, so retrying is safe, unless the message says "The action ran": then only its waitForText timed out, the action happened, and repeating it would do it twice; check the page instead. INPUT_INTERRUPTED means some of the input reached the page, or may have (the message says what is known): check the page before you act again.
 - INPUT_BLOCKED means Chrome held the input back, most likely because a browser dialog covers the tab, which page screenshots do not show. Hand off so the user closes it. Then retry only if the message says to; when it says earlier input of the action went out first (or may have), check the page and do only what is missing.
-- An alert, confirm, prompt or "Leave site?" that opens is in the result (dialog) or a DIALOG_OPEN or INPUT_INTERRUPTED error. The page answers nothing until browser_dialog answers it; then check the page before you repeat anything.
+- An alert, confirm, prompt or "Leave site?" that opens is in the result (dialog) or the error. The page answers nothing (DIALOG_OPEN) until browser_dialog answers it; then check the page before you repeat anything.
 - SPACE_CLOSED or TAB_CLOSED means the Space or tab is gone. Do not retry on it; tell the user or create a new Space. A tab that closed itself after starting a download says so: get the file with browser_downloads.
 - Choose targets from browser_snapshot (@refs), then act on them. Where a tool takes snapshot: true, pass it when you need to see the page afterwards, instead of a separate browser_snapshot call. On big pages pass root to browser_snapshot. Use screenshots for visual checks and canvas-like pages; read data with browser_evaluate or browser_run.
 - For many steps or repeated flows (test suites, many forms or pages, a multi-step task in a heavy web app), write a script file once and run it with browser_run instead of one tool call per step. Re-run the same file after fixing it.
@@ -449,7 +449,7 @@ server.registerTool('browser_report', {
   description: [
     'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
     'start: begin on this tab with title (and bugId, environment, preconditions, expected, actual). step: call BEFORE doing each step, with step (a short title) and how (what a person does, in plain words, with the details that matter, e.g. "normal reload, not a hard reload"); without how, the report lists your actions. The previous step is closed with its requests (with requestIds) and a screenshot, and returned.',
-    'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step.',
+    'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step; with target too, the report shows the page as it is now with a box around that element, the rest dimmed and your note beside it (in a recording: the box on the page, the note in the column). Use target for the one thing the reader has to see (usually once per report), while it is on screen, and keep that note to one short sentence.',
     'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder, not inside any "." folder under the home folder, ~/Library or the Overtake state folder; default ~/.overtake/reports).',
     'Refer to requests by requestId; never type request details yourself. The report labels your words as yours and the requests and screenshots as captured.',
   ].join(' '),
@@ -467,6 +467,7 @@ server.registerTool('browser_report', {
     step: z.string().max(200).optional().describe('step: the step title, e.g. "Reload the product page".'),
     how: z.string().max(1000).optional().describe('step: what a person does in this step.'),
     expect: z.string().max(500).optional().describe('step: what should happen after it.'),
+    target: z.string().optional().describe('note: the element the note is about (@ref, CSS, "text=..." or "xpath=..."; not coordinates). Scrolls it into view. Not with requestId.'),
     requestId: z.string().optional().describe('note: a requestId from a closed step, browser_report get, an action result or browser_network.'),
     purpose: z.string().max(300).optional().describe('note: what this API does, in a few words.'),
     fields: z.array(field).max(20).optional().describe('note: values compared, expected vs actual.'),
@@ -475,14 +476,14 @@ server.registerTool('browser_report', {
   },
 }, wrap(async (a: {
   tabId: number; action: 'start' | 'step' | 'note' | 'update' | 'get' | 'export'; title?: string; bugId?: string; environment?: string; preconditions?: string[]; expected?: string; actual?: string;
-  attempts?: { reproduced: number; total: number }; hypothesis?: string; step?: string; how?: string; expect?: string; requestId?: string; purpose?: string; fields?: z.infer<typeof field>[]; note?: string; dir?: string;
+  attempts?: { reproduced: number; total: number }; hypothesis?: string; step?: string; how?: string; expect?: string; target?: string; requestId?: string; purpose?: string; fields?: z.infer<typeof field>[]; note?: string; dir?: string;
 }) => {
   const fields = { title: a.title, bugId: a.bugId, environment: a.environment, preconditions: a.preconditions, expected: a.expected, actual: a.actual, attempts: a.attempts, hypothesis: a.hypothesis };
   switch (a.action) {
     case 'start': await engine.spaceOf(a.tabId); return reports.start(a.tabId, fields);
     case 'update': return reports.update(a.tabId, fields);
     case 'step': return reports.step(a.tabId, { title: a.step, how: a.how, expect: a.expect });
-    case 'note': return reports.note(a.tabId, { requestId: a.requestId, purpose: a.purpose, fields: a.fields, note: a.note });
+    case 'note': return reports.note(a.tabId, { target: a.target, requestId: a.requestId, purpose: a.purpose, fields: a.fields, note: a.note });
     case 'get': return reports.get(a.tabId);
     case 'export': return reports.export(a.tabId, a.dir);
   }
@@ -493,10 +494,10 @@ server.registerTool('browser_report', {
 
 server.registerTool('browser_record', {
   description: [
-    'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and in a column beside it the steps and requests of a browser_report on the same tab (start one: without it the column only lists your actions). Never add captions or banners to the page itself.',
+    'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and in a column beside it the steps and requests of a browser_report on the same tab (start one: without it the column only lists your actions). A browser_report note with target puts a box around that element for up to 4 seconds. Never add captions or banners to the page itself.',
     'start: begin on this tab. The Overtake dock and visual effects are hidden while recording. live (default true) keeps your real cursor in the recording; live false hides it too and draws a cursor and clicks at export. smoothScroll (default true): an action on an element out of view scrolls there in a short motion (up to 0.5 s) instead of a jump, so a person can follow; set false when the bug depends on timing or on scroll events. maxMinutes: stops by itself after it (default 5, max 15).',
     'stop: end it; returns the recording id. status: frames and size so far.',
-    'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; frames up to 60 MB are embedded (one file to share), above that the page reads the frames/ folder next to it (selfContained false: share the whole folder); mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs. sidebar (default true): the column of steps; set false only when the user wants the page alone (a product demo, their own subtitles). It is applied at export, so one recording can be exported both ways. credits (default true, html): a small line at the bottom that says what was captured and what you wrote; set false only when the user asks.',
+    'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; frames up to 60 MB are embedded (one file to share), above that the page reads the frames/ folder next to it (selfContained false: share the whole folder); mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs. sidebar (default true): the column of steps, and the boxes of notes with target; set false only when the user wants the page alone (a product demo, their own subtitles). It is applied at export, so one recording can be exported both ways. credits (default true, html): a small line at the bottom that says what was captured and what you wrote; set false only when the user asks.',
     'Recordings are kept 7 days in ~/.overtake/recordings. Page content in the frames is not masked: record test accounts.',
   ].join(' '),
   inputSchema: {
@@ -509,7 +510,7 @@ server.registerTool('browser_record', {
     format: z.enum(['html', 'mp4', 'gif']).optional(),
     skipIdle: z.boolean().optional(),
     maxIdleMs: z.number().int().min(300).max(10000).optional(),
-    sidebar: z.boolean().optional().describe('export: the column of steps beside the page (default true).'),
+    sidebar: z.boolean().optional().describe('export: the column of steps beside the page, and the boxes of notes with target (default true).'),
     credits: z.boolean().optional().describe('export html: the line that says what was captured and what the agent wrote (default true).'),
   },
 }, wrap(async (a: { tabId?: number; action: 'start' | 'stop' | 'status' | 'export'; live?: boolean; maxMinutes?: number; smoothScroll?: boolean; recording?: string; format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number; sidebar?: boolean; credits?: boolean }) => {

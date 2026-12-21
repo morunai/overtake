@@ -132,6 +132,12 @@ interface TabState {
   /** A new debugger session started (without the emulation) while the agent did not have
    *  control, a pause included: apply the emulation again when it has. */
   reapplyOnControl: boolean;
+  /** Commands that change the emulation, sent and not answered yet: `emulation` is behind them. */
+  emulating: number;
+  /** Where the page's view would not take the emulated size (see #holdMisfit): not tried again. */
+  unfit: { cast: Json; metrics: Json; navAt: number } | null;
+  /** The recording's screencast was stopped to start it again, but the start was refused. */
+  castStopped: boolean;
 }
 
 /** The commands of an emulation the extension lifts while the human has control, in the order
@@ -252,6 +258,15 @@ const PROBE_MS = 1000;
 
 function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/** Width and height of a JPEG, from its frame header; null when it is not in the first bytes. */
+export function jpegSize(base64: string): { w: number; h: number } | null {
+  const b = Buffer.from(base64.slice(0, 8192), 'base64');
+  for (let i = 2; i + 9 <= b.length && b[i] === 0xff; i += 2 + b.readUInt16BE(i + 2)) {
+    if (b[i + 1] >= 0xc0 && b[i + 1] <= 0xc2) return { w: b.readUInt16BE(i + 7), h: b.readUInt16BE(i + 5) };
+  }
+  return null;
 }
 
 function globToRegExp(glob: string): RegExp {
@@ -754,7 +769,7 @@ export class Engine {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
         contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
-        emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false,
+        emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false, emulating: 0, unfit: null, castStopped: false,
       };
       this.#tabs.set(tabId, t);
     }
@@ -833,8 +848,130 @@ export class Engine {
   }
 
   async stopScreencast(tabId: number) {
+    this.#misfits.delete(tabId);
     if (!this.#screencasts.delete(tabId)) return;
     await this.cdp(tabId, 'Page.stopScreencast').catch(() => {});
+  }
+
+  #deliverFrame(f: ScreencastFrame) {
+    for (const fn of this.#frameListeners) {
+      try {
+        fn(f);
+      } catch {
+        /* a listener must not break event handling */
+      }
+    }
+  }
+
+  /** The latest frame of a tab whose view has the wrong size, while that is being put right. `late`:
+   *  that takes too long, and the frames are no longer held back. */
+  #misfits = new Map<number, { frame: ScreencastFrame; late: boolean }>();
+
+  /** The emulated device's size, and the screen's pixel ratio under it; null without one. */
+  emulatedView(tabId: number): { w: number; h: number; screenDpr: number | null } | null {
+    const t = this.#tabs.get(tabId);
+    const m = t?.emulation?.get(METRICS) as { width?: number; height?: number; scale?: number } | undefined;
+    return t && m?.width && m.height && (m.scale ?? 1) === 1 ? { w: m.width, h: m.height, screenDpr: t.screenDpr } : null;
+  }
+
+  #fits(f: ScreencastFrame): boolean {
+    const v = this.emulatedView(f.tabId);
+    if (!v) return true;
+    if (Math.abs(f.metadata.deviceWidth - v.w) > 1 || Math.abs(f.metadata.deviceHeight - v.h) > 1) return false;
+    // Right after the change the image can still be the window's, with the new size beside it, or
+    // the page shrunk to the window's height.
+    const img = jpegSize(f.data);
+    if (!img) return true;
+    const cast = this.#screencasts.get(f.tabId) as { maxWidth?: number; maxHeight?: number } | undefined;
+    const full = v.h * Math.min(1, v.screenDpr ?? 1, (cast?.maxWidth ?? v.w) / v.w, (cast?.maxHeight ?? v.h) / v.h);
+    return Math.abs((img.w * v.h) / (img.h * v.w) - 1) < 0.05 && img.h > full * 0.95;
+  }
+
+  /** Chrome gives the page's view the emulated device's size when the metrics are set, but the
+   *  window's size again with a new document or a new window layout (its debugging bar). The page
+   *  does not notice; a frame is then the whole window with the page in a corner, cut at the
+   *  window's height. Such a frame is held back (true) while the same metrics are sent again. */
+  #holdMisfit(f: ScreencastFrame): boolean {
+    const t = this.#tabs.get(f.tabId);
+    const cast = this.#screencasts.get(f.tabId);
+    const fits = this.#fits(f);
+    if (t && fits) t.unfit = null;
+    // Without control it is not held either: a command of #refit may wait in the queue of a pause.
+    if (!t || !cast || fits || !this.#mayRefit(t)) {
+      this.#misfits.delete(f.tabId);
+      return false;
+    }
+    const held = this.#misfits.get(f.tabId);
+    if (held) {
+      held.frame = f;
+      return !held.late;
+    }
+    const u = t.unfit;
+    if (u && u.cast === cast && u.metrics === t.emulation?.get(METRICS) && u.navAt === t.lastNavAt) return false;
+    void this.#refit(t, cast, f);
+    return true;
+  }
+
+  /** Whether the metrics may be sent again now: only while the agent drives the page. */
+  #mayRefit(t: TabState): boolean {
+    const spaceId = this.#tabSpace.get(t.tabId);
+    const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
+    return this.#tabs.get(t.tabId) === t && t.enabled && !t.dialog && !t.paused && s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey;
+  }
+
+  /** Send the metrics until a frame of the right size comes, for about 1.5 s: the window may
+   *  still be changing its layout. A still page may send no frame of its new size, so the
+   *  screencast is started again too: that sends one. */
+  async #refit(t: TabState, cast: Json, frame: ScreencastFrame) {
+    const held = { frame, late: false };
+    this.#misfits.set(t.tabId, held);
+    // The commands can wait behind a long one (a script of several seconds): nothing is held back
+    // for longer than the tries take without that. They go on once it is done.
+    const limit = setTimeout(() => {
+      if (this.#misfits.get(t.tabId) !== held) return;
+      held.late = true;
+      this.#deliverFrame(held.frame);
+    }, 1500);
+    // Checked before every command. Not held any more: a right-sized frame came, or the recording,
+    // the tab or the connection ended.
+    const wanted = () => this.#misfits.get(t.tabId) === held && this.#screencasts.get(t.tabId) === cast && this.#mayRefit(t) && !this.#fits(held.frame);
+    for (let left = 12; wanted(); left--) {
+      const metrics = t.emulation!.get(METRICS)!;
+      if (!left) {
+        t.unfit = { cast, metrics, navAt: t.lastNavAt };
+        break;
+      }
+      // While a change of the emulation is on its way, the remembered metrics could undo it.
+      if (!t.emulating) await this.cdp(t.tabId, METRICS, metrics).catch(() => {});
+      if (left < 12 && wanted()) {
+        // Sent together, so that no other command comes between them. The human can: the start is
+        // then refused, and made up for when the agent has control again.
+        const stopped = this.cdp(t.tabId, 'Page.stopScreencast').then(() => true, () => false);
+        await this.cdp(t.tabId, 'Page.startScreencast', cast).catch(async () => { t.castStopped = await stopped; });
+      }
+      await sleep(120);
+    }
+    clearTimeout(limit);
+    if (this.#misfits.get(t.tabId) !== held) return;
+    this.#releaseMisfit(t.tabId);
+  }
+
+  /** Hand on a held frame as it is: better than none. */
+  #releaseMisfit(tabId: number) {
+    const held = this.takeMisfit(tabId);
+    if (held) this.#deliverFrame(held);
+  }
+
+  /** Whether a frame is held back (it is handed on in the end if no better one comes). */
+  holdsFrame(tabId: number): boolean {
+    return this.#misfits.get(tabId)?.late === false;
+  }
+
+  /** The held frame of a recording that ends now, if any; the view is left as it is. */
+  takeMisfit(tabId: number): ScreencastFrame | null {
+    const held = this.#misfits.get(tabId);
+    this.#misfits.delete(tabId);
+    return held && !held.late ? held.frame : null;
   }
 
   /** Tell the extension a recording runs on this tab: the dock and effects hide, and clean also
@@ -857,6 +994,14 @@ export class Engine {
   wantsSmoothScroll: (tabId: number) => boolean = () => false;
   /** The page is about to scroll, for at most ms (the recorder then keeps more frames). */
   onMotion: (tabId: number, ms: number) => void = () => {};
+  /** The element a note points at moved while its picture was taken: a recording must show where it
+   *  ended up, although the overlay is hidden in those frames. */
+  onMarkMoved: (tabId: number) => void = () => {};
+  /** Whether a navigation event is of the page itself, not of a frame in it. */
+  isPageNavigation(e: { tabId: number; sessionId?: string; params?: unknown }): boolean {
+    const p = e.params as { frame?: { id?: string }; frameId?: string } | undefined;
+    return !e.sessionId && (p?.frame?.id ?? p?.frameId) === this.#tabs.get(e.tabId)?.mainFrameId;
+  }
 
   /** A person-readable name for an action's target: role and name for a ref (without the ref
    *  number); for a selector, when wanted, the element's role and visible name. Never throws. */
@@ -929,6 +1074,11 @@ export class Engine {
             const t = this.#tabs.get(tab.tabId);
             if (t?.intercepts.length) void this.#applyFetch(t).catch(() => {});
             if (t?.emulation && (back || t.reapplyOnControl)) this.#reapplyEmulation(t, e.space.spaceId);
+            if (t?.castStopped) {
+              t.castStopped = false;
+              const cast = this.#screencasts.get(tab.tabId);
+              if (cast) void this.cdp(tab.tabId, 'Page.startScreencast', cast).catch(() => {});
+            }
           }
         }
         for (const w of this.#controlWaiters) w();
@@ -972,6 +1122,7 @@ export class Engine {
           t.childContexts.clear();
           if (e.type === 'tab-closed') this.#tabs.delete(e.tabId);
         }
+        this.#releaseMisfit(e.tabId);
         if (e.type === 'tab-closed') this.#screencasts.delete(e.tabId);
         if (e.type === 'debugger-attached' && t?.emulation) {
           // A new debugger session starts without the emulation: apply it again while the agent
@@ -1000,6 +1151,7 @@ export class Engine {
       case 'extension':
         if (!e.connected) {
           this.#disconnectGeneration++;
+          for (const tabId of [...this.#misfits.keys()]) this.#releaseMisfit(tabId);
           // Chrome can reuse tab ids on the next run. No refs, sessions, captured
           // data or interception rules may carry over to a different page.
           this.#tabs.clear();
@@ -1016,13 +1168,8 @@ export class Engine {
         if (e.method === 'Page.screencastFrame') {
           if (!e.sessionId) {
             const p = e.params as { data: string; metadata: ScreencastFrame['metadata'] };
-            for (const fn of this.#frameListeners) {
-              try {
-                fn({ tabId: e.tabId, data: p.data, metadata: p.metadata, receivedAt: Date.now() });
-              } catch {
-                /* a listener must not break event handling */
-              }
-            }
+            const f = { tabId: e.tabId, data: p.data, metadata: p.metadata, receivedAt: Date.now() };
+            if (!this.#holdMisfit(f)) this.#deliverFrame(f);
           }
           return;
         }
@@ -3333,6 +3480,69 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Screenshots
 
+  /** An element's box in the view, cut to the frames around it (scrolls it into view). framed: it
+   *  is in a frame. */
+  async #boxOf(t: TabState, node: RefTarget & { objectId?: string }): Promise<{ x: number; y: number; right: number; bottom: number; framed: boolean }> {
+    const tabId = t.tabId;
+    await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, node.sessionId).catch(() => {});
+    const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: node.backendNodeId }, node.sessionId);
+    let pts = q.quads.flat(); // one quad, or one per line of a link that wraps
+    if (!pts.length) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element has no visible box.');
+    if (node.sessionId && node.ownerBackendNodeId !== undefined) pts = await this.#frameToRoot(tabId, node.sessionId, node.ownerBackendNodeId, pts);
+    const xs = pts.filter((_, i) => i % 2 === 0), ys = pts.filter((_, i) => i % 2 === 1);
+    let box = { x: Math.min(...xs), y: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
+    // An element in a frame is cut to that frame's viewport, so the capture never shows the
+    // page around the frame (the element can be larger than its frame).
+    const inFrame = await this.#frameClip(tabId, node);
+    if (inFrame) {
+      if (inFrame.length < 4) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
+      const [u0, v0, u1, v1] = inFrame;
+      const bw = box.right - box.x, bh = box.bottom - box.y;
+      box = { x: box.x + u0 * bw, y: box.y + v0 * bh, right: box.x + u1 * bw, bottom: box.y + v1 * bh };
+    }
+    // Frames the element's document cannot see (another origin): cut to each enclosing
+    // <iframe> found through CDP.
+    const fid = node.frameId ?? (node.sessionId ? t.children.get(node.sessionId)?.targetId : undefined);
+    if (fid) {
+      for (const o of await this.#frameOwners(t, fid, node.sessionId)) {
+        const ob = await this.#ownerBox(t, o);
+        if (!ob) continue;
+        box = { x: Math.max(box.x, ob.x), y: Math.max(box.y, ob.y), right: Math.min(box.right, ob.right), bottom: Math.min(box.bottom, ob.bottom) };
+      }
+      if (box.right <= box.x || box.bottom <= box.y) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
+    }
+    return { ...box, framed: !!inFrame || !!fid };
+  }
+
+  /** A screenshot of the view, and the same one with a box around an element, the rest dimmed and
+   *  `text` beside it (`marked`; absent when it could not be drawn). The element's box is read
+   *  before and after the capture: a box that moved in between would point at something else. */
+  async markedShot(tabId: number, target: string, text: string) {
+    return this.action(tabId, async (t) => {
+      const r = await this.#resolve(t, target);
+      if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The target of a note must be an element, not coordinates.');
+      const element = await this.#named(t, r);
+      if (this.wantsSmoothScroll(tabId)) await this.#glideTo(tabId, r.node);
+      const tries: { last: boolean; hiddenFrom?: number } = { last: false };
+      let b = await this.#boxOf(t, r.node);
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        const mark = { x: b.x, y: b.y, w: b.right - b.x, h: b.bottom - b.y, text };
+        const shot = await this.#screenshotOnce(tabId, t, { mark }, tries);
+        const at = Date.now(); // before the check: whatever moves the element from here on is later
+        const now = await this.#boxOf(t, r.node);
+        const held = ([['x', b.x], ['y', b.y], ['right', b.right], ['bottom', b.bottom]] as const).every(([k, v]) => Math.abs(now[k] - v) <= 1);
+        if (shot && held) {
+          const v = shot.viewport;
+          if (mark.w < 1 || mark.h < 1 || b.right <= 0 || b.bottom <= 0 || b.x >= v.width || b.y >= v.height) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${r.desc} is not in view, so nothing can point at it. Leave out target.`);
+          return { element, box: { x: mark.x, y: mark.y, w: mark.w, h: mark.h }, framed: b.framed, at, data: shot.data!, marked: shot.marked };
+        }
+        this.onMarkMoved(tabId);
+        b = now;
+      }
+      throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${r.desc} keeps moving, so a box around it could end up on something else. Try again once the page is still, or leave out target.`);
+    });
+  }
+
   async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }) {
     return this.action(tabId, async (t) => {
       // The view's size is read before the capture. A window that changes size in between (the
@@ -3350,7 +3560,7 @@ export class Engine {
 
   /** One try: null when the window changed size during it and another try follows. `hiddenFrom`
    *  keeps when the first try hid the overlay, so a recording leaves out the frames of them all. */
-  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }, tries: { last: boolean; hiddenFrom?: number }) {
+  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; mark?: { x: number; y: number; w: number; h: number; text: string } }, tries: { last: boolean; hiddenFrom?: number }) {
     // Refused before the capture, so a bad path costs nothing; the write checks again.
     if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
     const format = opts.format || 'png';
@@ -3360,33 +3570,7 @@ export class Engine {
     if (opts.target) {
       const r = await this.#resolve(t, opts.target);
       if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Screenshot target must be an element, not coordinates.');
-      await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: r.node.backendNodeId }, r.node.sessionId).catch(() => {});
-      const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: r.node.backendNodeId }, r.node.sessionId);
-      let quad = q.quads[0];
-      if (r.node.sessionId && r.node.ownerBackendNodeId !== undefined) quad = await this.#frameToRoot(tabId, r.node.sessionId, r.node.ownerBackendNodeId, quad);
-      const xs = [quad[0], quad[2], quad[4], quad[6]];
-      const ys = [quad[1], quad[3], quad[5], quad[7]];
-      let box = { x: Math.min(...xs), y: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
-      // An element in a frame is cut to that frame's viewport, so the capture never shows the
-      // page around the frame (the element can be larger than its frame).
-      const inFrame = await this.#frameClip(tabId, r.node);
-      if (inFrame) {
-        if (inFrame.length < 4) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
-        const [u0, v0, u1, v1] = inFrame;
-        const bw = box.right - box.x, bh = box.bottom - box.y;
-        box = { x: box.x + u0 * bw, y: box.y + v0 * bh, right: box.x + u1 * bw, bottom: box.y + v1 * bh };
-      }
-      // Frames the element's document cannot see (another origin): cut to each enclosing
-      // <iframe> found through CDP.
-      const fid = r.node.frameId ?? (r.node.sessionId ? t.children.get(r.node.sessionId)?.targetId : undefined);
-      if (fid) {
-        for (const o of await this.#frameOwners(t, fid, r.node.sessionId)) {
-          const ob = await this.#ownerBox(t, o);
-          if (!ob) continue;
-          box = { x: Math.max(box.x, ob.x), y: Math.max(box.y, ob.y), right: Math.min(box.right, ob.right), bottom: Math.min(box.bottom, ob.bottom) };
-        }
-        if (box.right <= box.x || box.bottom <= box.y) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
-      }
+      const box = await this.#boxOf(t, r.node);
       const vp = (await this.cdp<{ cssVisualViewport: { pageX: number; pageY: number } }>(tabId, 'Page.getLayoutMetrics')).cssVisualViewport;
       clip = { x: box.x + vp.pageX, y: box.y + vp.pageY, width: box.right - box.x, height: box.bottom - box.y };
       params.captureBeyondViewport = true;
@@ -3435,13 +3619,15 @@ export class Engine {
       clip = viewport;
     } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
     const from = (tries.hiddenFrom ??= Date.now());
-    let r: { data: string; rescaled?: boolean };
+    // Image pixels per CSS pixel: 1 unless hiDpi or pinched.
+    const scale = rescale || cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000;
+    let r: { data: string; rescaled?: boolean; marked?: string };
     try {
       // The image's size in CSS pixels is the view's (innerWidth x innerHeight). The page reports
       // those rounded down, while the device pixels times the factor can end in a fraction (719
       // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
       const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
-      r = await this.client.request<{ data: string; rescaled?: boolean }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}) }, 60_000);
+      r = await this.client.request<{ data: string; rescaled?: boolean; marked?: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}), ...(opts.mark ? { mark: { ...opts.mark, scale } } : {}) }, 60_000);
     } finally {
       if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
     }
@@ -3459,7 +3645,9 @@ export class Engine {
     // Nothing is saved for an image that is taken again.
     if (!viewportHeld && !tries.last) return null;
     let savedTo: string | undefined;
-    if (opts.path || bytes.length > 4_500_000) {
+    // A marked picture goes into a report's files, not to the agent: no size limit.
+    const large = bytes.length > 4_500_000 && !opts.mark;
+    if (opts.path || large) {
       if (opts.path && isAbsolute(opts.path)) {
         writeHostFile(opts.path, bytes, !!opts.overwrite);
         savedTo = opts.path;
@@ -3468,7 +3656,8 @@ export class Engine {
       }
     }
     return {
-      data: bytes.length <= 4_500_000 ? r.data : undefined,
+      data: large ? undefined : r.data,
+      ...(r.marked ? { marked: r.marked } : {}),
       mimeType: `image/${format}`,
       bytes: bytes.length,
       savedTo,
@@ -3476,8 +3665,8 @@ export class Engine {
       contentSize: m.cssContentSize,
       clip,
       fullPage: !!opts.fullPage,
-      // Image pixels per CSS pixel: 1 unless hiDpi (or an extension too old to scale it).
-      scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000,
+      // Not scaled by an extension too old for it.
+      scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : scale,
       ...(viewportHeld ? {} : { note: 'The window kept changing size during the capture, so the image may not match the viewport given here. Take it again once the window is still.' }),
     };
   }
@@ -3751,8 +3940,7 @@ export class Engine {
   async emulate(tabId: number, opts: { device?: string; width?: number; height?: number; deviceScaleFactor?: number; mobile?: boolean; userAgent?: string; touch?: boolean; colorScheme?: 'light' | 'dark'; offline?: boolean; reset?: boolean }) {
     return this.action(tabId, async (t) => {
       if (opts.reset) {
-        await this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride');
-        t.emulation = null;
+        await this.#changingEmulation(t, () => this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride').then(() => { t.emulation = null; }));
         await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
@@ -3774,8 +3962,7 @@ export class Engine {
       // Each setting is remembered once Chrome took it: one it refused (a negative width, say)
       // must not replace what is on the page when the emulation is applied again.
       const set = async (method: string, params: Json) => {
-        await this.cdp(tabId, method, params);
-        this.#rememberEmulation(t, method, params);
+        await this.#changingEmulation(t, () => this.cdp(tabId, method, params).then(() => this.#rememberEmulation(t, method, params)));
       };
       const applied: Json = {};
       if (metrics) {
@@ -3818,6 +4005,15 @@ export class Engine {
     });
   }
 
+  async #changingEmulation<T>(t: TabState, change: () => Promise<T>): Promise<T> {
+    t.emulating++;
+    try {
+      return await change();
+    } finally {
+      t.emulating--;
+    }
+  }
+
   /** Chrome took `params` for an emulation command on the tab's own session. */
   #rememberEmulation(t: TabState, method: string, params: Json) {
     method = EMULATION_ALIASES[method] ?? method;
@@ -3841,9 +4037,13 @@ export class Engine {
     const own = !sessionId && (method === 'Emulation.clearDeviceMetricsOverride' || EMULATION_METHODS.includes(EMULATION_ALIASES[method] ?? method));
     const t = own ? this.#tab(tabId) : undefined;
     if (t && method === METRICS) await this.#measureScreen(t);
-    const r = await this.client.request('cdp', { tabId, method, params, ...(sessionId ? { sessionId } : {}) });
-    if (t) this.#rememberEmulation(t, method, params);
-    return r;
+    const send = () => this.client.request('cdp', { tabId, method, params, ...(sessionId ? { sessionId } : {}) });
+    if (!t) return send();
+    return this.#changingEmulation(t, async () => {
+      const r = await send();
+      this.#rememberEmulation(t, method, params);
+      return r;
+    });
   }
 
   /** The screen's device pixel ratio for a tab that is not emulated: the page's ratio without

@@ -43,12 +43,20 @@ export interface KeyDetail {
 
 export interface RequestNote { requestId: string; purpose?: string; fields?: Field[]; note?: string }
 
+/** The element a note points at: its box in the view (CSS pixels) when the note was made, whether
+ *  it is in a frame, and the view then, as captured and with the box and the note's text drawn on it
+ *  (see markedShot). */
+export interface Mark { note: string; element: string; box: { x: number; y: number; w: number; h: number }; framed?: boolean; at: number; plain: Buffer; marked?: Buffer }
+/** File names in an exported report. */
+interface MarkFiles { picture: string; plain?: string }
+
 export interface Step {
   n: number;
   title: string;
   how?: string;
   expect?: string;
   notes: string[];
+  marks?: Mark[];
   startedAt: number;
   endedAt?: number;
   actions: ActionEvent[];
@@ -92,6 +100,7 @@ export interface PanelReport {
 
 const MAX_STEPS = 60;
 const MAX_ACTIONS = 200;
+const MAX_MARKS = 20; // each holds two pictures until the export
 const MAX_DETAILS_PER_STEP = 5;
 const BODY_LIMIT = 3000;
 
@@ -303,7 +312,7 @@ export function panelReport(r: Report, openRows: (s: Step) => ReqRow[]): PanelRe
   };
 }
 
-export function renderMarkdown(r: Report, shots: Map<number, string>): string {
+export function renderMarkdown(r: Report, shots: Map<number, string>, markFiles = new Map<Mark, MarkFiles>()): string {
   const base = r.auto.url;
   const L: string[] = [];
   L.push(`# ${r.bugId ? `${r.bugId} · ` : ''}${r.title}`, '');
@@ -324,9 +333,15 @@ export function renderMarkdown(r: Report, shots: Map<number, string>): string {
     const how = s.how ? [s.how] : instructions(s.actions).map((h) => `- ${h}`);
     if (how.length) blocks.push(how.join('\n'));
     if (s.expect) blocks.push(`Expect: ${s.expect}`);
-    for (const n of s.notes) blocks.push(`> Note: ${n}`);
+    const marks = [...(s.marks ?? [])];
+    for (const n of s.notes) {
+      blocks.push(`> Note: ${n}`);
+      const f = marks[0]?.note === n ? markFiles.get(marks.shift()!) : undefined;
+      if (f) blocks.push(`![Step ${s.n}, what the note points at](${f.picture})${f.plain ? `\n\n[The same picture without the mark](${f.plain})` : ''}`);
+    }
     const shot = shots.get(s.n);
-    if (shot) blocks.push(`![After step ${s.n}](${shot})`);
+    // The step ended on the very picture a note is drawn on: it is shown above.
+    if (shot && ![...markFiles.values()].some((f) => f.plain === shot || f.picture === shot)) blocks.push(`![After step ${s.n}](${shot})`);
     if (s.requests.length) {
       blocks.push(['| Request | Status | Time | What it does |', '|---|---|---|---|', ...foldRepeats(s.requests, (q) => r.notes.has(q.requestId)).map(({ row: q, repeats }) => {
         const purpose = purposeOf(q) ?? '';
@@ -615,12 +630,14 @@ export class Reports {
     });
   }
 
-  async note(tabId: number, o: { requestId?: string; purpose?: string; fields?: Field[]; note?: string }) {
+  async note(tabId: number, o: { target?: string; requestId?: string; purpose?: string; fields?: Field[]; note?: string }) {
     const r = this.#open(tabId);
+    if (o.target !== undefined && o.requestId) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Give target (an element) or requestId (a request), not both.');
     if (!o.requestId) {
       const s = r.steps.at(-1);
       if (!s) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'A note without requestId goes on the current step; add a step first.');
       if (!o.note) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Give note (text), or a requestId to note a request.');
+      if (o.target !== undefined) return this.#mark(r, s, o.target, o.note);
       s.notes.push(o.note);
       this.#push(tabId);
       return { noted: `step ${s.n}` };
@@ -648,6 +665,22 @@ export class Reports {
     return { noted: `${q.method} ${shortUrl(q.url, r.auto.url)}`, status: statusText(q, r.auto.url) };
   }
 
+  /** A note that points at an element. Nothing is added when the element cannot be marked. */
+  async #mark(r: Report, s: Step, target: string, note: string) {
+    const check = () => {
+      if (this.#open(r.tabId) !== r) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The report was replaced while the note was pending.');
+      if (s.endedAt || r.steps.at(-1) !== s) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Step ${s.n} is closed; a note with target goes on an open step. Add a step first, or leave out target.`);
+      if (r.steps.reduce((n, x) => n + (x.marks?.length ?? 0), 0) >= MAX_MARKS) throw new OvertakeError(ErrorCode.BAD_REQUEST, `A report holds at most ${MAX_MARKS} notes with target.`);
+    };
+    check();
+    const m = await this.#engine.markedShot(r.tabId, target, note);
+    check();
+    s.notes.push(note);
+    (s.marks ??= []).push({ note, element: m.element, box: m.box, framed: m.framed, at: m.at, plain: Buffer.from(m.data, 'base64'), ...(m.marked ? { marked: Buffer.from(m.marked, 'base64') } : {}) });
+    this.#push(r.tabId);
+    return { noted: `step ${s.n}`, pointsAt: m.element, ...(m.marked ? {} : { warning: 'The box could not be drawn on the picture (the extension may be older than this server); the report shows the picture without it.' }) };
+  }
+
   /** The report's steps with their times and requests, for a recording of the same tab (the
    *  open step's requests so far). Null without a report. */
   timeline(tabId: number) {
@@ -661,6 +694,7 @@ export class Reports {
         const rows = s.endedAt ? s.requests : this.#engine.requestEntries(tabId).filter((e) => e.startedAt >= s.startedAt && isRelevant(e)).map(rowOf);
         return {
           n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, startedAt: s.startedAt, endedAt: s.endedAt,
+          marks: (s.marks ?? []).map(({ note, box, framed, at }) => ({ note, box, framed, at })),
           requests: rows.map((q) => ({ request: `${q.method} ${shortUrl(q.url, r.auto.url, 80)}`, status: statusText(q, r.auto.url), purpose: purposeOf(q), startedAt: q.startedAt, ms: q.ms, failed: !!q.failed || (q.status ?? 0) >= 400 })),
         };
       }),
@@ -693,18 +727,26 @@ export class Reports {
     const folder = join(dir ?? join(overtakeHome(), 'reports'), `${stamp()}-${slug(r.bugId ? `${r.bugId} ${r.title}` : r.title)}`);
     await mkdir(folder, { recursive: true, mode: 0o700 });
     const shots = new Map<number, string>();
+    const markFiles = new Map<Mark, MarkFiles>();
     const files: string[] = [];
-    for (const s of r.steps) {
-      if (!s.screenshot) continue;
-      const name = `step-${s.n}.png`;
-      await writeFile(join(folder, name), s.screenshot, { mode: 0o600 });
-      shots.set(s.n, name);
+    const save = async (name: string, png: Buffer) => {
+      await writeFile(join(folder, name), png, { mode: 0o600 });
       files.push(name);
+      return name;
+    };
+    for (const s of r.steps) {
+      if (s.screenshot) shots.set(s.n, await save(`step-${s.n}.png`, s.screenshot));
+      for (const [i, m] of (s.marks ?? []).entries()) {
+        const name = `step-${s.n}-mark-${i + 1}`;
+        // The step's own picture is the unmarked one, unless the page changed after the note.
+        const plain = s.screenshot?.equals(m.plain) ? shots.get(s.n)! : await save(`${name}-plain.png`, m.plain);
+        markFiles.set(m, m.marked ? { picture: await save(`${name}.png`, m.marked), plain } : { picture: plain });
+      }
     }
-    await writeFile(join(folder, 'report.md'), renderMarkdown(r, shots), { mode: 0o600 });
+    await writeFile(join(folder, 'report.md'), renderMarkdown(r, shots, markFiles), { mode: 0o600 });
     const json = {
       title: r.title, bugId: r.bugId, environment: r.environment, auto: r.auto, preconditions: r.preconditions, expected: r.expected, actual: r.actual, attempts: r.attempts, hypothesis: r.hypothesis,
-      steps: r.steps.map((s) => ({ n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, startedAt: s.startedAt, endedAt: s.endedAt, actions: s.actions.map(({ tabId: _t, ...a }) => ({ ...a, says: describeAction(a as ActionEvent) })), requests: s.requests, others: s.others, screenshot: shots.get(s.n) })),
+      steps: r.steps.map((s) => ({ n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, ...(s.marks ? { marks: s.marks.map((m) => ({ note: m.note, element: m.element, box: m.box, at: m.at, ...markFiles.get(m) })) } : {}), startedAt: s.startedAt, endedAt: s.endedAt, actions: s.actions.map(({ tabId: _t, ...a }) => ({ ...a, says: describeAction(a as ActionEvent) })), requests: s.requests, others: s.others, screenshot: shots.get(s.n) })),
       keyRequests: keyRequests(r).map((id) => ({ ...(r.rows.get(id) ?? r.steps.flatMap((s) => s.requests).find((x) => x.requestId === id)), note: r.notes.get(id), detail: r.details.get(id) })),
     };
     await writeFile(join(folder, 'report.json'), JSON.stringify(json, null, 2), { mode: 0o600 });

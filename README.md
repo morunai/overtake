@@ -287,9 +287,11 @@ make a repro report for QC"*. It calls `browser_report` as it goes:
    styles are only counted) and takes a screenshot when the step ends. Inside `browser_run`,
    scripts mark steps with `step(title, { how })`.
 3. `note` on the key requests, by `requestId`: what the API does, and fields compared as
-   expected vs actual.
+   expected vs actual. A `note` with a `target` points at an element of the page: the report gets
+   a picture with a box around it, the rest dimmed and the note beside it.
 4. `export` writes `report.md`, `report.json` and one PNG per step to
-   `~/.overtake/reports/<time>-<title>/` (or a folder you choose).
+   `~/.overtake/reports/<time>-<title>/` (or a folder you choose). A picture with a box is a file
+   of its own (`step-2-mark-1.png`); the original is kept next to it.
 
 The report keeps facts and claims apart. Requests, statuses, timings and screenshots come from
 Overtake's capture; the agent refers to requests by id and never types them. The step text, API
@@ -314,10 +316,17 @@ To show the bug instead of describing it, the agent records the page with `brows
 - **Scrolling you can follow.** While recording, an action on an element out of view scrolls there
   in a short motion instead of a jump. `smoothScroll: false` turns it off, for bugs that depend
   on timing. Without a recording nothing changes.
+- **Phones too.** Under `browser_emulate` the recording is the device's screen, whole and at your
+  screen's density, not the browser window around it.
 - **Steps beside the page.** With a `browser_report` on the same tab, a column to the right shows
   the bug, the numbered steps with the current one marked, and that step's requests with their
-  status and what each API does. Nothing is drawn over the page. Without a report, the column
-  lists the agent's actions. `sidebar: false` at export leaves the page alone.
+  status and what each API does. Without a report, the column lists the agent's actions.
+- **A box on what matters.** A `note` with a `target` (see [Repro reports](#repro-reports)) puts a
+  box around that element and dims the rest of the page, for up to 4 seconds: it ends earlier when
+  the step ends, the page scrolls or navigates, or the agent acts elsewhere. For an element in a
+  frame it also ends when a frame navigates. The note itself is highlighted in the column. Nothing
+  else is drawn over the page, and the frames are recorded without the box; it is added at export.
+- **The page alone.** `sidebar: false` at export leaves out the column and the boxes.
 - **Export.** `html` (the default) writes `recording.html`, a player with the steps beside the
   video, a scrubber with step marks, speeds, a "skip idle time" switch that shortens long waits,
   and a button that saves a WebM. It needs nothing installed. `mp4` and `gif` need

@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Harness, SITE, type Agent } from './harness.ts';
 import { findExecutable } from '../../mcp/recorder.ts';
+import { jpegSize } from '../../mcp/engine.ts';
 
 const h = new Harness();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -175,6 +176,32 @@ test('while recording, a covered element is scrolled to the middle in a motion t
   }
 });
 
+test('a note with a target is a box in the recording, until the page scrolls', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_evaluate', { tabId, expression: `document.body.insertAdjacentHTML('beforeend', '<div style="height:2500px"></div><button id="low">Low</button><div style="height:900px"></div>'); true` });
+  await A.call('browser_report', { tabId, action: 'start', title: 'Marked' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  await A.call('browser_report', { tabId, action: 'step', step: 'Look at the button' });
+  await A.call('browser_report', { tabId, action: 'note', target: '#low', note: 'This one' });
+  const at = (await A.call('browser_evaluate', { tabId, expression: '(() => { const r = low.getBoundingClientRect(); return { x: r.left, y: r.top, scroll: scrollY }; })()' })).value;
+  assert.ok(at.scroll > 1500, `scrolled to it: ${JSON.stringify(at)}`);
+  await sleep(600);
+  await A.call('browser_evaluate', { tabId, expression: 'scrollBy(0, 200); true' });
+  await sleep(600);
+  await A.call('browser_report', { tabId, action: 'note', target: '#add', note: 'And this one' });
+  await sleep(300);
+  await A.call('browser_report', { tabId, action: 'step', step: 'Go on' });
+  const stopped = await A.call('browser_record', { tabId, action: 'stop' });
+  const tl = JSON.parse(readFileSync(join(stopped.dir, 'timeline.json'), 'utf8'));
+  const [low, add] = tl.steps[0].marks;
+  assert.ok(Math.abs(low.box.x - at.x) <= 1 && Math.abs(low.box.y - at.y) <= 1, JSON.stringify([low, at]));
+  assert.ok(low.tEnd - low.t > 400 && low.tEnd - low.t < 3500, `ends with the scroll: ${JSON.stringify(low)}`);
+  assert.ok(add.t > low.tEnd && add.tEnd > add.t && add.tEnd <= tl.steps[0].tEnd, `ends with the step: ${JSON.stringify(tl.steps)}`);
+  assert.equal(tl.steps[1].marks, undefined);
+  const html = await A.call('browser_record', { action: 'export', recording: stopped.recording });
+  assert.match(readFileSync(html.file, 'utf8'), /"marks":\[\{"note":"This one"/);
+});
+
 test('a removed password field keeps the secret out of the report and recording timeline', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
   await A.call('browser_evaluate', { tabId, expression: `(() => {
@@ -199,4 +226,54 @@ test('a removed password field keeps the secret out of the report and recording 
   assert.ok(!timeline.includes(secret), 'timeline must not retain a submitted password');
   const typed = JSON.parse(timeline).actions.find((a: { kind: string }) => a.kind === 'type');
   assert.ok(typed?.secret, JSON.stringify(typed));
+});
+
+/** A recording's timeline, each frame with its image's size. */
+function frames(dir: string) {
+  const tl = JSON.parse(readFileSync(join(dir, 'timeline.json'), 'utf8'));
+  for (const f of tl.frames) f.img = jpegSize(readFileSync(join(dir, f.file)).toString('base64'));
+  return tl;
+}
+
+test('a recording of an emulated phone shows the phone page, whole', async () => {
+  // The shop has no viewport tag: a phone lays it out 980 pixels wide and scales it down.
+  const ready = `document.body.insertAdjacentHTML('beforeend', '<button id="low" style="position:fixed;right:20px;bottom:20px">Low</button>'); low.onclick = () => { low.textContent = 'Done'; }; true`;
+  await A.call('browser_emulate', { tabId, width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_record', { tabId, action: 'start', live: false });
+  await sleep(500);
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop?again`, waitFor: '#add' });
+  await A.call('browser_evaluate', { tabId, expression: ready });
+  await A.call('browser_click', { tabId, target: '#low' });
+  await sleep(300);
+  const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
+  const tl = frames(dir);
+  const click = tl.actions.find((a: { kind: string }) => a.kind === 'click');
+  const last = tl.frames.at(-1);
+  for (const f of tl.frames) {
+    assert.deepEqual([f.w, f.h], [390, 844], JSON.stringify(tl.frames));
+    assert.ok(f.img.w >= 390 && Math.abs(f.img.w / f.img.h - 390 / 844) < 0.01, JSON.stringify(tl.frames));
+  }
+  assert.ok(last.t > click.t, 'the end is there');
+  assert.ok(click.point.x > 390, `a point in the page's own pixels: ${JSON.stringify(click)}`);
+  assert.ok(click.point.x * last.zoom < 390 && click.point.x * last.zoom > 300 && click.point.y * last.zoom < 844 && click.point.y * last.zoom > 750, `in the bottom right corner of the frame: ${JSON.stringify([click, last])}`);
+});
+
+test('a device switched on and off while recording is followed, and the reset stays', async () => {
+  await A.call('browser_emulate', { tabId, reset: true });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  await sleep(500);
+  await A.call('browser_emulate', { tabId, width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await A.call('browser_hover', { tabId, target: '#add' });
+  await sleep(500);
+  await A.call('browser_emulate', { tabId, reset: true });
+  await A.call('browser_hover', { tabId, target: 'input[name=qty]' });
+  await sleep(500);
+  const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
+  const tl = frames(dir);
+  const phone = tl.frames.filter((f: { w: number }) => f.w === 390);
+  assert.ok(tl.frames[0].w > 1000 && phone.length && tl.frames.at(-1).w > 1000, JSON.stringify(tl.frames));
+  assert.ok(phone.every((f: { img: { h: number } }) => f.img.h >= 844), `at full size, not cut down to the window's height: ${JSON.stringify(phone)}`);
+  assert.ok((await A.call('browser_evaluate', { tabId, expression: 'innerWidth' })).value > 1000);
 });

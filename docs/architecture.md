@@ -96,6 +96,15 @@ that waited checks before each command that the human still has the page: when c
 meanwhile, the engine's re-apply must not be undone. An emulation command checks again once the
 debugger is attached: the human may have got the page meanwhile, with nothing yet to lift. A debugger detach waits for a capture in flight (up to 5 s): Chrome
 resizes the page's view for a capture and only puts it back if the session is still there.
+While a tab is recorded, the engine also sends the device size again when a screencast frame shows
+the view at another size: Chrome gives the view the window's size back with a new document or a new
+window layout, without telling the page. It holds that frame back and tries every 120 ms, at most
+12 times, one command at a time, starting the screencast again so that a still page sends a frame.
+It stops when a frame fits, when the recording ends, when the tab, its debugger session or the
+browser connection goes, and when the agent no longer has control (a pause included). It waits while
+a change of the emulation is on its way, and stops after a reset. The held frame is recorded if no
+better one comes, and no frame is held for more than 1.5 s: the commands can wait behind a long one
+(a script of several seconds), and what the page does meanwhile is recorded as it is.
 Commands that resolve work the
 queue head is waiting on bypass the FIFO but are still ownership-gated. These are
 `Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,

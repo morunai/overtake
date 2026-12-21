@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
+import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, markTimes, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
 
 test('idle gaps are shortened, and times map both ways', () => {
   const m = timeMap([100, 5100, 5200], 6000, 1000);
@@ -51,6 +51,8 @@ test('idle time is judged by actions, steps and requests, not by repaints', () =
   const actions = [{ kind: 'click' as const, t: 900, tEnd: 950, says: 'Click' }];
   assert.deepEqual(moments({ frames, steps, actions }).sort((a, b) => a - b), [10, 20, 320, 900, 950]);
   assert.deepEqual(moments({ frames, steps: [], actions: [] }), [0, 500, 1000, 1500], 'nothing else known: frames');
+  const marks = [{ note: 'n', box: { x: 0, y: 0, w: 1, h: 1 }, t: 600, tEnd: 4600 }];
+  assert.ok(moments({ frames, actions, steps: [{ ...steps[0], marks }] }).includes(600), 'a note that points at something is one, or its box could fall into a wait that is cut');
   assert.deepEqual(frameSize([{ file: '', t: 0, w: 1280, h: 747 }, ...frames], { w: 1, h: 1 }), { w: 1280, h: 717 }, 'the size most frames have');
   assert.deepEqual(frameSize([], { w: 1280, h: 800 }), { w: 1280, h: 800 });
 });
@@ -90,20 +92,25 @@ test('render mode draws a still frame after asynchronous image decoding', async 
 });
 
 /** The player in render mode on a canvas that keeps the text drawn since the last seek. */
-async function player(data: Record<string, unknown>) {
+async function player(data: Record<string, unknown>, image = { w: 1280, h: 720 }) {
   const template = readFileSync(new URL('../../mcp/recording-player.html', import.meta.url), 'utf8');
   const html = playerHtml(template, { render: true, live: true, durationMs: 10_000, viewport: { w: 1280, h: 720 }, moments: [0, 10_000], trim: { skipIdle: false }, frames: [{ t: 0, w: 1280, h: 720, src: 'f' }], actions: [], steps: [], ...data });
   let texts: { text: string; x: number; y: number }[] = [];
-  const ctx: any = new Proxy({ font: '', measureText: (t: string) => ({ width: t.length * 7 }), fillText: (text: string, x: number, y: number) => { texts.push({ text, x, y }); } } as any,
+  const picture: number[] = [], cursor: number[] = []; // the last image's width and height, and the last cursor's place
+  let boxes: number[][] = []; // the frames of marks (their red line) drawn since the last seek
+  let box: number[] = [];
+  const ctx: any = new Proxy({ font: '', measureText: (t: string) => ({ width: t.length * 7 }), fillText: (text: string, x: number, y: number) => { texts.push({ text, x, y }); },
+    drawImage: (_i: unknown, _x: number, _y: number, w: number, h: number) => { picture.splice(0, 2, w, h); }, translate: (x: number, y: number) => { cursor.splice(0, 2, x, y); },
+    roundRect: (...r: number[]) => { box = r.slice(0, 4); }, stroke: () => { if (ctx.strokeStyle === '#e5243b') boxes.push(box); } } as any,
     { get: (o, k) => (k in o ? o[k] : () => {}), set: (o, k, v) => { o[k] = v; return true; } });
   const cv: any = { getContext: () => ctx };
   const window: any = {};
   runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)![1], {
     window, document: { getElementById: () => cv, body: { classList: { add() {} } } }, location: { hash: '#render' }, Path2D: class {},
-    Image: class { complete = true; naturalWidth = 1280; naturalHeight = 720; async decode() {} },
+    Image: class { complete = true; naturalWidth = image.w; naturalHeight = image.h; async decode() {} },
   });
   await window.__overtake.preload();
-  return { cv, at(t: number) { const before = texts; texts = []; const changed = window.__overtake.seek(t); if (!changed) texts = before; return { changed, texts, all: texts.map((x) => x.text).join('\n') }; } };
+  return { cv, picture, cursor, at(t: number) { const before = texts; texts = []; boxes = []; const changed = window.__overtake.seek(t); if (!changed) texts = before; return { changed, texts, boxes, all: texts.map((x) => x.text).join('\n') }; } };
 }
 const column = { layout: { col: 320, ui: 1 } };
 
@@ -140,6 +147,56 @@ test('the column follows the current step of a long report', async () => {
   }
 });
 
+test('a phone page in a recording that is mostly of the window is shown whole', async () => {
+  const at = async (w: number, h: number) => { const p = await player({ frames: [{ t: 0, w, h, src: 'f' }] }, { w, h }); p.at(100); return p.picture.map(Math.round); };
+  assert.deepEqual(await at(390, 844), [333, 720], 'fitted to the height');
+  assert.deepEqual(await at(390, 750), [374, 720], 'a little taller too');
+  assert.deepEqual(await at(1280, 760), [1280, 760], "the window without Chrome's debugging bar keeps its scale");
+  assert.deepEqual(await at(1000, 720), [1000, 720]);
+});
+
+test('the drawn cursor is where the click was on a phone page that is scaled down', async () => {
+  const view = { live: false, canvas: { w: 390, h: 844 }, actions: [{ kind: 'click', t: 1000, tEnd: 1000, says: 'Click', point: { x: 900, y: 2000 } }] };
+  const cursor = async (zoom?: number) => { const p = await player({ ...view, frames: [{ t: 0, w: 390, h: 844, src: 'f', ...(zoom ? { zoom } : {}) }] }, { w: 390, h: 844 }); p.at(2000); return p.cursor; };
+  assert.deepEqual(await cursor(0.4), [900 * 0.4 - 3, 2000 * 0.4 - 2]);
+  assert.deepEqual(await cursor(), [900 - 3, 2000 - 2]);
+});
+
+const markBox = { x: 100, y: 200, w: 50, h: 20 };
+
+test('the box of a note shows until the step ends, the page moves, the agent acts elsewhere, or 4 seconds passed', () => {
+  const at = (t: number, stepEnd: number, moved: number[] = [], actions: any[] = [], more: any[] = []) => markTimes([{ note: 'n', box: markBox, t }, ...more], stepEnd, moved, actions)[0]?.tEnd;
+  assert.equal(at(1000, 9000), 5000);
+  assert.equal(at(1000, 3000), 3000, 'the step ends');
+  assert.equal(at(1000, 9000, [500, 1000, 2500, 2600]), 2500, 'the first move after the note');
+  assert.equal(at(1000, 9000, [], [{ t: 2000, point: { x: 120, y: 210 } }, { t: 2100 }]), 5000, 'an action on the element itself, or without a place');
+  assert.equal(at(1000, 9000, [], [{ t: 2000, point: { x: 20, y: 210 } }]), 2000, 'an action elsewhere');
+  assert.equal(at(1000, 9000, [], [], [{ note: 'o', box: markBox, t: 1800 }]), 1800, 'one at a time');
+  assert.equal(at(-1, 9000), undefined, 'before the recording');
+});
+
+test('a video draws the box over the page and the note stands out in the column while it does', async () => {
+  const marks = [{ note: 'Stays disabled', box: markBox, t: 2000, tEnd: 4000 }];
+  const steps = [{ n: 1, title: 'Add to cart', notes: ['Stays disabled', 'Two', 'Three'], marks, t: 0, requests: [] }];
+  const p = await player({ ...column, steps });
+  assert.deepEqual(p.at(1900).boxes, []);
+  assert.doesNotMatch(p.at(1900).all, /Stays disabled/, 'the column shows the last two notes');
+  const on = p.at(2000);
+  assert.equal(on.changed, true);
+  assert.deepEqual(on.boxes, [[94, 194, 62, 32]]);
+  assert.match(on.all, /Stays disabled[\s\S]*Two[\s\S]*Three/);
+  assert.ok(on.texts.every((x) => x.x >= 1280), 'no words over the page');
+  assert.equal(p.at(3000).changed, false, 'one picture as long as it shows');
+  assert.deepEqual([p.at(4000).changed, p.at(4100).boxes.length], [true, 0]);
+
+  const view = { canvas: { w: 390, h: 844 }, steps };
+  const phone = await player({ ...view, frames: [{ t: 0, w: 390, h: 844, src: 'f', zoom: 0.4 }] }, { w: 390, h: 844 });
+  assert.deepEqual(phone.at(2000).boxes, [[34, 74, 32, 20]], "in the frame's scale");
+  const corner = await player({ steps: [{ ...steps[0], marks: [{ ...marks[0], box: { x: 0, y: 700, w: 1280, h: 90 } }] }] });
+  assert.deepEqual(corner.at(2000).boxes, [[1.5, 694, 1277, 24.5]], 'cut at the edge of the page');
+  assert.deepEqual((await player({ steps: [{ n: 1, title: 'Old', notes: ['x'], t: 0, requests: [] }] })).at(2000).boxes, [], 'a recording from before');
+});
+
 test('without steps the column lists the actions, and without a column only the page is drawn', async () => {
   const a = (kind: any, t: number, says: string, desc?: string) => ({ kind, t, tEnd: t + 10, says, desc });
   const list = actionList([a('hover', 0, 'Hover over Save', 'Save'), a('click', 100, 'Click Save', 'Save'), a('scroll', 200, 'Scroll down', 'down'), a('scroll', 300, 'Scroll down', 'down'), a('press', 400, 'Press Enter')]);
@@ -174,7 +231,7 @@ test('disconnect finalizes captured recording frames without reconnecting to any
     onFrame: (fn: typeof frame) => { frame = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
     evaluate: async () => ({ ok: true, value: { w: 800, h: 600, url: 'https://example.test/', title: 'Test' } }),
     recordState: browserCall, startScreencast: browserCall, stopScreencast: browserCall, panelData: browserCall, cdp: browserCall,
-    overlayHiddenAt: () => false,
+    overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
     spaceOf: () => new Promise((_, reject) => { rejectSpace = reject; }),
   };
   const dir = await mkdtemp(join(tmpdir(), 'record-restart-unit-'));
@@ -219,6 +276,7 @@ for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
       recordState: async (_tabId: number, mode: unknown) => { await wait(mode ? 'recordState' : 'clearState'); },
       startScreencast: async () => { await wait('startScreencast'); },
       stopScreencast: async () => {}, panelData: async () => {}, cdp: async () => null,
+      emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
     };
     const dir = await mkdtemp(join(tmpdir(), 'record-pending-disconnect-'));
     const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
@@ -287,3 +345,335 @@ test('a debugger reattachment cannot revive a screencast after browser disconnec
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(requests, []);
 });
+
+/** A frame as Chrome sends it: the view's size, and an image (only its header) of the same or another size. */
+function shown(w: number, h: number, image = { w, h }) {
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 17, 8, image.h >> 8, image.h & 255, image.w >> 8, image.w & 255, 3, 0, 0]);
+  return { data: jpeg.toString('base64'), metadata: { deviceWidth: w, deviceHeight: h, pageScaleFactor: 1, offsetTop: 0, scrollOffsetX: 0, scrollOffsetY: 0 } };
+}
+
+/** An engine whose tab 1 is recorded as an emulated 390x844 phone, with the commands it sends and the frames it hands on. */
+async function phone() {
+  const { EventEmitter } = await import('node:events');
+  const { Engine } = await import('../../mcp/engine.ts');
+  const client: any = new EventEmitter();
+  const sent: string[] = [];
+  const frames: string[] = [];
+  const answer: { on?: (method: string) => unknown } = {};
+  Object.assign(client, { agentKey: 'me', request: async (_op: string, args: any) => { sent.push(args.method); return (await answer.on?.(args.method)) ?? { frameTree: { frame: { id: 'F' } }, result: {}, cssVisualViewport: {} }; } });
+  const engine = new Engine(client);
+  engine.onFrame((f) => frames.push(`${f.metadata.deviceWidth}x${f.metadata.deviceHeight}`));
+  const event = (e: any) => client.emit('event', e);
+  const control = (state: string, owner = 'me') => event({ type: 'control', space: { spaceId: 7, control: state, owner, tabs: [{ tabId: 1 }] } });
+  control('AGENT_CONTROL');
+  await engine.emulate(1, { width: 390, height: 844, mobile: true });
+  await engine.startScreencast(1, { format: 'jpeg' });
+  sent.length = 0;
+  return {
+    engine, sent, frames, answer, event, control,
+    frame: (...a: Parameters<typeof shown>) => event({ type: 'cdp', tabId: 1, method: 'Page.screencastFrame', params: shown(...a) }),
+    metrics: () => sent.filter((m) => m === 'Emulation.setDeviceMetricsOverride').length,
+  };
+}
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('a frame of the window instead of the emulated phone is held back until the view has its size', async () => {
+  const p = await phone();
+  p.frame(1280, 717);
+  assert.equal(p.metrics(), 1, 'sent again at once');
+  p.frame(1280, 717);
+  assert.equal(p.metrics(), 1, 'one at a time');
+  await wait(200);
+  assert.equal(p.metrics(), 2);
+  assert.deepEqual(p.sent.slice(-2), ['Page.stopScreencast', 'Page.startScreencast'], 'a still page is asked for a frame');
+  p.frame(390, 844, { w: 780, h: 437 });
+  p.frame(390, 844, { w: 331, h: 717 });
+  assert.deepEqual(p.frames, [], "the image is still of the window, or shrunk to the window's height");
+  p.frame(390, 844, { w: 780, h: 1688 });
+  assert.deepEqual(p.frames, ['390x844']);
+  const n = p.sent.length;
+  await wait(300);
+  assert.equal(p.sent.length, n, 'nothing is sent once it fits');
+  assert.deepEqual(p.frames, ['390x844'], 'the held frame is dropped');
+});
+
+test('a view that never takes the size is recorded as it is, and tried again after a navigation', async () => {
+  const p = await phone();
+  p.frame(1280, 717);
+  await wait(12 * 125 + 400);
+  assert.equal(p.metrics(), 12);
+  assert.deepEqual(p.frames, ['1280x717']);
+  p.frame(1280, 717);
+  assert.equal(p.metrics(), 12);
+  assert.equal(p.frames.length, 2, 'not held again');
+  await wait(5);
+  p.event({ type: 'cdp', tabId: 1, method: 'Page.frameNavigated', params: { frame: { id: 'F', url: 'https://example.test/' } } });
+  p.frame(1280, 717);
+  assert.equal(p.metrics(), 13);
+  await p.engine.stopScreencast(1);
+});
+
+for (const [name, end, held] of [
+  ['the recording stops', (p) => p.engine.stopScreencast(1), []],
+  ['the human takes over', (p) => p.control('USER_CONTROL'), ['1280x717']],
+  ['another agent has the Space', (p) => p.control('AGENT_CONTROL', 'other'), ['1280x717']],
+  ['the human pauses the agent', (p) => p.control('AGENT_PAUSED'), ['1280x717']],
+  ['the emulation is reset', (p) => p.engine.emulate(1, { reset: true }), ['1280x717']],
+  ['the emulation is cleared with a raw command', (p) => p.engine.rawCdp(1, 'Emulation.clearDeviceMetricsOverride', {}), ['1280x717']],
+  ['the tab closes', (p) => p.event({ type: 'tab-closed', tabId: 1 }), ['1280x717']],
+  ['the debugger detaches', (p) => p.event({ type: 'debugger-detached', tabId: 1 }), ['1280x717']],
+  ['the browser disconnects', (p) => p.event({ type: 'extension', connected: false }), ['1280x717']],
+] as [string, (p: Awaited<ReturnType<typeof phone>>) => unknown, string[]][]) {
+  test(`the metrics are not sent again once ${name}`, async () => {
+    const p = await phone();
+    p.frame(1280, 717);
+    await wait(10);
+    p.sent.length = 0;
+    await end(p);
+    await wait(300);
+    assert.deepEqual(p.sent.filter((m) => m === 'Emulation.setDeviceMetricsOverride' || m === 'Page.startScreencast'), []);
+    assert.deepEqual(p.frames, held, 'the held frame');
+  });
+}
+
+test('a device larger than the pictures of the recording fits when it is shrunk to their size', async () => {
+  const p = await phone();
+  await p.engine.stopScreencast(1);
+  await p.engine.startScreencast(1, { format: 'jpeg', maxWidth: 422, maxHeight: 422 });
+  p.frame(390, 844, { w: 195, h: 422 });
+  assert.deepEqual(p.frames, ['390x844']);
+});
+
+test('the metrics are not sent again while a change of the emulation is on its way', async () => {
+  const p = await phone();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  p.answer.on = (m) => (m === 'Emulation.clearDeviceMetricsOverride' ? gate : undefined);
+  p.frame(1280, 717);
+  await wait(10);
+  const reset = p.engine.emulate(1, { reset: true });
+  await wait(300);
+  assert.equal(p.metrics(), 1, 'only the one before the reset');
+  release();
+  await reset;
+  await wait(300);
+  assert.equal(p.metrics(), 1);
+});
+
+test('frames are not held back while a command waits for the end of a pause', async () => {
+  const p = await phone();
+  p.answer.on = () => new Promise(() => {}); // queued
+  p.frame(1280, 717);
+  p.control('AGENT_PAUSED');
+  p.frame(1280, 717);
+  assert.deepEqual(p.frames, ['1280x717']);
+});
+
+test('frames are held back for 1.5 s at most while the commands wait behind a long one', async () => {
+  const p = await phone();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  p.answer.on = (m) => (m === 'Emulation.setDeviceMetricsOverride' ? gate : undefined);
+  p.frame(1280, 717);
+  await wait(1000);
+  p.frame(1280, 700);
+  assert.deepEqual(p.frames, []);
+  assert.equal(p.engine.holdsFrame(1), true);
+  await wait(700);
+  assert.deepEqual(p.frames, ['1280x700'], 'the latest');
+  assert.equal(p.engine.holdsFrame(1), false);
+  assert.equal(p.engine.takeMisfit(1), null, 'it is recorded already');
+  await p.engine.stopScreencast(1);
+
+  await p.engine.startScreencast(1, { format: 'jpeg' });
+  p.frames.length = 0;
+  p.frame(1280, 717);
+  await wait(1700);
+  p.frame(1280, 710);
+  assert.deepEqual(p.frames, ['1280x717', '1280x710'], 'recorded as they come');
+  const n = p.metrics();
+  release();
+  await wait(200);
+  assert.ok(p.metrics() > n, 'tried again once the long command is done');
+  p.frame(390, 844);
+  assert.equal(p.frames.at(-1), '390x844');
+  const sent = p.sent.length;
+  await wait(300);
+  assert.equal(p.sent.length, sent, 'nothing is sent once it fits');
+  assert.equal(p.frames.length, 3, 'no frame twice');
+});
+
+test('a screencast that could not be started again is started when the agent has control again', async () => {
+  const p = await phone();
+  p.frame(1280, 717);
+  p.answer.on = (m) => {
+    if (m !== 'Page.startScreencast') return undefined;
+    p.control('USER_CONTROL'); // took over right after the stop
+    throw new Error('USER_IN_CONTROL');
+  };
+  await wait(200);
+  assert.equal(p.sent.at(-1), 'Page.startScreencast');
+  p.answer.on = undefined;
+  p.sent.length = 0;
+  await wait(200);
+  assert.deepEqual(p.sent, [], 'nothing while the human has the page');
+  p.control('AGENT_CONTROL');
+  await wait(50);
+  assert.equal(p.sent.filter((m) => m === 'Page.startScreencast').length, 1);
+  await p.engine.stopScreencast(1);
+});
+
+for (const captured of [true, false]) {
+  test(`a recording that ends on a held frame keeps ${captured ? 'a picture of the page then' : 'that frame when no picture can be taken'}`, async () => {
+    const { Recorder } = await import('../../mcp/recorder.ts');
+    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    let frame: (f: any) => void = () => {};
+    const casts: any[] = [];
+    const held = { tabId: 1, receivedAt: Date.now(), ...shown(1280, 717) };
+    held.metadata.pageScaleFactor = 0.4;
+    const engine = {
+      wantsActionNames: () => false, onAction: () => {}, subscribe: () => {}, onFrame: (fn: typeof frame) => { frame = fn; },
+      evaluate: async () => ({ ok: true, value: { w: 980, h: 2121, dpr: 1 } }),
+      recordState: async () => {}, stopScreencast: async () => {}, panelData: async () => {}, overlayHiddenAt: () => false,
+      startScreencast: async (_tabId: number, params: unknown) => { casts.push(params); },
+      emulatedView: () => ({ w: 390, h: 844, screenDpr: 2 }), holdsFrame: () => true, takeMisfit: () => held,
+      cdp: async () => { if (!captured) throw new Error('gone'); return { data: Buffer.from('shot').toString('base64') }; },
+    };
+    const dir = await mkdtemp(join(tmpdir(), 'record-misfit-'));
+    try {
+      const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
+      const { recording } = await recorder.start(1);
+      assert.ok(casts[0].maxWidth >= 780 && casts[0].maxHeight >= 1688, `room for the phone at the screen's density: ${JSON.stringify(casts)}`);
+      frame({ tabId: 1, receivedAt: Date.now(), ...shown(390, 844) });
+      frame({ tabId: 1, receivedAt: Date.now(), ...shown(390, 844) });
+      await recorder.stop(1);
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      assert.deepEqual(tl.viewport, { w: 390, h: 844 }, 'the screen, not the wider layout of a page without a viewport tag');
+      assert.equal(tl.frames.length, 3);
+      const last = tl.frames.at(-1);
+      assert.deepEqual([last.w, last.h, last.zoom], captured ? [390, 844, 0.4] : [1280, 717, 0.4]);
+      assert.ok(tl.frames.every((f: any, i: number) => !i || f.t >= tl.frames[i - 1].t), 'in order');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}
+
+test('a scroll, a change of the view and a navigation while recording end the box of a note; without the column there is none', async () => {
+  const { Recorder } = await import('../../mcp/recorder.ts');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  let frame: (f: any) => void = () => {}, listener: (e: any) => void = () => {};
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; }, onFrame: (fn: typeof frame) => { frame = fn; },
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }), recordState: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
+    overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null, cdp: async () => null,
+    isPageNavigation: (e: any) => e.params.frame.id === 'main',
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'record-mark-'));
+  try {
+    for (const [name, change] of [
+      ['scroll', () => frame(shot({ scrollOffsetY: 300 }))],
+      ['size', () => frame(shot({ deviceHeight: 560 }))],
+      ['navigation', () => listener({ type: 'cdp', tabId: 1, method: 'Page.frameNavigated', params: { frame: { id: 'main' } } })],
+      ['navigation of a frame', () => listener({ type: 'cdp', tabId: 1, method: 'Page.frameNavigated', params: { frame: { id: 'ad' } } })],
+      ['navigation of a frame, element in one', () => listener({ type: 'cdp', tabId: 1, method: 'Page.frameNavigated', params: { frame: { id: 'ad' } } })],
+      ['nothing', () => frame(shot({}))],
+    ] as [string, () => void][]) {
+      let at = 0;
+      const startedAt = Date.now();
+      const reports = { timeline: () => ({ title: 'T', report: {}, steps: [{ n: 1, title: 'S', notes: ['n'], startedAt, endedAt: undefined, marks: [{ note: 'n', box: markBox, framed: name.endsWith('in one'), at }], requests: [] }] }) };
+      const recorder = new Recorder(engine as any, reports as any, () => 'test', dir);
+      const { recording } = await recorder.start(1);
+      frame(shot({}));
+      await wait(30);
+      at = Date.now();
+      await wait(30);
+      change();
+      const changed = Date.now();
+      await wait(120);
+      await recorder.stop(1);
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      const [m] = tl.steps[0].marks;
+      assert.equal(m.t, at - tl.startedAt);
+      assert.equal('framed' in m, false);
+      const end = name === 'nothing' || name === 'navigation of a frame' ? tl.durationMs : changed - tl.startedAt;
+      assert.ok(Math.abs(m.tEnd - end) <= 5, `${name}: ${JSON.stringify([m, end])}`);
+      const data = async (sidebar: boolean) => readFile((await recorder.export(recording, { sidebar })).file, 'utf8');
+      assert.match(await data(true), /"marks":\[\{"note":"n"/);
+      const bare = await data(false);
+      assert.doesNotMatch(bare, /"marks":/, 'the page alone');
+      assert.ok(!JSON.parse(/"moments":(\[[^\]]*\])/.exec(bare)![1]).includes(m.t), 'and no time for the box');
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+  function shot(meta: Record<string, number>) {
+    const f = shown(800, 600);
+    return { tabId: 1, receivedAt: Date.now(), data: f.data, metadata: { ...f.metadata, ...meta } };
+  }
+});
+
+test('a navigation is of the page itself only in its main frame', async () => {
+  const p = await phone();
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, params: { frame: { id: 'F' } } }), true);
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, params: { frameId: 'F' } }), true);
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, params: { frame: { id: 'ad', parentId: 'F' } } }), false);
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, params: { frameId: 'ad' } }), false);
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, sessionId: 's', params: { frame: { id: 'ad' } } }), false);
+  await p.engine.stopScreencast(1);
+});
+
+for (const [name, scroll, later, recorded] of [
+  ['a page that stays still', 0, 0, ['before']],
+  ['an element that a late layout pushes down', 0, 70, ['before', 'moved', 'after']],
+  ['a page that scrolls right after the capture', 300, 0, ['before', 'moved', 'after']],
+] as [string, number, number, string[]][]) {
+  test(`frames without the overlay are left out of a live recording, except those that show where things ended up: ${name}`, async () => {
+    const { EventEmitter } = await import('node:events');
+    const { Engine } = await import('../../mcp/engine.ts');
+    const { Recorder } = await import('../../mcp/recorder.ts');
+    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    let shots = 0, reads = 0;
+    const client: any = new EventEmitter();
+    const frame = (data: string, scrollOffsetY = 0) => client.emit('event', { type: 'cdp', tabId: 1, method: 'Page.screencastFrame', params: { data: Buffer.from(data).toString('base64'), metadata: { ...shown(800, 600).metadata, scrollOffsetY } } });
+    Object.assign(client, { agentKey: 'me', request: async (op: string, args: any) => {
+      if (op === 'spaces.list') return { spaces: [{ spaceId: 7, tabs: [{ tabId: 1 }] }] };
+      if (op === 'screenshot') { shots++; await wait(20); return { data: 'cGFnZQ==' }; }
+      switch (args.method) {
+        case 'Page.getLayoutMetrics': return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 }, cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 }, cssContentSize: { x: 0, y: 0, width: 800, height: 600 } };
+        case 'Page.getFrameTree': return { frameTree: { frame: { id: 'F' } } };
+        case 'DOM.describeNode': return { node: { backendNodeId: 5, nodeName: 'BUTTON' } };
+        case 'DOM.getContentQuads': {
+          // The frames of the change come while the overlay is hidden for the capture before.
+          if (shots && ++reads === 1) frame('moved', scroll);
+          const y = 20 + (shots ? later : 0);
+          return { quads: [[10, y, 40, y, 40, y + 40, 10, y + 40]] };
+        }
+        case 'Runtime.evaluate': return /innerWidth, h/.test(args.params.expression) ? { result: { value: { w: 800, h: 600, dpr: 1 } } } : /devicePixelRatio/.test(args.params.expression) ? { result: { value: [1, 800, 600] } } : { result: { type: 'object', subtype: 'node', objectId: 'o1' } };
+        case 'Runtime.callFunctionOn': return { result: { value: null } };
+        default: return {};
+      }
+    } });
+    const engine = new Engine(client);
+    client.emit('event', { type: 'control', space: { spaceId: 7, control: 'AGENT_CONTROL', owner: 'me', tabs: [{ tabId: 1 }] } });
+    const dir = await mkdtemp(join(tmpdir(), 'record-moved-'));
+    try {
+      const recorder = new Recorder(engine, { timeline: () => null } as any, () => 'test', dir);
+      const { recording } = await recorder.start(1, { smoothScroll: false });
+      frame('before');
+      await wait(110);
+      const m = await engine.markedShot(1, '#el', 'Here');
+      assert.equal(shots, later ? 2 : 1);
+      assert.equal(m.box.y, 20 + later);
+      frame('after', scroll); // the overlay is back
+      await wait(150);
+      await recorder.stop(1);
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      const files = await Promise.all(tl.frames.map((f: any) => readFile(join(dir, recording, f.file), 'utf8')));
+      assert.deepEqual(files, recorded);
+      if (later) assert.ok(tl.startedAt + tl.frames[1].t <= m.at, 'the box is over the place it was drawn for');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}

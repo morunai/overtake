@@ -17,6 +17,7 @@ import { CommandDeadline, DragDecision, InputLedger } from './input-deadline.ts'
 import { dialogOpenText, type PageDialog } from '../../../shared/page-dialog.ts';
 import { inputBlocked, mayHaveActed, mustReachPage } from './input-blocked.ts';
 import { scaledSize, type Size } from './scaled-size.ts';
+import { drawMark, readMark, type Mark } from './mark-image.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
@@ -1877,8 +1878,8 @@ async function liftTabEmulation(s: Space, tabId: number) {
 }
 
 /** A screenshot image scaled by `factor` (to CSS pixels), in the same format, at the view's `size`
- *  when given (see scaledSize). */
-async function scaleImage(data: string, factor: number, format: string, quality?: number, size?: Size): Promise<string> {
+ *  when given (see scaledSize), with `mark` drawn on it. */
+async function scaleImage(data: string, factor: number, format: string, quality?: number, size?: Size, mark?: Mark): Promise<string> {
   const type = `image/${format === 'jpeg' || format === 'webp' ? format : 'png'}`;
   const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
   const bitmap = await createImageBitmap(new Blob([bytes], { type }));
@@ -1889,6 +1890,7 @@ async function scaleImage(data: string, factor: number, format: string, quality?
     if (!ctx) throw new Error('no 2d context');
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, 0, 0, w, h);
+    if (mark) drawMark(ctx, w, h, mark);
     const blob = await canvas.convertToBlob({ type, ...(type !== 'image/png' && quality ? { quality: quality / 100 } : {}) });
     const out = new Uint8Array(await blob.arrayBuffer());
     let bin = '';
@@ -2224,6 +2226,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const sz = args.size as { width?: unknown; height?: unknown } | undefined;
       const size: Size | undefined = sz && Number.isSafeInteger(sz.width) && Number.isSafeInteger(sz.height) && (sz.width as number) > 0 && (sz.height as number) > 0
         ? { width: sz.width as number, height: sz.height as number } : undefined;
+      const mark = readMark(args.mark);
       return gated(space, agentKey, 'screenshot', async () => {
         takeLocalNotice(tabId);
         await dbg.ensureAttached(tabId);
@@ -2235,10 +2238,13 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         } finally {
           if (hide) sendTop(tabId, { type: 'overtake:hidden', hidden: false });
         }
-        if (!rescale) return shot;
         const format = typeof params.format === 'string' ? params.format : 'png';
-        const data = await scaleImage(shot.data, rescale, format, typeof params.quality === 'number' ? params.quality : undefined, size).catch(() => null);
-        return data ? { data, rescaled: true } : shot;
+        const quality = typeof params.quality === 'number' ? params.quality : undefined;
+        const data = rescale ? await scaleImage(shot.data, rescale, format, quality, size).catch(() => null) : shot.data;
+        if (!data) return shot;
+        // The marked picture is a second one: the picture as captured stays as it is.
+        const marked = mark && await scaleImage(data, 1, format, quality, undefined, mark).catch(() => null);
+        return { data, ...(rescale ? { rescaled: true } : {}), ...(marked ? { marked } : {}) };
       }, { tabId, needsPage: true });
     }
   }
