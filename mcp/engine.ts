@@ -531,6 +531,21 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
       return { result: v.length > 200 ? v.slice(0, 200) + `…(+${v.length - 200} chars)` : v };
     }).toString();
 
+/** Input types, and roles, that inserted text never fills. An <input type=button> is not one: like
+ *  any button, it may open a field that takes the text. */
+const NOT_TEXT = /^(date|time|datetime-local|month|week|color|range|file|checkbox|radio|switch|submit|reset|image|select)$/;
+/** Those that key presses (slowly) can fill, and Backspace can clear. */
+const KEY_FIELDS = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'select']);
+const VALUE_EXAMPLES: Record<string, string> = { date: '2026-01-31', time: '09:30', 'datetime-local': '2026-01-31T09:30', month: '2026-01', week: '2026-W05', color: '#ff8800', range: '40' };
+
+/** What to use for a field that browser_type refuses. */
+function insteadOfTyping(kind: string): string {
+  if (kind === 'select') return 'Use browser_select on the <select>.';
+  if (kind === 'file') return 'Use browser_upload.';
+  if (!VALUE_EXAMPLES[kind]) return 'Use browser_click.';
+  return `Use browser_evaluate: set a value like "${VALUE_EXAMPLES[kind]}" with the value setter of HTMLInputElement.prototype, then dispatch bubbling input and change events.`;
+}
+
 /** Role and visible name of an element, like a snapshot line ('button "Add to cart"'). */
 const NAME_FN = `function () {
   const e = this.nodeType === 1 ? this : this.parentElement;
@@ -2932,6 +2947,11 @@ export class Engine {
         point = pt;
         named = await this.#named(t, r);
         await this.#checkSameItem(t, r);
+        // Before the click: it would toggle a checkbox, move a slider or submit a form.
+        const kind = field && (await this.#untypable(tabId, field));
+        if (kind && !(KEY_FIELDS.has(kind) && (opts.slowly || !opts.text))) {
+          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Typing does not fill ${desc} (${kind}). ${insteadOfTyping(kind)} Nothing was clicked or typed.`);
+        }
         // Same as a default click: visual glide only, real move onto the field, press, release.
         steps.push(...this.#jump(t, pt));
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
@@ -3021,6 +3041,34 @@ export class Engine {
       // field a label is for, or wherever a custom control put the focus).
       return { typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value, ...receipt };
     });
+  }
+
+  /** The kind of a type target that takes no text (NOT_TEXT), or null when it may take some or
+   *  the check fails. A label, or an element in one, counts as the control the label is for,
+   *  unless something else in there could get the click and the text. */
+  async #untypable(tabId: number, node: RefTarget & { objectId?: string }): Promise<string | null> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
+    const r = await this.cdp<{ result: { value?: string | null } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId, returnByValue: true,
+      functionDeclaration: `function () {
+        const e = this.nodeType === 1 ? this : this.parentElement;
+        if (!e) return null;
+        const label = e.closest('label');
+        const own = e.closest('a[href], button, input, select, textarea, [contenteditable], [tabindex], [role=checkbox], [role=radio], [role=switch]');
+        const inside = own && own !== label && (!label || label.contains(own));
+        const c = inside ? own : label && label.control;
+        if (!c) return null;
+        const fields = (inside ? e : label).querySelectorAll('input:not([type=hidden]), textarea, [contenteditable], [role=combobox], [role=textbox], [role=searchbox]');
+        if ([...fields].some((f) => f !== c)) return null;
+        return c.localName === 'input' ? c.type : c.localName === 'select' ? 'select' : c.matches('[role=checkbox], [role=radio], [role=switch]') ? c.getAttribute('role') : null;
+      }`,
+    }, sid).catch(() => null);
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    const kind = r?.result.value;
+    return kind && NOT_TEXT.test(kind) ? kind : null;
   }
 
   /** Whether a node is a text field, or inside one, that does not have the focus. False when it

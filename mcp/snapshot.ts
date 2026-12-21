@@ -32,6 +32,7 @@ const INTERACTIVE = new Set([
   'button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'listbox', 'option', 'menuitem', 'menuitemcheckbox',
   'menuitemradio', 'tab', 'switch', 'slider', 'spinbutton', 'treeitem', 'Iframe', 'iframe', 'textarea', 'ComboBoxGrouping', 'columnheader',
   'cell', 'gridcell', 'row', 'disclosuretriangle', 'MenuListPopup', 'PopUpButton', 'video', 'audio',
+  'Date', 'InputTime', 'DateTime', 'ColorWell',
 ]);
 const SKIP_ROLES = new Set(['InlineTextBox', 'LineBreak', 'none', 'presentation', 'ListMarker']);
 const CONTAINER_ROLES = new Set(['generic', 'GenericContainer', 'div', 'Section', 'group', 'paragraph', 'Pre', 'LayoutTable', 'LayoutTableRow', 'LayoutTableCell']);
