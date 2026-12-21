@@ -54,6 +54,9 @@ export interface SnapshotInput {
   children: Map<string, FrameTree>;
   /** backendNodeIds visible in the viewport (main document); undefined = no filtering */
   visible?: Set<number>;
+  /** backendNodeIds with a box wholly outside the viewport: only these make the "more content"
+   *  line, not nodes without a box (an <option>, a <br>); undefined = not known, any does */
+  outside?: Set<number>;
   /** The ref number for a node, by a key stable across snapshots (session and backend node id),
    *  so an element keeps its ref while the page stays. */
   nextRef: (key: string) => number;
@@ -234,6 +237,18 @@ export function buildSnapshot(input: SnapshotInput): SnapshotOutput {
       return v;
     };
 
+    const draggable = (n: AXNode) => (tree === input.main || !tree.sessionId) && n.backendDOMNodeId !== undefined && !!input.draggable?.has(n.backendDOMNodeId);
+    // Whether scrolling could show a line for something in this left-out subtree.
+    const outside = (n: AXNode): boolean => {
+      if (!input.outside) return true;
+      const id = n.backendDOMNodeId;
+      if (id !== undefined && input.exclude?.has(id)) return false;
+      const role = str(n.role);
+      const bare = n.ignored || SKIP_ROLES.has(role) || (!str(n.name) && (role === 'StaticText' || CONTAINER_ROLES.has(role)));
+      if (id !== undefined && input.outside.has(id) && (!bare || draggable(n))) return true;
+      return (n.childIds || []).some((k) => byId.has(k) && outside(byId.get(k)!));
+    };
+
     const visit = (n: AXNode, d: number) => {
       if (lines.length >= maxLines) {
         truncated = true;
@@ -243,10 +258,10 @@ export function buildSnapshot(input: SnapshotInput): SnapshotOutput {
       const role = str(n.role);
       const kids = (n.childIds || []).map((id) => byId.get(id)).filter(Boolean) as AXNode[];
       if (filter && !visible(n)) {
-        omittedBelow = true;
+        omittedBelow ||= outside(n);
         return;
       }
-      const drag = tree === input.main || !tree.sessionId ? n.backendDOMNodeId !== undefined && !!input.draggable?.has(n.backendDOMNodeId) : false;
+      const drag = draggable(n);
       if (!drag && (n.ignored || SKIP_ROLES.has(role))) {
         for (const k of kids) visit(k, d);
         return;
