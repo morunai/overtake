@@ -2870,7 +2870,11 @@ export class Engine {
           // the press. When no click reached the page and the target itself has the focus (or
           // holds it, for an editable container), type on; never into another field.
           const lost = e instanceof OvertakeError && e.code === ErrorCode.INPUT_INTERRUPTED && (e.data as { clickReached?: unknown } | undefined)?.clickReached === false;
-          if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || (await this.#onFocused(t, 'secret').catch(() => null)) === null) throw e;
+          if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || (await this.#onFocused(t, 'secret').catch(() => null)) === null) {
+            // The message counts the steps of this batch, which had no text in it.
+            if (e instanceof OvertakeError && e.code === ErrorCode.INPUT_INTERRUPTED) e.message += ` This was only the click on ${desc}: nothing was typed.`;
+            throw e;
+          }
         }
       }
       // Pages can move the focus on focus or click (a busy app re-rendering, a form jumping to

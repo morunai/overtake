@@ -126,7 +126,11 @@ answered, and Chrome holds back its reply to the input that opened it. The exten
 dialog of each tab (`Page.javascriptDialogOpening` and `javascriptDialogClosed`). While one is open,
 a queued command that needs the page is refused with `DIALOG_OPEN`, which quotes the dialog;
 `Page.handleJavaScriptDialog` still bypasses the queue, and `Page.navigate`, `Page.reload` and
-`Page.navigateToHistoryEntry` still run, since leaving the page closes the dialog. A dialog that
+`Page.navigateToHistoryEntry` still run, since leaving the page closes the dialog (not an open
+`beforeunload`, which holds them too). Settings the engine sends only once (request interception,
+emulation, file chooser interception, the end of a screencast, the domains of a cross-site frame)
+are still sent: Chrome answers some at once and applies the others when the dialog is answered, and
+the queue waits for one 300 ms at most, then answers `DIALOG_OPEN`. A dialog that
 opens while a command runs ends it the way the deadline's timer does, at once: no further input
 step goes out, not after the dialog is answered either, and a mouse button the burst holds is not
 released (a person's release would go to the dialog too, and a late one could complete a click). The

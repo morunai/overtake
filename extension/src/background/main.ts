@@ -692,11 +692,15 @@ function endRun(runKey: string) {
  *  command until its dialog is answered, and Chrome holds back its reply to the input that opened
  *  it: a command for such a page (`needsPage`) is refused at once, and one in flight is ended by
  *  dialogStops, rather than after its whole deadline. One that leaves the page (`leavesPage`)
- *  still runs, since leaving closes the dialog. */
+ *  still runs, since leaving closes the dialog; not with "Leave site?" open, which holds that one
+ *  too. A setting (`setting`) is still sent, because its sender may not send it again: Chrome
+ *  answers some at once and applies the others when the dialog is answered, which is not waited
+ *  for longer than HELD_SETTING_MS. */
+const HELD_SETTING_MS = 300;
 const openDialogs = new Map<number, PageDialog>();
 const dialogStops = new Map<number, (dialog: PageDialog) => void>();
 
-function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt: number, deadline: CommandDeadline) => Promise<T>, opts: { tabId?: number; pausedTimeoutMs?: number; deadlineMs?: number; runKey?: string; needsPage?: boolean; leavesPage?: boolean } = {}): Promise<T> {
+function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt: number, deadline: CommandDeadline) => Promise<T>, opts: { tabId?: number; pausedTimeoutMs?: number; deadlineMs?: number; runKey?: string; needsPage?: boolean; leavesPage?: boolean; setting?: boolean } = {}): Promise<T> {
   const runKey = opts.runKey;
   if (runKey !== undefined) runOutstanding.set(runKey, (runOutstanding.get(runKey) ?? 0) + 1);
   const done = () => {
@@ -712,12 +716,14 @@ function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt:
         throw new OvertakeError(ErrorCode.STOPPED, `${label} was queued by a script run that has ended, so it did not run.`);
       }
       // Re-validate at execution time: the tab may have closed or left the space while queued.
+      let held: PageDialog | undefined;
       if (opts.tabId !== undefined) {
         const cur = spaceOfTab(opts.tabId);
         if (!cur) throw notInSpace(opts.tabId);
         if (cur.id !== s.id) throw new OvertakeError(ErrorCode.TAB_CLOSED, `Tab ${opts.tabId} left the Space before the command ran.`);
-        const dialog = opts.needsPage && !opts.leavesPage ? openDialogs.get(opts.tabId) : undefined;
-        if (dialog) throw new OvertakeError(ErrorCode.DIALOG_OPEN, dialogOpenText(dialog), { dialog });
+        const dialog = opts.needsPage ? openDialogs.get(opts.tabId) : undefined;
+        if (dialog && opts.setting) held = dialog;
+        else if (dialog && !(opts.leavesPage && dialog.type !== 'beforeunload')) throw new OvertakeError(ErrorCode.DIALOG_OPEN, dialogOpenText(dialog), { dialog });
       }
       setBusy(s, true, label);
       lastAgentAt.set(s.id, Date.now());
@@ -736,14 +742,16 @@ function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt:
               if ('error' in answer) reject(answer.error);
               else resolve(answer.value as T);
             };
-            timer = setTimeout(() => end(new OvertakeError(ErrorCode.TIMEOUT, `${label} did not finish within ${ms} ms; the Space's queue was released.`)), ms);
-            if (!opts.needsPage || opts.tabId === undefined) return;
-            stop = (dialog) => {
+            const endForDialog = (dialog: PageDialog, what: string) => {
               // The human's control comes first, whatever the page shows.
               const d = gate(s.ctl, agentKey);
-              end(!d.run && !d.wait ? new OvertakeError(d.code, d.message)
-                : new OvertakeError(ErrorCode.DIALOG_OPEN, `${dialogOpenText(dialog)} ${label} was running when it opened, and may go on once it is answered: check the page before you repeat it.`, { dialog }), dialog);
+              end(!d.run && !d.wait ? new OvertakeError(d.code, d.message) : new OvertakeError(ErrorCode.DIALOG_OPEN, `${dialogOpenText(dialog)} ${what}`, { dialog }), dialog);
             };
+            timer = held
+              ? setTimeout(endForDialog, HELD_SETTING_MS, held, `${label} may take effect only then.`)
+              : setTimeout(() => end(new OvertakeError(ErrorCode.TIMEOUT, `${label} did not finish within ${ms} ms; the Space's queue was released.`)), ms);
+            if (!opts.needsPage || opts.tabId === undefined) return;
+            stop = (dialog) => endForDialog(dialog, `${label} was running when it opened, and may go on once it is answered: check the page before you repeat it.`);
             dialogStops.set(opts.tabId, stop);
           }),
           fn(deadline.at, deadline),
@@ -1793,6 +1801,14 @@ const IMMEDIATE = new Set([
 /** Chrome does these without the page's answer, and they close a dialog the page has open. */
 const LEAVE_PAGE = new Set(['Page.navigate', 'Page.navigateToHistoryEntry', 'Page.reload']);
 
+/** Commands that only set something up or take it back, which the engine sends once: when control
+ *  returns, when a cross-site frame attaches (its process may not be the one the dialog holds), to
+ *  clean up. Refused because of a dialog, they would be lost. */
+function isSetting(method: string, sessionId: string | undefined) {
+  return emulates(method) || ['Fetch.enable', 'Fetch.disable', 'Page.setInterceptFileChooserDialog', 'Page.stopScreencast'].includes(method)
+    || (!!sessionId && ['Runtime.enable', 'Network.enable', 'Page.enable'].includes(method));
+}
+
 /** Stop agent-installed request interception so no request hangs while the human drives. */
 async function releaseInterception(s: Space) {
   for (const tabId of s.tabs.keys()) {
@@ -1828,7 +1844,12 @@ async function captureTab<T>(s: Space, tabId: number, params: Record<string, unk
 /** Give the human the real page: no device size, touch, user agent, media or network
  *  emulation. The agent's engine applies its emulation again when it gets control back. */
 async function liftEmulation(s: Space) {
-  for (const tabId of [...s.tabs.keys()]) await liftTabEmulation(s, tabId);
+  for (const tabId of [...s.tabs.keys()]) {
+    const lifted = liftTabEmulation(s, tabId);
+    // A page with a dialog open answers only after the human's answer to it. The first command is
+    // on its way; neither the other tabs nor the reply to the human wait for the rest.
+    if (!openDialogs.has(tabId)) await lifted;
+  }
 }
 
 const LIFT: [string, Record<string, unknown>][] = [
@@ -2107,8 +2128,9 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         takeLocalNotice(tabId);
         await dbg.ensureAttached(tabId);
         return dbg.send(tabId, method, params, sessionId).catch((e) => {
-          // Chrome says none is open: no command is refused for one any longer.
-          if (method === 'Page.handleJavaScriptDialog' && !sessionId) openDialogs.delete(tabId);
+          // Chrome says none is open: no command is refused for one any longer. After another
+          // error (a bad parameter) it still is.
+          if (method === 'Page.handleJavaScriptDialog' && !sessionId && /No dialog is showing/i.test(e instanceof Error ? e.message : String(e))) openDialogs.delete(tabId);
           throw e;
         });
       }
@@ -2141,6 +2163,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         tabId,
         needsPage: true,
         leavesPage: !sessionId && LEAVE_PAGE.has(method),
+        setting: isSetting(method, sessionId),
         pausedTimeoutMs: typeof args.pausedTimeoutMs === 'number' ? args.pausedTimeoutMs : undefined,
         deadlineMs,
       });
