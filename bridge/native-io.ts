@@ -33,7 +33,8 @@ export class NativeReader {
         /* malformed frame from Chrome is ignored */
       }
     }
-    this.#chunks = buf.length ? [buf] : [];
+    // Copied (at most about a chunk), or the rest would keep the whole message before it in memory.
+    this.#chunks = buf.length ? [Buffer.from(buf)] : [];
     this.#size = buf.length;
   }
 }
