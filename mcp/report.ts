@@ -693,6 +693,7 @@ export class Reports {
         const rows = s.endedAt ? s.requests : this.#engine.requestEntries(tabId).filter((e) => e.startedAt >= s.startedAt && isRelevant(e)).map(rowOf);
         return {
           n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, startedAt: s.startedAt, endedAt: s.endedAt,
+          marks: (s.marks ?? []).map(({ note, box, at }) => ({ note, box, at })),
           requests: rows.map((q) => ({ request: `${q.method} ${shortUrl(q.url, r.auto.url, 80)}`, status: statusText(q, r.auto.url), purpose: purposeOf(q), startedAt: q.startedAt, ms: q.ms, failed: !!q.failed || (q.status ?? 0) >= 400 })),
         };
       }),

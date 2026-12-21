@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
+import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, markTimes, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
 
 test('idle gaps are shortened, and times map both ways', () => {
   const m = timeMap([100, 5100, 5200], 6000, 1000);
@@ -51,6 +51,8 @@ test('idle time is judged by actions, steps and requests, not by repaints', () =
   const actions = [{ kind: 'click' as const, t: 900, tEnd: 950, says: 'Click' }];
   assert.deepEqual(moments({ frames, steps, actions }).sort((a, b) => a - b), [10, 20, 320, 900, 950]);
   assert.deepEqual(moments({ frames, steps: [], actions: [] }), [0, 500, 1000, 1500], 'nothing else known: frames');
+  const marks = [{ note: 'n', box: { x: 0, y: 0, w: 1, h: 1 }, t: 600, tEnd: 4600 }];
+  assert.ok(moments({ frames, actions, steps: [{ ...steps[0], marks }] }).includes(600), 'a note that points at something is one, or its box could fall into a wait that is cut');
   assert.deepEqual(frameSize([{ file: '', t: 0, w: 1280, h: 747 }, ...frames], { w: 1, h: 1 }), { w: 1280, h: 717 }, 'the size most frames have');
   assert.deepEqual(frameSize([], { w: 1280, h: 800 }), { w: 1280, h: 800 });
 });
@@ -95,8 +97,11 @@ async function player(data: Record<string, unknown>, image = { w: 1280, h: 720 }
   const html = playerHtml(template, { render: true, live: true, durationMs: 10_000, viewport: { w: 1280, h: 720 }, moments: [0, 10_000], trim: { skipIdle: false }, frames: [{ t: 0, w: 1280, h: 720, src: 'f' }], actions: [], steps: [], ...data });
   let texts: { text: string; x: number; y: number }[] = [];
   const picture: number[] = [], cursor: number[] = []; // the last image's width and height, and the last cursor's place
+  let boxes: number[][] = []; // the frames of marks (their red line) drawn since the last seek
+  let box: number[] = [];
   const ctx: any = new Proxy({ font: '', measureText: (t: string) => ({ width: t.length * 7 }), fillText: (text: string, x: number, y: number) => { texts.push({ text, x, y }); },
-    drawImage: (_i: unknown, _x: number, _y: number, w: number, h: number) => { picture.splice(0, 2, w, h); }, translate: (x: number, y: number) => { cursor.splice(0, 2, x, y); } } as any,
+    drawImage: (_i: unknown, _x: number, _y: number, w: number, h: number) => { picture.splice(0, 2, w, h); }, translate: (x: number, y: number) => { cursor.splice(0, 2, x, y); },
+    roundRect: (...r: number[]) => { box = r.slice(0, 4); }, stroke: () => { if (ctx.strokeStyle === '#e5243b') boxes.push(box); } } as any,
     { get: (o, k) => (k in o ? o[k] : () => {}), set: (o, k, v) => { o[k] = v; return true; } });
   const cv: any = { getContext: () => ctx };
   const window: any = {};
@@ -105,7 +110,7 @@ async function player(data: Record<string, unknown>, image = { w: 1280, h: 720 }
     Image: class { complete = true; naturalWidth = image.w; naturalHeight = image.h; async decode() {} },
   });
   await window.__overtake.preload();
-  return { cv, picture, cursor, at(t: number) { const before = texts; texts = []; const changed = window.__overtake.seek(t); if (!changed) texts = before; return { changed, texts, all: texts.map((x) => x.text).join('\n') }; } };
+  return { cv, picture, cursor, at(t: number) { const before = texts; texts = []; boxes = []; const changed = window.__overtake.seek(t); if (!changed) texts = before; return { changed, texts, boxes, all: texts.map((x) => x.text).join('\n') }; } };
 }
 const column = { layout: { col: 320, ui: 1 } };
 
@@ -155,6 +160,41 @@ test('the drawn cursor is where the click was on a phone page that is scaled dow
   const cursor = async (zoom?: number) => { const p = await player({ ...view, frames: [{ t: 0, w: 390, h: 844, src: 'f', ...(zoom ? { zoom } : {}) }] }, { w: 390, h: 844 }); p.at(2000); return p.cursor; };
   assert.deepEqual(await cursor(0.4), [900 * 0.4 - 3, 2000 * 0.4 - 2]);
   assert.deepEqual(await cursor(), [900 - 3, 2000 - 2]);
+});
+
+const markBox = { x: 100, y: 200, w: 50, h: 20 };
+
+test('the box of a note shows until the step ends, the page moves, the agent acts elsewhere, or 4 seconds passed', () => {
+  const at = (t: number, stepEnd: number, moved: number[] = [], actions: any[] = [], more: any[] = []) => markTimes([{ note: 'n', box: markBox, t }, ...more], stepEnd, moved, actions)[0]?.tEnd;
+  assert.equal(at(1000, 9000), 5000);
+  assert.equal(at(1000, 3000), 3000, 'the step ends');
+  assert.equal(at(1000, 9000, [500, 1000, 2500, 2600]), 2500, 'the first move after the note');
+  assert.equal(at(1000, 9000, [], [{ t: 2000, point: { x: 120, y: 210 } }, { t: 2100 }]), 5000, 'an action on the element itself, or without a place');
+  assert.equal(at(1000, 9000, [], [{ t: 2000, point: { x: 20, y: 210 } }]), 2000, 'an action elsewhere');
+  assert.equal(at(1000, 9000, [], [], [{ note: 'o', box: markBox, t: 1800 }]), 1800, 'one at a time');
+  assert.equal(at(-1, 9000), undefined, 'before the recording');
+});
+
+test('a video draws the box over the page and the note stands out in the column while it does', async () => {
+  const marks = [{ note: 'Stays disabled', box: markBox, t: 2000, tEnd: 4000 }];
+  const steps = [{ n: 1, title: 'Add to cart', notes: ['Stays disabled', 'Two', 'Three'], marks, t: 0, requests: [] }];
+  const p = await player({ ...column, steps });
+  assert.deepEqual(p.at(1900).boxes, []);
+  assert.doesNotMatch(p.at(1900).all, /Stays disabled/, 'the column shows the last two notes');
+  const on = p.at(2000);
+  assert.equal(on.changed, true);
+  assert.deepEqual(on.boxes, [[94, 194, 62, 32]]);
+  assert.match(on.all, /Stays disabled[\s\S]*Two[\s\S]*Three/);
+  assert.ok(on.texts.every((x) => x.x >= 1280), 'no words over the page');
+  assert.equal(p.at(3000).changed, false, 'one picture as long as it shows');
+  assert.deepEqual([p.at(4000).changed, p.at(4100).boxes.length], [true, 0]);
+
+  const view = { canvas: { w: 390, h: 844 }, steps };
+  const phone = await player({ ...view, frames: [{ t: 0, w: 390, h: 844, src: 'f', zoom: 0.4 }] }, { w: 390, h: 844 });
+  assert.deepEqual(phone.at(2000).boxes, [[34, 74, 32, 20]], "in the frame's scale");
+  const corner = await player({ steps: [{ ...steps[0], marks: [{ ...marks[0], box: { x: 0, y: 700, w: 1280, h: 90 } }] }] });
+  assert.deepEqual(corner.at(2000).boxes, [[1.5, 694, 1277, 24.5]], 'cut at the edge of the page');
+  assert.deepEqual((await player({ steps: [{ n: 1, title: 'Old', notes: ['x'], t: 0, requests: [] }] })).at(2000).boxes, [], 'a recording from before');
 });
 
 test('without steps the column lists the actions, and without a column only the page is drawn', async () => {
@@ -518,3 +558,53 @@ for (const captured of [true, false]) {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 }
+
+test('a scroll, a change of the view and a navigation while recording end the box of a note; without the column there is none', async () => {
+  const { Recorder } = await import('../../mcp/recorder.ts');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  let frame: (f: any) => void = () => {}, listener: (e: any) => void = () => {};
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; }, onFrame: (fn: typeof frame) => { frame = fn; },
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }), recordState: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
+    overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null, cdp: async () => null,
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'record-mark-'));
+  try {
+    for (const [name, change] of [
+      ['scroll', () => frame(shot({ scrollOffsetY: 300 }))],
+      ['size', () => frame(shot({ deviceHeight: 560 }))],
+      ['navigation', () => listener({ type: 'cdp', tabId: 1, method: 'Page.frameNavigated', params: {} })],
+      ['nothing', () => frame(shot({}))],
+    ] as [string, () => void][]) {
+      let at = 0;
+      const startedAt = Date.now();
+      const reports = { timeline: () => ({ title: 'T', report: {}, steps: [{ n: 1, title: 'S', notes: ['n'], startedAt, endedAt: undefined, marks: [{ note: 'n', box: markBox, at }], requests: [] }] }) };
+      const recorder = new Recorder(engine as any, reports as any, () => 'test', dir);
+      const { recording } = await recorder.start(1);
+      frame(shot({}));
+      await wait(30);
+      at = Date.now();
+      await wait(30);
+      change();
+      const changed = Date.now();
+      await wait(120);
+      await recorder.stop(1);
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      const [m] = tl.steps[0].marks;
+      assert.equal(m.t, at - tl.startedAt);
+      const end = name === 'nothing' ? tl.durationMs : changed - tl.startedAt;
+      assert.ok(Math.abs(m.tEnd - end) <= 5, `${name}: ${JSON.stringify([m, end])}`);
+      const data = async (sidebar: boolean) => readFile((await recorder.export(recording, { sidebar })).file, 'utf8');
+      assert.match(await data(true), /"marks":\[\{"note":"n"/);
+      const bare = await data(false);
+      assert.doesNotMatch(bare, /"marks":/, 'the page alone');
+      assert.ok(!JSON.parse(/"moments":(\[[^\]]*\])/.exec(bare)![1]).includes(m.t), 'and no time for the box');
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+  function shot(meta: Record<string, number>) {
+    const f = shown(800, 600);
+    return { tabId: 1, receivedAt: Date.now(), data: f.data, metadata: { ...f.metadata, ...meta } };
+  }
+});

@@ -156,6 +156,32 @@ test('while recording, the page scrolls to an element in a motion, and the click
   assert.ok(off.positions <= 2, `smoothScroll false: ${JSON.stringify(off)}`);
 });
 
+test('a note with a target is a box in the recording, until the page scrolls', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_evaluate', { tabId, expression: `document.body.insertAdjacentHTML('beforeend', '<div style="height:2500px"></div><button id="low">Low</button><div style="height:900px"></div>'); true` });
+  await A.call('browser_report', { tabId, action: 'start', title: 'Marked' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  await A.call('browser_report', { tabId, action: 'step', step: 'Look at the button' });
+  await A.call('browser_report', { tabId, action: 'note', target: '#low', note: 'This one' });
+  const at = (await A.call('browser_evaluate', { tabId, expression: '(() => { const r = low.getBoundingClientRect(); return { x: r.left, y: r.top, scroll: scrollY }; })()' })).value;
+  assert.ok(at.scroll > 1500, `scrolled to it: ${JSON.stringify(at)}`);
+  await sleep(600);
+  await A.call('browser_evaluate', { tabId, expression: 'scrollBy(0, 200); true' });
+  await sleep(600);
+  await A.call('browser_report', { tabId, action: 'note', target: '#add', note: 'And this one' });
+  await sleep(300);
+  await A.call('browser_report', { tabId, action: 'step', step: 'Go on' });
+  const stopped = await A.call('browser_record', { tabId, action: 'stop' });
+  const tl = JSON.parse(readFileSync(join(stopped.dir, 'timeline.json'), 'utf8'));
+  const [low, add] = tl.steps[0].marks;
+  assert.ok(Math.abs(low.box.x - at.x) <= 1 && Math.abs(low.box.y - at.y) <= 1, JSON.stringify([low, at]));
+  assert.ok(low.tEnd - low.t > 400 && low.tEnd - low.t < 3500, `ends with the scroll: ${JSON.stringify(low)}`);
+  assert.ok(add.t > low.tEnd && add.tEnd > add.t && add.tEnd <= tl.steps[0].tEnd, `ends with the step: ${JSON.stringify(tl.steps)}`);
+  assert.equal(tl.steps[1].marks, undefined);
+  const html = await A.call('browser_record', { action: 'export', recording: stopped.recording });
+  assert.match(readFileSync(html.file, 'utf8'), /"marks":\[\{"note":"This one"/);
+});
+
 test('a removed password field keeps the secret out of the report and recording timeline', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
   await A.call('browser_evaluate', { tabId, expression: `(() => {

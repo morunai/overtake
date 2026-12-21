@@ -302,8 +302,13 @@ To show the bug instead of describing it, the agent records the page with `brows
   screen's density, not the browser window around it.
 - **Steps beside the page.** With a `browser_report` on the same tab, a column to the right shows
   the bug, the numbered steps with the current one marked, and that step's requests with their
-  status and what each API does. Nothing is drawn over the page. Without a report, the column
-  lists the agent's actions. `sidebar: false` at export leaves the page alone.
+  status and what each API does. Without a report, the column lists the agent's actions.
+- **A box on what matters.** A `note` with a `target` (see [Repro reports](#repro-reports)) puts a
+  box around that element and dims the rest of the page, for up to 4 seconds: it ends earlier when
+  the step ends, the page scrolls or navigates, or the agent acts elsewhere. The note itself is
+  highlighted in the column. Nothing else is drawn over the page, and the frames are recorded
+  without the box; it is added at export.
+- **The page alone.** `sidebar: false` at export leaves out the column and the boxes.
 - **Export.** `html` (the default) writes `recording.html`, a player with the steps beside the
   video, a scrubber with step marks, speeds, a "skip idle time" switch that shortens long waits,
   and a button that saves a WebM. It needs nothing installed. `mp4` and `gif` need
