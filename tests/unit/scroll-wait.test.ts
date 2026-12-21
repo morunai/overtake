@@ -51,7 +51,7 @@ const timed = async <T>(p: Promise<T>) => { const t0 = performance.now(); const 
 test('scroll returns as soon as the page has been still for 60 ms', async () => {
   const { engine, log } = rig({ idle: (n) => (n < 3 ? 10 : 70) });
   const r = await timed(engine.scroll(2, { dy: 300 }));
-  assert.equal(r.value.scroll.y, 300);
+  assert.equal(r.value.scroll?.y, 300);
   assert.equal(r.value.moved, 'page');
   assert.ok(r.ms < 200, `took ${Math.round(r.ms)} ms`);
   assert.equal(log.filter((x) => x === 'idle').length, 3, 'asked until it was still');
@@ -92,7 +92,7 @@ test('the element that scrolled is reported with its position, from the same ans
 test('scroll still works, with the old fixed wait, when the watcher cannot be installed', async () => {
   const { engine, log } = rig({ watcher: 'none' });
   const r = await timed(engine.scroll(2, { dy: 300 }));
-  assert.equal(r.value.scroll.y, 300);
+  assert.equal(r.value.scroll?.y, 300);
   assert.ok(r.ms >= 240, `took ${Math.round(r.ms)} ms`);
   assert.ok(!log.includes('idle'));
 });

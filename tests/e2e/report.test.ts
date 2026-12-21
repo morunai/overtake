@@ -113,6 +113,25 @@ test('a note with a target boxes that element in a picture of the step, also in 
   assert.match(readFileSync(join(r.dir, 'report.md'), 'utf8'), /> Note: It stays disabled\n\n!\[[^\]]*\]\(step-1-mark-1\.png\)/);
 });
 
+test('a note with a target moves the element out from under a header, and refuses a reused row', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/reused-rows.html` });
+  await A.call('browser_report', { tabId, action: 'start', title: 'Covered' });
+  await A.call('browser_report', { tabId, action: 'step', step: 'Look' });
+  const js = async (expression: string) => (await A.call('browser_evaluate', { tabId, expression })).value;
+  const top = await js(`document.body.insertAdjacentHTML('beforeend', '<div style="height:1500px"></div><button id="low" disabled>Low</button><div style="height:1500px"></div><div style="position:fixed;left:0;right:0;top:0;height:120px;background:#123"></div>'); scrollTo(0, low.getBoundingClientRect().top + scrollY - 20); low.getBoundingClientRect().top`);
+  assert.ok(top < 100, `under the header: ${top}`);
+  // Disabled: it cannot be clicked, and is exactly what a note may have to show.
+  assert.equal((await A.call('browser_report', { tabId, action: 'note', target: '#low', note: 'Stays disabled' })).pointsAt, 'button "Low"');
+  assert.ok(await js('low.getBoundingClientRect().top') > 120);
+
+  await js(`document.querySelector('[style*=fixed]').remove(); scrollTo(0, 0)`);
+  const s: string = await A.call('browser_snapshot', { tabId, scope: 'full_page' });
+  const charlie = /"Delete charlie" (@\d+)/.exec(s)![1];
+  await js(`names.splice(1, 1); drawFiles()`);
+  const refused = await A.callRaw('browser_report', { tabId, action: 'note', target: charlie, note: 'This one' });
+  assert.ok(refused.isError && /now shows another item/.test(refused.content[0].text), JSON.stringify(refused.content));
+});
+
 test('browser_run scripts mark report steps with step()', async () => {
   await A.call('browser_report', { tabId, action: 'start', title: 'Scripted repro' });
   const run = await A.call('browser_run', { tabId, script: `await step('Open the shop', { how: 'Open /shop' }); await navigate(${JSON.stringify(`${SITE}/shop`)}, { waitFor: '#add' }); await step('Add to cart'); await click('#add'); return 'done';` });

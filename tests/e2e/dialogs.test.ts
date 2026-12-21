@@ -162,6 +162,27 @@ test('browser_run answers a confirm its own click opened', async () => {
   assert.deepEqual(JSON.parse(r.content[0].text).result, ['Sure?', 'answer true']);
 });
 
+test('a scroll that opens a dialog says that the page scrolled', async () => {
+  for (const delay of [0, 40]) {
+    await page(`document.body.insertAdjacentHTML('beforeend', '<div style="height:5000px"></div>');
+      addEventListener('scroll', () => { setTimeout(() => alert('You scrolled'), ${delay}); }, { once: true });`);
+    const r = await soon(A.call('browser_scroll', { tabId, dy: 100 }));
+    assert.equal(r.dialog?.message, 'You scrolled', JSON.stringify(r));
+    assert.deepEqual(r.delta, { dx: 0, dy: 100 });
+    await answer();
+    assert.ok(await evaluate('scrollY') > 0);
+  }
+});
+
+test('a recording that starts its frames again while a dialog is open goes on', async () => {
+  await page(`setTimeout(() => alert('Hold'), 50);`);
+  await sleep(300);
+  await soon(A.call('browser_cdp', { tabId, method: 'Page.startScreencast', params: { format: 'jpeg' } }));
+  await soon(A.call('browser_cdp', { tabId, method: 'Page.stopScreencast', params: {} }));
+  assert.equal((await failure(evaluate('1'))).code, 'DIALOG_OPEN');
+  await answer();
+});
+
 test('a page that opens a dialog as it loads fails the navigation with DIALOG_OPEN, and can still be left', async () => {
   const e = await failure(A.call('browser_navigate', { tabId, url: `${SITE}/alert-on-load.html` }));
   assert.equal(e.code, 'DIALOG_OPEN', e.message);

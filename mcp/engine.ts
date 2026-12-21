@@ -218,9 +218,27 @@ const HARD_STOP = new Set<string>([ErrorCode.USER_IN_CONTROL, ErrorCode.STOPPED,
 export function isHardStop(code: string) {
   return HARD_STOP.has(code);
 }
+interface ScrollResult {
+  scrolledAt: { x: number; y: number };
+  delta: { dx: number; dy: number };
+  /** The page's own position. Absent when a dialog keeps the page from answering. */
+  scroll?: { x: number; y: number; maxY: number };
+  moved?: string | { element: string; x: number; y: number; maxY: number };
+  dialog?: NonNullable<TabState['dialog']>;
+  unconfirmed?: string;
+}
+
 /** What a poll must not swallow: a hard stop, or a JavaScript dialog the page waits on. */
 function endsPolling(e: unknown) {
   return e instanceof OvertakeError && (HARD_STOP.has(e.code) || e.code === ErrorCode.DIALOG_OPEN);
+}
+/** Input that opens a dialog gets no reply to its last step until the dialog is answered. When the
+ *  extension sent every step, the receipt says so, and that Chrome had not confirmed the last one:
+ *  this text. With a step left out, or any other error, it throws. */
+function sentWithDialog(e: unknown): string {
+  const d = (e as { data?: { dialog?: unknown; dispatched?: number; steps?: number } }).data;
+  if ((e as OvertakeError).code !== ErrorCode.INPUT_INTERRUPTED || !d?.dialog || d.dispatched !== d.steps) throw e;
+  return (e as Error).message;
 }
 function softFail<T>(fallback: T) {
   return (e: unknown): T => {
@@ -2955,12 +2973,7 @@ export class Engine {
       try {
         await this.#input({ tabId, steps, label: opts.label || `click ${r.desc}`.slice(0, 60) });
       } catch (e) {
-        // A click that opens a dialog gets no reply to its release until the dialog is answered.
-        // When the extension sent every step, the receipt says so, and that Chrome had not
-        // confirmed the last one. With a step left out, it is an error.
-        const d = (e as { data?: { dialog?: unknown; dispatched?: number; steps?: number } }).data;
-        if ((e as OvertakeError).code !== ErrorCode.INPUT_INTERRUPTED || !d?.dialog || d.dispatched !== d.steps) throw e;
-        unconfirmed = (e as Error).message;
+        unconfirmed = sentWithDialog(e);
       }
       lap('input');
       const receipt = await this.#receiptAfter(t, navBefore);
@@ -3363,7 +3376,7 @@ export class Engine {
   }
 
   async scroll(tabId: number, opts: { target?: string; dx?: number; dy?: number; label?: string }) {
-    return this.action(tabId, async (t) => {
+    return this.action(tabId, async (t): Promise<ScrollResult> => {
       let pt: { x: number; y: number };
       if (opts.target) {
         const r = await this.#resolve(t, opts.target);
@@ -3395,17 +3408,19 @@ export class Engine {
       // What the watcher last said; null when it could not be asked, or stopped answering.
       let state: State | null = null;
       const watcher = (await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.evaluate', { expression: watch }, undefined, 2000).catch(softFail(null)))?.result.objectId;
+      let sent = false, unconfirmed: string | undefined;
       try {
         const at = Date.now();
         this.onMotion(tabId, n * 24 + 800);
-        await this.#input({ tabId, steps, label: opts.label || 'scroll' });
+        await this.#input({ tabId, steps, label: opts.label || 'scroll' }).catch((e) => { unconfirmed = sentWithDialog(e); });
+        sent = true;
         this.#acted({ tabId, kind: 'scroll', at, point: pt, desc: dy > 0 ? 'down' : dy < 0 ? 'up' : dx > 0 ? 'right' : 'left' });
         // Until the page has stopped scrolling: 60 ms without a scroll event. Never longer than
         // the 250 ms this used to wait every time, which is also what it still waits when the
         // top document saw no scroll there (the wheel scrolled inside an iframe, or nothing
         // could scroll). Each look at the watcher gets only the time that is left.
         const until = Date.now() + SCROLL_SETTLE_MS;
-        for (let left: number; watcher && (left = until - Date.now()) > 0;) {
+        for (let left: number; watcher && !t.dialog && (left = until - Date.now()) > 0;) {
           const now: State | null | undefined = await within(
             this.cdp<{ result: { value?: State } }>(tabId, 'Runtime.callFunctionOn', { objectId: watcher, functionDeclaration: 'function () { return this.state(); }', returnByValue: true }, undefined, 1000)
               .then((r) => r.result.value ?? null, softFail(null)),
@@ -3418,18 +3433,26 @@ export class Engine {
           if (now === null || now.idle >= SCROLL_QUIET_MS) break; // the document went away, or the page is still
           await sleep(Math.max(1, Math.min(20, until - Date.now())));
         }
-        if (!watcher) await sleep(SCROLL_SETTLE_MS);
+        if (!watcher && !t.dialog) await sleep(SCROLL_SETTLE_MS);
+      } catch (e) {
+        // A dialog the page opened as it scrolled: say so, or the scroll would be done again.
+        if (!sent || !t.dialog || (e as OvertakeError).code !== ErrorCode.DIALOG_OPEN) throw e;
       } finally {
         if (watcher) {
           void this.cdp(tabId, 'Runtime.callFunctionOn', { objectId: watcher, functionDeclaration: 'function () { this.stop(); }' }).catch(() => {});
           void this.cdp(tabId, 'Runtime.releaseObject', { objectId: watcher }).catch(() => {});
         }
       }
-      const pos = await this.cdp<{ result: { value: { x: number; y: number; maxY: number } } }>(tabId, 'Runtime.evaluate', {
+      const done = { scrolledAt: pt, delta: { dx, dy } };
+      const pos = t.dialog ? null : await this.cdp<{ result: { value: { x: number; y: number; maxY: number } } }>(tabId, 'Runtime.evaluate', {
         expression: '({x: scrollX, y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight})', returnByValue: true,
+      }).catch((e) => {
+        if (t.dialog && (e as OvertakeError).code === ErrorCode.DIALOG_OPEN) return null;
+        throw e;
       });
+      if (!pos) return { ...done, dialog: t.dialog!, ...(unconfirmed ? { unconfirmed } : {}) };
       const moved = state?.moved === null ? 'nothing seen under the pointer (already at its end, or it scrolled inside an iframe or a shadow root, or the page moves its content itself, as some editors and maps do: a snapshot or screenshot shows which)' : state?.moved;
-      return { scrolledAt: pt, delta: { dx, dy }, scroll: pos.result.value, ...(moved ? { moved } : {}) };
+      return { ...done, scroll: pos.result.value, ...(moved ? { moved } : {}) };
     });
   }
 
@@ -3522,7 +3545,10 @@ export class Engine {
       const r = await this.#resolve(t, target);
       if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The target of a note must be an element, not coordinates.');
       const element = await this.#named(t, r);
-      if (this.wantsSmoothScroll(tabId)) await this.#glideTo(tabId, r.node);
+      // As for a click: out from under a sticky header, and not on what a list shows there now.
+      // An element that cannot be clicked (disabled, or covered for good) can still be shown.
+      await this.#pointFor(t, r.node).catch(softFail(null));
+      await this.#checkSameItem(t, r);
       const tries: { last: boolean; hiddenFrom?: number } = { last: false };
       let b = await this.#boxOf(t, r.node);
       for (let attempt = 1; attempt <= 4; attempt++) {

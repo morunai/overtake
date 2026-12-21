@@ -1806,7 +1806,7 @@ const LEAVE_PAGE = new Set(['Page.navigate', 'Page.navigateToHistoryEntry', 'Pag
  *  returns, when a cross-site frame attaches (its process may not be the one the dialog holds), to
  *  clean up. Refused because of a dialog, they would be lost. */
 function isSetting(method: string, sessionId: string | undefined) {
-  return emulates(method) || ['Fetch.enable', 'Fetch.disable', 'Page.setInterceptFileChooserDialog', 'Page.stopScreencast'].includes(method)
+  return emulates(method) || ['Fetch.enable', 'Fetch.disable', 'Page.setInterceptFileChooserDialog', 'Page.startScreencast', 'Page.stopScreencast'].includes(method)
     || (!!sessionId && ['Runtime.enable', 'Network.enable', 'Page.enable'].includes(method));
 }
 

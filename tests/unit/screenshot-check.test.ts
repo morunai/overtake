@@ -47,7 +47,7 @@ test('an ordinary failure of the check after a screenshot keeps the image', asyn
 /** An engine whose element #el is at the next of `places` (the last one stays) each time its box is read. */
 function marking(places: number[][]) {
   const shots: { x: number; y: number; w: number; h: number; scale: number; text: string }[] = [];
-  let read = 0;
+  let read = -1; // the look at whether something covers the element comes first
   const client = Object.assign(new EventEmitter(), {
     async request(op: string, args: any) {
       if (op === 'spaces.list') return { spaces: [{ spaceId: 1, tabs: [{ tabId: 7 }] }] };
@@ -57,7 +57,7 @@ function marking(places: number[][]) {
         case 'Page.getFrameTree': return { frameTree: { frame: { id: 'main' } } };
         case 'DOM.describeNode': return { node: { backendNodeId: 5, nodeName: 'BUTTON' } };
         case 'DOM.getContentQuads': {
-          const [x, y, w, h] = places[Math.min(read++, places.length - 1)];
+          const [x, y, w, h] = places[Math.min(Math.max(read++, 0), places.length - 1)];
           return { quads: [[x, y, x + w, y, x + w, y + h, x, y + h]] };
         }
         case 'Runtime.evaluate': return /devicePixelRatio/.test(args.params.expression) ? { result: { value: [1, 800, 600] } } : { result: { type: 'object', subtype: 'node', objectId: 'o1' } };
