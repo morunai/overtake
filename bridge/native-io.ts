@@ -18,6 +18,7 @@ export class NativeReader {
     this.#size += chunk.length;
     if (this.#size < this.#need) return;
     let buf = this.#chunks.length === 1 ? chunk : Buffer.concat(this.#chunks, this.#size);
+    this.#chunks = []; // joined: free them before the message is handled
     this.#need = 4;
     while (buf.length >= 4) {
       const end = 4 + buf.readUInt32LE(0);
