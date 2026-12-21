@@ -14,6 +14,7 @@ import { HandoffNotices, attachNoticeListeners, chromeHost } from './handoff-not
 import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, DragDecision, InputLedger } from './input-deadline.ts';
+import { dialogOpenText, type PageDialog } from '../../../shared/page-dialog.ts';
 import { inputBlocked, mayHaveActed, mustReachPage } from './input-blocked.ts';
 import { scaledSize, type Size } from './scaled-size.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
@@ -687,7 +688,19 @@ function endRun(runKey: string) {
   }
 }
 
-function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt: number, deadline: CommandDeadline) => Promise<T>, opts: { tabId?: number; pausedTimeoutMs?: number; deadlineMs?: number; runKey?: string } = {}): Promise<T> {
+/** JavaScript dialogs (alert, confirm, prompt, beforeunload) open now, by tab. The page answers no
+ *  command until its dialog is answered, and Chrome holds back its reply to the input that opened
+ *  it: a command for such a page (`needsPage`) is refused at once, and one in flight is ended by
+ *  dialogStops, rather than after its whole deadline. One that leaves the page (`leavesPage`)
+ *  still runs, since leaving closes the dialog; not with "Leave site?" open, which holds that one
+ *  too. A setting (`setting`) is still sent, because its sender may not send it again: Chrome
+ *  answers some at once and applies the others when the dialog is answered, which is not waited
+ *  for longer than HELD_SETTING_MS. */
+const HELD_SETTING_MS = 300;
+const openDialogs = new Map<number, PageDialog>();
+const dialogStops = new Map<number, (dialog: PageDialog) => void>();
+
+function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt: number, deadline: CommandDeadline) => Promise<T>, opts: { tabId?: number; pausedTimeoutMs?: number; deadlineMs?: number; runKey?: string; needsPage?: boolean; leavesPage?: boolean; setting?: boolean } = {}): Promise<T> {
   const runKey = opts.runKey;
   if (runKey !== undefined) runOutstanding.set(runKey, (runOutstanding.get(runKey) ?? 0) + 1);
   const done = () => {
@@ -703,32 +716,49 @@ function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt:
         throw new OvertakeError(ErrorCode.STOPPED, `${label} was queued by a script run that has ended, so it did not run.`);
       }
       // Re-validate at execution time: the tab may have closed or left the space while queued.
+      let held: PageDialog | undefined;
       if (opts.tabId !== undefined) {
         const cur = spaceOfTab(opts.tabId);
         if (!cur) throw notInSpace(opts.tabId);
         if (cur.id !== s.id) throw new OvertakeError(ErrorCode.TAB_CLOSED, `Tab ${opts.tabId} left the Space before the command ran.`);
+        const dialog = opts.needsPage ? openDialogs.get(opts.tabId) : undefined;
+        if (dialog && opts.setting) held = dialog;
+        else if (dialog && !(opts.leavesPage && dialog.type !== 'beforeunload')) throw new OvertakeError(ErrorCode.DIALOG_OPEN, dialogOpenText(dialog), { dialog });
       }
       setBusy(s, true, label);
       lastAgentAt.set(s.id, Date.now());
       const ms = opts.deadlineMs ?? COMMAND_DEADLINE_MS;
       const deadline = new CommandDeadline(ms);
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let stop: ((dialog: PageDialog) => void) | undefined;
       try {
         return await Promise.race([
           new Promise<T>((resolve, reject) => {
             // Expire first: the command must not start anything after this answer. Its own
             // clock check can lag this timer by a millisecond. Work whose effect was complete
             // when only its cleanup ran over answers with its result.
-            timer = setTimeout(() => {
-              const answer = deadline.expire(new OvertakeError(ErrorCode.TIMEOUT, `${label} did not finish within ${ms} ms; the Space's queue was released.`));
+            const end = (fallback: OvertakeError, dialog?: PageDialog) => {
+              const answer = deadline.expire(fallback, dialog);
               if ('error' in answer) reject(answer.error);
               else resolve(answer.value as T);
-            }, ms);
+            };
+            const endForDialog = (dialog: PageDialog, what: string) => {
+              // The human's control comes first, whatever the page shows.
+              const d = gate(s.ctl, agentKey);
+              end(!d.run && !d.wait ? new OvertakeError(d.code, d.message) : new OvertakeError(ErrorCode.DIALOG_OPEN, `${dialogOpenText(dialog)} ${what}`, { dialog }), dialog);
+            };
+            timer = held
+              ? setTimeout(endForDialog, HELD_SETTING_MS, held, `${label} may take effect only then.`)
+              : setTimeout(() => end(new OvertakeError(ErrorCode.TIMEOUT, `${label} did not finish within ${ms} ms; the Space's queue was released.`)), ms);
+            if (!opts.needsPage || opts.tabId === undefined) return;
+            stop = (dialog) => endForDialog(dialog, `${label} was running when it opened, and may go on once it is answered: check the page before you repeat it.`);
+            dialogStops.set(opts.tabId, stop);
           }),
           fn(deadline.at, deadline),
         ]);
       } finally {
         clearTimeout(timer);
+        if (stop && dialogStops.get(opts.tabId!) === stop) dialogStops.delete(opts.tabId!);
         setBusy(s, false);
       }
     },
@@ -855,6 +885,7 @@ const emulatedTabs = new Set<number>();
 function detachDebugger(tabId: number, now = false) {
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
+  openDialogs.delete(tabId); // Chrome dismisses it with the session
   forgetInputRoutes(tabId);
   // Chrome drops a session's emulation with the session. But a device size dropped that way right
   // after a capture of the emulated page (Stop while a screenshot runs) can stay on the page in
@@ -948,9 +979,16 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   // If the command's timer answers first, its answer says what went to Chrome. Once every step
   // was dispatched and confirmed, only restoring the gate is left: that is the action's result.
   // Once the burst failed, its own error (INPUT_BLOCKED, say) is the answer, whatever cleanup is left.
-  deadline.onExpire(() => {
+  let heldByDialog = false;
+  deadline.onExpire((dialog) => {
     if (failure) return { error: failure };
+    if (dialog) {
+      heldByDialog = true;
+      // As between two steps: a take-over or a pause is reported as such.
+      try { checkControl(true); } catch (e) { return { error: ledger.explain(e) as OvertakeError }; }
+    }
     if (ledger.complete()) return { value: result() };
+    if (dialog) return { error: ledger.heldByDialog(dialog) };
     return ledger.sent ? { error: ledger.cutOff('deadline', deadline.ms, true) } : undefined;
   });
   // A step of this burst that may have changed the page already went out (see inputBlocked).
@@ -1210,7 +1248,11 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       await setNativeIgnore(tabId, false).catch(() => {});
       await dbg.send(tabId, 'Input.dispatchDragEvent', { type: 'dragCancel', x: pressed?.params.x ?? last.x, y: pressed?.params.y ?? last.y, data: drag.data }).catch(() => {});
     }
-    if (pressed && ownsGate()) {
+    // Except when a JavaScript dialog cut the input short: the page gets nothing until it is
+    // answered, and a release then could complete a click the agent was told had ended. A person's
+    // release goes to the dialog too, not to the page. (The dragCancel above still goes out: the
+    // page takes no mouse input while it believes a native drag is on.)
+    if (pressed && ownsGate() && !heldByDialog && !openDialogs.has(tabId)) {
       const release: InputStep = { ...pressed, params: { ...pressed.params, type: 'mouseReleased', buttons: 0 } };
       await (async () => {
         // Use the press document even after the shield is lowered by a takeover.
@@ -1652,6 +1694,14 @@ function onCdpEvent(tabId: number, sessionId: string | undefined, method: string
   // at once, so a recording never waits on the agent's queue or the broker round trip.
   if (method !== 'Page.screencastFrame' && spaceOfTab(tabId)) panelHub.onCdp(tabId, sessionId, method, params as Record<string, any>);
   if (method === 'Page.screencastFrame') void dbg.send(tabId, 'Page.screencastFrameAck', { sessionId: (params as { sessionId?: number })?.sessionId }, sessionId).catch(() => {});
+  if (method === 'Page.javascriptDialogOpening') {
+    const p = params as Partial<PageDialog>;
+    const dialog = { type: String(p.type), message: String(p.message ?? '').slice(0, 1000) };
+    openDialogs.set(tabId, dialog);
+    dialogStops.get(tabId)?.(dialog); // answered only after the event below went out
+  } else if (method === 'Page.javascriptDialogClosed' || (method === 'Page.frameNavigated' && !sessionId && !(params as { frame?: { parentId?: string } }).frame?.parentId)) {
+    openDialogs.delete(tabId);
+  }
   const s = spaceOfTab(tabId);
   if (!s?.ctl.owner || !s.ctl.ownerConnected || s.reclaim && !mayReclaim(s.reclaim, s.ctl.owner, agents.get(s.ctl.owner)?.reconnectProof)) return;
   emit(s.ctl.owner, { type: 'cdp', tabId, sessionId, method, params });
@@ -1661,6 +1711,7 @@ const healing = new Map<number, number>(); // tabId -> recent auto re-attach cou
 
 function onDebuggerDetach(tabId: number, reason: string) {
   activeInputBursts.delete(tabId);
+  openDialogs.delete(tabId);
   forgetInputRoutes(tabId);
   emulatedTabs.delete(tabId);
   const s = spaceOfTab(tabId);
@@ -1747,6 +1798,17 @@ const IMMEDIATE = new Set([
   'Runtime.terminateExecution', 'Page.handleJavaScriptDialog', 'Runtime.getProperties',
 ]);
 
+/** Chrome does these without the page's answer, and they close a dialog the page has open. */
+const LEAVE_PAGE = new Set(['Page.navigate', 'Page.navigateToHistoryEntry', 'Page.reload']);
+
+/** Commands that only set something up or take it back, which the engine sends once: when control
+ *  returns, when a cross-site frame attaches (its process may not be the one the dialog holds), to
+ *  clean up. Refused because of a dialog, they would be lost. */
+function isSetting(method: string, sessionId: string | undefined) {
+  return emulates(method) || ['Fetch.enable', 'Fetch.disable', 'Page.setInterceptFileChooserDialog', 'Page.stopScreencast'].includes(method)
+    || (!!sessionId && ['Runtime.enable', 'Network.enable', 'Page.enable'].includes(method));
+}
+
 /** Stop agent-installed request interception so no request hangs while the human drives. */
 async function releaseInterception(s: Space) {
   for (const tabId of s.tabs.keys()) {
@@ -1782,7 +1844,12 @@ async function captureTab<T>(s: Space, tabId: number, params: Record<string, unk
 /** Give the human the real page: no device size, touch, user agent, media or network
  *  emulation. The agent's engine applies its emulation again when it gets control back. */
 async function liftEmulation(s: Space) {
-  for (const tabId of [...s.tabs.keys()]) await liftTabEmulation(s, tabId);
+  for (const tabId of [...s.tabs.keys()]) {
+    const lifted = liftTabEmulation(s, tabId);
+    // A page with a dialog open answers only after the human's answer to it. The first command is
+    // on its way; neither the other tabs nor the reply to the human wait for the rest.
+    if (!openDialogs.has(tabId)) await lifted;
+  }
 }
 
 const LIFT: [string, Record<string, unknown>][] = [
@@ -1848,7 +1915,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
 
     case 'capabilities': {
       const { space, tabId } = managedTab(agentKey, args.tabId);
-      return gated(space, agentKey, 'probing capabilities', () => { takeLocalNotice(tabId); return probeCapabilities(tabId); }, { tabId });
+      return gated(space, agentKey, 'probing capabilities', () => { takeLocalNotice(tabId); return probeCapabilities(tabId); }, { tabId, needsPage: true });
     }
 
     case 'spaces.list':
@@ -2060,7 +2127,12 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         if (!d.run && !d.wait) throw new OvertakeError(d.code, d.message);
         takeLocalNotice(tabId);
         await dbg.ensureAttached(tabId);
-        return dbg.send(tabId, method, params, sessionId);
+        return dbg.send(tabId, method, params, sessionId).catch((e) => {
+          // Chrome says none is open: no command is refused for one any longer. After another
+          // error (a bad parameter) it still is.
+          if (method === 'Page.handleJavaScriptDialog' && !sessionId && /No dialog is showing/i.test(e instanceof Error ? e.message : String(e))) openDialogs.delete(tabId);
+          throw e;
+        });
       }
       return gated(space, agentKey, method, async (_deadlineAt, deadline) => {
         takeLocalNotice(tabId);
@@ -2089,6 +2161,9 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         return result;
       }, {
         tabId,
+        needsPage: true,
+        leavesPage: !sessionId && LEAVE_PAGE.has(method),
+        setting: isSetting(method, sessionId),
         pausedTimeoutMs: typeof args.pausedTimeoutMs === 'number' ? args.pausedTimeoutMs : undefined,
         deadlineMs,
       });
@@ -2116,7 +2191,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       return gated(space, agentKey, label || 'input', (_deadlineAt, deadline) => {
         takeLocalNotice(tabId);
         return runInputBurst(space, agentKey, tabId, steps, deadline, label);
-      }, { tabId });
+      }, { tabId, needsPage: true });
     }
 
     case 'record.state': {
@@ -2164,7 +2239,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         const format = typeof params.format === 'string' ? params.format : 'png';
         const data = await scaleImage(shot.data, rescale, format, typeof params.quality === 'number' ? params.quality : undefined, size).catch(() => null);
         return data ? { data, rescaled: true } : shot;
-      }, { tabId });
+      }, { tabId, needsPage: true });
     }
   }
   throw new OvertakeError(ErrorCode.BAD_REQUEST, `Unsupported operation ${op}`);

@@ -14,6 +14,7 @@ import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSu
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
 import { inputFailure } from './input-error.ts';
+import { dialogOpenText } from '../shared/page-dialog.ts';
 import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
 type Json = Record<string, unknown>;
@@ -194,9 +195,13 @@ const HARD_STOP = new Set<string>([ErrorCode.USER_IN_CONTROL, ErrorCode.STOPPED,
 export function isHardStop(code: string) {
   return HARD_STOP.has(code);
 }
+/** What a poll must not swallow: a hard stop, or a JavaScript dialog the page waits on. */
+function endsPolling(e: unknown) {
+  return e instanceof OvertakeError && (HARD_STOP.has(e.code) || e.code === ErrorCode.DIALOG_OPEN);
+}
 function softFail<T>(fallback: T) {
   return (e: unknown): T => {
-    if (e instanceof OvertakeError && HARD_STOP.has(e.code)) throw e;
+    if (endsPolling(e)) throw e;
     return fallback;
   };
 }
@@ -208,7 +213,7 @@ function isAttachRefusal(e: unknown) {
   return e instanceof OvertakeError && e.code === ErrorCode.CDP_ERROR && /cannot attach to this target/i.test(e.message);
 }
 function contextGone(e: unknown) {
-  return e instanceof OvertakeError && !HARD_STOP.has(e.code) && CONTEXT_GONE.test(e.message);
+  return e instanceof OvertakeError && !endsPolling(e) && CONTEXT_GONE.test(e.message);
 }
 
 /** p, or fallback once ms pass. A local bound: the transport's own timeouts are longer and
@@ -917,6 +922,7 @@ export class Engine {
         const t = this.#tabs.get(e.tabId);
         if (t) {
           t.enabled = false;
+          t.dialog = null; // Chrome dismisses it with the session
           // A trace lives in the session: a new one has none (browser_trace start works again,
           // and a stop that waits for it fails).
           if (t.tracing) {
@@ -1226,7 +1232,17 @@ export class Engine {
   /** Run one high-level action exclusively for the tab's space. */
   async action<T>(tabId: number, fn: (t: TabState) => Promise<T>): Promise<T> {
     const spaceId = await this.spaceOf(tabId);
-    return this.#mutex.run(spaceId, async () => fn(await this.ensureTab(tabId)));
+    return this.#mutex.run(spaceId, async () => {
+      const t = await this.ensureTab(tabId);
+      try {
+        return await fn(t);
+      } catch (e) {
+        // A step that failed because of an open dialog may have been read as something else (a
+        // check of the page that got no answer): name the dialog.
+        if (t.dialog && e instanceof OvertakeError && !endsPolling(e) && !(e.data as { dialog?: unknown } | undefined)?.dialog) e.message += ` ${dialogOpenText(t.dialog)}`;
+        throw e;
+      }
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1309,34 +1325,39 @@ export class Engine {
     return this.action(tabId, async (t) => {
       const timeoutMs = opts.timeoutMs ?? 30_000;
       const started = Date.now();
+      let onLoad!: () => void;
+      let timer: NodeJS.Timeout | undefined;
       const loaded = new Promise<boolean>((resolve) => {
-        const w = () => {
-          t.loadWaiters.delete(w);
-          resolve(true);
-        };
-        t.loadWaiters.add(w);
-        setTimeout(() => {
-          t.loadWaiters.delete(w);
-          resolve(false);
-        }, timeoutMs);
+        onLoad = () => resolve(true);
+        t.loadWaiters.add(onLoad);
+        timer = setTimeout(() => resolve(false), timeoutMs);
       });
+      const poll = { stop: false };
       let r: { frameId: string; loaderId?: string; errorText?: string };
-      try {
-        r = await this.cdp<{ frameId: string; loaderId?: string; errorText?: string }>(tabId, 'Page.navigate', { url }, undefined, timeoutMs + 5000);
-      } catch (e) {
-        // Chrome's error and warning pages (such as the certificate interstitial) cannot be
-        // driven over CDP, so leave them through the tabs API instead.
-        if (!/cannot attach to this target/i.test((e as Error).message) || !/^https?:\/\//i.test(url)) throw e;
-        await this.client.request('tabs.navigate', { tabId, url });
-        r = { frameId: '', loaderId: 'tabs-api' };
-      }
-      if (r.errorText) throw navigationError(url, r.errorText);
       let didLoad = false;
-      if (r.loaderId === 'tabs-api') {
-        // Load events from the warning page are unreliable here; poll until the new page is up.
-        didLoad = await this.#pollLoaded(tabId, url, timeoutMs);
-      } else if (opts.waitUntil !== 'none' && opts.waitUntil !== 'commit' && r.loaderId) {
-        didLoad = await Promise.race([loaded, this.#pollLoaded(tabId, url, timeoutMs)]);
+      try {
+        try {
+          r = await this.cdp<{ frameId: string; loaderId?: string; errorText?: string }>(tabId, 'Page.navigate', { url }, undefined, timeoutMs + 5000);
+        } catch (e) {
+          // Chrome's error and warning pages (such as the certificate interstitial) cannot be
+          // driven over CDP, so leave them through the tabs API instead.
+          if (!/cannot attach to this target/i.test((e as Error).message) || !/^https?:\/\//i.test(url)) throw e;
+          await this.client.request('tabs.navigate', { tabId, url });
+          r = { frameId: '', loaderId: 'tabs-api' };
+        }
+        if (r.errorText) throw navigationError(url, r.errorText);
+        if (r.loaderId === 'tabs-api') {
+          // Load events from the warning page are unreliable here; poll until the new page is up.
+          didLoad = await this.#pollLoaded(tabId, url, timeoutMs);
+        } else if (opts.waitUntil !== 'none' && opts.waitUntil !== 'commit' && r.loaderId) {
+          didLoad = await Promise.race([loaded, this.#pollLoaded(tabId, url, timeoutMs, poll)]);
+        }
+      } finally {
+        // After a redirect the poll never sees the URL it was given: left alone, it would go on
+        // asking the page until timeoutMs, long after this call has returned.
+        poll.stop = true;
+        t.loadWaiters.delete(onLoad);
+        clearTimeout(timer);
       }
       const isLoaded = didLoad || !r.loaderId;
       if (opts.waitFor) {
@@ -1394,8 +1415,6 @@ export class Engine {
     }
   }
 
-  /** Poll readyState: survives a dropped/re-attached debugger session, where the
-   *  load event can be lost. Resolves false on timeout. */
   /** Reload the tab, as a person pressing the reload button would, and wait for the new
    *  document to load. ignoreCache: like a hard reload. */
   async reload(tabId: number, opts: { timeoutMs?: number; waitUntil?: 'load' | 'commit' | 'none'; waitFor?: string; ignoreCache?: boolean } = {}) {
@@ -1435,11 +1454,13 @@ export class Engine {
     });
   }
 
-  async #pollLoaded(tabId: number, url: string, timeoutMs: number): Promise<boolean> {
+  /** Poll readyState: survives a dropped/re-attached debugger session, where the
+   *  load event can be lost. Resolves false on timeout, or once `poll.stop` is set. */
+  async #pollLoaded(tabId: number, url: string, timeoutMs: number, poll?: { stop: boolean }): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     const target = url.split('#')[0];
     await sleep(150);
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !poll?.stop) {
       const r = await this.cdp<{ result: { value?: { href: string; state: string } } }>(tabId, 'Runtime.evaluate', {
         expression: '({ href: location.href, state: document.readyState })', returnByValue: true,
       }, undefined, 5000).catch(softFail(null));
@@ -1541,6 +1562,7 @@ export class Engine {
       await this.wait(tabId, { function: fn, timeoutMs });
     } catch (e) {
       if (e instanceof OvertakeError && e.code === ErrorCode.TIMEOUT) throw new OvertakeError(ErrorCode.TIMEOUT, `The action ran, but "${text.slice(0, 80)}" did not appear on the page within ${timeoutMs} ms (text that was already there does not count).`, { actionRan: true });
+      if (e instanceof OvertakeError && e.code === ErrorCode.DIALOG_OPEN) throw new OvertakeError(e.code, `The action ran, but "${text.slice(0, 80)}" had not appeared when a dialog opened. ${e.message}`, { ...(e.data as object), actionRan: true });
       throw e;
     }
     return { appeared: text };
@@ -2556,6 +2578,7 @@ export class Engine {
       const loadBy = Date.now() + 8000;
       let lastPoll = 0;
       for (;;) {
+        if (t.dialog) break; // "Leave site?" holds the navigation, or the new page asks something
         const now = Date.now();
         if (t.downloadAt > navBefore && t.lastNavAt <= navBefore) break; // it became a download
         if (t.lastNavAt > navBefore) {
@@ -2582,10 +2605,11 @@ export class Engine {
   }
 
   /** For actions that rarely navigate (select, type without submit, drag): the receipt only
-   *  when the page navigated or changed its route since navBefore, so the others pay nothing. */
+   *  when the page navigated, changed its route or opened a dialog since navBefore, so the others
+   *  pay nothing. */
   async #navReceiptIf(t: TabState, navBefore: number) {
     await sleep(0);
-    if (t.lastNavAt <= navBefore && t.navRequestedAt <= navBefore && t.sameDocAt <= navBefore) return {};
+    if (t.lastNavAt <= navBefore && t.navRequestedAt <= navBefore && t.sameDocAt <= navBefore && !t.dialog) return {};
     return this.#receiptAfter(t, navBefore);
   }
 
@@ -2655,7 +2679,17 @@ export class Engine {
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pt.x, y: pt.y, button, clickCount: i, modifiers: opts.modifiers || 0 }, delayMs: i === 1 ? 0 : 40 });
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: pt.x, y: pt.y, button, clickCount: i, modifiers: opts.modifiers || 0 } });
       }
-      await this.#input({ tabId, steps, label: opts.label || `click ${r.desc}`.slice(0, 60) });
+      let unconfirmed: string | undefined;
+      try {
+        await this.#input({ tabId, steps, label: opts.label || `click ${r.desc}`.slice(0, 60) });
+      } catch (e) {
+        // A click that opens a dialog gets no reply to its release until the dialog is answered.
+        // When the extension sent every step, the receipt says so, and that Chrome had not
+        // confirmed the last one. With a step left out, it is an error.
+        const d = (e as { data?: { dialog?: unknown; dispatched?: number; steps?: number } }).data;
+        if ((e as OvertakeError).code !== ErrorCode.INPUT_INTERRUPTED || !d?.dialog || d.dispatched !== d.steps) throw e;
+        unconfirmed = (e as Error).message;
+      }
       lap('input');
       const receipt = await this.#receiptAfter(t, navBefore);
       lap('receipt');
@@ -2669,7 +2703,7 @@ export class Engine {
       // Click timings only when asked for (benchmarks): in every receipt they cost tokens, and
       // their "popups" step was read as a popup count.
       return {
-        clicked: r.desc, at: pt,
+        clicked: r.desc, at: pt, ...(unconfirmed ? { unconfirmed } : {}),
         ...(disabled ? { disabled: true, note: `The element was disabled (${disabled}) when clicked, so the page most likely ignored the click.` } : {}),
         ...receipt, ...(popups.length ? { popups } : {}), ...(state ? { state } : {}), ...(process.env.OVERTAKE_TIMING ? { timingMs: tm } : {}),
       };
@@ -2836,7 +2870,11 @@ export class Engine {
           // the press. When no click reached the page and the target itself has the focus (or
           // holds it, for an editable container), type on; never into another field.
           const lost = e instanceof OvertakeError && e.code === ErrorCode.INPUT_INTERRUPTED && (e.data as { clickReached?: unknown } | undefined)?.clickReached === false;
-          if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || (await this.#onFocused(t, 'secret').catch(() => null)) === null) throw e;
+          if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || (await this.#onFocused(t, 'secret').catch(() => null)) === null) {
+            // The message counts the steps of this batch, which had no text in it.
+            if (e instanceof OvertakeError && e.code === ErrorCode.INPUT_INTERRUPTED) e.message += ` This was only the click on ${desc}: nothing was typed.`;
+            throw e;
+          }
         }
       }
       // Pages can move the focus on focus or click (a busy app re-rendering, a form jumping to
@@ -3863,7 +3901,8 @@ export class Engine {
     opened.catch(() => {});
     await this.cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
     try {
-      await this.click(tabId, target, { label: label || 'Choose a file' });
+      const clicked = await this.click(tabId, target, { label: label || 'Choose a file' });
+      if ('dialog' in clicked && t.dialog) throw new OvertakeError(ErrorCode.DIALOG_OPEN, `${target} was clicked and no file was given yet. ${dialogOpenText(t.dialog)}`, { dialog: t.dialog });
       const ev = await opened;
       if (files.length > 1 && ev.mode !== 'selectMultiple') throw new OvertakeError(ErrorCode.BAD_REQUEST, 'This file chooser accepts a single file.');
       const at = Date.now();
@@ -3915,14 +3954,20 @@ export class Engine {
 
   async dialog(tabId: number, accept: boolean, promptText?: string) {
     const t = this.#tab(tabId);
-    if (!t.dialog) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'No JavaScript dialog is open on this tab.');
     // Read before the command: the event that says the dialog closed can arrive before the
     // command's reply, and it clears t.dialog.
     const was = t.dialog;
-    await this.cdp(tabId, 'Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) });
+    try {
+      // Also when this process saw none open: it may have started after the dialog did.
+      await this.cdp(tabId, 'Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) });
+    } catch (e) {
+      if (!(e instanceof OvertakeError) || e.code !== ErrorCode.CDP_ERROR || !/No dialog is showing/i.test(e.message)) throw e;
+      if (t.dialog === was) t.dialog = null;
+      throw new OvertakeError(ErrorCode.BAD_REQUEST, 'No JavaScript dialog is open on this tab.');
+    }
     // Only this dialog: the page may have opened the next one already.
     if (t.dialog === was) t.dialog = null;
-    this.#acted({ tabId, kind: 'dialog', at: Date.now(), accept, desc: was.type });
+    this.#acted({ tabId, kind: 'dialog', at: Date.now(), accept, desc: was?.type });
     return { handled: was, accepted: accept };
   }
 

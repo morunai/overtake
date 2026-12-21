@@ -50,6 +50,8 @@ export const ErrorCode = {
   INPUT_INTERRUPTED: 'INPUT_INTERRUPTED',
   /** Chrome did not pass the agent's input to the page (a browser dialog over the tab, say). */
   INPUT_BLOCKED: 'INPUT_BLOCKED',
+  /** A JavaScript dialog (alert, confirm, prompt, beforeunload) holds the page until it is answered. */
+  DIALOG_OPEN: 'DIALOG_OPEN',
   ELEMENT_NOT_FOUND: 'ELEMENT_NOT_FOUND',
   ELEMENT_AMBIGUOUS: 'ELEMENT_AMBIGUOUS',
   ELEMENT_NOT_ACTIONABLE: 'ELEMENT_NOT_ACTIONABLE',
