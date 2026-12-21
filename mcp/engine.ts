@@ -3088,7 +3088,7 @@ export class Engine {
       const pos = await this.cdp<{ result: { value: { x: number; y: number; maxY: number } } }>(tabId, 'Runtime.evaluate', {
         expression: '({x: scrollX, y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight})', returnByValue: true,
       });
-      const moved = state?.moved === null ? 'nothing seen under the pointer (already at its end, or it scrolled inside an iframe or a shadow root)' : state?.moved;
+      const moved = state?.moved === null ? 'nothing seen under the pointer (already at its end, or it scrolled inside an iframe or a shadow root, or the page moves its content itself, as some editors and maps do: a snapshot or screenshot shows which)' : state?.moved;
       return { scrolledAt: pt, delta: { dx, dy }, scroll: pos.result.value, ...(moved ? { moved } : {}) };
     });
   }

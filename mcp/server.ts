@@ -549,7 +549,7 @@ server.registerTool('browser_press', {
 }, wrap(async (a: { tabId: number; keys: string; repeat: number } & ActionOpts & SnapshotOpts) => act(a, () => engine.press(a.tabId, a.keys, a.repeat))));
 
 server.registerTool('browser_scroll', {
-  description: 'Scroll with real mouse-wheel input at an element or the viewport center. Positive dy scrolls down. In the result, scroll is the page\'s own position, and moved says what scrolled: "page", the element with its position and its end (maxY), or that nothing was seen to scroll (at its end, say).',
+  description: 'Scroll with real mouse-wheel input at an element or the viewport center. Positive dy scrolls down. In the result, scroll is the page\'s own position, and moved says what scrolled: "page", the element with its position and its end (maxY), or that nothing was seen to scroll: at its end, or moved in a way the page does not report (an iframe, an editor or map that handles the wheel itself).',
   inputSchema: { tabId, target: target.optional(), dx: z.number().default(0), dy: z.number().default(600), label: z.string().max(60).optional() },
 }, wrap(async (a: { tabId: number; target?: string; dx: number; dy: number; label?: string }) => engine.scroll(a.tabId, a)));
 

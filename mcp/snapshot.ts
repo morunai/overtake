@@ -237,15 +237,13 @@ export function buildSnapshot(input: SnapshotInput): SnapshotOutput {
       return v;
     };
 
-    const draggable = (n: AXNode) => (tree === input.main || !tree.sessionId) && n.backendDOMNodeId !== undefined && !!input.draggable?.has(n.backendDOMNodeId);
-    // Whether scrolling could show a line for something in this left-out subtree.
+    // Whether a left-out subtree has a box to scroll to. One with nothing to print yet counts too:
+    // a section that fills when it comes into view looks the same as an empty spacer.
     const outside = (n: AXNode): boolean => {
       if (!input.outside) return true;
       const id = n.backendDOMNodeId;
       if (id !== undefined && input.exclude?.has(id)) return false;
-      const role = str(n.role);
-      const bare = n.ignored || SKIP_ROLES.has(role) || (!str(n.name) && (role === 'StaticText' || CONTAINER_ROLES.has(role)));
-      if (id !== undefined && input.outside.has(id) && (!bare || draggable(n))) return true;
+      if (id !== undefined && input.outside.has(id)) return true;
       return (n.childIds || []).some((k) => byId.has(k) && outside(byId.get(k)!));
     };
 
@@ -261,7 +259,7 @@ export function buildSnapshot(input: SnapshotInput): SnapshotOutput {
         omittedBelow ||= outside(n);
         return;
       }
-      const drag = draggable(n);
+      const drag = tree === input.main || !tree.sessionId ? n.backendDOMNodeId !== undefined && !!input.draggable?.has(n.backendDOMNodeId) : false;
       if (!drag && (n.ignored || SKIP_ROLES.has(role))) {
         for (const k of kids) visit(k, d);
         return;

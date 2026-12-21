@@ -503,6 +503,11 @@ test('browser_scroll says what scrolled: a nested box with its position, the pag
   r = await scroll(400);
   assert.equal(r.moved, 'page', JSON.stringify(r));
   assert.ok(r.scroll.y > 0);
+  // An editor that handles the wheel itself fires no scroll event: it must not read as the end only.
+  await page('<div id="ed" style="height:300px; overflow:hidden"><div id="rows" style="height:3000px">Rows</div></div>');
+  await A.call('browser_evaluate', { tabId, expression: `(() => { ed.addEventListener('wheel', (e) => { e.preventDefault(); rows.style.transform = 'translateY(-' + e.deltaY + 'px)'; }, { passive: false }); return 1; })()` });
+  assert.match((await scroll(400, '#ed')).moved, /^nothing seen.*the page moves its content itself/);
+  assert.match((await A.call('browser_evaluate', { tabId, expression: 'rows.style.transform' })).value, /^translateY\(-\d/);
 });
 
 test('the "more content" line is printed only when something lies outside the viewport', async () => {
@@ -512,7 +517,14 @@ test('the "more content" line is printed only when something lies outside the vi
   };
   for (const html of ['<input aria-label="Name" value="Ann">', '<select><option>Red</option><option>Blue</option></select>', '<textarea>Note</textarea>',
     '<input type="date">', '<p>One<br>Two</p>', '<ul><li>Item</li></ul>']) assert.equal(await hinted(html), false, html);
-  assert.equal(await hinted('<p>Top</p><div style="height:4000px"></div>'), false, 'nothing but empty space below');
+  // Empty until it is scrolled to: that there is more below is all the snapshot can say.
+  await page('<p>Top</p><div style="height:95vh"></div><section id="lazy" style="min-height:900px"></section>');
+  await A.call('browser_evaluate', { tabId, expression: `(() => { new IntersectionObserver((es) => { if (es[0].isIntersecting) lazy.innerHTML = '<h2>Pricing</h2>'; }).observe(lazy); return 1; })()` });
+  const top = await A.call('browser_snapshot', { tabId });
+  assert.doesNotMatch(top, /Pricing/);
+  assert.match(top, /more content outside the viewport/);
+  await A.call('browser_scroll', { tabId, dy: 900 });
+  await A.call('browser_wait', { tabId, text: 'Pricing', timeoutMs: 5000 });
   assert.equal(await hinted('<p>Top</p><div style="height:4000px"></div><p>Bottom</p>'), true);
   // Inside a box that scrolls, below and above its visible part.
   await page('<div id="box" style="height:200px; overflow:auto"><p>First</p><div style="height:4000px"></div><p>Last</p></div>');

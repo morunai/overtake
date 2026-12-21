@@ -235,7 +235,9 @@ page; `browser_frames` gives each frame's `<iframe>` as an `@ref` (`owner`) for 
 after an action repeats the URL and title only when they changed.
 
 `browser_scroll` says what it scrolled (`moved`): the page, or an element under the pointer with
-its new position and its end (`y`, `maxY`). At the end nothing scrolls, and it says so.
+its new position and its end (`y`, `maxY`). When no scroll was seen it says so: the element is at
+its end, or it moved in a way the page does not report (inside an iframe, or an editor or map that
+handles the wheel itself).
 
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
 A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
