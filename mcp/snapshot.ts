@@ -109,7 +109,7 @@ function itemWords(name: string): Set<string> {
   const out = new Set<string>();
   for (const m of s.matchAll(/[\p{L}\p{M}\p{N}]+(?:[.,:]\p{N}+\p{L}*)*/gu)) {
     const after = s.slice(m.index + m[0].length);
-    if (/^\d+$/.test(m[0]) ? /^(\s*%|\s+\p{L}|[)\]])/u.test(after) : /^\d+([.,]\d+|(:\d\d)+)?(ms|s|sec|m|min|h|hr|d|w|mo|y|k)?$/.test(m[0])) continue;
+    if (/^\d+$/.test(m[0]) ? /^(\s*%|\s+\p{L}|[)\]])/u.test(after) : /^(\d+([.,]\d+|(:\d\d)+)?|\d{1,3}((,\d{2,3})+(\.\d+)?|(\.\d{3})+(,\d+)?))(ms|s|sec|m|min|h|hr|d|w|mo|y|k)?$/.test(m[0])) continue;
     out.add(m[0]);
   }
   return out;
@@ -130,7 +130,9 @@ const LISTED_NAME = 60;
  *  - the name it has now belonged to another element, which lost it (a row was removed, added or
  *    sorted), or
  *  - at least two others, and half of the nearest ones, turned into other items as well (a list
- *    was scrolled).
+ *    was scrolled). When the two names share no word, any control of the role counts as an other,
+ *    and several can have been toggled one by one (Mute, Play): then it takes all of the nearest
+ *    ones, and at least four.
  *  In doubt the answer is no. */
 export async function showsAnotherItem<T extends { name: string }>(was: string, now: string, others: T[], read: (o: T) => Promise<string>): Promise<boolean> {
   const cut = (n: string) => (was.length === LISTED_NAME ? n.slice(0, LISTED_NAME) : n);
@@ -154,7 +156,7 @@ export async function showsAnotherItem<T extends { name: string }>(was: string, 
     const words = itemWords(names.get(o)!);
     return names.get(o) !== now && !sameWords(itemWords(o.name), words) && holdsAll(words, kept);
   });
-  return changed.length >= 2 && changed.length * 2 >= shown.length;
+  return kept.size ? changed.length >= 2 && changed.length * 2 >= shown.length : changed.length >= 4 && changed.length === shown.length;
 }
 
 const FIELD_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider', 'listbox', 'textarea']);
