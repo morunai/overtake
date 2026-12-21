@@ -23,7 +23,7 @@ const REFUSED: [string, [string, string][], number][] = [
   ['a row was deleted from a list drawn by index', all(['Delete A', 'Delete B', 'Delete C', 'Delete D'], ['Delete A', 'Delete C', 'Delete D']), 2],
   ['the first of two rows was deleted', all(['Delete A', 'Delete B'], ['Delete B']), 0],
   ['a row was added on top', all(['Open Ann', 'Open Bob'], ['Open New', 'Open Ann']), 1],
-  ['two rows were sorted', all(['Delete A', 'Delete B'], ['Delete B', 'Delete A']), 0],
+  ['rows were sorted the other way', all(['Delete A', 'Delete B', 'Delete C'], ['Delete C', 'Delete B', 'Delete A']), 0],
   ['rows named by the item alone', all(['Ann', 'Bob', 'Cid'], ['Bob', 'Cid']), 0],
   ['a virtual list was scrolled', all(range(12, (i) => `Open row ${i + 1}`), range(12, (i) => `Open row ${i + 21}`)), 2],
   ['a virtual list reused only the rows that left the view', all(range(12, (i) => `Open row ${i + 1}`), range(12, (i) => `Open row ${i < 4 ? i + 13 : i + 1}`)), 1],
@@ -41,6 +41,9 @@ const SAME: [string, [string, string][], number][] = [
   ['Mark as read, where others were toggled as well', all(['Mark as read', 'Mark as read', 'Mark as unread'], ['Mark as unread', 'Mark as read', 'Mark as read']), 0],
   ['two states traded', all(['Selected', 'Select'], ['Select', 'Selected']), 1],
   ['two states traded, with nothing in common', all(['Current', 'Switch'], ['Switch', 'Current']), 0],
+  ['one of two panels opened and the other closed', all(['Show details', 'Hide details', 'Help'], ['Hide details', 'Show details', 'Help']), 0],
+  // Not told apart from the panels above: a known gap.
+  ['a list of only two rows was sorted', all(['Delete A', 'Delete B'], ['Delete B', 'Delete A']), 0],
   ['a counter in every row', all(['Like (3)', 'Like (10)', 'Like (7)'], ['Like (4)', 'Like (11)', 'Like (8)']), 0],
   ['a bare counter', all(['Reply 3', 'Repost 10', 'Like 240'], ['Reply 4', 'Repost 11', 'Like 241']), 2],
   ['counts in icon buttons', all(['3', '10', '240'], ['4', '11', '241']), 1],

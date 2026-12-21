@@ -142,9 +142,12 @@ export async function showsAnotherItem<T extends { name: string }>(was: string, 
   const had = alike.filter((o) => o.name === now).slice(0, 3);
   const near = alike.slice(0, 6);
   const names = new Map(await Promise.all([...new Set([...had, ...near])].map(async (o) => [o, cut(await read(o))] as const)));
-  // A name several elements had ("Follow") is a state, not an item. With no word in common, two
-  // that only traded names can be a pair of states too ("Current" and "Switch").
-  if (had.length && !others.some((o) => o.name === was) && had.every((o) => names.get(o) !== now && (kept.size || (names.get(o) && names.get(o) !== was)))) return true;
+  // A name several elements had ("Follow") is a state, not an item. Two elements that only traded
+  // names can be states as well (one panel opens and the other closes: "Show details", "Hide
+  // details"), unless there is a third name of the kind ("Delete A", "Delete B", "Delete C").
+  const items = kept.size > 0 && alike.some((o) => o.name !== now);
+  const lost = (n: string) => n !== now && (n === was ? items : !!n || kept.size > 0);
+  if (had.length && !others.some((o) => o.name === was) && had.every((o) => lost(names.get(o)!))) return true;
   if (!kept.size && !/\p{L}/u.test(was)) return false; // bare numbers can be counters
   const shown = near.filter((o) => names.get(o));
   const changed = shown.filter((o) => {
