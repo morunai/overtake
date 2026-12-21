@@ -24,6 +24,8 @@ export interface RefTarget {
   ownerBackendNodeId?: number;
   role: string;
   name: string;
+  /** Which snapshot (or list of matches) showed this role and name; the refs of one share it. */
+  seen?: number;
 }
 
 const INTERACTIVE = new Set([
@@ -94,6 +96,62 @@ export function shortHref(href: string, pageUrl?: string): string {
 function str(v?: AXValue): string {
   if (!v || v.value === undefined || v.value === null) return '';
   return String(v.value).replace(/\s+/g, ' ').trim();
+}
+
+/** A node's name as snapshots keep it; '' when it has none or is hidden. */
+export const axName = (n?: AXNode) => (n && !n.ignored ? str(n.name) : '');
+
+/** The words of a name that can tell one item from another. Numbers that change by themselves
+ *  are left out: clock times, decimals, percentages, a number with a unit ("12s") and counts
+ *  ("(3)", "3 comments"). "Row 2" and "Order 1001" keep theirs. */
+function itemWords(name: string): Set<string> {
+  const s = name.toLowerCase();
+  const out = new Set<string>();
+  for (const m of s.matchAll(/[\p{L}\p{M}\p{N}]+(?:[.,:]\p{N}+\p{L}*)*/gu)) {
+    const after = s.slice(m.index + m[0].length);
+    if (/^\d+$/.test(m[0]) ? /^(\s*%|\s+\p{L}|[)\]])/u.test(after) : /^\d+([.,]\d+|(:\d\d)+)?(ms|s|sec|m|min|h|hr|d|w|mo|y|k)?$/.test(m[0])) continue;
+    out.add(m[0]);
+  }
+  return out;
+}
+
+const holdsAll = (a: Set<string>, b: Set<string>) => [...b].every((w) => a.has(w));
+/** One name only adds words to the other ("Save", "Save changes"), or has the same ones. */
+const sameWords = (a: Set<string>, b: Set<string>) => holdsAll(a, b) || holdsAll(b, a);
+/** Names in an ambiguity error are cut to this. */
+const LISTED_NAME = 60;
+
+/** Whether an element named `was` when the agent saw it, and `now` at present, shows another item
+ *  of a list: virtual lists, and lists redrawn by index, keep the elements and change what they
+ *  show. A changed name alone does not say so (Play/Pause, Save/Saving, a counter), so this asks
+ *  for proof from the other refs of its role seen at the same time (`others`, nearest first;
+ *  `read` gives the present name of one, '' when it is gone). `kept` is what the two names share
+ *  ("Delete" of "Delete A" and "Delete B"), and only others with those words count:
+ *  - the name it has now belonged to another element, which lost it (a row was removed, added or
+ *    sorted), or
+ *  - at least two others, and half of the nearest ones, turned into other items as well (a list
+ *    was scrolled).
+ *  In doubt the answer is no. */
+export async function showsAnotherItem<T extends { name: string }>(was: string, now: string, others: T[], read: (o: T) => Promise<string>): Promise<boolean> {
+  const cut = (n: string) => (was.length === LISTED_NAME ? n.slice(0, LISTED_NAME) : n);
+  now = cut(now);
+  const before = itemWords(was), after = itemWords(now);
+  if (!was || !now || was === now || sameWords(before, after)) return false;
+  const kept = new Set([...before].filter((w) => after.has(w)));
+  const alike = others.filter((o) => o.name !== was && holdsAll(itemWords(o.name), kept));
+  const had = alike.filter((o) => o.name === now).slice(0, 3);
+  const near = alike.slice(0, 6);
+  const names = new Map(await Promise.all([...new Set([...had, ...near])].map(async (o) => [o, cut(await read(o))] as const)));
+  // A name several elements had ("Follow") is a state, not an item. With no word in common, two
+  // that only traded names can be a pair of states too ("Current" and "Switch").
+  if (had.length && !others.some((o) => o.name === was) && had.every((o) => names.get(o) !== now && (kept.size || (names.get(o) && names.get(o) !== was)))) return true;
+  if (!kept.size && !/\p{L}/u.test(was)) return false; // bare numbers can be counters
+  const shown = near.filter((o) => names.get(o));
+  const changed = shown.filter((o) => {
+    const words = itemWords(names.get(o)!);
+    return names.get(o) !== now && !sameWords(itemWords(o.name), words) && holdsAll(words, kept);
+  });
+  return changed.length >= 2 && changed.length * 2 >= shown.length;
 }
 
 const FIELD_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider', 'listbox', 'textarea']);
@@ -181,7 +239,7 @@ export function describeMatch(n: AXNode, tag: string, checks: { contentPlain?: b
     }
     else if (!editable) show = fromLabel || (src.type === 'contents' && CONTENT_NAMED.has(role) && !!checks.contentPlain) || (src.type === 'relatedElement' && !!checks.labelsPlain);
   }
-  const name = show ? str(n.name).replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+  const name = show ? str(n.name).replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, LISTED_NAME) : '';
   return { role, name };
 }
 

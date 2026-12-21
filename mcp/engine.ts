@@ -8,7 +8,7 @@ import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
-import { buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
+import { axName, buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, showsAnotherItem, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSummary } from '../shared/protocol.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
@@ -186,6 +186,8 @@ const MAX_EVENTS = 1500;
 
 let seq = 0;
 let refCounter = 0;
+/** Numbers the snapshots and match lists that gave the agent refs (RefTarget.seen). */
+let seenCounter = 0;
 let findGroup = 0;
 let evalGroup = 0;
 
@@ -307,6 +309,9 @@ const FRAME_DOCS = (function frameDocs() {
 // A target the page removed or replaced. Chrome may or may not still resolve its node,
 // so every path that finds it gone reports it the same way.
 const STALE_ELEMENT = 'The element is no longer in the page (it was removed or re-rendered, so this ref is stale). Take a new browser_snapshot.';
+const OTHER_ITEM = 'now shows another item than when you saw it: the page reuses its elements (a list was scrolled, sorted, or had rows added or removed). Nothing was done. Take a new browser_snapshot and pick the item again.';
+/** Bound of the check behind OTHER_ITEM; without an answer in time the action goes on. */
+const ITEM_CHECK_MS = 5000;
 
 /** Page-side finder shared by actions and browser_wait, over `docs` (FRAME_DOCS). For an
  *  action: the single match, or { count } when there are none or several. Visible matches in
@@ -1954,7 +1959,8 @@ export class Engine {
       const out = buildSnapshot({ main: { nodes }, children, visible: root ? undefined : visible, exclude, draggable, nextRef, maxLines: opts.maxLines, pageUrl: info.url, root });
       if (!out.rootFound) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, `${opts.root} is not in the accessibility tree (hidden, or not rendered).`);
       // Merge: refs from earlier snapshots of this document stay usable.
-      for (const [id, r] of out.refs) t.refs.set(id, r);
+      const seen = ++seenCounter;
+      for (const [id, r] of out.refs) t.refs.set(id, { ...r, seen });
       // After an action, the url and title only when they changed (they head every snapshot).
       const page = opts.afterAction ? this.#changedPage(t, info) : (this.#saw(t, info), { url: capUrl(info.url), title: info.title });
       return { url: page.url, title: page.title, snapshot: out.text, refCount: out.refs.size };
@@ -2103,11 +2109,15 @@ export class Engine {
       }
     }
     if (!items.length || this.#tabs.get(t.tabId) !== t || t.lastNavAt !== navAt) return '';
+    const seen = ++seenCounter;
     const shown = items.map(({ c, role, name }) => {
       const key = `${c.sessionId ?? ''}:${c.backendNodeId}`;
       let id = t.refIds.get(key);
       if (id === undefined) t.refIds.set(key, (id = ++refCounter));
-      if (!t.refs.has(id)) t.refs.set(id, { backendNodeId: c.backendNodeId, role, name, ...(c.sessionId ? { sessionId: c.sessionId } : {}), ...(c.frameId ? { frameId: c.frameId } : {}), ...(c.ownerBackendNodeId ? { ownerBackendNodeId: c.ownerBackendNodeId } : {}) });
+      // A ref the agent already has keeps what it knows, unless it is shown another name here.
+      const old = t.refs.get(id);
+      if (old) { if (name && !old.name.startsWith(name)) t.refs.set(id, { ...old, role, name, seen }); }
+      else t.refs.set(id, { backendNodeId: c.backendNodeId, role, name, seen, ...(c.sessionId ? { sessionId: c.sessionId } : {}), ...(c.frameId ? { frameId: c.frameId } : {}), ...(c.ownerBackendNodeId ? { ownerBackendNodeId: c.ownerBackendNodeId } : {}) });
       return `@${id} ${role}${name ? ` ${JSON.stringify(name)}` : ''}`;
     });
     const more = total - shown.length;
@@ -2199,6 +2209,26 @@ export class Engine {
       else out.push({ sid, guard: false, targetId: c.targetId, url: c.url, frameId: c.targetId });
     }
     return out;
+  }
+
+  /** Refuse to act on an @ref whose element shows another item than the agent saw. Called after
+   *  the scroll (which can make a list reuse its elements) and right before the input; force does
+   *  not skip it. The error names no name: one can hold what was typed into a field. */
+  async #checkSameItem(t: TabState, ...targets: { node?: RefTarget }[]): Promise<void> {
+    const read = (r: RefTarget) => this.cdp<{ nodes: AXNode[] }>(t.tabId, 'Accessibility.getPartialAXTree', { backendNodeId: r.backendNodeId, fetchRelatives: false }, r.sessionId)
+      .then((ax) => axName(ax.nodes.find((n) => n.backendDOMNodeId === r.backendNodeId)), softFail(''));
+    await Promise.all(targets.map(async ({ node }) => {
+      if (!node?.name || !node.seen) return; // a selector, or a ref with nothing to compare
+      const id = t.refIds.get(`${node.sessionId ?? ''}:${node.backendNodeId}`) ?? 0;
+      const check = async () => {
+        const now = await read(node);
+        if (!now || now === node.name) return false;
+        const others = [...t.refs].filter(([i, r]) => i !== id && r.name && r.seen === node.seen && r.role === node.role && r.sessionId === node.sessionId && r.frameId === node.frameId)
+          .sort(([a], [b]) => Math.abs(a - id) - Math.abs(b - id)).map(([, r]) => r);
+        return showsAnotherItem(node.name, now, others, read);
+      };
+      if (await within(check(), ITEM_CHECK_MS, false)) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, `@${id} ${OTHER_ITEM}`);
+    }));
   }
 
   /** Scroll the element into view in a motion of under half a second. The page works out where an
@@ -2644,6 +2674,8 @@ export class Engine {
       const navBefore = t.navFrom = Date.now();
       const before = await this.#tabsBefore(tabId);
       lap('tabs');
+      await this.#checkSameItem(t, r);
+      lap('item');
       const at = Date.now();
       const button = opts.button || 'left';
       const count = opts.clickCount || 1;
@@ -2742,6 +2774,7 @@ export class Engine {
       if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'select needs an element (@ref or selector), not coordinates.');
       const pt = await this.#pointFor(t, r.node, opts.force);
       const named = await this.#named(t, r);
+      await this.#checkSameItem(t, r);
       const at = Date.now();
       await this.#input({ tabId, steps: this.#jump(t, pt), label: opts.label || `select in ${r.desc}`.slice(0, 60) });
       const sid = r.node.sessionId;
@@ -2825,6 +2858,7 @@ export class Engine {
         const pt = r.point ?? (await this.#pointFor(t, r.node!));
         point = pt;
         named = await this.#named(t, r);
+        await this.#checkSameItem(t, r);
         // Same as a default click: visual glide only, real move onto the field, press, release.
         steps.push(...this.#jump(t, pt));
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
@@ -3083,6 +3117,7 @@ export class Engine {
       const pb = b.point ?? (await this.#pointFor(t, b.node!, true));
       const namedA = await this.#named(t, a);
       const namedB = await this.#named(t, b);
+      await this.#checkSameItem(t, a, b);
       // Move to the handle once; interpolated moves belong to the drag itself.
       const steps: InputStep[] = this.#jump(t, pa);
       steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pa.x, y: pa.y, button: 'left', clickCount: 1, buttons: 1 }, delayMs: 40 });
@@ -3847,6 +3882,7 @@ export class Engine {
       const v = info.result.value;
       if (!v) return null;
       if (files.length > 1 && !v.multiple) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'This file input accepts a single file.');
+      await this.#checkSameItem(t, r);
       const at = Date.now();
       await this.cdp(tabId, 'DOM.setFileInputFiles', { files, backendNodeId: r.node.backendNodeId }, sid);
       this.#acted({ tabId, kind: 'upload', at, desc: await this.#named(t, r), files: files.map((f) => basename(f)) });

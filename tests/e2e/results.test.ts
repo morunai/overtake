@@ -463,3 +463,48 @@ test('an ambiguous target lists matches inside iframes and shadow roots', async 
     assert.equal((await A.call('browser_evaluate', { tabId, expression: 'document.body.dataset.picked' })).value, picked);
   }
 });
+
+test('a ref does not act on another item when a list reuses its elements', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/reused-rows.html` });
+  const js = (expression: string) => A.call('browser_evaluate', { tabId, expression }).then((r) => r.value);
+  const see = async () => {
+    const s: string = await A.call('browser_snapshot', { tabId, scope: 'full_page' });
+    return (name: string) => new RegExp(`"${reEscape(name)}" (@\\d+)`).exec(s)![1];
+  };
+  const refused = async (p: Promise<unknown>) => assert.rejects(p, (e: Error) => code(e) === 'ELEMENT_NOT_FOUND' && /now shows another item/.test(e.message));
+  const log = () => js('log.join()');
+  const click = (target: string, more = {}) => A.call('browser_click', { tabId, target, ...more });
+
+  // Drawn by index: after a deletion the next button is the one of the row below.
+  let ref = await see();
+  const charlie = ref('Delete charlie');
+  await click(ref('Delete bravo'));
+  await refused(click(charlie));
+  await refused(click(charlie, { force: true }));
+  assert.equal(await log(), 'deleted bravo');
+  ref = await see();
+  await click(ref('Delete charlie'));
+  assert.equal(await log(), 'deleted bravo,deleted charlie');
+
+  // The labels of fields, sorted.
+  ref = await see();
+  await js('persons.reverse(); drawPeople()');
+  await refused(A.call('browser_type', { tabId, target: ref('Phone of Ann'), text: '123' }));
+  assert.equal(await js('[...document.querySelectorAll("input")].map((i) => i.value).join("")'), '');
+
+  // A virtual list, scrolled by the page or by the action itself.
+  ref = await see();
+  await js('view.scrollTop = 26 * 20; new Promise((r) => requestAnimationFrame(() => setTimeout(r, 50)))');
+  await refused(click(ref('Open row 2')));
+  assert.equal(await log(), 'deleted bravo,deleted charlie');
+  await click((await see())('Open row 23'));
+  assert.equal(await log(), 'deleted bravo,deleted charlie,opened 23');
+});
+
+test('a ref keeps working when the label of its own control changes', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/reused-rows.html` });
+  const s: string = await A.call('browser_snapshot', { tabId, scope: 'full_page' });
+  const ref = (name: string) => new RegExp(`"${name}[^"]*" (@\\d+)`).exec(s)![1];
+  for (const name of ['Play', 'Play', 'Save', 'Save', 'Cart', 'Cart', 'Remind', 'Remind']) await A.call('browser_click', { tabId, target: ref(name) });
+  assert.equal((await A.call('browser_evaluate', { tabId, expression: 'log.join()' })).value, 'Play,Pause,save,save,cart,cart,remind,remind');
+});

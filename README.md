@@ -229,7 +229,11 @@ profile's cookies and saved passwords out of the Keychain, so isolated mode refu
 `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_drag`,
 `browser_navigate`, `browser_wait` and `browser_run` take `snapshot: true` to also return a
 snapshot of the page after the action, so the agent does not need a separate `browser_snapshot`
-call. An element keeps its `@ref` across snapshots until the page navigates. `browser_snapshot`
+call. An element keeps its `@ref` across snapshots until the page navigates. When a list reuses its
+elements for other items (a virtual list that scrolled, rows that were sorted or deleted), a click,
+type, select, drag or upload on an old `@ref` is refused before any input, also with `force`, and asks
+for a new snapshot. The proof is the item's name and its neighbours' names, so rows whose buttons all
+have the same name ("Delete") are not told apart. `browser_snapshot`
 takes `root` (an element or an iframe, by `@ref` or selector) to show only that part of a big
 page; `browser_frames` gives each frame's `<iframe>` as an `@ref` (`owner`) for that. Links to the page itself print short (a path, or just the `#fragment`), and a snapshot
 after an action repeats the URL and title only when they changed.
