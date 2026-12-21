@@ -91,7 +91,7 @@ test('7. DOM / accessibility snapshot with refs, including iframes', async () =>
   const snap: string = await A.call('browser_snapshot', { tabId: space.tabId, scope: 'full_page' });
   assert.match(snap, /button "Click me" @\d+/);
   assert.match(snap, /iframe "child frame" @\d+\n\s+- button "Inner frame button" @\d+/);
-  assert.match(snap, /iframe "cross-site frame" @\d+\n\s+- button "Inner frame button" @\d+/);
+  assert.match(snap, /iframe "cross-site frame" @\d+(?: \[origin=\S+\])?\n\s+- button "Inner frame button" @\d+/);
   assert.doesNotMatch(snap, /Take over|Agent control/, 'the overlay is not part of the agent view');
   const vp: string = await A.call('browser_snapshot', { tabId: space.tabId });
   assert.doesNotMatch(vp, /Bottom of page/, 'viewport scope omits content below the fold');
@@ -683,7 +683,7 @@ test('navigation and frame handling: OOPIF click via ref, frame-scoped evaluate'
   const oopif = frames.frames.find((f: { url: string; outOfProcess: boolean }) => f.outOfProcess);
   assert.ok(oopif, 'cross-site iframe is out-of-process');
   const snap: string = await A.call('browser_snapshot', { tabId: space.tabId, scope: 'full_page' });
-  const xref = /iframe "cross-site frame" @\d+\n\s+- button "Inner frame button" (@\d+)/.exec(snap)![1];
+  const xref = /iframe "cross-site frame" @\d+(?: \[origin=\S+\])?\n\s+- button "Inner frame button" (@\d+)/.exec(snap)![1];
   await A.call('browser_click', { tabId: space.tabId, target: xref, label: 'click inside OOPIF' });
   const v = await A.call('browser_evaluate', { tabId: space.tabId, frameId: oopif.frameId, expression: `document.getElementById('innerOut').textContent` });
   assert.equal(v.value, 'inner: 1');

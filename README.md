@@ -241,7 +241,7 @@ In a repro report, identical reads (GET or HEAD) in one step, such as a page pol
 a count.
 
 To check that an action worked, the input tools take `waitForText` (for example `"Saved"`): it
-waits for that text to appear because of the action, so a "Saved" left over from an earlier save
+waits for that text to appear because of the action, in the page or any iframe, so a "Saved" left over from an earlier save
 does not count. Their results also list the requests the page made (method, URL, status), and
 include the page URL and title only when they changed, so apps that keep long state in the URL
 do not repeat it after every click. Snapshots mark native drag sources `[draggable]` and give
@@ -249,7 +249,9 @@ them `@refs`.
 
 Apps that put their UI in iframes (cloud consoles, embedded editors) work like any other page.
 Selectors (CSS, `text=`, `xpath=`) search the top document first, then same-origin iframes, then
-cross-site ones. `browser_wait` checks every frame, and snapshots follow nested iframes.
+cross-site ones. `browser_wait` and `waitForText` check every frame, and snapshots follow nested
+iframes. A snapshot marks an iframe loaded from another origin `[origin=https://...]`, so the agent
+can tell whose content it reads.
 `browser_type` clears and reads the focused field wherever it is. It returns that field's value,
 capped in length, or `null` when focus is not on a text field.
 

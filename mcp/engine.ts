@@ -106,6 +106,8 @@ interface TabState {
   children: Map<string, { targetId: string; type: string; url: string; parentFrameId?: string }>; // OOPIF sessions
   contexts: Map<string, number>; // frameId -> default execution context id (main session)
   childContexts: Map<string, Map<string, number>>; // per cross-site frame session: frameId -> context id
+  modalFrames?: { token: string; marked: OtherDoc[] }; // the frames that noted their open modals, for the latest mark
+  slowFrames: Map<string, { until: number; times: number }>; // frames that did not answer, left alone until then
   shown: { url: string; title: string }; // the url and title the agent last saw in a result
   dialog: { type: string; message: string; defaultPrompt?: string; url: string } | null;
   paused: unknown | null;
@@ -398,6 +400,12 @@ const REACHABLE_FROM_TOP = `(() => {
   return w === top;
 })()`;
 
+/** The origin of an http(s) URL or origin string; undefined for anything else (about:blank, an
+ *  opaque origin). */
+function webOrigin(u?: string): string | undefined {
+  return u && /^https?:/i.test(u) && URL.canParse(u) ? new URL(u).origin : undefined;
+}
+
 /** Whether a CDP error means the frame or its context is gone (as opposed to slow or failing). */
 function frameGone(e: unknown) {
   return /Cannot find context|No frame|Session with given id not found|not found|detached|closed/i.test(String((e as Error)?.message ?? e));
@@ -416,6 +424,18 @@ type Cand = { backendNodeId: number; tag: string; sessionId?: string; frameId?: 
 
 /** A document the top document's script cannot reach, to search on its own. */
 type OtherDoc = { sid?: string; contextId?: number; guard: boolean; targetId?: string; url?: string; frameId?: string };
+const docKey = (o: OtherDoc) => `${o.sid ?? ''}#${o.contextId ?? o.targetId}`;
+/** A watchText watch: kept in the page and in each document the page cannot reach. unwatched:
+ *  those that could not be asked when it began; hidden: those whose iframe was not visible, where
+ *  only text that shows now counts. */
+export interface TextWatch { id: string; text: string; unwatched: Set<string>; hidden: Set<string> }
+/** How long one step of an action waits for the frames the page cannot reach, all together.
+ *  Commands to a tab run in order, so a frame that hangs holds up the tab this long (the
+ *  extension's shortest deadline); it is then left alone for a while, longer each time. */
+const FRAME_ANSWER_MS = 1000;
+const FRAME_REST_MS = [2000, 5000, 15_000];
+/** Frames asked about modals around every action: enough for real apps, not for a page of ads. */
+const MAX_MODAL_FRAMES = 8;
 
 /** Page-side: the focused element, followed into open shadow roots and same-origin iframes.
  *  Returns { remote: true } when focus is inside a frame this document cannot reach
@@ -566,8 +586,9 @@ export function receiptUrl(raw: string): string {
 
 /** Page-side helpers for waitForText (inlined into page expressions): shown(el) is rendered
  *  and visible; roots() is the document plus open shadow roots and same-origin iframe documents,
- *  skipping hidden iframes; count(text) is the number of visible copies across them. */
-const VISIBLE_TEXT_JS = `
+ *  skipping hidden iframes (own: this document's only, for one that is asked on its own);
+ *  count(text) is the number of visible copies across them. */
+const visibleTextJs = (own = false) => `
   const shown = (el) => !!el && (!el.checkVisibility || el.checkVisibility({ visibilityProperty: true }));
   const roots = () => {
     const out = [document];
@@ -575,7 +596,7 @@ const VISIBLE_TEXT_JS = `
       for (const el of root.querySelectorAll('*')) {
         if (out.length > 200) return;
         if (el.shadowRoot) { out.push(el.shadowRoot); walk(el.shadowRoot); }
-        if (el.localName === 'iframe' && shown(el)) { try { const d = el.contentDocument; if (d) { out.push(d); walk(d); } } catch {} }
+        if (${!own} && el.localName === 'iframe' && shown(el)) { try { const d = el.contentDocument; if (d) { out.push(d); walk(d); } } catch {} }
       }
     };
     walk(document);
@@ -643,6 +664,9 @@ const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last',
   return { name: cap(name, 80), buttons };
 }).toString();
 
+/** An HTML modal an action opened; origin when it is in an iframe of another origin. */
+type Modal = { name: string; buttons: string[]; origin?: string };
+
 function inFlight(e: NetEntry, now: number) {
   if (e.endedAt) return false;
   if (e.respondedAt) return now - e.respondedAt < 150;
@@ -676,7 +700,7 @@ export class Engine {
     if (!t) {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
-        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
+        contexts: new Map(), childContexts: new Map(), slowFrames: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
         emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false,
       };
       this.#tabs.set(tabId, t);
@@ -886,6 +910,7 @@ export class Engine {
           t.children.clear();
           t.contexts.clear();
           t.childContexts.clear();
+          t.slowFrames.clear();
           if (e.type === 'tab-closed') this.#tabs.delete(e.tabId);
         }
         if (e.type === 'tab-closed') this.#screencasts.delete(e.tabId);
@@ -1447,13 +1472,17 @@ export class Engine {
    *  lowest since the watch began. So a "Saved" already on the page does not count, but
    *  "Saved", "Saving...", "Saved" does, as does text split across elements or revealed by a
    *  style change. A mutation observer also catches visible text re-added between two checks.
+   *  Each document the page cannot reach (an iframe of another origin) gets a watch of its own.
    *  The watch stops itself after ttlMs, in case unwatchText cannot run. */
-  async watchText(tabId: number, text: string, ttlMs: number): Promise<string> {
-    return this.action(tabId, async () => {
+  async watchText(tabId: number, text: string, ttlMs: number): Promise<TextWatch> {
+    return this.action(tabId, async (t) => {
       const id = `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-      const expr = `(() => { const text = ${JSON.stringify(text)}; const id = ${JSON.stringify(id)};
+      const docs = this.#otherDocs(t);
+      const watch: TextWatch = { id, text, unwatched: new Set(docs.map(docKey)), hidden: new Set() };
+      // The value is the number of copies there now.
+      const expr = (own: boolean) => `(() => { const text = ${JSON.stringify(text)}; const id = ${JSON.stringify(id)};
         const w = (window.__overtakeWatch ||= {});
-        ${VISIBLE_TEXT_JS}
+        ${visibleTextJs(own)}
         const has = (node) => {
           // The matching text itself must be rendered: innerText leaves out hidden descendants.
           if (node.nodeType === 3) return node.data.includes(text) && shown(node.parentElement ?? node.parentNode?.host);
@@ -1485,19 +1514,84 @@ export class Engine {
         entry.stop = () => { stop(); clearTimeout(entry.ttl); delete w[id]; };
         entry.low = count(text);
         entry.ttl = setTimeout(entry.stop, ${Math.max(1000, Math.round(ttlMs))});
-        w[id] = entry; })()`;
-      await this.cdp(tabId, 'Runtime.evaluate', { expression: expr });
-      return id;
+        w[id] = entry;
+        return entry.low; })()`;
+      // A frame that could not be asked stays unwatched: what it showed before the action is
+      // unknown, so until it loads another document its text proves nothing.
+      await this.#eachFrame(docs, FRAME_ANSWER_MS, async (o) => {
+        const copies = await this.#askFrame<number>(t, o, expr(true), 0);
+        if (copies && !(await this.#docShown(t, o))) watch.hidden.add(docKey(o));
+        watch.unwatched.delete(docKey(o));
+      });
+      // The page last, right before the action: a slow frame must not widen its watch.
+      await this.cdp(tabId, 'Runtime.evaluate', { expression: expr(false) });
+      return watch;
+    });
+  }
+
+  /** Run fn on documents the page cannot reach, one after another (the tab's commands run in
+   *  order anyway), until it returns true or budgetMs is spent. Frames that fail are passed over. */
+  async #eachFrame(docs: OtherDoc[], budgetMs: number, fn: (o: OtherDoc) => Promise<boolean | void>): Promise<boolean> {
+    const until = Date.now() + budgetMs;
+    for (const o of docs) {
+      const left = until - Date.now();
+      if (left <= 0) return false;
+      if (await within(fn(o).catch(softFail(false)), left, false)) return true;
+    }
+    return false;
+  }
+
+  /** Evaluate in a document the page cannot reach; gives `reached` when the page reaches it
+   *  after all. Throws at once for a frame that lately did not answer. */
+  async #askFrame<T>(t: TabState, o: OtherDoc, expression: string, reached: T): Promise<T | undefined> {
+    const key = docKey(o);
+    const rest = t.slowFrames.get(key);
+    if (rest && Date.now() < rest.until) throw new OvertakeError(ErrorCode.TIMEOUT, 'The frame did not answer a moment ago.');
+    const sentAt = Date.now();
+    try {
+      const r = await this.cdp<{ result: { value?: T }; exceptionDetails?: { text?: string } }>(t.tabId, 'Runtime.evaluate', {
+        expression: o.guard ? `(${REACHABLE_FROM_TOP}) ? ${JSON.stringify(reached)} : ${expression}` : expression, returnByValue: true, ...(o.contextId ? { contextId: o.contextId } : {}),
+      }, o.sid, FRAME_ANSWER_MS);
+      t.slowFrames.delete(key);
+      if (r.exceptionDetails) throw new OvertakeError(ErrorCode.CDP_ERROR, r.exceptionDetails.text || 'The frame could not be read.');
+      return r.result.value;
+    } catch (e) {
+      if (Date.now() - sentAt >= FRAME_ANSWER_MS * 0.9) {
+        const times = rest?.times ?? 0;
+        t.slowFrames.set(key, { until: Date.now() + FRAME_REST_MS[Math.min(times, FRAME_REST_MS.length - 1)], times: times + 1 });
+      }
+      throw e;
+    }
+  }
+
+  /** Whether every <iframe> around a document the page cannot reach is visible. */
+  async #docShown(t: TabState, o: OtherDoc) {
+    return this.#ownersShown(t, await this.#frameOwners(t, o.frameId, o.sid));
+  }
+
+  /** Whether a watched text has appeared in a document the page cannot reach. */
+  async #seenInFrames(t: TabState, w: TextWatch, leftMs: number): Promise<boolean> {
+    return this.#eachFrame(this.#otherDocs(t), Math.min(leftMs, FRAME_ANSWER_MS), async (o) => {
+      const key = docKey(o);
+      const shows = `(() => { ${visibleTextJs(true)} return count(${JSON.stringify(w.text)}) > 0; })()`;
+      // No watch in it: a document loaded since the action, where any copy counts.
+      const fn = w.hidden.has(key) ? shows
+        : `(() => { const w = window.__overtakeWatch?.[${JSON.stringify(w.id)}]; return w ? w.check() : ${!w.unwatched.has(key)} && ${shows}; })()`;
+      if (!(await this.#askFrame(t, o, fn, false))) return false;
+      if (await this.#docShown(t, o)) return true;
+      w.hidden.add(key);
+      return false;
     });
   }
 
   /** Wait for a watchText watch. If the page navigated (the watch is gone), the text on the new
    *  page counts. */
-  async awaitText(tabId: number, id: string, text: string, timeoutMs: number) {
+  async awaitText(tabId: number, watch: TextWatch, timeoutMs: number) {
+    const { id, text } = watch;
     // After a navigation the watch is gone: then the text anywhere visible on the new page counts.
-    const fn = `(() => { const w = window.__overtakeWatch?.[${JSON.stringify(id)}]; if (w) return w.check(); ${VISIBLE_TEXT_JS} return count(${JSON.stringify(text)}) > 0; })()`;
+    const fn = `(() => { const w = window.__overtakeWatch?.[${JSON.stringify(id)}]; if (w) return w.check(); ${visibleTextJs()} return count(${JSON.stringify(text)}) > 0; })()`;
     try {
-      await this.wait(tabId, { function: fn, timeoutMs });
+      await this.action(tabId, (t) => this.#waitIn(t, { function: fn, timeoutMs }, (left) => this.#seenInFrames(t, watch, left)));
     } catch (e) {
       if (e instanceof OvertakeError && e.code === ErrorCode.TIMEOUT) throw new OvertakeError(ErrorCode.TIMEOUT, `The action ran, but "${text.slice(0, 80)}" did not appear on the page within ${timeoutMs} ms (text that was already there does not count).`, { actionRan: true });
       throw e;
@@ -1507,9 +1601,13 @@ export class Engine {
 
   /** Stop a watchText watch and forget it. Best effort: if the human has control, the watch
    *  still stops itself when its ttl ends. */
-  async unwatchText(tabId: number, id: string) {
+  async unwatchText(tabId: number, { id }: TextWatch) {
     const expr = `window.__overtakeWatch?.[${JSON.stringify(id)}]?.stop()`;
-    await this.cdp(tabId, 'Runtime.evaluate', { expression: expr }).catch(() => {});
+    const top = this.cdp(tabId, 'Runtime.evaluate', { expression: expr }).catch(() => {});
+    // Frames after the page, and not waited for: one that hangs must not hold up the result.
+    const t = this.#tabs.get(tabId);
+    if (t) void this.#eachFrame(this.#otherDocs(t), FRAME_ANSWER_MS, async (o) => { await this.#askFrame(t, o, expr, undefined); }).catch(() => {});
+    await top;
   }
 
   /** Before an action: note the HTML modals already open in the page (one evaluate). Returns a
@@ -1518,28 +1616,60 @@ export class Engine {
   async markModals(tabId: number) {
     if (this.#tabs.get(tabId)?.dialog) return;
     const token = crypto.randomUUID();
+    const t = this.#tabs.get(tabId);
+    if (t) {
+      const marked: OtherDoc[] = [];
+      t.modalFrames = { token, marked };
+      await this.#eachFrame(this.#otherDocs(t), FRAME_ANSWER_MS, async (o) => {
+        // Only frames that answer are asked again; ones the page reaches are not counted.
+        if (await this.#modalsIn(t, o, token, 'mark') === token) marked.push(o);
+        return marked.length >= MAX_MODAL_FRAMES;
+      });
+    }
     const r = await this.#modals(tabId, token, 'mark');
     if (r === token) return token;
   }
 
   /** After an action: the HTML modal it opened ({ name, buttons }), if any, in the page or the
-   *  iframes it reaches. One that opens a moment later (after a timer or an animation frame) is
-   *  caught too: with none yet, it looks again once `settleUntil` has passed. Nothing after a
-   *  navigation: the new document has no mark. */
+   *  iframes. One in an iframe of another origin comes with that origin. One that opens a moment
+   *  later (after a timer or an animation frame) is caught too: with none yet, it looks again
+   *  once `settleUntil` has passed. Nothing after a navigation: the new document has no mark. */
   async openedModal(tabId: number, token: string, settleUntil = 0) {
     for (;;) {
       if (this.#tabs.get(tabId)?.dialog) return;
       const last = Date.now() >= settleUntil;
       const modal = await this.#modals(tabId, token, last ? 'last' : 'check');
       if (modal && typeof modal === 'object') return modal;
+      const inFrame = await this.#frameModal(tabId, token, last ? 'last' : 'check');
+      if (inFrame) return inFrame;
       if (last) return;
-      await sleep(settleUntil - Date.now());
+      await sleep(Math.max(0, settleUntil - Date.now()));
     }
   }
 
+  async #frameModal(tabId: number, token: string, phase: 'check' | 'last'): Promise<Modal | undefined> {
+    const t = this.#tabs.get(tabId);
+    if (!t || t.modalFrames?.token !== token) return;
+    let found: Modal | undefined;
+    await this.#eachFrame(t.modalFrames.marked, FRAME_ANSWER_MS, async (o) => {
+      const modal = await this.#modalsIn(t, o, token, phase);
+      if (!modal || typeof modal !== 'object' || !(await this.#docShown(t, o))) return false;
+      found = modal;
+      return true;
+    }).catch(() => false);
+    return found;
+  }
+
+  /** In one document the page cannot reach. */
+  async #modalsIn(t: TabState, o: OtherDoc, token: string, phase: 'mark' | 'check' | 'last') {
+    const found = `(${MODALS})(${JSON.stringify(token)}, ${JSON.stringify(phase)}, () => [document], ${FRAME_SHOWN_JS})`;
+    return this.#askFrame<string | Modal>(t, o, `((m) => m && typeof m === 'object' ? { ...m, origin: location.origin } : m)(${found})`, '').catch(() => undefined);
+  }
+
+  /** In the page and the iframes it reaches. */
   async #modals(tabId: number, token: string, phase: 'mark' | 'check' | 'last') {
     const expression = `(${MODALS})(${JSON.stringify(token)}, ${JSON.stringify(phase)}, ${FRAME_DOCS}, ${FRAME_SHOWN_JS})`;
-    const r = await this.cdp<{ result: { value?: string | { name: string; buttons: string[] } } }>(tabId, 'Runtime.evaluate', { expression, returnByValue: true }, undefined, 1000).catch(() => null);
+    const r = await this.cdp<{ result: { value?: string | Modal } }>(tabId, 'Runtime.evaluate', { expression, returnByValue: true }, undefined, 1000).catch(() => null);
     return r?.result?.value;
   }
 
@@ -1605,8 +1735,9 @@ export class Engine {
       'Control changed while waiting: the human has this Space now. This is a hard stop; wait until they give control back.');
   }
 
-  /** The polling part of wait, for callers already inside the tab's action. */
-  async #waitIn(t: TabState, cond: { selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number }) {
+  /** The polling part of wait, for callers already inside the tab's action. orElse: another way
+   *  for the condition to hold, asked when it does not. */
+  async #waitIn(t: TabState, cond: { selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number }, orElse?: (leftMs: number) => Promise<boolean>) {
     const tabId = t.tabId;
     {
       // A selector the page cannot parse is a bad request whatever timeoutMs is. Check it once
@@ -1798,7 +1929,7 @@ export class Engine {
         return true;
       };
       const started = Date.now();
-      while (!(await check())) {
+      while (!(await check()) && !(await orElse?.(deadline - Date.now()))) {
         if (Date.now() > deadline) {
           // A bounded check can hide a take-over error, so ask the latest control state first.
           const s = this.#spaces.get(this.#tabSpace.get(tabId) ?? -1);
@@ -1848,14 +1979,18 @@ export class Engine {
       // a cross-site frame through its own session, offset by its <iframe> in the page.
       // Nested frames are followed too (consoles often put iframes inside iframes).
       const localFrames = new Map<string, Set<string>>();
+      type Frame = { id: string; url?: string; securityOrigin?: string };
+      const origins = new Map<string, string>(); // http(s) frames, by frame id
       const framesOf = async (sid?: string) => {
         const key = sid ?? '';
         let set = localFrames.get(key);
         if (!set) {
           set = new Set();
-          const tree = await this.cdp<{ frameTree: { frame: { id: string }; childFrames?: unknown[] } }>(tabId, 'Page.getFrameTree', {}, sid).catch(() => null);
-          const collect = (ft: { frame: { id: string }; childFrames?: unknown[] }, depth: number) => {
+          const tree = await this.cdp<{ frameTree: { frame: Frame; childFrames?: unknown[] } }>(tabId, 'Page.getFrameTree', {}, sid).catch(() => null);
+          const collect = (ft: { frame: Frame; childFrames?: unknown[] }, depth: number) => {
             if (depth > 0) set!.add(ft.frame.id);
+            const origin = webOrigin(ft.frame.securityOrigin) ?? webOrigin(ft.frame.url);
+            if (origin) origins.set(ft.frame.id, origin);
             for (const c of (ft.childFrames || []) as typeof ft[]) collect(c, depth + 1);
           };
           if (tree) collect(tree.frameTree, 0);
@@ -1876,7 +2011,7 @@ export class Engine {
           if ((await framesOf(sid)).has(fid)) {
             const sub = await this.cdp<{ nodes: AXNode[] }>(tabId, 'Accessibility.getFullAXTree', { frameId: fid }, sid).catch(() => null);
             if (!sub) continue;
-            children.set(frameKey(sid, n.backendDOMNodeId), { nodes: sub.nodes, sessionId: sid, frameId: fid, ownerBackendNodeId: owner });
+            children.set(frameKey(sid, n.backendDOMNodeId), { nodes: sub.nodes, sessionId: sid, frameId: fid, ownerBackendNodeId: owner, origin: origins.get(fid) });
             await expand(sub.nodes, sid, owner, depth + 1);
           } else if (!sid) {
             // Out-of-process iframe: find its session. (One inside another cross-site frame
@@ -1885,7 +2020,8 @@ export class Engine {
             if (!child) continue;
             const sub = await this.cdp<{ nodes: AXNode[] }>(tabId, 'Accessibility.getFullAXTree', {}, child[0]).catch(() => null);
             if (!sub) continue;
-            children.set(frameKey(sid, n.backendDOMNodeId), { nodes: sub.nodes, sessionId: child[0], frameId: fid, ownerBackendNodeId: n.backendDOMNodeId });
+            await framesOf(child[0]);
+            children.set(frameKey(sid, n.backendDOMNodeId), { nodes: sub.nodes, sessionId: child[0], frameId: fid, ownerBackendNodeId: n.backendDOMNodeId, origin: origins.get(fid) });
             await expand(sub.nodes, child[0], n.backendDOMNodeId, depth + 1);
           }
         }

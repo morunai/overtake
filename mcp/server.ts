@@ -157,7 +157,7 @@ async function afterAction(tabId: number, r: unknown, o: SnapshotOpts, since?: n
 const target = z.string().describe(`Element: snapshot ref "@12", "text=Sign in", "xpath=//button", a CSS selector, or viewport coordinates "x,y". ${textSelectors}`);
 
 const actionOpts = {
-  waitForText: z.string().min(1).max(200).optional().describe('Text this action should make appear, such as "Saved". Waits until it shows up through a page change after the action (text already on the page does not count). TIMEOUT if it does not appear.'),
+  waitForText: z.string().min(1).max(200).optional().describe('Text this action should make appear, such as "Saved". Case-sensitive. Waits until it shows up through a page change after the action, in the page or any iframe (text already on the page does not count). TIMEOUT if it does not appear.'),
   waitTimeoutMs: z.number().int().min(100).max(60_000).default(10_000).describe('How long waitForText may wait.'),
   requests: z.boolean().default(true).describe('false: leave the list of requests the page made out of the result.'),
 };
@@ -186,7 +186,7 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
       token = await engine.markModals(a.tabId);
       started = Date.now();
       r = (await run()) as Record<string, unknown>;
-      if (watch) r = { ...r, ...(await engine.awaitText(a.tabId, watch, a.waitForText!, a.waitTimeoutMs ?? 10_000)) };
+      if (watch) r = { ...r, ...(await engine.awaitText(a.tabId, watch, a.waitTimeoutMs ?? 10_000)) };
     } finally {
       if (watch) await engine.unwatchText(a.tabId, watch);
     }
@@ -314,8 +314,8 @@ server.registerTool('browser_wait', {
   description: 'Wait until all given conditions hold: selector state, page text appearing (text) or disappearing (textGone), URL substring, JS predicate, network idle, or load complete. Use delayMs for a plain pause (do not use page timers for delays). Fails immediately with USER_IN_CONTROL if the human takes over.',
   inputSchema: {
     tabId, delayMs: z.number().int().min(0).max(120_000).optional().describe('Plain pause in ms, measured outside the page.'),
-    selector: z.string().optional().describe(`CSS, "xpath=..." or "text=..."; the result says what it matched. ${textSelectors}`), state: z.enum(['visible', 'attached', 'hidden']).optional(), text: z.string().optional(),
-    textGone: z.string().optional().describe('Text that must no longer show anywhere on the page (including iframes), e.g. "Loading..." or "Running...", for when you do not know what will replace it.'), urlIncludes: z.string().optional(),
+    selector: z.string().optional().describe(`CSS, "xpath=..." or "text=..."; the result says what it matched. ${textSelectors}`), state: z.enum(['visible', 'attached', 'hidden']).optional(), text: z.string().optional().describe('Text that must show on the page or in any iframe. Case-sensitive: "saved" does not match "Saved" (a text= selector ignores case).'),
+    textGone: z.string().optional().describe('Text (case-sensitive) that must no longer show anywhere on the page (including iframes), e.g. "Loading..." or "Running...", for when you do not know what will replace it.'), urlIncludes: z.string().optional(),
     function: z.string().optional().describe('JS expression evaluated in the page, truthy = done (may be async).'), networkIdleMs: z.number().int().optional(), load: z.boolean().optional(),
     timeoutMs: z.number().int().max(120_000).default(10_000), ...snapshotOpts,
   },
@@ -328,7 +328,7 @@ server.registerTool('browser_wait', {
 // Observation
 
 server.registerTool('browser_snapshot', {
-  description: 'Accessibility snapshot of the page (includes iframe content) with @refs for interactive elements. Default scope is the viewport; use full_page for everything, or root for one part (an element or an iframe, by @ref or selector; root "main" also finds role=main, after a visible <main>), which keeps big pages small. An element keeps its @ref across snapshots until the page navigates.',
+  description: 'Accessibility snapshot of the page (includes iframe content) with @refs for interactive elements. Default scope is the viewport; use full_page for everything, or root for one part (an element or an iframe, by @ref or selector; root "main" also finds role=main, after a visible <main>), which keeps big pages small. An iframe marked [origin=...] shows another site\'s content inside this page. An element keeps its @ref across snapshots until the page navigates.',
   inputSchema: {
     tabId, scope: z.enum(['viewport', 'full_page']).default('viewport'), maxLines: z.number().int().min(50).max(5000).optional(),
     root: z.string().optional().describe('Only this element\'s subtree, by @ref or selector, e.g. the main panel or an iframe ("iframe#editor"). The whole subtree, not just the viewport.'),
@@ -371,7 +371,7 @@ server.registerTool('browser_run', {
     'Run a whole flow from one script in this tab, so you are in the loop only at the start and the end. The preferred way to do multi-step tasks: one call, and only the result you return comes back. Write the script to a file once (file), then re-run it after fixes; or pass a short one inline (script).',
     'The script is the body of an async function. Each call uses the same real input and checks as the tools:',
     'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText), (a target or selector must be a non-empty string: an empty, missing or non-string one fails with BAD_REQUEST; only type() and scroll() accept null for none),',
-    'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
+    'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}) (text and textGone are case-sensitive), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
     'assert(condition, message), log(...values), console.log, args (your input), step(title, {how, expect}) to mark a step of a browser_report started on this tab. Targets are the same as the tools: @refs, CSS, "text=...", "xpath=...".',
     'Errors are thrown into the script (e.code, e.message) and may be caught. Uncaught ones fail the run with the step, the script line and a snapshot of the page.',
     'USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the script at once, cannot be caught, and come back as a tool error. The return value of the script is returned as result.',
