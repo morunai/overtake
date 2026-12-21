@@ -296,6 +296,8 @@ To show the bug instead of describing it, the agent records the page with `brows
 - **Scrolling you can follow.** While recording, an action on an element out of view scrolls there
   in a short motion instead of a jump. `smoothScroll: false` turns it off, for bugs that depend
   on timing. Without a recording nothing changes.
+- **Phones too.** Under `browser_emulate` the recording is the device's screen, whole and at your
+  screen's density, not the browser window around it.
 - **Steps beside the page.** With a `browser_report` on the same tab, a column to the right shows
   the bug, the numbered steps with the current one marked, and that step's requests with their
   status and what each API does. Nothing is drawn over the page. Without a report, the column

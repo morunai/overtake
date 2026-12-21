@@ -37,7 +37,9 @@ const KEEP_DAYS = 7;
 const EMBED_LIMIT = 60 * 1024 * 1024; // frames above this stay files next to recording.html
 const ID_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
 
-export interface TimelineFrame { file: string; t: number; w: number; h: number }
+/** zoom: the page's own scale in the frame, when it is not 1 (a page wider than a phone's screen):
+ *  the points of actions are in the page's pixels, w and h in the view's. */
+export interface TimelineFrame { file: string; t: number; w: number; h: number; zoom?: number }
 export interface TimelineAction extends Omit<ActionEvent, 'tabId' | 'at' | 'endedAt'> { t: number; tEnd: number; says: string }
 export interface TimelineStep {
   n: number; title: string; how?: string; expect?: string; notes: string[]; t: number; tEnd?: number;
@@ -81,6 +83,8 @@ interface Rec {
   title?: string;
   viewport: { w: number; h: number };
   scale: number;
+  /** The page's own scale at the start, for a first frame taken as a screenshot. */
+  zoom: number;
   reduced: boolean;
   smooth: boolean;
   motionUntil: number;
@@ -277,11 +281,13 @@ export class Recorder {
     };
     await this.#cleanup();
     checkStarting();
-    const env = await this.#engine.evaluate(tabId, '({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, url: location.href, title: document.title })').catch(() => null);
+    const env = await this.#engine.evaluate(tabId, '({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, url: location.href, title: document.title, zoom: visualViewport?.scale })').catch(() => null);
     checkStarting();
-    const v = (env?.ok ? env.value : null) as { w: number; h: number; dpr?: number; url: string; title: string } | null;
-    const viewport = { w: v?.w || 1280, h: v?.h || 800 };
-    const scale = captureScale(viewport, v?.dpr ?? 1);
+    const v = (env?.ok ? env.value : null) as { w: number; h: number; dpr?: number; url: string; title: string; zoom?: number } | null;
+    // On an emulated device: its screen. A page without a viewport tag is laid out wider than that.
+    const device = this.#engine.emulatedView(tabId);
+    const viewport = device ? { w: device.w, h: device.h } : { w: v?.w || 1280, h: v?.h || 800 };
+    const scale = captureScale(viewport, Math.max(v?.dpr ?? 1, device?.screenDpr ?? 1));
     const live = o.live ?? true;
     const id = `${stamp()}-${Math.random().toString(36).slice(2, 6).padEnd(4, '0')}`;
     const dir = join(this.root, id);
@@ -292,7 +298,7 @@ export class Recorder {
       r = {
         id, tabId, dir, live, startedAt: Date.now(), frames: [], actions: [], bytes: 0, lastWritten: 0, pending: null, flushTimer: null, writing: Promise.resolve(),
         limitTimer: setTimeout(() => void this.#finish(tabId, `the ${minutes}-minute limit`).catch(() => {}), minutes * 60_000),
-        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, reduced: false, smooth: o.smoothScroll ?? true, motionUntil: 0, stopping: null,
+        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, zoom: v?.zoom ?? 1, reduced: false, smooth: o.smoothScroll ?? true, motionUntil: 0, stopping: null,
       };
       this.#active.set(tabId, r);
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
@@ -322,7 +328,9 @@ export class Recorder {
   }
 
   #screencast(r: Rec, scale: number) {
-    return this.#engine.startScreencast(r.tabId, { format: 'jpeg', quality: 75, maxWidth: Math.round(r.viewport.w * scale), maxHeight: Math.round(r.viewport.h * scale) });
+    // A square: the view can turn from a wide window to a tall phone while recording.
+    const side = Math.round(Math.max(r.viewport.w, r.viewport.h, 1280) * scale);
+    return this.#engine.startScreencast(r.tabId, { format: 'jpeg', quality: 75, maxWidth: side, maxHeight: side });
   }
 
   status(tabId: number) {
@@ -379,10 +387,16 @@ export class Recorder {
 
   /** A frame of the page as it is, when the screencast has sent none yet. */
   async #firstFrame(r: Rec, finishing = false) {
-    if ((r.stopping && !finishing) || !this.#active.has(r.tabId) || r.frames.length || r.pending) return;
+    const wanted = () => (!r.stopping || finishing) && this.#active.has(r.tabId) && !r.frames.length && !r.pending && !this.#engine.holdsFrame(r.tabId);
+    if (!wanted()) return;
+    const f = await this.#capture(r, r.zoom);
+    if (f && wanted()) this.#write(r, f);
+  }
+
+  async #capture(r: Rec, zoom: number): Promise<ScreencastFrame | null> {
     const shot = await this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }).catch(() => null);
-    if (!shot?.data || (r.stopping && !finishing) || !this.#active.has(r.tabId) || r.frames.length || r.pending) return;
-    this.#write(r, { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: 1, deviceWidth: r.viewport.w, deviceHeight: r.viewport.h, scrollOffsetX: 0, scrollOffsetY: 0 } });
+    const view = this.#engine.emulatedView(r.tabId) ?? r.viewport;
+    return shot?.data ? { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: zoom, deviceWidth: view.w, deviceHeight: view.h, scrollOffsetX: 0, scrollOffsetY: 0 } } : null;
   }
 
   #write(r: Rec, f: ScreencastFrame) {
@@ -390,7 +404,8 @@ export class Recorder {
     const file = `frames/${String(r.frames.length + 1).padStart(6, '0')}.jpg`;
     r.lastWritten = f.receivedAt;
     r.bytes += buf.length;
-    r.frames.push({ file, t: Math.max(0, f.receivedAt - r.startedAt), w: f.metadata.deviceWidth, h: f.metadata.deviceHeight });
+    const zoom = f.metadata.pageScaleFactor ?? 1;
+    r.frames.push({ file, t: Math.max(r.frames.at(-1)?.t ?? 0, f.receivedAt - r.startedAt), w: f.metadata.deviceWidth, h: f.metadata.deviceHeight, ...(zoom !== 1 ? { zoom } : {}) });
     r.writing = r.writing.then(() => writeFile(join(r.dir, file), buf, { mode: 0o600 })).catch(() => {});
     // A page that never stops moving: go on with smaller frames rather than stop early.
     if (r.scale > 1 && !r.reduced && !r.stopping && r.bytes > MAX_BYTES / 2) {
@@ -406,8 +421,12 @@ export class Recorder {
     if (r.stopping) return r.stopping;
     r.stopping = (async () => {
       clearTimeout(r.limitTimer);
+      let last: ScreencastFrame | null = null;
       if (!disconnected) {
-        if (!r.frames.length && !r.pending) await this.#firstFrame(r, true);
+        // The end of the recording is in a frame of the wrong size: take one of the right size.
+        const misfit = this.#engine.takeMisfit(tabId);
+        if (misfit) last = (await this.#capture(r, misfit.metadata.pageScaleFactor)) ?? misfit;
+        else if (!r.frames.length && !r.pending) await this.#firstFrame(r, true);
         await this.#engine.stopScreencast(tabId);
         await this.#engine.recordState(tabId, null).catch(() => {});
       }
@@ -418,6 +437,7 @@ export class Recorder {
         r.pending = null;
         this.#write(r, p);
       }
+      if (last) this.#write(r, last);
       await r.writing;
       const endedAt = Date.now();
       const rep = this.#reports.timeline(tabId);

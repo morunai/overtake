@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Harness, SITE, type Agent } from './harness.ts';
 import { findExecutable } from '../../mcp/recorder.ts';
+import { jpegSize } from '../../mcp/engine.ts';
 
 const h = new Harness();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -179,4 +180,54 @@ test('a removed password field keeps the secret out of the report and recording 
   assert.ok(!timeline.includes(secret), 'timeline must not retain a submitted password');
   const typed = JSON.parse(timeline).actions.find((a: { kind: string }) => a.kind === 'type');
   assert.ok(typed?.secret, JSON.stringify(typed));
+});
+
+/** A recording's timeline, each frame with its image's size. */
+function frames(dir: string) {
+  const tl = JSON.parse(readFileSync(join(dir, 'timeline.json'), 'utf8'));
+  for (const f of tl.frames) f.img = jpegSize(readFileSync(join(dir, f.file)).toString('base64'));
+  return tl;
+}
+
+test('a recording of an emulated phone shows the phone page, whole', async () => {
+  // The shop has no viewport tag: a phone lays it out 980 pixels wide and scales it down.
+  const ready = `document.body.insertAdjacentHTML('beforeend', '<button id="low" style="position:fixed;right:20px;bottom:20px">Low</button>'); low.onclick = () => { low.textContent = 'Done'; }; true`;
+  await A.call('browser_emulate', { tabId, width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_record', { tabId, action: 'start', live: false });
+  await sleep(500);
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop?again`, waitFor: '#add' });
+  await A.call('browser_evaluate', { tabId, expression: ready });
+  await A.call('browser_click', { tabId, target: '#low' });
+  await sleep(300);
+  const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
+  const tl = frames(dir);
+  const click = tl.actions.find((a: { kind: string }) => a.kind === 'click');
+  const last = tl.frames.at(-1);
+  for (const f of tl.frames) {
+    assert.deepEqual([f.w, f.h], [390, 844], JSON.stringify(tl.frames));
+    assert.ok(f.img.w >= 390 && Math.abs(f.img.w / f.img.h - 390 / 844) < 0.01, JSON.stringify(tl.frames));
+  }
+  assert.ok(last.t > click.t, 'the end is there');
+  assert.ok(click.point.x > 390, `a point in the page's own pixels: ${JSON.stringify(click)}`);
+  assert.ok(click.point.x * last.zoom < 390 && click.point.x * last.zoom > 300 && click.point.y * last.zoom < 844 && click.point.y * last.zoom > 750, `in the bottom right corner of the frame: ${JSON.stringify([click, last])}`);
+});
+
+test('a device switched on and off while recording is followed, and the reset stays', async () => {
+  await A.call('browser_emulate', { tabId, reset: true });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  await sleep(500);
+  await A.call('browser_emulate', { tabId, width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await A.call('browser_hover', { tabId, target: '#add' });
+  await sleep(500);
+  await A.call('browser_emulate', { tabId, reset: true });
+  await A.call('browser_hover', { tabId, target: 'input[name=qty]' });
+  await sleep(500);
+  const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
+  const tl = frames(dir);
+  const phone = tl.frames.filter((f: { w: number }) => f.w === 390);
+  assert.ok(tl.frames[0].w > 1000 && phone.length && tl.frames.at(-1).w > 1000, JSON.stringify(tl.frames));
+  assert.ok(phone.every((f: { img: { h: number } }) => f.img.h >= 844), `at full size, not cut down to the window's height: ${JSON.stringify(phone)}`);
+  assert.ok((await A.call('browser_evaluate', { tabId, expression: 'innerWidth' })).value > 1000);
 });

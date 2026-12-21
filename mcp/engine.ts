@@ -131,6 +131,12 @@ interface TabState {
   /** A new debugger session started (without the emulation) while the agent did not have
    *  control, a pause included: apply the emulation again when it has. */
   reapplyOnControl: boolean;
+  /** Commands that change the emulation, sent and not answered yet: `emulation` is behind them. */
+  emulating: number;
+  /** Where the page's view would not take the emulated size (see #holdMisfit): not tried again. */
+  unfit: { cast: Json; metrics: Json; navAt: number } | null;
+  /** The recording's screencast was stopped to start it again, but the start was refused. */
+  castStopped: boolean;
 }
 
 /** The commands of an emulation the extension lifts while the human has control, in the order
@@ -230,6 +236,15 @@ const PROBE_MS = 1000;
 
 function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/** Width and height of a JPEG, from its frame header; null when it is not in the first bytes. */
+export function jpegSize(base64: string): { w: number; h: number } | null {
+  const b = Buffer.from(base64.slice(0, 8192), 'base64');
+  for (let i = 2; i + 9 <= b.length && b[i] === 0xff; i += 2 + b.readUInt16BE(i + 2)) {
+    if (b[i + 1] >= 0xc0 && b[i + 1] <= 0xc2) return { w: b.readUInt16BE(i + 7), h: b.readUInt16BE(i + 5) };
+  }
+  return null;
 }
 
 function globToRegExp(glob: string): RegExp {
@@ -712,7 +727,7 @@ export class Engine {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
         contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
-        emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false,
+        emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false, emulating: 0, unfit: null, castStopped: false,
       };
       this.#tabs.set(tabId, t);
     }
@@ -791,8 +806,117 @@ export class Engine {
   }
 
   async stopScreencast(tabId: number) {
+    this.#misfits.delete(tabId);
     if (!this.#screencasts.delete(tabId)) return;
     await this.cdp(tabId, 'Page.stopScreencast').catch(() => {});
+  }
+
+  #deliverFrame(f: ScreencastFrame) {
+    for (const fn of this.#frameListeners) {
+      try {
+        fn(f);
+      } catch {
+        /* a listener must not break event handling */
+      }
+    }
+  }
+
+  /** The latest frame of a tab whose view has the wrong size, while that is being put right. */
+  #misfits = new Map<number, { frame: ScreencastFrame }>();
+
+  /** The emulated device's size, and the screen's pixel ratio under it; null without one. */
+  emulatedView(tabId: number): { w: number; h: number; screenDpr: number | null } | null {
+    const t = this.#tabs.get(tabId);
+    const m = t?.emulation?.get(METRICS) as { width?: number; height?: number; scale?: number } | undefined;
+    return t && m?.width && m.height && (m.scale ?? 1) === 1 ? { w: m.width, h: m.height, screenDpr: t.screenDpr } : null;
+  }
+
+  #fits(f: ScreencastFrame): boolean {
+    const v = this.emulatedView(f.tabId);
+    if (!v) return true;
+    if (Math.abs(f.metadata.deviceWidth - v.w) > 1 || Math.abs(f.metadata.deviceHeight - v.h) > 1) return false;
+    // Right after the change the image can still be the window's, with the new size beside it.
+    const img = jpegSize(f.data);
+    return !img || Math.abs((img.w * v.h) / (img.h * v.w) - 1) < 0.05;
+  }
+
+  /** Chrome gives the page's view the emulated device's size when the metrics are set, but the
+   *  window's size again with a new document or a new window layout (its debugging bar). The page
+   *  does not notice; a frame is then the whole window with the page in a corner, cut at the
+   *  window's height. Such a frame is held back (true) while the same metrics are sent again. */
+  #holdMisfit(f: ScreencastFrame): boolean {
+    const t = this.#tabs.get(f.tabId);
+    const cast = this.#screencasts.get(f.tabId);
+    const fits = this.#fits(f);
+    if (t && fits) t.unfit = null;
+    // Without control it is not held either: a command of #refit may wait in the queue of a pause.
+    if (!t || !cast || fits || !this.#mayRefit(t)) {
+      this.#misfits.delete(f.tabId);
+      return false;
+    }
+    const held = this.#misfits.get(f.tabId);
+    if (held) {
+      held.frame = f;
+      return true;
+    }
+    const u = t.unfit;
+    if (u && u.cast === cast && u.metrics === t.emulation?.get(METRICS) && u.navAt === t.lastNavAt) return false;
+    void this.#refit(t, cast, f);
+    return true;
+  }
+
+  /** Whether the metrics may be sent again now: only while the agent drives the page. */
+  #mayRefit(t: TabState): boolean {
+    const spaceId = this.#tabSpace.get(t.tabId);
+    const s = spaceId === undefined ? undefined : this.#spaces.get(spaceId);
+    return this.#tabs.get(t.tabId) === t && t.enabled && !t.dialog && !t.paused && s?.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey;
+  }
+
+  /** Send the metrics until a frame of the right size comes, for about 1.5 s: the window may
+   *  still be changing its layout. A still page may send no frame of its new size, so the
+   *  screencast is started again too: that sends one. */
+  async #refit(t: TabState, cast: Json, frame: ScreencastFrame) {
+    const held = { frame };
+    this.#misfits.set(t.tabId, held);
+    // Checked before every command. Not held any more: a right-sized frame came, or the recording,
+    // the tab or the connection ended.
+    const wanted = () => this.#misfits.get(t.tabId) === held && this.#screencasts.get(t.tabId) === cast && this.#mayRefit(t) && !this.#fits(held.frame);
+    for (let left = 12; wanted(); left--) {
+      const metrics = t.emulation!.get(METRICS)!;
+      if (!left) {
+        t.unfit = { cast, metrics, navAt: t.lastNavAt };
+        break;
+      }
+      // While a change of the emulation is on its way, the remembered metrics could undo it.
+      if (!t.emulating) await this.cdp(t.tabId, METRICS, metrics).catch(() => {});
+      if (left < 12 && wanted()) {
+        // Sent together, so that no other command comes between them. The human can: the start is
+        // then refused, and made up for when the agent has control again.
+        const stopped = this.cdp(t.tabId, 'Page.stopScreencast').then(() => true, () => false);
+        await this.cdp(t.tabId, 'Page.startScreencast', cast).catch(async () => { t.castStopped = await stopped; });
+      }
+      await sleep(120);
+    }
+    if (this.#misfits.get(t.tabId) !== held) return;
+    this.#releaseMisfit(t.tabId);
+  }
+
+  /** Hand on a held frame as it is: better than none. */
+  #releaseMisfit(tabId: number) {
+    const held = this.takeMisfit(tabId);
+    if (held) this.#deliverFrame(held);
+  }
+
+  /** Whether a frame is held back (it is handed on in the end if no better one comes). */
+  holdsFrame(tabId: number): boolean {
+    return this.#misfits.has(tabId);
+  }
+
+  /** The held frame of a recording that ends now, if any; the view is left as it is. */
+  takeMisfit(tabId: number): ScreencastFrame | null {
+    const held = this.#misfits.get(tabId);
+    this.#misfits.delete(tabId);
+    return held?.frame ?? null;
   }
 
   /** Tell the extension a recording runs on this tab: the dock and effects hide, and clean also
@@ -887,6 +1011,11 @@ export class Engine {
             const t = this.#tabs.get(tab.tabId);
             if (t?.intercepts.length) void this.#applyFetch(t).catch(() => {});
             if (t?.emulation && (back || t.reapplyOnControl)) this.#reapplyEmulation(t, e.space.spaceId);
+            if (t?.castStopped) {
+              t.castStopped = false;
+              const cast = this.#screencasts.get(tab.tabId);
+              if (cast) void this.cdp(tab.tabId, 'Page.startScreencast', cast).catch(() => {});
+            }
           }
         }
         for (const w of this.#controlWaiters) w();
@@ -929,6 +1058,7 @@ export class Engine {
           t.childContexts.clear();
           if (e.type === 'tab-closed') this.#tabs.delete(e.tabId);
         }
+        this.#releaseMisfit(e.tabId);
         if (e.type === 'tab-closed') this.#screencasts.delete(e.tabId);
         if (e.type === 'debugger-attached' && t?.emulation) {
           // A new debugger session starts without the emulation: apply it again while the agent
@@ -957,6 +1087,7 @@ export class Engine {
       case 'extension':
         if (!e.connected) {
           this.#disconnectGeneration++;
+          for (const tabId of [...this.#misfits.keys()]) this.#releaseMisfit(tabId);
           // Chrome can reuse tab ids on the next run. No refs, sessions, captured
           // data or interception rules may carry over to a different page.
           this.#tabs.clear();
@@ -973,13 +1104,8 @@ export class Engine {
         if (e.method === 'Page.screencastFrame') {
           if (!e.sessionId) {
             const p = e.params as { data: string; metadata: ScreencastFrame['metadata'] };
-            for (const fn of this.#frameListeners) {
-              try {
-                fn({ tabId: e.tabId, data: p.data, metadata: p.metadata, receivedAt: Date.now() });
-              } catch {
-                /* a listener must not break event handling */
-              }
-            }
+            const f = { tabId: e.tabId, data: p.data, metadata: p.metadata, receivedAt: Date.now() };
+            if (!this.#holdMisfit(f)) this.#deliverFrame(f);
           }
           return;
         }
@@ -3539,8 +3665,7 @@ export class Engine {
   async emulate(tabId: number, opts: { device?: string; width?: number; height?: number; deviceScaleFactor?: number; mobile?: boolean; userAgent?: string; touch?: boolean; colorScheme?: 'light' | 'dark'; offline?: boolean; reset?: boolean }) {
     return this.action(tabId, async (t) => {
       if (opts.reset) {
-        await this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride');
-        t.emulation = null;
+        await this.#changingEmulation(t, () => this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride').then(() => { t.emulation = null; }));
         await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
@@ -3562,8 +3687,7 @@ export class Engine {
       // Each setting is remembered once Chrome took it: one it refused (a negative width, say)
       // must not replace what is on the page when the emulation is applied again.
       const set = async (method: string, params: Json) => {
-        await this.cdp(tabId, method, params);
-        this.#rememberEmulation(t, method, params);
+        await this.#changingEmulation(t, () => this.cdp(tabId, method, params).then(() => this.#rememberEmulation(t, method, params)));
       };
       const applied: Json = {};
       if (metrics) {
@@ -3606,6 +3730,15 @@ export class Engine {
     });
   }
 
+  async #changingEmulation<T>(t: TabState, change: () => Promise<T>): Promise<T> {
+    t.emulating++;
+    try {
+      return await change();
+    } finally {
+      t.emulating--;
+    }
+  }
+
   /** Chrome took `params` for an emulation command on the tab's own session. */
   #rememberEmulation(t: TabState, method: string, params: Json) {
     method = EMULATION_ALIASES[method] ?? method;
@@ -3629,9 +3762,13 @@ export class Engine {
     const own = !sessionId && (method === 'Emulation.clearDeviceMetricsOverride' || EMULATION_METHODS.includes(EMULATION_ALIASES[method] ?? method));
     const t = own ? this.#tab(tabId) : undefined;
     if (t && method === METRICS) await this.#measureScreen(t);
-    const r = await this.client.request('cdp', { tabId, method, params, ...(sessionId ? { sessionId } : {}) });
-    if (t) this.#rememberEmulation(t, method, params);
-    return r;
+    const send = () => this.client.request('cdp', { tabId, method, params, ...(sessionId ? { sessionId } : {}) });
+    if (!t) return send();
+    return this.#changingEmulation(t, async () => {
+      const r = await send();
+      this.#rememberEmulation(t, method, params);
+      return r;
+    });
   }
 
   /** The screen's device pixel ratio for a tab that is not emulated: the page's ratio without
