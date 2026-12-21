@@ -477,3 +477,4 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 | Chrome quits and starts | Spaces wait as Saved Spaces; the original session reconnecting or the human reopens each in a dedicated window, released; stale ids never authorize existing tabs |
 | Extension reloaded while Chrome runs | a Space window still holding the same tabs and pages is adopted, released; others wait as Saved Spaces |
 | Protected page | `PROTECTED_PAGE`, never a fake success |
+| Tool result over 8 MB (serialized) | `RESULT_TOO_LARGE`, which says that the call ran and may already have taken effect; an action keeps its receipt and loses only the snapshot, an error keeps its code. Sent whole, it could overflow the client's read buffer (10 MiB in the MCP SDK), which ends the session |

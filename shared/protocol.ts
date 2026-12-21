@@ -54,6 +54,8 @@ export const ErrorCode = {
   ELEMENT_AMBIGUOUS: 'ELEMENT_AMBIGUOUS',
   ELEMENT_NOT_ACTIONABLE: 'ELEMENT_NOT_ACTIONABLE',
   PAGE_NAVIGATED: 'PAGE_NAVIGATED',
+  /** The call ran, but its result was over what the client can read (mcp/result-size.ts). */
+  RESULT_TOO_LARGE: 'RESULT_TOO_LARGE',
   FFMPEG_MISSING: 'FFMPEG_MISSING',
   INTERNAL: 'INTERNAL',
 } as const;

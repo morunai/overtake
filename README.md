@@ -258,6 +258,9 @@ Screenshots are in CSS pixels, the same units as click coordinates, also on HiDP
 so the zoom is not reset, and its `scale` says how to convert. `browser_evaluate` awaits a returned Promise, so an async
 IIFE returns its value.
 
+A tool result over 8 MB is not returned, since it could end the agent's session: the agent gets
+`RESULT_TOO_LARGE`, which tells it to check what the call already did and to ask for less.
+
 ### Repro reports
 
 Ask the agent to reproduce a bug and write it up, for example *"Reproduce BUG-118 on staging and

@@ -19,11 +19,9 @@ import { markVersionInUse } from '../bridge/layout.ts';
 import { fileURLToPath } from 'node:url';
 import { OVERTAKE_VERSION } from '../shared/version.ts';
 import { updateNotice } from './update-notice.ts';
+import { capResult, type Content, type ToolResult } from './result-size.ts';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-
-type Content = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
-type ToolResult = { content: Content[]; isError?: boolean };
 
 const textSelectors = 'text=File matches any element whose text contains "file", in any case (when several do and one says just "File", that one); text="File" matches the whole text exactly, case-sensitive.';
 const INSTRUCTIONS = `Overtake drives the user's real Google Chrome through agent Spaces (dedicated windows), with explicit human/agent control.
@@ -101,12 +99,12 @@ function wrap<A>(fn: (args: A) => Promise<ToolResult | unknown>) {
 
 const noticeOnce = updateNotice(OVERTAKE_VERSION);
 
-// Time every tool call by name.
+// Time every tool call by name, and keep its result to a size the client can read.
 const register = server.registerTool.bind(server);
 (server as unknown as { registerTool: typeof register }).registerTool = ((name: string, config: never, cb: (a: unknown) => Promise<ToolResult>) => {
   const timed = async (a: unknown) => {
     const t0 = Date.now();
-    const r = await cb(a);
+    const r = capResult(await cb(a));
     logCall(name, Date.now() - t0, r.isError ? (r.content[0] as { text: string }).text.split(':')[0] : 'ok');
     // After an update the broker is newer than this process: say so once. Tools keep working.
     const notice = noticeOnce(client.brokerVersion);

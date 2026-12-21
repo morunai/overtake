@@ -463,3 +463,18 @@ test('an ambiguous target lists matches inside iframes and shadow roots', async 
     assert.equal((await A.call('browser_evaluate', { tabId, expression: 'document.body.dataset.picked' })).value, picked);
   }
 });
+
+test('a result too large for the client is an error, not the end of the session', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/console.html` });
+  // More than the client reads (10 MiB), as plain text and only once escaped or in UTF-8.
+  for (const [i, big] of ["'x'.repeat(11e6)", "'\"'.repeat(4e6)", "'\\u6f22'.repeat(4e6)"].entries()) {
+    const err = await A.call('browser_evaluate', { tabId, expression: `window.calls = (window.calls || 0) + 1; ${big}` }).then(() => null, (e: Error) => e);
+    assert.equal(code(err), 'RESULT_TOO_LARGE', `${big}: ${err?.message.slice(0, 200)}`);
+    assert.match(err!.message, /may already have taken effect/);
+    assert.equal((await A.call('browser_evaluate', { tabId, expression: 'window.calls' })).value, i + 1, 'the script ran once');
+  }
+  const { you, spaces } = await A.call('spaces_list');
+  assert.ok(spaces.some((s: { owner?: string; tabs: { tabId: number }[] }) => s.owner === you && s.tabs.some((t) => t.tabId === tabId)), 'the Space still belongs to this agent');
+  // Large, but within the limit.
+  assert.equal((await A.call('browser_evaluate', { tabId, expression: "'x'.repeat(7e6)" })).value.length, 7e6);
+});
