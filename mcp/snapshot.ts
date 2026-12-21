@@ -57,6 +57,9 @@ export interface SnapshotInput {
   children: Map<string, FrameTree>;
   /** backendNodeIds visible in the viewport (main document); undefined = no filtering */
   visible?: Set<number>;
+  /** backendNodeIds with a box wholly outside the viewport: only these make the "more content"
+   *  line, not nodes without a box (an <option>, a <br>); undefined = not known, any does */
+  outside?: Set<number>;
   /** The ref number for a node, by a key stable across snapshots (session and backend node id),
    *  so an element keeps its ref while the page stays. */
   nextRef: (key: string) => number;
@@ -298,6 +301,16 @@ export function buildSnapshot(input: SnapshotInput): SnapshotOutput {
       return v;
     };
 
+    // Whether a left-out subtree has a box to scroll to. One with nothing to print yet counts too:
+    // a section that fills when it comes into view looks the same as an empty spacer.
+    const outside = (n: AXNode): boolean => {
+      if (!input.outside) return true;
+      const id = n.backendDOMNodeId;
+      if (id !== undefined && input.exclude?.has(id)) return false;
+      if (id !== undefined && input.outside.has(id)) return true;
+      return (n.childIds || []).some((k) => byId.has(k) && outside(byId.get(k)!));
+    };
+
     const visit = (n: AXNode, d: number) => {
       if (lines.length >= maxLines) {
         truncated = true;
@@ -307,7 +320,7 @@ export function buildSnapshot(input: SnapshotInput): SnapshotOutput {
       const role = str(n.role);
       const kids = (n.childIds || []).map((id) => byId.get(id)).filter(Boolean) as AXNode[];
       if (filter && !visible(n)) {
-        omittedBelow = true;
+        omittedBelow ||= outside(n);
         return;
       }
       const drag = tree === input.main || !tree.sessionId ? n.backendDOMNodeId !== undefined && !!input.draggable?.has(n.backendDOMNodeId) : false;

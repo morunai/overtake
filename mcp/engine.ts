@@ -641,8 +641,10 @@ export function receiptUrl(raw: string): string {
 
 /** Page-side helpers for waitForText (inlined into page expressions): shown(el) is rendered
  *  and visible; roots() is the document plus open shadow roots and same-origin iframe documents,
- *  skipping hidden iframes; count(text) is the number of visible copies across them. */
+ *  skipping hidden iframes; count(text) is the number of visible copies across them. flat(s) makes
+ *  every run of whitespace one space, as browser_wait compares: text is to be passed flat too. */
 const VISIBLE_TEXT_JS = `
+  const flat = (s) => (s || '').replace(/\\s+/g, ' ');
   const shown = (el) => !!el && (!el.checkVisibility || el.checkVisibility({ visibilityProperty: true }));
   const roots = () => {
     const out = [document];
@@ -661,7 +663,7 @@ const VISIBLE_TEXT_JS = `
   const count = (text) => {
     let n = 0;
     for (const r of roots()) {
-      const t = visibleText(r);
+      const t = flat(visibleText(r));
       for (let i = t.indexOf(text); i >= 0; i = t.indexOf(text, i + text.length)) n++;
     }
     return n;
@@ -1548,13 +1550,13 @@ export class Engine {
   async watchText(tabId: number, text: string, ttlMs: number): Promise<string> {
     return this.action(tabId, async () => {
       const id = `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-      const expr = `(() => { const text = ${JSON.stringify(text)}; const id = ${JSON.stringify(id)};
+      const expr = `(() => { const text = ${JSON.stringify(text.replace(/\s+/g, ' '))}; const id = ${JSON.stringify(id)};
         const w = (window.__overtakeWatch ||= {});
         ${VISIBLE_TEXT_JS}
         const has = (node) => {
           // The matching text itself must be rendered: innerText leaves out hidden descendants.
-          if (node.nodeType === 3) return node.data.includes(text) && shown(node.parentElement ?? node.parentNode?.host);
-          return node.nodeType === 1 && shown(node) && (node.innerText ?? '').includes(text);
+          if (node.nodeType === 3) return flat(node.data).includes(text) && shown(node.parentElement ?? node.parentNode?.host);
+          return node.nodeType === 1 && shown(node) && flat(node.innerText).includes(text);
         };
         const entry = { seen: false, low: 0 };
         const observers = [];
@@ -1592,7 +1594,7 @@ export class Engine {
    *  page counts. */
   async awaitText(tabId: number, id: string, text: string, timeoutMs: number) {
     // After a navigation the watch is gone: then the text anywhere visible on the new page counts.
-    const fn = `(() => { const w = window.__overtakeWatch?.[${JSON.stringify(id)}]; if (w) return w.check(); ${VISIBLE_TEXT_JS} return count(${JSON.stringify(text)}) > 0; })()`;
+    const fn = `(() => { const w = window.__overtakeWatch?.[${JSON.stringify(id)}]; if (w) return w.check(); ${VISIBLE_TEXT_JS} return count(${JSON.stringify(text.replace(/\s+/g, ' '))}) > 0; })()`;
     try {
       await this.wait(tabId, { function: fn, timeoutMs });
     } catch (e) {
@@ -1631,7 +1633,7 @@ export class Engine {
       const modal = await this.#modals(tabId, token, last ? 'last' : 'check');
       if (modal && typeof modal === 'object') return modal;
       if (last) return;
-      await sleep(settleUntil - Date.now());
+      await sleep(Math.max(0, settleUntil - Date.now()));
     }
   }
 
@@ -1991,7 +1993,8 @@ export class Engine {
       await expand(nodes, undefined, undefined, 0);
       const dom = await this.cdp<DomSnap>(tabId, 'DOMSnapshot.captureSnapshot', { computedStyles: [] }).catch(() => null);
       let visible: Set<number> | undefined;
-      if ((opts.scope || 'viewport') === 'viewport') visible = dom ? await this.#visibleNodes(tabId, dom) : new Set();
+      let outside: Set<number> | undefined;
+      if ((opts.scope || 'viewport') === 'viewport') ({ visible, outside } = dom ? await this.#visibleNodes(tabId, dom) : { visible: new Set<number>(), outside: undefined });
       const draggable = dom ? draggableNodes(dom) : undefined;
       const exclude = new Set<number>();
       const host = await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.evaluate', { expression: `document.querySelector('overtake-overlay')` }).catch(() => null);
@@ -2008,7 +2011,7 @@ export class Engine {
         if (id === undefined) t.refIds.set(key, (id = ++refCounter));
         return id;
       };
-      const out = buildSnapshot({ main: { nodes }, children, visible: root ? undefined : visible, exclude, draggable, nextRef, maxLines: opts.maxLines, pageUrl: info.url, root });
+      const out = buildSnapshot({ main: { nodes }, children, visible: root ? undefined : visible, outside, exclude, draggable, nextRef, maxLines: opts.maxLines, pageUrl: info.url, root });
       if (!out.rootFound) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, `${opts.root} is not in the accessibility tree (hidden, or not rendered).`);
       // Merge: refs from earlier snapshots of this document stay usable.
       const seen = ++seenCounter;
@@ -2019,19 +2022,21 @@ export class Engine {
     });
   }
 
-  async #visibleNodes(tabId: number, snap: DomSnap): Promise<Set<number>> {
+  /** The nodes with a box in the viewport, and those whose box lies wholly outside it. */
+  async #visibleNodes(tabId: number, snap: DomSnap): Promise<{ visible: Set<number>; outside?: Set<number> }> {
     const m = await this.cdp<{ cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number } }>(tabId, 'Page.getLayoutMetrics');
     const vp = m.cssVisualViewport;
     const doc = snap.documents[0];
     const visible = new Set<number>();
-    if (!doc) return visible;
+    if (!doc) return { visible };
+    const outside = new Set<number>();
     for (let i = 0; i < doc.layout.nodeIndex.length; i++) {
       const [x, y, w, h] = doc.layout.bounds[i];
       if (w <= 0 || h <= 0) continue;
-      if (x + w < vp.pageX || x > vp.pageX + vp.clientWidth || y + h < vp.pageY || y > vp.pageY + vp.clientHeight) continue;
-      visible.add(doc.nodes.backendNodeId[doc.layout.nodeIndex[i]]);
+      const out = x + w < vp.pageX || x > vp.pageX + vp.clientWidth || y + h < vp.pageY || y > vp.pageY + vp.clientHeight;
+      (out ? outside : visible).add(doc.nodes.backendNodeId[doc.layout.nodeIndex[i]]);
     }
-    return visible;
+    return { visible, outside };
   }
 
   // -------------------------------------------------------------------------
@@ -3228,12 +3233,20 @@ export class Engine {
       // A watcher in the page records scroll events, from before the wheel input so that none is
       // missed. It only records: the waiting is done on this side, because a command that waits
       // inside the page holds up every command queued behind it, and a page's timers can be
-      // slowed in a window that is not shown.
-      const watch = `(() => { const o = { seen: false, last: 0 }; const on = () => { o.seen = true; o.last = performance.now(); };
+      // slowed in a window that is not shown. Only what is under the pointer counts (an element
+      // there or the page), so a ticker elsewhere is not taken for what the wheel scrolled.
+      const watch = `(() => { const o = { moved: null, last: 0 }; const under = new Set([document]);
+        for (let e = document.elementsFromPoint(${pt.x}, ${pt.y}).find((e) => e.localName !== 'overtake-overlay'); e; e = e.parentNode) under.add(e);
+        const on = ({ target: e }) => { if (!under.has(e)) return; o.last = performance.now(); if (e !== document || !o.moved) o.moved = e; };
         addEventListener('scroll', on, { capture: true, passive: true });
-        o.idle = () => (o.seen ? performance.now() - o.last : -1);
+        const desc = (e) => (e.localName + (e.id ? '#' + e.id : '') + (typeof e.className === 'string' && e.className ? '.' + e.className.trim().split(/\\s+/).slice(0, 2).join('.') : '')).slice(0, 80);
+        o.state = () => { const e = o.moved; return { idle: e ? performance.now() - o.last : -1,
+          moved: !e ? null : e === document ? 'page' : !e.isConnected ? undefined : { element: desc(e), x: Math.round(e.scrollLeft), y: Math.round(e.scrollTop), maxY: e.scrollHeight - e.clientHeight } }; };
         o.stop = () => removeEventListener('scroll', on, { capture: true });
         setTimeout(o.stop, 5000); return o; })()`;
+      type State = { idle: number; moved?: 'page' | { element: string; x: number; y: number; maxY: number } | null };
+      // What the watcher last said; null when it could not be asked, or stopped answering.
+      let state: State | null = null;
       const watcher = (await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.evaluate', { expression: watch }, undefined, 2000).catch(softFail(null)))?.result.objectId;
       try {
         const at = Date.now();
@@ -3242,16 +3255,20 @@ export class Engine {
         this.#acted({ tabId, kind: 'scroll', at, point: pt, desc: dy > 0 ? 'down' : dy < 0 ? 'up' : dx > 0 ? 'right' : 'left' });
         // Until the page has stopped scrolling: 60 ms without a scroll event. Never longer than
         // the 250 ms this used to wait every time, which is also what it still waits when the
-        // top document saw no scroll at all (the wheel scrolled inside an iframe, or nothing
+        // top document saw no scroll there (the wheel scrolled inside an iframe, or nothing
         // could scroll). Each look at the watcher gets only the time that is left.
         const until = Date.now() + SCROLL_SETTLE_MS;
         for (let left: number; watcher && (left = until - Date.now()) > 0;) {
-          const idle = await within(
-            this.cdp<{ result: { value?: number } }>(tabId, 'Runtime.callFunctionOn', { objectId: watcher, functionDeclaration: 'function () { return this.idle(); }', returnByValue: true }, undefined, 1000)
+          const now: State | null | undefined = await within(
+            this.cdp<{ result: { value?: State } }>(tabId, 'Runtime.callFunctionOn', { objectId: watcher, functionDeclaration: 'function () { return this.state(); }', returnByValue: true }, undefined, 1000)
               .then((r) => r.result.value ?? null, softFail(null)),
             left, undefined);
-          if (idle === undefined) break; // out of time
-          if (idle === null || idle >= SCROLL_QUIET_MS) break; // the document went away, or the page is still
+          if (now === undefined) { // out of time; an answer from well before that is out of date
+            if (left > SCROLL_QUIET_MS) state = null;
+            break;
+          }
+          state = now;
+          if (now === null || now.idle >= SCROLL_QUIET_MS) break; // the document went away, or the page is still
           await sleep(Math.max(1, Math.min(20, until - Date.now())));
         }
         if (!watcher) await sleep(SCROLL_SETTLE_MS);
@@ -3264,7 +3281,8 @@ export class Engine {
       const pos = await this.cdp<{ result: { value: { x: number; y: number; maxY: number } } }>(tabId, 'Runtime.evaluate', {
         expression: '({x: scrollX, y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight})', returnByValue: true,
       });
-      return { scrolledAt: pt, delta: { dx, dy }, scroll: pos.result.value };
+      const moved = state?.moved === null ? 'nothing seen under the pointer (already at its end, or it scrolled inside an iframe or a shadow root, or the page moves its content itself, as some editors and maps do: a snapshot or screenshot shows which)' : state?.moved;
+      return { scrolledAt: pt, delta: { dx, dy }, scroll: pos.result.value, ...(moved ? { moved } : {}) };
     });
   }
 

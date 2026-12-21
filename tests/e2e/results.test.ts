@@ -305,6 +305,25 @@ test('a modal that opens after a fetch or a timer is reported with or without re
   assert.equal((await click('#later')).modal?.name, 'Delete 3 items?');
 });
 
+test('typing, and an action with waitForText, still report a modal that opens on a timer', async () => {
+  await resultsPage();
+  assert.equal((await A.call('browser_type', { tabId, target: '#code', text: 'x' })).modal?.name, 'Rename file');
+  await resultsPage();
+  assert.equal((await click('#save-ask', { waitForText: 'one question' })).modal?.name, 'Rename file');
+});
+
+test('the time waitForText took counts towards the wait for a modal', async () => {
+  await resultsPage();
+  // How often the page is searched for modals: once before the click, then after it. The text
+  // takes far longer than a modal may, so one look afterwards is enough.
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    const find = document.querySelectorAll; window.looks = 0;
+    document.querySelectorAll = function (css) { if (css.includes('[aria-modal=true]')) window.looks++; return find.call(this, css); };
+    return 1; })()` });
+  assert.equal((await click('#save-late', { waitForText: 'Saved late' })).appeared, 'Saved late');
+  assert.equal((await A.call('browser_evaluate', { tabId, expression: 'window.looks' })).value, 2);
+});
+
 test('a modal that fades in, or opens in an iframe or a shadow root, is reported', async () => {
   await resultsPage();
   assert.deepEqual((await click('#fadein')).modal, { name: 'Share with', buttons: ['Copy link'] });
@@ -534,4 +553,75 @@ test('a ref keeps working when the label of its own control changes', async () =
   const ref = (name: string) => new RegExp(`"${name}[^"]*" (@\\d+)`).exec(s)![1];
   for (const name of ['Play', 'Play', 'Save', 'Save', 'Cart', 'Cart', 'Remind', 'Remind']) await A.call('browser_click', { tabId, target: ref(name) });
   assert.equal((await A.call('browser_evaluate', { tabId, expression: 'log.join()' })).value, 'Play,Pause,save,save,cart,cart,remind,remind');
+});
+
+const page = async (html: string) => {
+  await resultsPage();
+  await A.call('browser_evaluate', { tabId, expression: `(() => { document.body.innerHTML = ${JSON.stringify(html)}; return 1; })()` });
+};
+
+test('waitForText compares whitespace as rendered, on both sides', async () => {
+  const add = (html: string, then = '') => `const d = document.createElement('p'); d.innerHTML = '${html}'; document.body.append(d); ${then}`;
+  await page(`<button id="nbsp" onclick="${add('Order&amp;nbsp;#12 <b>saved</b>')}">A</button>
+    <button id="br" onclick="${add('Report 7<br>is ready')}">B</button>
+    <button id="flash" onclick="${add('Draft&amp;nbsp;9 <b>stored</b>', 'setTimeout(() => d.remove())')}">C</button>
+    <a id="go" href="/results.html">D</a>`);
+  assert.equal((await click('#nbsp', { waitForText: 'Order #12 saved', waitTimeoutMs: 2000 })).appeared, 'Order #12 saved');
+  assert.equal((await click('#br', { waitForText: 'Report 7 is ready', waitTimeoutMs: 2000 })).appeared, 'Report 7 is ready');
+  assert.equal((await click('#flash', { waitForText: 'Draft 9 stored', waitTimeoutMs: 2000 })).appeared, 'Draft 9 stored', 'gone again before the first check');
+  // Text that was already there still does not count, however its spaces are written.
+  await assert.rejects(click('#flash', { waitForText: 'Order\u00a0#12  saved', waitTimeoutMs: 600 }), (e: Error) => code(e) === 'TIMEOUT');
+  assert.equal((await click('#go', { waitForText: 'New\u00a0folder', waitTimeoutMs: 5000 })).appeared, 'New\u00a0folder', 'on the page it went to');
+});
+
+test('browser_scroll says what scrolled: a nested box with its position, the page, or nothing seen', async () => {
+  const scroll = (dy: number, target?: string) => A.call('browser_scroll', { tabId, dy, ...(target ? { target } : {}) });
+  const box = async () => (await A.call('browser_evaluate', { tabId, expression: '({ y: Math.round(box.scrollTop), maxY: box.scrollHeight - box.clientHeight })' })).value;
+  await page(`<main id="box" class="pane main wide" style="height:300px; overflow:auto"><div style="height:1500px">Rows</div></main>
+    <div id="ticker" style="height:60px; overflow:auto"><div style="height:90000px">Ticker</div></div>`);
+  // A box elsewhere that scrolls by itself is not what the wheel scrolled.
+  await A.call('browser_evaluate', { tabId, expression: '(() => { setInterval(() => ticker.scrollTop++, 10); return 1; })()' });
+  let r = await scroll(400, '#box');
+  assert.equal(r.scroll.y, 0);
+  assert.equal(r.moved.element, 'main#box.pane.main', JSON.stringify(r));
+  assert.ok(r.moved.y > 0, JSON.stringify(r));
+  assert.equal(r.moved.maxY, (await box()).maxY);
+  for (let i = 0; i < 5 && r.moved.y < r.moved.maxY; i++) r = await scroll(1000, '#box');
+  assert.equal(r.moved.y, r.moved.maxY, 'at its end');
+  assert.equal((await box()).y, r.moved.y);
+  assert.match((await scroll(400, '#box')).moved, /^nothing seen/);
+  await page('<div style="height:4000px">Tall</div>');
+  r = await scroll(400);
+  assert.equal(r.moved, 'page', JSON.stringify(r));
+  assert.ok(r.scroll.y > 0);
+  // An editor that handles the wheel itself fires no scroll event: it must not read as the end only.
+  await page('<div id="ed" style="height:300px; overflow:hidden"><div id="rows" style="height:3000px">Rows</div></div>');
+  await A.call('browser_evaluate', { tabId, expression: `(() => { ed.addEventListener('wheel', (e) => { e.preventDefault(); rows.style.transform = 'translateY(-' + e.deltaY + 'px)'; }, { passive: false }); return 1; })()` });
+  assert.match((await scroll(400, '#ed')).moved, /^nothing seen.*the page moves its content itself/);
+  assert.match((await A.call('browser_evaluate', { tabId, expression: 'rows.style.transform' })).value, /^translateY\(-\d/);
+});
+
+test('the "more content" line is printed only when something lies outside the viewport', async () => {
+  const hinted = async (html: string) => {
+    await page(html);
+    return /more content outside the viewport/.test(await A.call('browser_snapshot', { tabId }));
+  };
+  for (const html of ['<input aria-label="Name" value="Ann">', '<select><option>Red</option><option>Blue</option></select>', '<textarea>Note</textarea>',
+    '<input type="date">', '<p>One<br>Two</p>', '<ul><li>Item</li></ul>']) assert.equal(await hinted(html), false, html);
+  // Empty until it is scrolled to: that there is more below is all the snapshot can say.
+  await page('<p>Top</p><div style="height:95vh"></div><section id="lazy" style="min-height:900px"></section>');
+  await A.call('browser_evaluate', { tabId, expression: `(() => { new IntersectionObserver((es) => { if (es[0].isIntersecting) lazy.innerHTML = '<h2>Pricing</h2>'; }).observe(lazy); return 1; })()` });
+  const top = await A.call('browser_snapshot', { tabId });
+  assert.doesNotMatch(top, /Pricing/);
+  assert.match(top, /more content outside the viewport/);
+  await A.call('browser_scroll', { tabId, dy: 900 });
+  await A.call('browser_wait', { tabId, text: 'Pricing', timeoutMs: 5000 });
+  assert.equal(await hinted('<p>Top</p><div style="height:4000px"></div><p>Bottom</p>'), true);
+  // Inside a box that scrolls, below and above its visible part.
+  await page('<div id="box" style="height:200px; overflow:auto"><p>First</p><div style="height:4000px"></div><p>Last</p></div>');
+  assert.match(await A.call('browser_snapshot', { tabId }), /more content outside the viewport/);
+  await A.call('browser_evaluate', { tabId, expression: '(() => { box.scrollTop = 1e6; return 1; })()' });
+  const end = await A.call('browser_snapshot', { tabId });
+  assert.match(end, /Last/);
+  assert.match(end, /more content outside the viewport/);
 });

@@ -24,28 +24,26 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const textSelectors = 'text=File matches any element whose text contains "file", in any case (when several do and one says just "File", that one); text="File" matches the whole text exactly, case-sensitive.';
+// Keep this under 4,000 characters: Claude Code cuts server instructions at about 4,096 and drops
+// the rest. Control and hand-off come first, so that a client that cuts earlier still passes them on.
+// What a tool description or an error message already says in full does not need repeating here.
 const INSTRUCTIONS = `Overtake drives the user's real Google Chrome through agent Spaces (dedicated windows), with explicit human/agent control.
 Rules:
-- Work inside a Space you own. Create one per user goal (spaces_create) and keep using its spaceId; it starts with one tab.
-- Prefer browser_snapshot (accessibility tree with @refs) to choose targets, then act with browser_click/browser_type using @refs. Use screenshots for visual checks and canvas-like pages. To read data from a page (table rows, values), use browser_evaluate or browser_run rather than screenshots.
-- Selectors (CSS, text=, xpath=) and snapshots reach into iframes: the top document is searched first, then iframes. ${textSelectors}
-- Pages often keep changing after load. To wait for an element, pass waitFor to browser_navigate or use browser_wait with a selector; do not guess with fixed delays.
-- SPACE_CLOSED or TAB_CLOSED means the Space or tab is gone (the message says who closed it). Do not retry on it; tell the user or create a new Space. A tab that closed itself after starting a download says so: get the file with browser_downloads.
-- For many steps or repeated flows (test suites, filling many forms, checking many pages, or a multi-step task in a heavy web app), write a script file once and run it with browser_run instead of one tool call per step; it returns only what the script returns. Re-run the same file after fixing it.
-- Use browser_select for native <select> dropdowns, not browser_evaluate.
-- Pass snapshot: true to browser_click, browser_type, browser_select, browser_press, browser_drag, browser_navigate or browser_wait when you need to see the page after the action, instead of a separate browser_snapshot call. On big pages, pass root to browser_snapshot (the panel or iframe you work in) to keep it small; refs keep their numbers across snapshots.
-- To wait for something to finish when you do not know the final wording, use browser_wait with textGone (e.g. "Running...").
-- To confirm an action worked, pass waitForText (for example "Saved") to browser_click, browser_type, browser_select, browser_press or browser_drag: it waits for that text to appear because of the action, not text already on the page. Their results also list the requests the page made (method, URL, status; analytics and telemetry only as a count, and requests: false leaves the list out), an HTML modal the action opened (modal: its name and buttons), and navigated: "same-document" when an app changed its route without loading a new page. Action results include url and title only when they changed since you last saw them.
 - A USER_IN_CONTROL error is a hard stop: the human took over. Do not retry or route around it. Tell the user, and resume only after they give control back (space_wait_for_control can wait for that).
-- A TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none of its input reached the page, so retrying is safe, unless the message says "The action ran": then only its waitForText timed out, the action happened, and repeating it would do it twice; check the page instead. INPUT_INTERRUPTED means some of the input reached the page (the message says how much): check the page before you act again.
-- When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume.
-- A CERT_ERROR (untrusted certificate, Chrome's "Privacy error" page) cannot be bypassed from the extension: hand off so the user clicks "Proceed" once, then navigate again.
-- INPUT_BLOCKED means Chrome held the input back and the page did not get it, most likely because a browser dialog covers the tab (an HTTP sign-in prompt, a password breach warning), which page screenshots do not show. Hand off so the user closes it. Then retry if the message says to; when it says earlier input of the action went out first (or may have), check the page and do only what is missing.
-- An alert, confirm, prompt or "Leave site?" that an action opens is in its result (dialog), or in the error when only part of the input was sent. The page answers nothing until you answer it with browser_dialog: every other call on the tab but browser_navigate to a URL (which closes the dialog, unless it is "Leave site?") fails with DIALOG_OPEN, which names it. Check the page afterwards instead of repeating the action; input that was not sent yet is never sent.
-- To show a person how to reproduce a bug (QC, another developer), build a report while you reproduce it: browser_report start, then step before each step (in plain words a person can follow), note the key requests by requestId (what the API does, expected vs actual), then export. It writes report.md with screenshots and cURL.
-- To show it as a video too, browser_report start and browser_record start before the first step, browser_report step before each step, and browser_record stop after the last. The export shows the steps and their requests in a column beside the page (mp4 or gif need ffmpeg: if it is missing, ask the user before installing anything). Never add captions or banners to the page itself: they cover it and change what is recorded.
-- Use browser_cdp for anything the higher-level tools do not cover. Profile-wide cookie/cache operations are denied by design.
-- When finished, close the Space with spaces_close (user-opened tabs are protected and kept).`;
+- When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume. A CERT_ERROR (untrusted certificate) cannot be bypassed: hand off so the user clicks "Proceed" once, then navigate again.
+- Work inside a Space you own. Create one per user goal (spaces_create), keep using its spaceId, and close it with spaces_close when finished (user-opened tabs are protected and kept).
+- A TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none of its input reached the page, so retrying is safe, unless the message says "The action ran": then only its waitForText timed out, the action happened, and repeating it would do it twice; check the page instead. INPUT_INTERRUPTED means some of the input reached the page, or may have (the message says what is known): check the page before you act again.
+- INPUT_BLOCKED means Chrome held the input back, most likely because a browser dialog covers the tab, which page screenshots do not show. Hand off so the user closes it. Then retry only if the message says to; when it says earlier input of the action went out first (or may have), check the page and do only what is missing.
+- An alert, confirm, prompt or "Leave site?" that opens is in the result (dialog) or a DIALOG_OPEN or INPUT_INTERRUPTED error. The page answers nothing until browser_dialog answers it; then check the page before you repeat anything.
+- SPACE_CLOSED or TAB_CLOSED means the Space or tab is gone. Do not retry on it; tell the user or create a new Space. A tab that closed itself after starting a download says so: get the file with browser_downloads.
+- Choose targets from browser_snapshot (@refs), then act on them. Where a tool takes snapshot: true, pass it when you need to see the page afterwards, instead of a separate browser_snapshot call. On big pages pass root to browser_snapshot. Use screenshots for visual checks and canvas-like pages; read data with browser_evaluate or browser_run.
+- For many steps or repeated flows (test suites, many forms or pages, a multi-step task in a heavy web app), write a script file once and run it with browser_run instead of one tool call per step. Re-run the same file after fixing it.
+- Selectors (CSS, text=, xpath=) and snapshots reach into iframes: the top document is searched first. Use browser_select for native <select> dropdowns, not browser_evaluate.
+- Do not guess with fixed delays: pass waitFor to browser_navigate, or use browser_wait with a selector, or with textGone (e.g. "Running...") when you do not know the final wording. To confirm an action worked, pass waitForText (e.g. "Saved") to browser_click, browser_type, browser_select, browser_press or browser_drag.
+- Action results list the requests the page made (analytics and telemetry only as a count), a modal the action opened, and navigated: "same-document" for a route change; url and title only when they changed.
+- To show a person how to reproduce a bug, build a report while you reproduce it: browser_report start, step before each step (in plain words), note the key requests by requestId (expected vs actual), then export.
+- To show it as a video too, browser_report start and browser_record start before the first step, and browser_record stop after the last; the export shows the steps beside the page. Never add captions or banners to the page itself: they cover it and change what is recorded. If ffmpeg is missing (mp4, gif), ask the user before installing anything.
+- Use browser_cdp for anything the other tools do not cover. Profile-wide cookie/cache operations are denied by design.`;
 
 const client = new BrokerClient();
 const engine = new Engine(client);
@@ -181,16 +179,17 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
     let r: Record<string, unknown>;
     let token: string | undefined;
     let started = 0;
+    let ran = 0;
     try {
       token = await engine.markModals(a.tabId);
       started = Date.now();
       r = (await run()) as Record<string, unknown>;
+      ran = Date.now(); // before waitForText: a modal has that wait to open in too
       // With a JavaScript dialog open the page shows nothing new until it is answered.
       if (watch) r = { ...r, ...(r.dialog ? { appeared: false } : await engine.awaitText(a.tabId, watch, a.waitForText!, a.waitTimeoutMs ?? 10_000)) };
     } finally {
       if (watch) await engine.unwatchText(a.tabId, watch);
     }
-    const ran = Date.now();
     // The wait for requests in flight runs even when the list is left out: it is also what
     // gives a modal opened after a fetch time to show, so requests: false misses none.
     const net = await engine.requestsSince(a.tabId, t0, 1000, reports.active(a.tabId)).catch(() => null);
@@ -554,7 +553,7 @@ server.registerTool('browser_press', {
 }, wrap(async (a: { tabId: number; keys: string; repeat: number } & ActionOpts & SnapshotOpts) => act(a, () => engine.press(a.tabId, a.keys, a.repeat))));
 
 server.registerTool('browser_scroll', {
-  description: 'Scroll with real mouse-wheel input at an element or the viewport center. Positive dy scrolls down.',
+  description: 'Scroll with real mouse-wheel input at an element or the viewport center. Positive dy scrolls down. In the result, scroll is the page\'s own position, and moved says what scrolled: "page", the element with its position and its end (maxY), or that nothing was seen to scroll: at its end, or moved in a way the page does not report (an iframe, an editor or map that handles the wheel itself).',
   inputSchema: { tabId, target: target.optional(), dx: z.number().default(0), dy: z.number().default(600), label: z.string().max(60).optional() },
 }, wrap(async (a: { tabId: number; target?: string; dx: number; dy: number; label?: string }) => engine.scroll(a.tabId, a)));
 

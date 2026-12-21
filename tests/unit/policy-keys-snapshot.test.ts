@@ -69,6 +69,28 @@ test('snapshot: refs for interactive nodes, containers collapsed, viewport filte
   assert.match(vp.text, /more content outside the viewport/);
 });
 
+test('snapshot: "more content" only for something with a box outside the viewport', () => {
+  const node = (id: number, role: string, name = '', kids: number[] = [], ignored = false): AXNode => ({
+    nodeId: `${id}`, ignored, role: { type: 'role', value: role }, name: { type: 's', value: name }, childIds: kids.map(String), backendDOMNodeId: id, ...(id > 1 ? { parentId: '1' } : {}),
+  });
+  const hint = (left: AXNode[], outside?: number[], more: { exclude?: Set<number> } = {}) => {
+    const top = left.filter((n) => !left.some((o) => o.childIds?.includes(n.nodeId))).map((n) => Number(n.nodeId));
+    const nodes = [node(1, 'RootWebArea', 'Page', [2, ...top]), node(2, 'button', 'Go'), ...left];
+    let n = 0;
+    const out = buildSnapshot({ main: { nodes }, children: new Map(), visible: new Set([1, 2]), outside: outside && new Set(outside), ...more, nextRef: () => ++n });
+    assert.match(out.text, /button "Go"/);
+    return /more content outside the viewport/.test(out.text);
+  };
+  // No box at all: a <br>, an <option>, the inside of a field.
+  assert.equal(hint([node(3, 'LineBreak', '\n'), node(4, 'MenuListPopup', '', [5]), node(5, 'option', 'Red'), node(6, 'generic')], []), false);
+  assert.equal(hint([node(3, 'link', 'Far away')], [3]), true);
+  assert.equal(hint([node(3, 'generic', '', [4]), node(4, 'StaticText', 'Below')], [3, 4]), true, 'text inside a container');
+  // Nothing to print yet, but it may fill when it is scrolled to. The overlay never counts.
+  assert.equal(hint([node(3, 'none', '', [4], true), node(4, 'generic')], [4]), true, 'an empty section');
+  assert.equal(hint([node(3, 'generic', '', [4]), node(4, 'button', 'Take over')], [4], { exclude: new Set([4]) }), false);
+  assert.equal(hint([node(3, 'option', 'Red')]), true, 'without layout information, as before');
+});
+
 test('snapshot: iframe subtree is inlined with its session for refs', () => {
   const main: AXNode[] = [
     { nodeId: '1', ignored: false, role: { type: 'role', value: 'RootWebArea' }, childIds: ['2'] },

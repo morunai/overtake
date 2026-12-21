@@ -238,6 +238,11 @@ takes `root` (an element or an iframe, by `@ref` or selector) to show only that 
 page; `browser_frames` gives each frame's `<iframe>` as an `@ref` (`owner`) for that. Links to the page itself print short (a path, or just the `#fragment`), and a snapshot
 after an action repeats the URL and title only when they changed.
 
+`browser_scroll` says what it scrolled (`moved`): the page, or an element under the pointer with
+its new position and its end (`y`, `maxY`). When no scroll was seen it says so: the element is at
+its end, or it moved in a way the page does not report (inside an iframe, or an editor or map that
+handles the wheel itself).
+
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
 A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
 and a click on a disabled control returns `disabled: true`, since the page most likely ignored it.
@@ -249,7 +254,8 @@ a count.
 
 To check that an action worked, the input tools take `waitForText` (for example `"Saved"`): it
 waits for that text to appear because of the action, so a "Saved" left over from an earlier save
-does not count. Their results also list the requests the page made (method, URL, status), and
+does not count. Line breaks and non-breaking spaces compare as plain spaces, as in
+`browser_wait`. Their results also list the requests the page made (method, URL, status), and
 include the page URL and title only when they changed, so apps that keep long state in the URL
 do not repeat it after every click. Snapshots mark native drag sources `[draggable]` and give
 them `@refs`.
