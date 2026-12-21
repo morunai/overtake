@@ -28,6 +28,7 @@ import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
 import { agentIdentity } from '../extension/src/ui/identity.ts';
 
 const MARK_MS = 4000; // a note's box on the page, at most
+const KEEP_MOVED_MS = 3000; // long enough for the frame with the overlay back
 const MAX_FPS = 10;
 const MOTION_FPS = 25; // while the page scrolls
 const MAX_BYTES = 400 * 1024 * 1024;
@@ -96,6 +97,12 @@ interface Rec {
    *  that changed or a document was replaced: a box around an element may be wrong from then on. */
   view: number[];
   moved: number[];
+  /** When a frame in the page was navigated: only a box around something in a frame can be wrong. */
+  frameNavs: number[];
+  /** The latest frame left out because the overlay was hidden for a screenshot, and until when such
+   *  frames are kept: the page moved meanwhile, and a still page sends no other frame of that. */
+  skipped: ScreencastFrame | null;
+  keepUntil: number;
   stopping: Promise<Timeline> | null;
 }
 
@@ -163,12 +170,13 @@ export function actionList(actions: TimelineAction[]): { title: string; t: numbe
 
 /** When the box of each note shows: from the note until its step ends, the page moves (`moved`: a
  *  scroll, another size, a navigation), the agent acts elsewhere, another note points at
- *  something, or MARK_MS passed. Times are in the recording's; one made before it is left out. */
-export function markTimes(marks: Omit<TimelineMark, 'tEnd'>[], stepEnd: number, moved: number[], actions: Pick<TimelineAction, 't' | 'point'>[]): TimelineMark[] {
-  return marks.filter((m) => m.t >= 0).map((m) => {
+ *  something, or MARK_MS passed. For an element in a frame also until a frame navigates
+ *  (`frameNavs`). Times are in the recording's; one made before it is left out. */
+export function markTimes(marks: (Omit<TimelineMark, 'tEnd'> & { framed?: boolean })[], stepEnd: number, moved: number[], actions: Pick<TimelineAction, 't' | 'point'>[], frameNavs: number[] = []): TimelineMark[] {
+  return marks.filter((m) => m.t >= 0).map(({ framed, ...m }) => {
     const { x, y, w, h } = m.box;
     const elsewhere = actions.filter(({ point: p }) => p && (p.x < x || p.y < y || p.x > x + w || p.y > y + h)).map((a) => a.t);
-    const ends = [stepEnd, ...moved, ...elsewhere, ...marks.map((o) => o.t)].filter((t) => t > m.t);
+    const ends = [stepEnd, ...moved, ...(framed ? frameNavs : []), ...elsewhere, ...marks.map((o) => o.t)].filter((t) => t > m.t);
     return { ...m, tEnd: Math.min(m.t + MARK_MS, ...ends) };
   });
 }
@@ -271,6 +279,12 @@ export class Recorder {
       const r = this.#active.get(tabId);
       if (r) r.motionUntil = Date.now() + ms;
     };
+    engine.onMarkMoved = (tabId) => {
+      const r = this.#active.get(tabId);
+      if (!r) return;
+      r.keepUntil = Date.now() + KEEP_MOVED_MS;
+      if (r.skipped) this.#frame(r.skipped);
+    };
     engine.onFrame((f) => this.#frame(f));
     engine.onAction((e) => {
       const r = this.#active.get(e.tabId);
@@ -285,7 +299,7 @@ export class Recorder {
       }
       if (e.type === 'cdp' && (e.method === 'Page.frameNavigated' || e.method === 'Page.navigatedWithinDocument')) {
         const r = this.#active.get(e.tabId);
-        r?.moved.push(Date.now() - r.startedAt);
+        if (r) (engine.isPageNavigation(e) ? r.moved : r.frameNavs).push(Date.now() - r.startedAt);
       }
       if (e.type === 'tab-closed') void this.#finish(e.tabId, 'the tab was closed').catch(() => {});
       if (e.type === 'space-closed') for (const r of this.#active.values()) void this.#engine.spaceOf(r.tabId).catch(() => this.#finish(r.tabId, 'the Space was closed')).catch(() => {});
@@ -323,7 +337,7 @@ export class Recorder {
       r = {
         id, tabId, dir, live, startedAt: Date.now(), frames: [], actions: [], bytes: 0, lastWritten: 0, pending: null, flushTimer: null, writing: Promise.resolve(),
         limitTimer: setTimeout(() => void this.#finish(tabId, `the ${minutes}-minute limit`).catch(() => {}), minutes * 60_000),
-        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, zoom: v?.zoom ?? 1, reduced: false, smooth: o.smoothScroll ?? true, motionUntil: 0, view: [], moved: [], stopping: null,
+        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, zoom: v?.zoom ?? 1, reduced: false, smooth: o.smoothScroll ?? true, motionUntil: 0, view: [], moved: [], frameNavs: [], skipped: null, keepUntil: 0, stopping: null,
       };
       this.#active.set(tabId, r);
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
@@ -391,9 +405,14 @@ export class Recorder {
     const ts = f.metadata.timestamp ? f.metadata.timestamp * 1000 : 0;
     const at = ts && Math.abs(ts - f.receivedAt) < 2000 ? ts : f.receivedAt;
     const m = f.metadata, view = [m.scrollOffsetX, m.scrollOffsetY, m.deviceWidth, m.deviceHeight, m.pageScaleFactor * 100];
-    if (view.some((v, i) => Math.abs(v - r.view[i]) > 1)) r.moved.push(at - r.startedAt);
+    const hidden = r.live && this.#engine.overlayHiddenAt(f.tabId, at);
+    if (view.some((v, i) => Math.abs(v - r.view[i]) > 1)) {
+      r.moved.push(at - r.startedAt);
+      if (hidden) r.keepUntil = at + KEEP_MOVED_MS;
+    }
     r.view = view;
-    if (r.live && this.#engine.overlayHiddenAt(f.tabId, at)) return;
+    r.skipped = hidden && at >= r.keepUntil ? f : null;
+    if (r.skipped) return;
     const frame = { ...f, receivedAt: at };
     const gap = 1000 / (at < r.motionUntil ? MOTION_FPS : MAX_FPS);
     if (at - r.lastWritten >= gap && !r.pending) {
@@ -473,7 +492,7 @@ export class Recorder {
         .filter((s) => (s.endedAt ?? endedAt) >= r.startedAt && s.startedAt <= endedAt)
         .map((s) => ({
           n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, t: Math.max(0, s.startedAt - r.startedAt), tEnd: s.endedAt ? s.endedAt - r.startedAt : undefined,
-          ...(s.marks.length ? { marks: markTimes(s.marks.map((m) => ({ note: m.note, box: m.box, t: m.at - r.startedAt })), (s.endedAt ?? endedAt) - r.startedAt, r.moved, r.actions) } : {}),
+          ...(s.marks.length ? { marks: markTimes(s.marks.map((m) => ({ note: m.note, box: m.box, framed: m.framed, t: m.at - r.startedAt })), (s.endedAt ?? endedAt) - r.startedAt, r.moved, r.actions, r.frameNavs) } : {}),
           requests: s.requests.map((q) => ({ request: q.request, status: q.status, purpose: q.purpose, t: q.startedAt - r.startedAt, ms: q.ms, failed: q.failed })),
         }));
       const tl: Timeline = {

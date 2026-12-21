@@ -43,9 +43,10 @@ export interface KeyDetail {
 
 export interface RequestNote { requestId: string; purpose?: string; fields?: Field[]; note?: string }
 
-/** The element a note points at: its box in the view (CSS pixels) when the note was made, and the
- *  view then, as captured and with the box and the note's text drawn on it (see markedShot). */
-export interface Mark { note: string; element: string; box: { x: number; y: number; w: number; h: number }; at: number; plain: Buffer; marked?: Buffer }
+/** The element a note points at: its box in the view (CSS pixels) when the note was made, whether
+ *  it is in a frame, and the view then, as captured and with the box and the note's text drawn on it
+ *  (see markedShot). */
+export interface Mark { note: string; element: string; box: { x: number; y: number; w: number; h: number }; framed?: boolean; at: number; plain: Buffer; marked?: Buffer }
 /** File names in an exported report. */
 interface MarkFiles { picture: string; plain?: string }
 
@@ -675,7 +676,7 @@ export class Reports {
     const m = await this.#engine.markedShot(r.tabId, target, note);
     check();
     s.notes.push(note);
-    (s.marks ??= []).push({ note, element: m.element, box: m.box, at: m.at, plain: Buffer.from(m.data, 'base64'), ...(m.marked ? { marked: Buffer.from(m.marked, 'base64') } : {}) });
+    (s.marks ??= []).push({ note, element: m.element, box: m.box, framed: m.framed, at: m.at, plain: Buffer.from(m.data, 'base64'), ...(m.marked ? { marked: Buffer.from(m.marked, 'base64') } : {}) });
     this.#push(r.tabId);
     return { noted: `step ${s.n}`, pointsAt: m.element, ...(m.marked ? {} : { warning: 'The box could not be drawn on the picture (the extension may be older than this server); the report shows the picture without it.' }) };
   }
@@ -693,7 +694,7 @@ export class Reports {
         const rows = s.endedAt ? s.requests : this.#engine.requestEntries(tabId).filter((e) => e.startedAt >= s.startedAt && isRelevant(e)).map(rowOf);
         return {
           n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, startedAt: s.startedAt, endedAt: s.endedAt,
-          marks: (s.marks ?? []).map(({ note, box, at }) => ({ note, box, at })),
+          marks: (s.marks ?? []).map(({ note, box, framed, at }) => ({ note, box, framed, at })),
           requests: rows.map((q) => ({ request: `${q.method} ${shortUrl(q.url, r.auto.url, 80)}`, status: statusText(q, r.auto.url), purpose: purposeOf(q), startedAt: q.startedAt, ms: q.ms, failed: !!q.failed || (q.status ?? 0) >= 400 })),
         };
       }),

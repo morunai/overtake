@@ -569,18 +569,21 @@ test('a scroll, a change of the view and a navigation while recording end the bo
     wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; }, onFrame: (fn: typeof frame) => { frame = fn; },
     evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }), recordState: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
     overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null, cdp: async () => null,
+    isPageNavigation: (e: any) => e.params.frame.id === 'main',
   };
   const dir = await mkdtemp(join(tmpdir(), 'record-mark-'));
   try {
     for (const [name, change] of [
       ['scroll', () => frame(shot({ scrollOffsetY: 300 }))],
       ['size', () => frame(shot({ deviceHeight: 560 }))],
-      ['navigation', () => listener({ type: 'cdp', tabId: 1, method: 'Page.frameNavigated', params: {} })],
+      ['navigation', () => listener({ type: 'cdp', tabId: 1, method: 'Page.frameNavigated', params: { frame: { id: 'main' } } })],
+      ['navigation of a frame', () => listener({ type: 'cdp', tabId: 1, method: 'Page.frameNavigated', params: { frame: { id: 'ad' } } })],
+      ['navigation of a frame, element in one', () => listener({ type: 'cdp', tabId: 1, method: 'Page.frameNavigated', params: { frame: { id: 'ad' } } })],
       ['nothing', () => frame(shot({}))],
     ] as [string, () => void][]) {
       let at = 0;
       const startedAt = Date.now();
-      const reports = { timeline: () => ({ title: 'T', report: {}, steps: [{ n: 1, title: 'S', notes: ['n'], startedAt, endedAt: undefined, marks: [{ note: 'n', box: markBox, at }], requests: [] }] }) };
+      const reports = { timeline: () => ({ title: 'T', report: {}, steps: [{ n: 1, title: 'S', notes: ['n'], startedAt, endedAt: undefined, marks: [{ note: 'n', box: markBox, framed: name.endsWith('in one'), at }], requests: [] }] }) };
       const recorder = new Recorder(engine as any, reports as any, () => 'test', dir);
       const { recording } = await recorder.start(1);
       frame(shot({}));
@@ -594,7 +597,8 @@ test('a scroll, a change of the view and a navigation while recording end the bo
       const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
       const [m] = tl.steps[0].marks;
       assert.equal(m.t, at - tl.startedAt);
-      const end = name === 'nothing' ? tl.durationMs : changed - tl.startedAt;
+      assert.equal('framed' in m, false);
+      const end = name === 'nothing' || name === 'navigation of a frame' ? tl.durationMs : changed - tl.startedAt;
       assert.ok(Math.abs(m.tEnd - end) <= 5, `${name}: ${JSON.stringify([m, end])}`);
       const data = async (sidebar: boolean) => readFile((await recorder.export(recording, { sidebar })).file, 'utf8');
       assert.match(await data(true), /"marks":\[\{"note":"n"/);
@@ -608,3 +612,68 @@ test('a scroll, a change of the view and a navigation while recording end the bo
     return { tabId: 1, receivedAt: Date.now(), data: f.data, metadata: { ...f.metadata, ...meta } };
   }
 });
+
+test('a navigation is of the page itself only in its main frame', async () => {
+  const p = await phone();
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, params: { frame: { id: 'F' } } }), true);
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, params: { frameId: 'F' } }), true);
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, params: { frame: { id: 'ad', parentId: 'F' } } }), false);
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, params: { frameId: 'ad' } }), false);
+  assert.equal(p.engine.isPageNavigation({ tabId: 1, sessionId: 's', params: { frame: { id: 'ad' } } }), false);
+  await p.engine.stopScreencast(1);
+});
+
+for (const [name, scroll, later, recorded] of [
+  ['a page that stays still', 0, 0, ['before']],
+  ['an element that a late layout pushes down', 0, 70, ['before', 'moved', 'after']],
+  ['a page that scrolls right after the capture', 300, 0, ['before', 'moved', 'after']],
+] as [string, number, number, string[]][]) {
+  test(`frames without the overlay are left out of a live recording, except those that show where things ended up: ${name}`, async () => {
+    const { EventEmitter } = await import('node:events');
+    const { Engine } = await import('../../mcp/engine.ts');
+    const { Recorder } = await import('../../mcp/recorder.ts');
+    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    let shots = 0, reads = 0;
+    const client: any = new EventEmitter();
+    const frame = (data: string, scrollOffsetY = 0) => client.emit('event', { type: 'cdp', tabId: 1, method: 'Page.screencastFrame', params: { data: Buffer.from(data).toString('base64'), metadata: { ...shown(800, 600).metadata, scrollOffsetY } } });
+    Object.assign(client, { agentKey: 'me', request: async (op: string, args: any) => {
+      if (op === 'spaces.list') return { spaces: [{ spaceId: 7, tabs: [{ tabId: 1 }] }] };
+      if (op === 'screenshot') { shots++; await wait(20); return { data: 'cGFnZQ==' }; }
+      switch (args.method) {
+        case 'Page.getLayoutMetrics': return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 }, cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 }, cssContentSize: { x: 0, y: 0, width: 800, height: 600 } };
+        case 'Page.getFrameTree': return { frameTree: { frame: { id: 'F' } } };
+        case 'DOM.describeNode': return { node: { backendNodeId: 5, nodeName: 'BUTTON' } };
+        case 'DOM.getContentQuads': {
+          // The frames of the change come while the overlay is hidden for the capture before.
+          if (shots && ++reads === 1) frame('moved', scroll);
+          const y = 20 + (shots ? later : 0);
+          return { quads: [[10, y, 40, y, 40, y + 40, 10, y + 40]] };
+        }
+        case 'Runtime.evaluate': return /innerWidth, h/.test(args.params.expression) ? { result: { value: { w: 800, h: 600, dpr: 1 } } } : /devicePixelRatio/.test(args.params.expression) ? { result: { value: [1, 800, 600] } } : { result: { type: 'object', subtype: 'node', objectId: 'o1' } };
+        case 'Runtime.callFunctionOn': return { result: { value: null } };
+        default: return {};
+      }
+    } });
+    const engine = new Engine(client);
+    client.emit('event', { type: 'control', space: { spaceId: 7, control: 'AGENT_CONTROL', owner: 'me', tabs: [{ tabId: 1 }] } });
+    const dir = await mkdtemp(join(tmpdir(), 'record-moved-'));
+    try {
+      const recorder = new Recorder(engine, { timeline: () => null } as any, () => 'test', dir);
+      const { recording } = await recorder.start(1, { smoothScroll: false });
+      frame('before');
+      await wait(110);
+      const m = await engine.markedShot(1, '#el', 'Here');
+      assert.equal(shots, later ? 2 : 1);
+      assert.equal(m.box.y, 20 + later);
+      frame('after', scroll); // the overlay is back
+      await wait(150);
+      await recorder.stop(1);
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      const files = await Promise.all(tl.frames.map((f: any) => readFile(join(dir, recording, f.file), 'utf8')));
+      assert.deepEqual(files, recorded);
+      if (later) assert.ok(tl.startedAt + tl.frames[1].t <= m.at, 'the box is over the place it was drawn for');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}

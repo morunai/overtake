@@ -305,9 +305,9 @@ To show the bug instead of describing it, the agent records the page with `brows
   status and what each API does. Without a report, the column lists the agent's actions.
 - **A box on what matters.** A `note` with a `target` (see [Repro reports](#repro-reports)) puts a
   box around that element and dims the rest of the page, for up to 4 seconds: it ends earlier when
-  the step ends, the page scrolls or navigates, or the agent acts elsewhere. The note itself is
-  highlighted in the column. Nothing else is drawn over the page, and the frames are recorded
-  without the box; it is added at export.
+  the step ends, the page scrolls or navigates, or the agent acts elsewhere. For an element in a
+  frame it also ends when a frame navigates. The note itself is highlighted in the column. Nothing
+  else is drawn over the page, and the frames are recorded without the box; it is added at export.
 - **The page alone.** `sidebar: false` at export leaves out the column and the boxes.
 - **Export.** `html` (the default) writes `recording.html`, a player with the steps beside the
   video, a scrubber with step marks, speeds, a "skip idle time" switch that shortens long waits,

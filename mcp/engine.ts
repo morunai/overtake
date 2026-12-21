@@ -952,6 +952,14 @@ export class Engine {
   wantsSmoothScroll: (tabId: number) => boolean = () => false;
   /** The page is about to scroll, for at most ms (the recorder then keeps more frames). */
   onMotion: (tabId: number, ms: number) => void = () => {};
+  /** The element a note points at moved while its picture was taken: a recording must show where it
+   *  ended up, although the overlay is hidden in those frames. */
+  onMarkMoved: (tabId: number) => void = () => {};
+  /** Whether a navigation event is of the page itself, not of a frame in it. */
+  isPageNavigation(e: { tabId: number; sessionId?: string; params?: unknown }): boolean {
+    const p = e.params as { frame?: { id?: string }; frameId?: string } | undefined;
+    return !e.sessionId && (p?.frame?.id ?? p?.frameId) === this.#tabs.get(e.tabId)?.mainFrameId;
+  }
 
   /** A person-readable name for an action's target: role and name for a ref (without the ref
    *  number); for a selector, when wanted, the element's role and visible name. Never throws. */
@@ -3260,8 +3268,9 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Screenshots
 
-  /** An element's box in the view, cut to the frames around it (scrolls it into view). */
-  async #boxOf(t: TabState, node: RefTarget & { objectId?: string }): Promise<{ x: number; y: number; right: number; bottom: number }> {
+  /** An element's box in the view, cut to the frames around it (scrolls it into view). framed: it
+   *  is in a frame. */
+  async #boxOf(t: TabState, node: RefTarget & { objectId?: string }): Promise<{ x: number; y: number; right: number; bottom: number; framed: boolean }> {
     const tabId = t.tabId;
     await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, node.sessionId).catch(() => {});
     const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: node.backendNodeId }, node.sessionId);
@@ -3290,7 +3299,7 @@ export class Engine {
       }
       if (box.right <= box.x || box.bottom <= box.y) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element is outside the visible area of its frame.');
     }
-    return box;
+    return { ...box, framed: !!inFrame || !!fid };
   }
 
   /** A screenshot of the view, and the same one with a box around an element, the rest dimmed and
@@ -3313,8 +3322,9 @@ export class Engine {
         if (shot && held) {
           const v = shot.viewport;
           if (mark.w < 1 || mark.h < 1 || b.right <= 0 || b.bottom <= 0 || b.x >= v.width || b.y >= v.height) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${r.desc} is not in view, so nothing can point at it. Leave out target.`);
-          return { element, box: { x: mark.x, y: mark.y, w: mark.w, h: mark.h }, at, data: shot.data!, marked: shot.marked };
+          return { element, box: { x: mark.x, y: mark.y, w: mark.w, h: mark.h }, framed: b.framed, at, data: shot.data!, marked: shot.marked };
         }
+        this.onMarkMoved(tabId);
         b = now;
       }
       throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${r.desc} keeps moving, so a box around it could end up on something else. Try again once the page is still, or leave out target.`);
