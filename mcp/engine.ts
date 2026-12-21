@@ -1576,7 +1576,7 @@ export class Engine {
       const modal = await this.#modals(tabId, token, last ? 'last' : 'check');
       if (modal && typeof modal === 'object') return modal;
       if (last) return;
-      await sleep(settleUntil - Date.now());
+      await sleep(Math.max(0, settleUntil - Date.now()));
     }
   }
 

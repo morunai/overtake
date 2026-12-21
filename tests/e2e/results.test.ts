@@ -293,6 +293,25 @@ test('a modal that opens after a fetch or a timer is reported with or without re
   assert.equal((await click('#later')).modal?.name, 'Delete 3 items?');
 });
 
+test('typing, and an action with waitForText, still report a modal that opens on a timer', async () => {
+  await resultsPage();
+  assert.equal((await A.call('browser_type', { tabId, target: '#code', text: 'x' })).modal?.name, 'Rename file');
+  await resultsPage();
+  assert.equal((await click('#save-ask', { waitForText: 'one question' })).modal?.name, 'Rename file');
+});
+
+test('the time waitForText took counts towards the wait for a modal', async () => {
+  await resultsPage();
+  // How often the page is searched for modals: once before the click, then after it. The text
+  // takes far longer than a modal may, so one look afterwards is enough.
+  await A.call('browser_evaluate', { tabId, expression: `(() => {
+    const find = document.querySelectorAll; window.looks = 0;
+    document.querySelectorAll = function (css) { if (css.includes('[aria-modal=true]')) window.looks++; return find.call(this, css); };
+    return 1; })()` });
+  assert.equal((await click('#save-late', { waitForText: 'Saved late' })).appeared, 'Saved late');
+  assert.equal((await A.call('browser_evaluate', { tabId, expression: 'window.looks' })).value, 2);
+});
+
 test('a modal that fades in, or opens in an iframe or a shadow root, is reported', async () => {
   await resultsPage();
   assert.deepEqual((await click('#fadein')).modal, { name: 'Share with', buttons: ['Copy link'] });

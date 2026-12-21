@@ -180,15 +180,16 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
     let r: Record<string, unknown>;
     let token: string | undefined;
     let started = 0;
+    let ran = 0;
     try {
       token = await engine.markModals(a.tabId);
       started = Date.now();
       r = (await run()) as Record<string, unknown>;
+      ran = Date.now(); // before waitForText: a modal has that wait to open in too
       if (watch) r = { ...r, ...(await engine.awaitText(a.tabId, watch, a.waitForText!, a.waitTimeoutMs ?? 10_000)) };
     } finally {
       if (watch) await engine.unwatchText(a.tabId, watch);
     }
-    const ran = Date.now();
     // The wait for requests in flight runs even when the list is left out: it is also what
     // gives a modal opened after a fetch time to show, so requests: false misses none.
     const net = await engine.requestsSince(a.tabId, t0, 1000, reports.active(a.tabId)).catch(() => null);
