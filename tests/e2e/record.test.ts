@@ -155,6 +155,26 @@ test('while recording, the page scrolls to an element in a motion, and the click
   assert.ok(off.positions <= 2, `smoothScroll false: ${JSON.stringify(off)}`);
 });
 
+test('while recording, a covered element is scrolled to the middle in a motion too', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  try {
+    await A.call('browser_evaluate', { tabId, expression: `(() => {
+      document.body.innerHTML = '<div style="position:sticky;top:0;height:80px;background:#fc0">header</div><div style="height:2500px"></div><button id="under">Under</button><div style="height:2500px"></div>';
+      window.trail = []; window.clicks = 0;
+      under.onclick = () => { clicks++; };
+      scrollTo(0, under.offsetTop - 20);
+      return new Promise((r) => setTimeout(() => { addEventListener('scroll', () => trail.push(Math.round(scrollY))); r(true); }, 100));
+    })()` });
+    await A.call('browser_click', { tabId, target: '#under' });
+    const got = (await A.call('browser_evaluate', { tabId, expression: '({ clicks, positions: new Set(trail).size })' })).value;
+    assert.equal(got.clicks, 1);
+    assert.ok(got.positions >= 8, `a visible motion: ${JSON.stringify(got)}`);
+  } finally {
+    await A.call('browser_record', { tabId, action: 'stop' });
+  }
+});
+
 test('a removed password field keeps the secret out of the report and recording timeline', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
   await A.call('browser_evaluate', { tabId, expression: `(() => {

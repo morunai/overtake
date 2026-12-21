@@ -8,7 +8,7 @@ import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
-import { buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
+import { axName, buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, showsAnotherItem, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSummary } from '../shared/protocol.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
@@ -147,16 +147,24 @@ const SCROLL_QUIET_MS = 60;
 const SCROLL_SETTLE_MS = 250;
 /** Longest wait for the motion to an element while recording. */
 const GLIDE_LIMIT_MS = 700;
+/** After an element is centered: the pause before each look at it, and how many looks it gets to
+ *  be found twice in a row at the same point. */
+const RECENTER_PAUSE_MS = 50;
+const RECENTER_LOOKS = 4;
+/** Runs on the element: puts it in the middle of the view, at once also on a page that scrolls
+ *  smoothly. */
+const CENTER = `this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });`;
 /** Runs on the element: see #glideTo. Answers once the motion ended, or at once when there is
  *  nothing to scroll. */
-const GLIDE_FN = `function () {
+const GLIDE_FN = `function (center) {
   if (!this.isConnected || typeof this.scrollIntoViewIfNeeded !== 'function' || document.hidden) return false;
   const boxes = [];
   for (let n = this; n; n = n.assignedSlot || n.parentNode || n.host) if (n.nodeType === 1) boxes.push(n);
   const root = document.scrollingElement;
   if (root && !boxes.includes(root)) boxes.push(root);
   const from = boxes.map((b) => [b.scrollLeft, b.scrollTop]);
-  this.scrollIntoViewIfNeeded(true);
+  if (center) ${CENTER}
+  else this.scrollIntoViewIfNeeded(true);
   const moves = [];
   boxes.forEach((b, i) => {
     const [x, y] = from[i], dx = b.scrollLeft - x, dy = b.scrollTop - y;
@@ -181,12 +189,21 @@ const GLIDE_FN = `function () {
   });
 }`;
 
+/** Something else is on top at the point an input would go to (see #pointFor). */
+class CoveredError extends OvertakeError {
+  constructor(top: string | undefined, why = '') {
+    super(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${top} at its center${why}. Close the covering element or pass force:true.`);
+  }
+}
+
 const MAX_NET = 400;
 const MAX_CONSOLE = 400;
 const MAX_EVENTS = 1500;
 
 let seq = 0;
 let refCounter = 0;
+/** Numbers the snapshots and match lists that gave the agent refs (RefTarget.seen). */
+let seenCounter = 0;
 let findGroup = 0;
 let evalGroup = 0;
 
@@ -312,6 +329,9 @@ const FRAME_DOCS = (function frameDocs() {
 // A target the page removed or replaced. Chrome may or may not still resolve its node,
 // so every path that finds it gone reports it the same way.
 const STALE_ELEMENT = 'The element is no longer in the page (it was removed or re-rendered, so this ref is stale). Take a new browser_snapshot.';
+const OTHER_ITEM = 'now shows another item than when you saw it: the page reuses its elements (a list was scrolled, sorted, or had rows added or removed). Nothing was done. Take a new browser_snapshot and pick the item again.';
+/** Bound of the check behind OTHER_ITEM; without an answer in time the action goes on. */
+const ITEM_CHECK_MS = 5000;
 
 /** Page-side finder shared by actions and browser_wait, over `docs` (FRAME_DOCS). For an
  *  action: the single match, or { count } when there are none or several. Visible matches in
@@ -515,6 +535,21 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
       const v = field ? (e as HTMLInputElement).value : (e as HTMLElement).innerText;
       return { result: v.length > 200 ? v.slice(0, 200) + `…(+${v.length - 200} chars)` : v };
     }).toString();
+
+/** Input types, and roles, that inserted text never fills. An <input type=button> is not one: like
+ *  any button, it may open a field that takes the text. */
+const NOT_TEXT = /^(date|time|datetime-local|month|week|color|range|file|checkbox|radio|switch|submit|reset|image|select)$/;
+/** Those that key presses (slowly) can fill, and Backspace can clear. */
+const KEY_FIELDS = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'select']);
+const VALUE_EXAMPLES: Record<string, string> = { date: '2026-01-31', time: '09:30', 'datetime-local': '2026-01-31T09:30', month: '2026-01', week: '2026-W05', color: '#ff8800', range: '40' };
+
+/** What to use for a field that browser_type refuses. */
+function insteadOfTyping(kind: string): string {
+  if (kind === 'select') return 'Use browser_select on the <select>.';
+  if (kind === 'file') return 'Use browser_upload.';
+  if (!VALUE_EXAMPLES[kind]) return 'Use browser_click.';
+  return `Use browser_evaluate: set a value like "${VALUE_EXAMPLES[kind]}" with the value setter of HTMLInputElement.prototype, then dispatch bubbling input and change events.`;
+}
 
 /** Role and visible name of an element, like a snapshot line ('button "Add to cart"'). */
 const NAME_FN = `function () {
@@ -1976,7 +2011,8 @@ export class Engine {
       const out = buildSnapshot({ main: { nodes }, children, visible: root ? undefined : visible, exclude, draggable, nextRef, maxLines: opts.maxLines, pageUrl: info.url, root });
       if (!out.rootFound) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, `${opts.root} is not in the accessibility tree (hidden, or not rendered).`);
       // Merge: refs from earlier snapshots of this document stay usable.
-      for (const [id, r] of out.refs) t.refs.set(id, r);
+      const seen = ++seenCounter;
+      for (const [id, r] of out.refs) t.refs.set(id, { ...r, seen });
       // After an action, the url and title only when they changed (they head every snapshot).
       const page = opts.afterAction ? this.#changedPage(t, info) : (this.#saw(t, info), { url: capUrl(info.url), title: info.title });
       return { url: page.url, title: page.title, snapshot: out.text, refCount: out.refs.size };
@@ -2125,11 +2161,15 @@ export class Engine {
       }
     }
     if (!items.length || this.#tabs.get(t.tabId) !== t || t.lastNavAt !== navAt) return '';
+    const seen = ++seenCounter;
     const shown = items.map(({ c, role, name }) => {
       const key = `${c.sessionId ?? ''}:${c.backendNodeId}`;
       let id = t.refIds.get(key);
       if (id === undefined) t.refIds.set(key, (id = ++refCounter));
-      if (!t.refs.has(id)) t.refs.set(id, { backendNodeId: c.backendNodeId, role, name, ...(c.sessionId ? { sessionId: c.sessionId } : {}), ...(c.frameId ? { frameId: c.frameId } : {}), ...(c.ownerBackendNodeId ? { ownerBackendNodeId: c.ownerBackendNodeId } : {}) });
+      // A ref the agent already has keeps what it knows, unless it is shown another name here.
+      const old = t.refs.get(id);
+      if (old) { if (name && !old.name.startsWith(name)) t.refs.set(id, { ...old, role, name, seen }); }
+      else t.refs.set(id, { backendNodeId: c.backendNodeId, role, name, seen, ...(c.sessionId ? { sessionId: c.sessionId } : {}), ...(c.frameId ? { frameId: c.frameId } : {}), ...(c.ownerBackendNodeId ? { ownerBackendNodeId: c.ownerBackendNodeId } : {}) });
       return `@${id} ${role}${name ? ` ${JSON.stringify(name)}` : ''}`;
     });
     const more = total - shown.length;
@@ -2223,10 +2263,31 @@ export class Engine {
     return out;
   }
 
+  /** Refuse to act on an @ref whose element shows another item than the agent saw. Called after
+   *  the scroll (which can make a list reuse its elements) and right before the input; force does
+   *  not skip it. The error names no name: one can hold what was typed into a field. */
+  async #checkSameItem(t: TabState, ...targets: { node?: RefTarget }[]): Promise<void> {
+    const read = (r: RefTarget) => this.cdp<{ nodes: AXNode[] }>(t.tabId, 'Accessibility.getPartialAXTree', { backendNodeId: r.backendNodeId, fetchRelatives: false }, r.sessionId)
+      .then((ax) => axName(ax.nodes.find((n) => n.backendDOMNodeId === r.backendNodeId)), softFail(''));
+    await Promise.all(targets.map(async ({ node }) => {
+      if (!node?.name || !node.seen) return; // a selector, or a ref with nothing to compare
+      const id = t.refIds.get(`${node.sessionId ?? ''}:${node.backendNodeId}`) ?? 0;
+      const check = async () => {
+        const now = await read(node);
+        if (!now || now === node.name) return false;
+        const others = [...t.refs].filter(([i, r]) => i !== id && r.name && r.seen === node.seen && r.role === node.role && r.sessionId === node.sessionId && r.frameId === node.frameId)
+          .sort(([a], [b]) => Math.abs(a - id) - Math.abs(b - id)).map(([, r]) => r);
+        return showsAnotherItem(node.name, now, others, read);
+      };
+      if (await within(check(), ITEM_CHECK_MS, false)) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, `@${id} ${OTHER_ITEM}`);
+    }));
+  }
+
   /** Scroll the element into view in a motion of under half a second. The page works out where an
    *  ordinary jump would end, goes back before anything is painted, and moves there. When that
-   *  does not work out (the page is not painting, say), nothing is lost: the caller jumps. */
-  async #glideTo(tabId: number, node: RefTarget & { objectId?: string }): Promise<void> {
+   *  does not work out (the page is not painting, say), nothing is lost: the caller jumps.
+   *  `center`: to the middle, also when the element is in view already. */
+  async #glideTo(tabId: number, node: RefTarget & { objectId?: string }, center = false): Promise<void> {
     const sid = node.sessionId;
     // node.objectId belongs to the top session only (see #pointFor).
     const own = !node.objectId || !!sid;
@@ -2236,13 +2297,15 @@ export class Engine {
     if (!objectId) return;
     this.onMotion(tabId, GLIDE_LIMIT_MS);
     try {
-      await within(this.cdp(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: GLIDE_FN, awaitPromise: true, returnByValue: true }, sid, GLIDE_LIMIT_MS + 1000).catch(softFail(null)), GLIDE_LIMIT_MS, null);
+      await within(this.cdp(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: GLIDE_FN, arguments: [{ value: center }], awaitPromise: true, returnByValue: true }, sid, GLIDE_LIMIT_MS + 1000).catch(softFail(null)), GLIDE_LIMIT_MS, null);
     } finally {
       if (own) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     }
   }
 
-  /** Scroll into view, verify the element is the top hit target, return root-viewport coordinates. */
+  /** Scroll into view, verify the element is the top hit target, return root-viewport coordinates.
+   *  An element in view can still be under a sticky header or a fixed bar: when something covers
+   *  it, it is scrolled to the middle once and checked again. */
   async #pointFor(t: TabState, node: RefTarget & { objectId?: string }, force = false): Promise<{ x: number; y: number }> {
     const tabId = t.tabId;
     const sid = node.sessionId;
@@ -2255,21 +2318,77 @@ export class Engine {
       if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
       objectId = res.object.objectId;
     }
-    const check = await this.cdp<{ result: { value: { ok: boolean; reason?: string; top?: string; disabled?: boolean; detached?: boolean; inFrame?: boolean; cx?: number; cy?: number } } }>(tabId, 'Runtime.callFunctionOn', {
+    try {
+      return await this.#checkedPoint(t, node, objectId, force);
+    } catch (e) {
+      if (!(e instanceof CoveredError)) throw e;
+    }
+    if (this.wantsSmoothScroll(tabId)) await this.#glideTo(tabId, node, true);
+    await this.cdp(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: `function () { ${CENTER} }` }, sid).catch(softFail(null));
+    // The page can still move after this scroll (a header that folds, the page around a
+    // cross-site frame): input goes only to a point that passed twice in a row.
+    let last: { x: number; y: number } | null = null;
+    for (let i = 0; i < RECENTER_LOOKS; i++) {
+      await sleep(RECENTER_PAUSE_MS);
+      const pt = await this.#checkedPoint(t, node, objectId, force);
+      if (last && pt.x === last.x && pt.y === last.y) return pt;
+      last = pt;
+    }
+    throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element was covered, and it keeps moving after it was scrolled to the middle of the page. Wait until the page is still and try again.');
+  }
+
+  /** One look at where the element is now: the point for the input, in root-viewport coordinates,
+   *  after checking (unless forced) that the element is on top there. */
+  async #checkedPoint(t: TabState, node: RefTarget & { objectId?: string }, objectId: string, force: boolean): Promise<{ x: number; y: number }> {
+    const tabId = t.tabId;
+    const sid = node.sessionId;
+    const measure = async () => (await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: node.backendNodeId }, sid).catch(softFail(null)))?.quads ?? [];
+    // Before the hit test: it checks these very points.
+    let quads = force ? [] : await measure();
+    const middle = (q: number[]): [number, number] => [(q[0] + q[2] + q[4] + q[6]) / 4, (q[1] + q[3] + q[5] + q[7]) / 4];
+    const fid = node.frameId ?? (sid ? t.children.get(sid)?.targetId : undefined);
+    // Quads are in the coordinates of the page, or of a cross-site frame's own document.
+    const lines = quads.length > 1 && (!sid || fid === t.children.get(sid)?.targetId) ? quads.map(middle) : [];
+    const check = await this.cdp<{ result: { value: { ok: boolean; reason?: string; top?: string; disabled?: boolean; detached?: boolean; inFrame?: boolean; cx?: number; cy?: number; line?: number; instead?: boolean } } }>(tabId, 'Runtime.callFunctionOn', {
       objectId,
       returnByValue: true,
+      arguments: [{ value: lines }, { value: !!sid }],
       // Drag and other force callers only use this probe to reject stale targets.
       // The point still comes from CDP's content quad, not the renderer hit test.
-      functionDeclaration: force ? 'function () { return { detached: !this.isConnected }; }' : `function(){
+      functionDeclaration: force ? 'function () { return { detached: !this.isConnected }; }' : `function(lines, crossSite){
         if (!this.isConnected) return { ok: false, detached: true };
         const r = this.getBoundingClientRect();
         if (!r.width || !r.height) return { ok: false, reason: 'the element has no size (hidden?)' };
-        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
         const root = this.getRootNode();
-        const stack = (root.elementsFromPoint ? root : document).elementsFromPoint(cx, cy).filter((e) => e.localName !== 'overtake-overlay');
-        const top = stack[0];
         const desc = (e) => e ? e.localName + (e.id ? '#' + e.id : '') + (typeof e.className === 'string' && e.className ? '.' + e.className.trim().split(/\\s+/).slice(0, 2).join('.') : '') : 'nothing';
-        const ok = !!top && (top === this || this.contains(top) || (top.localName === 'label' && top.control === this));
+        const look = (cx, cy) => {
+          const top = (root.elementsFromPoint ? root : document).elementsFromPoint(cx, cy).filter((e) => e.localName !== 'overtake-overlay')[0];
+          return { cx, cy, top, ok: !!top && (top === this || this.contains(top) || (top.localName === 'label' && top.control === this)) };
+        };
+        let at = look(r.left + r.width / 2, r.top + r.height / 2), line = -1;
+        // A link wrapped over two lines has a box per line, and the center of them all can be
+        // outside each. The input goes to the first line that is on top at its own center: the
+        // lines are given as the points an input would go to, mapped here into this document.
+        const frames = [];
+        let w = this.ownerDocument.defaultView;
+        for (let f; (f = w.frameElement); w = f.ownerDocument.defaultView) frames.unshift(f);
+        // Not mapped: under pinch zoom, or from a frame of another origin in this process.
+        if (w.visualViewport.scale !== 1 || (w !== w.top && !crossSite)) lines = [];
+        const center = at.ok;
+        for (let i = 0; i < lines.length && line < 0; i++) {
+          let [x, y] = lines[i];
+          for (const f of frames) {
+            const b = f.getBoundingClientRect();
+            x = (x - b.left) / (b.width / (f.offsetWidth || b.width || 1)) - f.clientLeft;
+            y = (y - b.top) / (b.height / (f.offsetHeight || b.height || 1)) - f.clientTop;
+          }
+          const l = look(x, y);
+          // Another control inside the element (a link in a label's text) would act on its own.
+          const own = l.ok && this.contains(l.top) && l.top.closest('a[href], button, input, select, textarea, summary, [onclick], [contenteditable], [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]');
+          if (l.ok && ((center && !i) || !own || own === this || !this.contains(own))) { at = l; line = i; }
+          else if (center && !i) at = l; // the point an input goes to without a better line
+        }
+        const { ok, top, cx, cy } = at;
         const inFrame = this.ownerDocument.defaultView !== this.ownerDocument.defaultView.top;
         if (!ok) return { ok, top: desc(top), disabled: !!this.disabled };
         // Inside an iframe: that iframe must be visible and on top at this point in its own
@@ -2297,7 +2416,7 @@ export class Engine {
           if (hit !== fe) return { ok: false, top: desc(hit), disabled: !!this.disabled };
           el = fe;
         }
-        return { ok, top: desc(top), disabled: !!this.disabled, inFrame, cx, cy };
+        return { ok, top: desc(top), disabled: !!this.disabled, inFrame, cx, cy, line: Math.max(0, line), instead: line > 0 || (line === 0 && !center) };
       }`,
     }, sid);
     const v = check.result.value;
@@ -2305,13 +2424,11 @@ export class Engine {
     if (v.detached) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
     if (!force) {
       if (v.reason) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Cannot act on the element: ${v.reason}.`);
-      if (!v.ok) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${v.top} at its center. Close the covering element or pass force:true.`);
+      if (!v.ok) throw new CoveredError(v.top);
     }
-    const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: node.backendNodeId }, sid).catch(() => ({ quads: [] as number[][] }));
-    if (!q.quads.length) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element has no visible box.');
-    const quad = q.quads[0];
-    let x = (quad[0] + quad[2] + quad[4] + quad[6]) / 4;
-    let y = (quad[1] + quad[3] + quad[5] + quad[7]) / 4;
+    if (force) quads = await measure();
+    if (!quads.length) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element has no visible box.');
+    let [x, y] = middle(quads[v.line ?? 0]);
     if (sid && node.ownerBackendNodeId !== undefined) [x, y] = await this.#frameToRoot(tabId, sid, node.ownerBackendNodeId, [x, y]);
     // In a frame, the check above sees only the frame's own document (and same-origin ones
     // around it). Hit-test the page itself at the final point: the node there must be the
@@ -2320,7 +2437,6 @@ export class Engine {
     if (!force && (sid || v.inFrame) && v.cx !== undefined && v.cy !== undefined) {
       // Every enclosing <iframe>, found through CDP across origins: in its own document it must
       // be visible and on top at the point (mapped up level by level).
-      const fid = node.frameId ?? (sid ? t.children.get(sid)?.targetId : undefined);
       if (fid) {
         let px = v.cx, py = v.cy;
         for (const o of await this.#frameOwners(t, fid, sid)) {
@@ -2350,10 +2466,12 @@ export class Engine {
           const lvv = lv?.result.value;
           if (!lvv) break;
           if (lvv.hidden) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Cannot act on the element: the iframe it is in is hidden.');
-          if (!lvv.ok) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${lvv.top} at its center. Close the covering element or pass force:true.`);
+          if (!lvv.ok) throw new CoveredError(lvv.top);
           px = lvv.x;
           py = lvv.y;
         }
+        // A line taken instead was checked at each level: that must be the very point the input goes to.
+        if (v.instead && Math.hypot(px - x, py - y) > 1) throw new CoveredError('another element');
       }
     }
     if (!force && (sid || v.inFrame)) {
@@ -2422,7 +2540,7 @@ export class Engine {
           topDesc = d?.result.value || topDesc;
         }
         void this.cdp(tabId, 'Runtime.releaseObject', { objectId: hitObj }).catch(() => {});
-        if (!ok) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${topDesc} at its center (its frame may be hidden or covered). Close the covering element or pass force:true.`);
+        if (!ok) throw new CoveredError(topDesc, ' (its frame may be hidden or covered)');
       }
     }
     return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
@@ -2668,6 +2786,8 @@ export class Engine {
       const navBefore = t.navFrom = Date.now();
       const before = await this.#tabsBefore(tabId);
       lap('tabs');
+      await this.#checkSameItem(t, r);
+      lap('item');
       const at = Date.now();
       const button = opts.button || 'left';
       const count = opts.clickCount || 1;
@@ -2776,6 +2896,7 @@ export class Engine {
       if (!r.node) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'select needs an element (@ref or selector), not coordinates.');
       const pt = await this.#pointFor(t, r.node, opts.force);
       const named = await this.#named(t, r);
+      await this.#checkSameItem(t, r);
       const at = Date.now();
       await this.#input({ tabId, steps: this.#jump(t, pt), label: opts.label || `select in ${r.desc}`.slice(0, 60) });
       const sid = r.node.sessionId;
@@ -2859,6 +2980,12 @@ export class Engine {
         const pt = r.point ?? (await this.#pointFor(t, r.node!));
         point = pt;
         named = await this.#named(t, r);
+        await this.#checkSameItem(t, r);
+        // Before the click: it would toggle a checkbox, move a slider or submit a form.
+        const kind = field && (await this.#untypable(tabId, field));
+        if (kind && !(KEY_FIELDS.has(kind) && (opts.slowly || !opts.text))) {
+          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Typing does not fill ${desc} (${kind}). ${insteadOfTyping(kind)} Nothing was clicked or typed.`);
+        }
         // Same as a default click: visual glide only, real move onto the field, press, release.
         steps.push(...this.#jump(t, pt));
         steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
@@ -2952,6 +3079,34 @@ export class Engine {
       // field a label is for, or wherever a custom control put the focus).
       return { typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value, ...receipt };
     });
+  }
+
+  /** The kind of a type target that takes no text (NOT_TEXT), or null when it may take some or
+   *  the check fails. A label, or an element in one, counts as the control the label is for,
+   *  unless something else in there could get the click and the text. */
+  async #untypable(tabId: number, node: RefTarget & { objectId?: string }): Promise<string | null> {
+    const sid = node.sessionId;
+    const existing = sid ? undefined : node.objectId;
+    const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
+    const r = await this.cdp<{ result: { value?: string | null } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId, returnByValue: true,
+      functionDeclaration: `function () {
+        const e = this.nodeType === 1 ? this : this.parentElement;
+        if (!e) return null;
+        const label = e.closest('label');
+        const own = e.closest('a[href], button, input, select, textarea, [contenteditable], [tabindex], [role=checkbox], [role=radio], [role=switch]');
+        const inside = own && own !== label && (!label || label.contains(own));
+        const c = inside ? own : label && label.control;
+        if (!c) return null;
+        const fields = (inside ? e : label).querySelectorAll('input:not([type=hidden]), textarea, [contenteditable], [role=combobox], [role=textbox], [role=searchbox]');
+        if ([...fields].some((f) => f !== c)) return null;
+        return c.localName === 'input' ? c.type : c.localName === 'select' ? 'select' : c.matches('[role=checkbox], [role=radio], [role=switch]') ? c.getAttribute('role') : null;
+      }`,
+    }, sid).catch(() => null);
+    if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    const kind = r?.result.value;
+    return kind && NOT_TEXT.test(kind) ? kind : null;
   }
 
   /** Whether a node is a text field, or inside one, that does not have the focus. False when it
@@ -3121,6 +3276,7 @@ export class Engine {
       const pb = b.point ?? (await this.#pointFor(t, b.node!, true));
       const namedA = await this.#named(t, a);
       const namedB = await this.#named(t, b);
+      await this.#checkSameItem(t, a, b);
       // Move to the handle once; interpolated moves belong to the drag itself.
       const steps: InputStep[] = this.#jump(t, pa);
       steps.push({ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: pa.x, y: pa.y, button: 'left', clickCount: 1, buttons: 1 }, delayMs: 40 });
@@ -3885,6 +4041,7 @@ export class Engine {
       const v = info.result.value;
       if (!v) return null;
       if (files.length > 1 && !v.multiple) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'This file input accepts a single file.');
+      await this.#checkSameItem(t, r);
       const at = Date.now();
       await this.cdp(tabId, 'DOM.setFileInputFiles', { files, backendNodeId: r.node.backendNodeId }, sid);
       this.#acted({ tabId, kind: 'upload', at, desc: await this.#named(t, r), files: files.map((f) => basename(f)) });

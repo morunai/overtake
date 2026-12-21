@@ -139,3 +139,14 @@ test('snapshot: a draggable under an ignored child of a draggable keeps its ref'
   const s = buildSnapshot({ main: { nodes }, children: new Map(), draggable: new Set([2, 3]), nextRef: () => ++n });
   assert.equal(s.refs.size, 2, s.text);
 });
+
+test('snapshot: date, time and color fields get refs', () => {
+  const roles = ['Date', 'InputTime', 'DateTime', 'ColorWell'];
+  const nodes: AXNode[] = [
+    { nodeId: '1', ignored: false, role: { type: 'role', value: 'RootWebArea' }, childIds: roles, backendDOMNodeId: 1 },
+    ...roles.map((role, i) => ({ nodeId: role, ignored: false, role: { type: 'role', value: role }, name: { type: 's', value: 'When' }, parentId: '1', backendDOMNodeId: i + 2 })),
+  ];
+  let n = 0;
+  const s = buildSnapshot({ main: { nodes }, children: new Map(), nextRef: () => ++n });
+  for (const [i, role] of roles.entries()) assert.match(s.text, new RegExp(`- ${role} "When" @${i + 1}`));
+});

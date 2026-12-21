@@ -490,6 +490,8 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 |---|---|
 | Tab closed during a command | fails fast (`DEBUGGER_DETACHED`/`TAB_CLOSED`, under 3 s), tab removed from the Space |
 | Navigation | the debugger stays attached; refs invalidate (`ELEMENT_NOT_FOUND: stale`); the shield is re-applied at `document_start` |
+| A list reuses an element for another item | acting on its `@ref` fails before any input, also with `force` (`ELEMENT_NOT_FOUND: now shows another item`). Needs proof: the element's name changed, and it is a name another element had and lost, or neighbours changed too. A label that changes alone (Play/Pause, a counter) passes |
+| Something covers the target of a click, type or select | the target is scrolled to the middle of the view once, then must pass the same checks twice in a row at the same point (at most 4 looks, 50 ms apart); otherwise `ELEMENT_NOT_ACTIONABLE` and no input. An element drawn as several boxes (a wrapped link) gets the input at the center of the first box that is on top there. `force` skips all of this |
 | Debugger re-attached (e.g. after Stop) | `debugger-attached` event → the engine rebuilds domain state and child sessions |
 | Agent process exits | broker → extension: Space goes to `USER_CONTROL(agent-disconnected)`, shield removed, queue rejected |
 | Extension reloaded or removed | content scripts detect a dead runtime → shield removes itself (fail-open heartbeat, 2 s) |

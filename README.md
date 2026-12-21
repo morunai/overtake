@@ -229,7 +229,11 @@ profile's cookies and saved passwords out of the Keychain, so isolated mode refu
 `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_drag`,
 `browser_navigate`, `browser_wait` and `browser_run` take `snapshot: true` to also return a
 snapshot of the page after the action, so the agent does not need a separate `browser_snapshot`
-call. An element keeps its `@ref` across snapshots until the page navigates. `browser_snapshot`
+call. An element keeps its `@ref` across snapshots until the page navigates. When a list reuses its
+elements for other items (a virtual list that scrolled, rows that were sorted or deleted), a click,
+type, select, drag or upload on an old `@ref` is refused before any input, also with `force`, and asks
+for a new snapshot. The proof is the item's name and its neighbours' names, so rows whose buttons all
+have the same name ("Delete") are not told apart. `browser_snapshot`
 takes `root` (an element or an iframe, by `@ref` or selector) to show only that part of a big
 page; `browser_frames` gives each frame's `<iframe>` as an `@ref` (`owner`) for that. Links to the page itself print short (a path, or just the `#fragment`), and a snapshot
 after an action repeats the URL and title only when they changed.
@@ -237,6 +241,9 @@ after an action repeats the URL and title only when they changed.
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
 A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
 and a click on a disabled control returns `disabled: true`, since the page most likely ignored it.
+When something covers the target (a sticky header, a cookie bar), a click, type or select scrolls it to
+the middle of the view once and checks again; what is still covered, or still moving, is refused unless
+a click or select has `force`. A link wrapped over several lines is clicked on a line that is on top.
 In a repro report, identical reads (GET or HEAD) in one step, such as a page polling for news, show as one row with
 a count.
 
@@ -251,7 +258,9 @@ Apps that put their UI in iframes (cloud consoles, embedded editors) work like a
 Selectors (CSS, `text=`, `xpath=`) search the top document first, then same-origin iframes, then
 cross-site ones. `browser_wait` checks every frame, and snapshots follow nested iframes.
 `browser_type` clears and reads the focused field wherever it is. It returns that field's value,
-capped in length, or `null` when focus is not on a text field.
+capped in length, or `null` when focus is not on a text field. A target that typed text does not
+fill (a date, color, range, file, checkbox or `<select>`, for example) is refused before the click,
+and the error says what to use instead.
 
 Screenshots are in CSS pixels, the same units as click coordinates, also on HiDPI screens
 (`hiDpi: true` gives device pixels). A viewport capture of a pinch-zoomed page is left as it is,
