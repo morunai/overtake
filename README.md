@@ -241,6 +241,9 @@ after an action repeats the URL and title only when they changed.
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
 A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
 and a click on a disabled control returns `disabled: true`, since the page most likely ignored it.
+When something covers the target (a sticky header, a cookie bar), a click, type or select scrolls it to
+the middle of the view once and checks again; what is still covered, or still moving, is refused unless
+a click or select has `force`. A link wrapped over several lines is clicked on a line that is on top.
 In a repro report, identical reads (GET or HEAD) in one step, such as a page polling for news, show as one row with
 a count.
 

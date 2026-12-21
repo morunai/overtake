@@ -146,16 +146,24 @@ const SCROLL_QUIET_MS = 60;
 const SCROLL_SETTLE_MS = 250;
 /** Longest wait for the motion to an element while recording. */
 const GLIDE_LIMIT_MS = 700;
+/** After an element is centered: the pause before each look at it, and how many looks it gets to
+ *  be found twice in a row at the same point. */
+const RECENTER_PAUSE_MS = 50;
+const RECENTER_LOOKS = 4;
+/** Runs on the element: puts it in the middle of the view, at once also on a page that scrolls
+ *  smoothly. */
+const CENTER = `this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });`;
 /** Runs on the element: see #glideTo. Answers once the motion ended, or at once when there is
  *  nothing to scroll. */
-const GLIDE_FN = `function () {
+const GLIDE_FN = `function (center) {
   if (!this.isConnected || typeof this.scrollIntoViewIfNeeded !== 'function' || document.hidden) return false;
   const boxes = [];
   for (let n = this; n; n = n.assignedSlot || n.parentNode || n.host) if (n.nodeType === 1) boxes.push(n);
   const root = document.scrollingElement;
   if (root && !boxes.includes(root)) boxes.push(root);
   const from = boxes.map((b) => [b.scrollLeft, b.scrollTop]);
-  this.scrollIntoViewIfNeeded(true);
+  if (center) ${CENTER}
+  else this.scrollIntoViewIfNeeded(true);
   const moves = [];
   boxes.forEach((b, i) => {
     const [x, y] = from[i], dx = b.scrollLeft - x, dy = b.scrollTop - y;
@@ -179,6 +187,13 @@ const GLIDE_FN = `function () {
     requestAnimationFrame(frame);
   });
 }`;
+
+/** Something else is on top at the point an input would go to (see #pointFor). */
+class CoveredError extends OvertakeError {
+  constructor(top: string | undefined, why = '') {
+    super(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${top} at its center${why}. Close the covering element or pass force:true.`);
+  }
+}
 
 const MAX_NET = 400;
 const MAX_CONSOLE = 400;
@@ -2233,8 +2248,9 @@ export class Engine {
 
   /** Scroll the element into view in a motion of under half a second. The page works out where an
    *  ordinary jump would end, goes back before anything is painted, and moves there. When that
-   *  does not work out (the page is not painting, say), nothing is lost: the caller jumps. */
-  async #glideTo(tabId: number, node: RefTarget & { objectId?: string }): Promise<void> {
+   *  does not work out (the page is not painting, say), nothing is lost: the caller jumps.
+   *  `center`: to the middle, also when the element is in view already. */
+  async #glideTo(tabId: number, node: RefTarget & { objectId?: string }, center = false): Promise<void> {
     const sid = node.sessionId;
     // node.objectId belongs to the top session only (see #pointFor).
     const own = !node.objectId || !!sid;
@@ -2244,13 +2260,15 @@ export class Engine {
     if (!objectId) return;
     this.onMotion(tabId, GLIDE_LIMIT_MS);
     try {
-      await within(this.cdp(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: GLIDE_FN, awaitPromise: true, returnByValue: true }, sid, GLIDE_LIMIT_MS + 1000).catch(softFail(null)), GLIDE_LIMIT_MS, null);
+      await within(this.cdp(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: GLIDE_FN, arguments: [{ value: center }], awaitPromise: true, returnByValue: true }, sid, GLIDE_LIMIT_MS + 1000).catch(softFail(null)), GLIDE_LIMIT_MS, null);
     } finally {
       if (own) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     }
   }
 
-  /** Scroll into view, verify the element is the top hit target, return root-viewport coordinates. */
+  /** Scroll into view, verify the element is the top hit target, return root-viewport coordinates.
+   *  An element in view can still be under a sticky header or a fixed bar: when something covers
+   *  it, it is scrolled to the middle once and checked again. */
   async #pointFor(t: TabState, node: RefTarget & { objectId?: string }, force = false): Promise<{ x: number; y: number }> {
     const tabId = t.tabId;
     const sid = node.sessionId;
@@ -2263,21 +2281,77 @@ export class Engine {
       if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
       objectId = res.object.objectId;
     }
-    const check = await this.cdp<{ result: { value: { ok: boolean; reason?: string; top?: string; disabled?: boolean; detached?: boolean; inFrame?: boolean; cx?: number; cy?: number } } }>(tabId, 'Runtime.callFunctionOn', {
+    try {
+      return await this.#checkedPoint(t, node, objectId, force);
+    } catch (e) {
+      if (!(e instanceof CoveredError)) throw e;
+    }
+    if (this.wantsSmoothScroll(tabId)) await this.#glideTo(tabId, node, true);
+    await this.cdp(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: `function () { ${CENTER} }` }, sid).catch(softFail(null));
+    // The page can still move after this scroll (a header that folds, the page around a
+    // cross-site frame): input goes only to a point that passed twice in a row.
+    let last: { x: number; y: number } | null = null;
+    for (let i = 0; i < RECENTER_LOOKS; i++) {
+      await sleep(RECENTER_PAUSE_MS);
+      const pt = await this.#checkedPoint(t, node, objectId, force);
+      if (last && pt.x === last.x && pt.y === last.y) return pt;
+      last = pt;
+    }
+    throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element was covered, and it keeps moving after it was scrolled to the middle of the page. Wait until the page is still and try again.');
+  }
+
+  /** One look at where the element is now: the point for the input, in root-viewport coordinates,
+   *  after checking (unless forced) that the element is on top there. */
+  async #checkedPoint(t: TabState, node: RefTarget & { objectId?: string }, objectId: string, force: boolean): Promise<{ x: number; y: number }> {
+    const tabId = t.tabId;
+    const sid = node.sessionId;
+    const measure = async () => (await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: node.backendNodeId }, sid).catch(softFail(null)))?.quads ?? [];
+    // Before the hit test: it checks these very points.
+    let quads = force ? [] : await measure();
+    const middle = (q: number[]): [number, number] => [(q[0] + q[2] + q[4] + q[6]) / 4, (q[1] + q[3] + q[5] + q[7]) / 4];
+    const fid = node.frameId ?? (sid ? t.children.get(sid)?.targetId : undefined);
+    // Quads are in the coordinates of the page, or of a cross-site frame's own document.
+    const lines = quads.length > 1 && (!sid || fid === t.children.get(sid)?.targetId) ? quads.map(middle) : [];
+    const check = await this.cdp<{ result: { value: { ok: boolean; reason?: string; top?: string; disabled?: boolean; detached?: boolean; inFrame?: boolean; cx?: number; cy?: number; line?: number; instead?: boolean } } }>(tabId, 'Runtime.callFunctionOn', {
       objectId,
       returnByValue: true,
+      arguments: [{ value: lines }, { value: !!sid }],
       // Drag and other force callers only use this probe to reject stale targets.
       // The point still comes from CDP's content quad, not the renderer hit test.
-      functionDeclaration: force ? 'function () { return { detached: !this.isConnected }; }' : `function(){
+      functionDeclaration: force ? 'function () { return { detached: !this.isConnected }; }' : `function(lines, crossSite){
         if (!this.isConnected) return { ok: false, detached: true };
         const r = this.getBoundingClientRect();
         if (!r.width || !r.height) return { ok: false, reason: 'the element has no size (hidden?)' };
-        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
         const root = this.getRootNode();
-        const stack = (root.elementsFromPoint ? root : document).elementsFromPoint(cx, cy).filter((e) => e.localName !== 'overtake-overlay');
-        const top = stack[0];
         const desc = (e) => e ? e.localName + (e.id ? '#' + e.id : '') + (typeof e.className === 'string' && e.className ? '.' + e.className.trim().split(/\\s+/).slice(0, 2).join('.') : '') : 'nothing';
-        const ok = !!top && (top === this || this.contains(top) || (top.localName === 'label' && top.control === this));
+        const look = (cx, cy) => {
+          const top = (root.elementsFromPoint ? root : document).elementsFromPoint(cx, cy).filter((e) => e.localName !== 'overtake-overlay')[0];
+          return { cx, cy, top, ok: !!top && (top === this || this.contains(top) || (top.localName === 'label' && top.control === this)) };
+        };
+        let at = look(r.left + r.width / 2, r.top + r.height / 2), line = -1;
+        // A link wrapped over two lines has a box per line, and the center of them all can be
+        // outside each. The input goes to the first line that is on top at its own center: the
+        // lines are given as the points an input would go to, mapped here into this document.
+        const frames = [];
+        let w = this.ownerDocument.defaultView;
+        for (let f; (f = w.frameElement); w = f.ownerDocument.defaultView) frames.unshift(f);
+        // Not mapped: under pinch zoom, or from a frame of another origin in this process.
+        if (w.visualViewport.scale !== 1 || (w !== w.top && !crossSite)) lines = [];
+        const center = at.ok;
+        for (let i = 0; i < lines.length && line < 0; i++) {
+          let [x, y] = lines[i];
+          for (const f of frames) {
+            const b = f.getBoundingClientRect();
+            x = (x - b.left) / (b.width / (f.offsetWidth || b.width || 1)) - f.clientLeft;
+            y = (y - b.top) / (b.height / (f.offsetHeight || b.height || 1)) - f.clientTop;
+          }
+          const l = look(x, y);
+          // Another control inside the element (a link in a label's text) would act on its own.
+          const own = l.ok && this.contains(l.top) && l.top.closest('a[href], button, input, select, textarea, summary, [onclick], [role=button], [role=link], [role=checkbox], [role=switch]');
+          if (l.ok && ((center && !i) || !own || own === this || !this.contains(own))) { at = l; line = i; }
+          else if (center && !i) at = l; // the point an input goes to without a better line
+        }
+        const { ok, top, cx, cy } = at;
         const inFrame = this.ownerDocument.defaultView !== this.ownerDocument.defaultView.top;
         if (!ok) return { ok, top: desc(top), disabled: !!this.disabled };
         // Inside an iframe: that iframe must be visible and on top at this point in its own
@@ -2305,7 +2379,7 @@ export class Engine {
           if (hit !== fe) return { ok: false, top: desc(hit), disabled: !!this.disabled };
           el = fe;
         }
-        return { ok, top: desc(top), disabled: !!this.disabled, inFrame, cx, cy };
+        return { ok, top: desc(top), disabled: !!this.disabled, inFrame, cx, cy, line: Math.max(0, line), instead: line > 0 || (line === 0 && !center) };
       }`,
     }, sid);
     const v = check.result.value;
@@ -2313,13 +2387,11 @@ export class Engine {
     if (v.detached) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
     if (!force) {
       if (v.reason) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Cannot act on the element: ${v.reason}.`);
-      if (!v.ok) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${v.top} at its center. Close the covering element or pass force:true.`);
+      if (!v.ok) throw new CoveredError(v.top);
     }
-    const q = await this.cdp<{ quads: number[][] }>(tabId, 'DOM.getContentQuads', { backendNodeId: node.backendNodeId }, sid).catch(() => ({ quads: [] as number[][] }));
-    if (!q.quads.length) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element has no visible box.');
-    const quad = q.quads[0];
-    let x = (quad[0] + quad[2] + quad[4] + quad[6]) / 4;
-    let y = (quad[1] + quad[3] + quad[5] + quad[7]) / 4;
+    if (force) quads = await measure();
+    if (!quads.length) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The element has no visible box.');
+    let [x, y] = middle(quads[v.line ?? 0]);
     if (sid && node.ownerBackendNodeId !== undefined) [x, y] = await this.#frameToRoot(tabId, sid, node.ownerBackendNodeId, [x, y]);
     // In a frame, the check above sees only the frame's own document (and same-origin ones
     // around it). Hit-test the page itself at the final point: the node there must be the
@@ -2328,7 +2400,6 @@ export class Engine {
     if (!force && (sid || v.inFrame) && v.cx !== undefined && v.cy !== undefined) {
       // Every enclosing <iframe>, found through CDP across origins: in its own document it must
       // be visible and on top at the point (mapped up level by level).
-      const fid = node.frameId ?? (sid ? t.children.get(sid)?.targetId : undefined);
       if (fid) {
         let px = v.cx, py = v.cy;
         for (const o of await this.#frameOwners(t, fid, sid)) {
@@ -2358,10 +2429,12 @@ export class Engine {
           const lvv = lv?.result.value;
           if (!lvv) break;
           if (lvv.hidden) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Cannot act on the element: the iframe it is in is hidden.');
-          if (!lvv.ok) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${lvv.top} at its center. Close the covering element or pass force:true.`);
+          if (!lvv.ok) throw new CoveredError(lvv.top);
           px = lvv.x;
           py = lvv.y;
         }
+        // A line taken instead was checked at each level: that must be the very point the input goes to.
+        if (v.instead && Math.hypot(px - x, py - y) > 1) throw new CoveredError('another element');
       }
     }
     if (!force && (sid || v.inFrame)) {
@@ -2430,7 +2503,7 @@ export class Engine {
           topDesc = d?.result.value || topDesc;
         }
         void this.cdp(tabId, 'Runtime.releaseObject', { objectId: hitObj }).catch(() => {});
-        if (!ok) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `The element is covered by ${topDesc} at its center (its frame may be hidden or covered). Close the covering element or pass force:true.`);
+        if (!ok) throw new CoveredError(topDesc, ' (its frame may be hidden or covered)');
       }
     }
     return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
