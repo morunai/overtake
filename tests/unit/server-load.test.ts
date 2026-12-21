@@ -4,6 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 
@@ -18,6 +20,35 @@ test('the MCP server loads and exits cleanly when its client goes away', () => {
     assert.doesNotMatch(r.stderr, /SyntaxError|ERR_INVALID_TYPESCRIPT_SYNTAX/);
     assert.equal(r.status, 0, r.stderr);
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// Claude Code cuts server instructions at about 4,096 characters, and rules past the cut never
+// reach the agent.
+test('the instructions a client receives are short enough to arrive whole, control rules first', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'overtake-load-'));
+  const client = new Client({ name: 'instructions-test', version: '0' });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [join(ROOT, 'mcp', 'server.ts')], env: { ...process.env, OVERTAKE_HOME: home } as Record<string, string>,
+    }));
+    const text = client.getInstructions() ?? '';
+    assert.ok(text.length < 4000, `${text.length} characters`);
+    const rules = text.split('\n').filter((l) => l.startsWith('- '));
+    assert.match(rules[0], /USER_IN_CONTROL error is a hard stop.*Do not retry or route around it/);
+    assert.match(rules[1], /space_handoff.*end your turn.*space_resume/);
+    for (const rule of [
+      // Safe to retry only for these four tools, and not when the action ran.
+      /TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none.*unless the message says "The action ran"/,
+      /INPUT_INTERRUPTED means.*check the page before you act again/,
+      /INPUT_BLOCKED.*retry only if the message says to/,
+      /browser_report start and browser_record start before the first step/,
+      /Never add captions or banners to the page itself/,
+      /close it with spaces_close when finished/,
+    ]) assert.match(text, rule);
+  } finally {
+    await client.close();
     rmSync(home, { recursive: true, force: true });
   }
 });
