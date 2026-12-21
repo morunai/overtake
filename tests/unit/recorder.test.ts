@@ -347,7 +347,8 @@ test('a frame of the window instead of the emulated phone is held back until the
   assert.equal(p.metrics(), 2);
   assert.deepEqual(p.sent.slice(-2), ['Page.stopScreencast', 'Page.startScreencast'], 'a still page is asked for a frame');
   p.frame(390, 844, { w: 780, h: 437 });
-  assert.deepEqual(p.frames, [], 'the image is still of the window');
+  p.frame(390, 844, { w: 331, h: 717 });
+  assert.deepEqual(p.frames, [], "the image is still of the window, or shrunk to the window's height");
   p.frame(390, 844, { w: 780, h: 1688 });
   assert.deepEqual(p.frames, ['390x844']);
   const n = p.sent.length;
@@ -394,6 +395,14 @@ for (const [name, end, held] of [
     assert.deepEqual(p.frames, held, 'the held frame');
   });
 }
+
+test('a device larger than the pictures of the recording fits when it is shrunk to their size', async () => {
+  const p = await phone();
+  await p.engine.stopScreencast(1);
+  await p.engine.startScreencast(1, { format: 'jpeg', maxWidth: 422, maxHeight: 422 });
+  p.frame(390, 844, { w: 195, h: 422 });
+  assert.deepEqual(p.frames, ['390x844']);
+});
 
 test('the metrics are not sent again while a change of the emulation is on its way', async () => {
   const p = await phone();

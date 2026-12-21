@@ -836,9 +836,13 @@ export class Engine {
     const v = this.emulatedView(f.tabId);
     if (!v) return true;
     if (Math.abs(f.metadata.deviceWidth - v.w) > 1 || Math.abs(f.metadata.deviceHeight - v.h) > 1) return false;
-    // Right after the change the image can still be the window's, with the new size beside it.
+    // Right after the change the image can still be the window's, with the new size beside it, or
+    // the page shrunk to the window's height.
     const img = jpegSize(f.data);
-    return !img || Math.abs((img.w * v.h) / (img.h * v.w) - 1) < 0.05;
+    if (!img) return true;
+    const cast = this.#screencasts.get(f.tabId) as { maxWidth?: number; maxHeight?: number } | undefined;
+    const full = v.h * Math.min(1, v.screenDpr ?? 1, (cast?.maxWidth ?? v.w) / v.w, (cast?.maxHeight ?? v.h) / v.h);
+    return Math.abs((img.w * v.h) / (img.h * v.w) - 1) < 0.05 && img.h > full * 0.95;
   }
 
   /** Chrome gives the page's view the emulated device's size when the metrics are set, but the
