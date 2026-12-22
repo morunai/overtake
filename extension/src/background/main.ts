@@ -1129,6 +1129,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   let pressRoute: FrameRoute | undefined;
   /** The last touch step that left a finger down. */
   let touching: InputStep | null = null;
+  /** When the last pointer move went out. */
+  let lastMoveAt = 0;
   const { handedOverAt } = s;
   const stillManaged = () => spaceOfTab(tabId) === s && s.tabs.get(tabId)?.managed;
   const ownsGate = () => stillManaged() && activeInputBursts.get(tabId) === burstId;
@@ -1289,6 +1291,14 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           checkControl();
           ledger.stage = 'Chrome to open the input gate';
           await setNativeIgnore(tabId, false);
+          const before = steps[index - 1];
+          if (routing && route && lastMoveAt && step.method === 'Input.dispatchMouseEvent' && step.params.type === 'mousePressed' && !pressed
+            && before?.method === step.method && before.params.type === 'mouseMoved' && before.sessionId === step.sessionId
+            && before.params.x === step.params.x && before.params.y === step.params.y) {
+            checkControl();
+            ledger.stage = 'the pointer to reach the frame';
+            await routing.pointerReached(route, lastMoveAt, deadline.at, () => dbg.send(tabId, before.method, before.params, before.sessionId), () => checkControl());
+          }
           if (!mayFollowPage(step)) await routing?.sameDocument();
           checkControl();
           // Opening the gate can stall too: the permits must still be live as the step goes out.
@@ -1307,6 +1317,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         // Counted from the moment Chrome has the command (nothing awaits since the check above):
         // an answer given before its reply must still say this input may have reached the page.
         ledger.sending(index);
+        if (step.method === 'Input.dispatchMouseEvent' && step.params.type === 'mouseMoved') lastMoveAt = sentAt;
         const sentType = (step.params as { type?: unknown }).type;
         ledger.stage = `Chrome's reply to ${step.method}${typeof sentType === 'string' ? ` (${sentType})` : ''}`;
         try {
