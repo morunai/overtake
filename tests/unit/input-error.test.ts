@@ -94,6 +94,10 @@ test('a finished browser_type says what it cannot vouch for, unless the field sh
   assert.equal(typingNote({ ...typed, refused: 0, handled: 5 }, 'abcde', 'abcde'), undefined);
   assert.match(typingNote({ ...typed, landed: 0, refused: 0, unknown: 1 }, 'abcde', '(password, 5 chars)')!, /Whether the text went in is not known/);
   assert.equal(typingNote({ ...typed, refused: 0 }, 'abc', '(password, 3 chars)'), undefined);
+  // A password's value is a stand-in: a word of it is not the text, nor is one of the mark of a cut value.
+  for (const text of ['password', 'chars', '0']) {
+    for (const value of ['(password, 0 chars)', `${'x'.repeat(200)}…(+10 chars)`]) assert.match(typingNote({ ...typed, landed: 0, refused: 0, unknown: 1 }, text, value)!, /Whether the text went in is not known/, `${text} in ${value}`);
+  }
   // Everything landed: the note is about a field that shows something else, however it formats the text.
   const all = { ...typed, refused: 0 };
   for (const value of ['12', '', 'ab']) assert.match(typingNote(all, 'abc', value, true)!, /does not show the text as it was typed/, value);

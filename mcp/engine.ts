@@ -13,7 +13,7 @@ import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, type SpaceSummary, type TypedSoFar, type TypingKind, type TypingProblem } from '../shared/protocol.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
-import { inputFailure, typingFailure, typingNote } from './input-error.ts';
+import { inputFailure, shownText, typingFailure, typingNote } from './input-error.ts';
 import { dialogOpenText, type PageDialog } from '../shared/page-dialog.ts';
 import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
@@ -3317,7 +3317,7 @@ export class Engine {
       acted(opts.text, !!opts.submit);
       // The element that took the text, when it is not the target itself (a field inside it, the
       // field a label is for, or wherever a custom control put the focus).
-      const readable = !opts.submit && (typed?.fields ?? 0) <= 1 && typeof value === 'string' && !/^\(password, \d+ chars\)$|…\(\+\d+ chars\)$/.test(value);
+      const readable = !opts.submit && (typed?.fields ?? 0) <= 1 && typeof value === 'string' && shownText(value) === value;
       const note = typed && typingNote(typed, opts.text, value, readable);
       return {
         typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value,

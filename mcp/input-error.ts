@@ -100,13 +100,20 @@ function progress(typed: TypedSoFar, chars: number): string {
   ].filter(Boolean).join(', ');
 }
 
+/** The text that a value as browser_type returns it shows of its field: none for a password (the value
+ *  is a stand-in), and without the mark at the end of one that was cut. */
+export function shownText(value: unknown): string | null {
+  return typeof value !== 'string' || /^\(password, \d+ chars\)$/.test(value) ? null : value.replace(/…\(\+\d+ chars\)$/, '');
+}
+
 /** What a finished browser_type cannot vouch for. Nothing when the field shows the text.
  *  `readable`: `value` is all that the field with the text holds, as far as the engine knows: not
  *  cut, not a password, not read after Enter, and not the last of several fields. */
 export function typingNote(typed: TypedSoFar, text: string, value: unknown, readable = false): string | undefined {
-  const shown = typeof value === 'string' && text !== '' && value.includes(text);
+  const field = shownText(value);
+  const shown = field !== null && text !== '' && field.includes(text);
   // The field was seen empty, so what else it holds came back from the page: the old text, a "0", a mask.
-  if (typed.refilled || (shown && readable && typed.cleared && bare(value) !== bare(text))) {
+  if (typed.refilled || (shown && readable && typed.cleared && bare(field) !== bare(text))) {
     return `The field was cleared and took the text, but it holds more than that now${readable ? ' (see value)' : ''}: the page put something back.`;
   }
   if (shown) return undefined;
@@ -117,7 +124,7 @@ export function typingNote(typed: TypedSoFar, text: string, value: unknown, read
     typed.handled ? `The page got ${of(typed.handled)}, but no text input followed (the page handled the input itself, or no text field had the focus): check the page.` : '',
     typed.unknown ? `Whether ${of(typed.unknown)} went in is not known (the page did not answer, or cannot tell): check the page.` : '',
   ].filter(Boolean);
-  if (!notes.length && readable && typeof value === 'string' && typed.landed && text.trim() && !(bare(text) && bare(value).includes(bare(text)))) {
+  if (!notes.length && readable && field !== null && typed.landed && text.trim() && !(bare(text) && bare(field).includes(bare(text)))) {
     notes.push('The text went in, but the field that has the focus now does not show the text as it was typed (see value): the page may have changed it, cut it, moved the focus, or keep the text elsewhere.');
   }
   return notes.length ? notes.join(' ') : undefined;

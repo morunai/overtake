@@ -15,7 +15,7 @@ regressions elsewhere, and CI runs it on every pull request.
 
    | You changed | Run |
    |---|---|
-   | Input, the input gate, clicks, typing, drags, control (pause, take over, resume) | `acceptance.test.ts`, `navigate-input.test.ts`, `human-input-race.test.ts`, `type-focus.test.ts` for typing, `human-hold.test.ts` for control |
+   | Input, the input gate, clicks, typing, drags, control (pause, take over, resume) | `acceptance.test.ts`, `navigate-input.test.ts`, `human-input-race.test.ts`, `rewritten-document.test.ts`, `type-focus.test.ts` for typing, `human-hold.test.ts` for control |
    | Selectors, waits, snapshots, iframes, shadow roots | `iframes.test.ts`, `results.test.ts` |
    | Raw CDP policy and site scope | `cdp-scope.test.ts`, `isolation.test.ts` |
    | Uploads, downloads, popups | `files.test.ts` |

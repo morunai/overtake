@@ -324,14 +324,22 @@ them, so two more rules keep it from changing the agent's click:
   that has the text, or to the submit button of its form. Once the page got that key, the rest of
   it is not turned away, wherever the page's handler put the focus: it submits the form as it does
   for a person. Text that began where no text field had the focus (a canvas, a grid) follows the
-  focus as the page moves it, but not into a password field. When the page moves the focus in its
-  own `beforeinput` handler, Chrome puts a text that comes at once in the newly focused field, and
-  nothing can stop it there: an `input` event of another field than the text belongs in ends the
+  focus as the page moves it, but not into a password field, and not into another document: when
+  the focus goes into or out of a frame, the rest is not typed. Chrome puts a text that comes at once
+  where the caret is, which stays in its field when a canvas, a dialog around the field or nothing
+  takes the focus: such a caret is taken away before the text goes out, so the text lands nowhere, as
+  keys would. When the page moves the focus in its own `beforeinput` handler, Chrome puts a text that
+  comes at once in the newly focused field, and nothing can stop it there: an `input` event of another field than the text belongs in ends the
   burst with `INPUT_INTERRUPTED`, and the value is not returned.
 * With the revocation of its permit, each typing step says what it led to: an `input` event
   (landed), a key or text the page cancelled (handled), a `beforeinput` with no `input` (refused:
   read-only, full, a letter in a number field), a key with no text field to take it, nothing, or
-  not known (a document that did not answer, or one whose listeners come after the page's). The
+  not known (a document that did not answer, or one where a listener of the page hid the event). An
+  element with an `EditContext`, which newer code editors use, counts as a text field: its text
+  comes as `textupdate` events, with no `input` event, and a text that comes at once has no
+  `beforeinput` there either, so the guard cannot turn it away. The guard listens to the
+  `textupdate`, and when it sees none it says not known, or that the text may be in another field
+  when the page moved the focus to such an editor as the text came. The
   burst stops when a whole text was refused or reached no text field, and before Enter when none of
   the text was taken. The error or the result of `browser_type` says how much went in.
 * `clear` selects the field's text, then presses Backspace. Chrome runs the page's `select`
@@ -380,8 +388,15 @@ passes the extension's message on unchanged, and it stays safe. This relies on t
 capture listeners on `window` running before the page's, which holds for an overlay injected at
 `document_start`. One injected into a loaded page after an extension reload or update
 (`reinjectOverlay`, which marks the document first) may come after the page's own listeners, which
-can stop an event before it sees it: such a document never answers `blocked`, and answers that it
-saw input, until a new document replaces it. Some points and focuses are not judged by the
+can stop an event before it sees it. Such a document also compares Chrome's own count of the input
+events it got (`performance.eventCounts`, which no listener can hide an event from) with the count
+when the permit came: it answers `blocked` only when that did not change either. Asked whether it saw
+any input since the step was armed, it says yes until a new document replaces it.
+`document.open()` keeps the document and the script in it but erases every listener, the shield's and the dock's included. A mutation observer on the
+document, which stays, puts them back in every frame as soon as the script that rewrote the
+document is done, before any input. That script may have added listeners of its own first, so the
+document checks the count too from then on; what it says about input it saw is still used, since
+many pages hold such a frame. Some points and focuses are not judged by the
 destination: an `<iframe>`, `<frame>`, `<embed>`, `<object>`, `<fencedframe>` or `<portal>` (its
 input goes past the document, into the embedded one), a scrollbar or border (a press there need not
 cause a `pointerdown`; that includes the body's own scrollbars when it scrolls on its own; on an element that it or an ancestor scales, rotates or zooms, the scrollbars
