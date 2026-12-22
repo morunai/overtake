@@ -57,6 +57,14 @@ test('cURL keeps useful headers and puts placeholders where the session goes', (
   assert.match(c, /--data-raw 'product=4&note=it'\\''s'/);
 });
 
+test('cURL quotes a method that is not a plain word', () => {
+  // A page may use any HTTP token as the method, and some of those mean something to a shell.
+  const first = (method: string) => toCurl({ method, url: 'https://a.example/x' }).split(' \\\n')[0];
+  assert.equal(first('A|npx'), `curl -X 'A|npx' 'https://a.example/x'`);
+  assert.equal(first("A'`$&"), `curl -X 'A'\\''\`$&' 'https://a.example/x'`);
+  assert.equal(first('DELETE'), `curl -X DELETE 'https://a.example/x'`);
+});
+
 test('the Markdown report has the steps, key requests and who wrote what', () => {
   const r: Report = {
     tabId: 1, title: 'Add to cart does nothing after a reload', bugId: 'BUG-118', environment: 'staging',

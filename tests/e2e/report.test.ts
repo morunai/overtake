@@ -196,3 +196,21 @@ test('closing a tab keeps requests from the unclosed final step', async () => {
   assert.ok(json.steps[0].requests.some((q: { url: string; status: number }) => q.url.includes('missing-close-evidence') && q.status === 404), JSON.stringify(json));
   assert.doesNotMatch(JSON.stringify(json), /test-only-close-secret/);
 });
+
+test('a key pressed into a field Overtake cannot see is listed without its value, and a shortcut of the page with it', async () => {
+  const sp = await A.call('spaces_create', { name: 'Hidden field', url: `${SITE}/shop` });
+  await A.call('browser_wait', { tabId: sp.tabId, selector: '#add' });
+  await A.call('browser_report', { tabId: sp.tabId, action: 'start', title: 'Hidden field' });
+  await A.call('browser_report', { tabId: sp.tabId, action: 'step', step: 'Enter the PIN' });
+  await A.call('browser_press', { tabId: sp.tabId, keys: 'j' });
+  await A.call('browser_evaluate', { tabId: sp.tabId, expression: `(() => { const host = document.body.appendChild(document.createElement('div')); const root = host.attachShadow({ mode: 'closed' }); root.innerHTML = '<input type="password">'; root.firstChild.focus(); return true; })()` });
+  await A.call('browser_press', { tabId: sp.tabId, keys: '7' });
+  await A.call('browser_press', { tabId: sp.tabId, keys: 'Enter' });
+  const draft = await A.call('browser_report', { tabId: sp.tabId, action: 'get' });
+  const actions = draft.steps[0].actions as string[];
+  assert.equal(actions.length, 3, JSON.stringify(actions));
+  assert.match(actions[0], /Press j/);
+  assert.doesNotMatch(actions[1], /7/);
+  assert.match(actions[2], /Press Enter/);
+  await A.call('spaces_close', { spaceId: sp.spaceId });
+});

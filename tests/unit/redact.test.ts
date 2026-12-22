@@ -301,3 +301,27 @@ test('a request detail is masked before its bodies are cut', async () => {
   assert.match(d.responseBody!, /^\{"access_token":"\[redacted/);
   assert.deepEqual([d.postData!.length, d.responseBody!.length, d.responseBodyTruncated], [20_000, 100_000, true]);
 });
+
+test('redact: URLs in headers and redirects are masked like the request URL', () => {
+  const page = 'https://a.example/reset?token=SECRET&lang=en';
+  const e = redactNetworkEntry({ url: 'https://a.example/api', redirectedTo: 'https://a.example/cb#access_token=SECRET',
+    requestHeaders: { Referer: page, ':path': '/reset?token=SECRET', accept: '*/*' },
+    responseHeaders: { location: '/cb?code=1&access_token=SECRET', Refresh: '0; url=/x?token=SECRET', 'x-original-url': '/y?token=SECRET', etag: '"a?token=1"' } });
+  assert.doesNotMatch(JSON.stringify(e), /SECRET/);
+  assert.match(String((e.requestHeaders as Record<string, string>).Referer), /^https:\/\/a\.example\/reset\?token=.*&lang=en$/);
+  assert.equal((e.requestHeaders as Record<string, string>).accept, '*/*');
+  assert.equal((e.responseHeaders as Record<string, string>).etag, '"a?token=1"');
+  const raw = redactCdp({ headersText: `GET / HTTP/1.1\r\nReferer: ${page}\r\nAccept:  */*\r\n`, responseHeaders: [{ name: 'Location', value: page }] });
+  assert.doesNotMatch(JSON.stringify(raw), /SECRET/);
+  assert.match((raw as { headersText: string }).headersText, /\r\nAccept:  \*\/\*\r\n$/);
+});
+
+test('redact: JSON and URLs inside JSON strings, and multipart names without quotes', () => {
+  const inner = JSON.stringify({ password: 'SECRET', user: 'ann', deep: JSON.stringify({ token: 'SECRET' }) });
+  const out = redactBody(JSON.stringify({ payload: inner, url: 'https://a.example/?token=SECRET', plain: '{ "a" : 1 }', text: '[note] hi' }))!;
+  assert.doesNotMatch(out, /SECRET/);
+  assert.equal(JSON.parse(JSON.parse(out).payload).user, 'ann');
+  assert.equal(JSON.parse(out).plain, '{ "a" : 1 }');
+  assert.equal(JSON.parse(out).text, '[note] hi');
+  assert.doesNotMatch(redactBody('--b\r\nContent-Disposition: form-data; name=password\r\n\r\nSECRET\r\n--b--\r\n', 'multipart/form-data; boundary=b')!, /SECRET/);
+});
