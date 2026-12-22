@@ -83,6 +83,11 @@ export function startTestServer(p = port, { sitePort = p } = {}) {
       res.end(JSON.stringify({ message: 'hello from api', query: Object.fromEntries(url.searchParams) }));
       return;
     }
+    if (url.pathname === '/api/echo-header') {
+      res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
+      res.end(String(req.headers['x-from-agent'] ?? ''));
+      return;
+    }
     if (url.pathname === '/api/auth-required') {
       // HTTP authentication: Chrome answers with its sign-in dialog over the tab.
       res.writeHead(401, { 'content-type': 'text/plain', 'www-authenticate': 'Basic realm="Overtake test"' });
