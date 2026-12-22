@@ -77,3 +77,30 @@ test('the instructions a client receives are short enough to arrive whole, contr
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+// Clients send every tool definition to the model, many of them with each session.
+test('the tool list stays small and carries no generated padding', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'overtake-load-'));
+  const client = new Client({ name: 'tools-test', version: '0' });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [join(ROOT, 'mcp', 'server.ts')], env: { ...process.env, OVERTAKE_HOME: home } as Record<string, string>,
+    }));
+    const { tools } = await client.listTools();
+    const json = JSON.stringify(tools);
+    assert.equal(tools.length, 41);
+    assert.ok(json.length < 34_000, `${json.length} characters: shorten a description before raising this`);
+    assert.doesNotMatch(json, /\$schema|9007199254740991/);
+    const click = tools.find((t) => t.name === 'browser_click')!;
+    assert.deepEqual(click.inputSchema.required, ['tabId', 'target']);
+    assert.equal((click.inputSchema.properties!.clickCount as { maximum: number }).maximum, 3);
+    for (const t of tools) assert.ok(t.description, t.name);
+    // The full schema still checks the arguments of a call.
+    const bad = await client.callTool({ name: 'browser_click', arguments: { tabId: 1.5, target: 'a' } });
+    assert.equal(bad.isError, true);
+    assert.match(JSON.stringify(bad.content), /tabId/);
+  } finally {
+    await client.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
