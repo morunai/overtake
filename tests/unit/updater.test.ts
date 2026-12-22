@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { writeSync, chmodSync, existsSync, lstatSync, symlinkSync, mkdirSync, renameSync, utimesSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall, markStarted, nodeSupportsUpdater, RELEASE_COOLDOWN_MS } from '../../bridge/updater.ts';
+import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall, unconfirmForInstall, markStarted, nodeSupportsUpdater, RELEASE_COOLDOWN_MS } from '../../bridge/updater.ts';
 import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, assertManagedLayout, withUpdateLock, restoreExtensionFolder, refreshRecoverScript, RecoverDurabilityError, RELEASE_MARKER } from '../../bridge/layout.ts';
 import { tarballName, bundleName } from '../../bridge/release.ts';
 import { FakeSigstore, OVERTAKE_IDENTITY } from './fake-sigstore.ts';
@@ -1275,6 +1275,33 @@ test('a state file in doubt is neither a confirmation nor overwritten by one', a
       await updater(home, OLD).u.onExtensionReady(OLD, true);
       assert.equal(readFileSync(layout(home).state, 'utf8'), doubt);
     }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an install by hand under the confirmed version number takes the confirmation back, and a check that was running does not restore it', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'ot-u-'));
+  try {
+    writeVersion(home, OLD, releaseFiles(OLD));
+    activate(home, OLD);
+    let installed = () => {};
+    const u = new Updater({
+      home, version: OLD, installed: true, log: () => {}, isIdle: async () => true, prepare: async () => ({ ok: true }), beginSwitch: () => true, endSwitch: () => {},
+      requestReload: () => {}, onState: () => {}, spawnWatchdog: async () => {}, nodeVersion: '24.15.0',
+      fetch: (async () => { installed(); throw new Error('offline'); }) as unknown as typeof fetch,
+    });
+    await u.onExtensionReady(OLD, true);
+    assert.equal(loadState(home).confirmed, OLD);
+    unconfirmForInstall(home, NEW);
+    assert.equal(loadState(home).confirmed, OLD, 'another version: nothing to take back');
+    installed = () => unconfirmForInstall(home, OLD);
+    await u.check();
+    assert.match(loadState(home).message ?? '', /Last check failed: offline/);
+    assert.equal(loadState(home).confirmed ?? null, null);
+    // The broker and extension that come up with the new files confirm them.
+    await u.onExtensionReady(OLD, true);
+    assert.equal(loadState(home).confirmed, OLD);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

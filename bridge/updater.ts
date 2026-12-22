@@ -282,6 +282,9 @@ export class Updater {
     this.#state.status = status;
     this.#state.message = message;
     if (this.#o.installed) {
+      // Not this broker's copy: an install by hand may have taken the confirmation back while a
+      // check was running.
+      this.#state.confirmed = loadState(this.#o.home).confirmed;
       try {
         saveState(this.#o.home, this.#state);
       } catch (e) {
@@ -807,6 +810,14 @@ export function spawnWatchdog(home: string, brokerFile: string | undefined, time
 
 /** What the watchdog prints on stdout once it watches a switch. */
 export const WATCHDOG_READY = 'overtake-watchdog-ready';
+
+/** Before a manual install (scripts/install.mjs, under the update lock) writes `version`: other
+ *  files may take the place of a version that was already confirmed. They are not confirmed until
+ *  the broker and the extension have come up with them. */
+export function unconfirmForInstall(home: string, version: string) {
+  const s = loadState(home);
+  if (s.confirmed === version) saveState(home, { ...s, confirmed: null });
+}
 
 /** A manual install (scripts/install.mjs, under the update lock) supersedes any switch in
  *  progress: its watchdog stands down instead of undoing the install, and a pending update

@@ -81,10 +81,12 @@ test('the default install builds this checkout as a release under versions/, own
   // Again, while an update switch is waiting for confirmation: the install supersedes it, so
   // its watchdog stands down. The same layout, no migration note, and the off switch is reported.
   const { saveState, loadState } = await import('../../bridge/updater.ts');
-  saveState(home, { lastCheck: null, bad: [], failures: {}, highestSeen: null, declines: 0, retryAt: null, pending: null, status: 'switching', message: null, switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
+  // Files under a version number that was confirmed before are not confirmed by that.
+  saveState(home, { lastCheck: null, bad: [], failures: {}, highestSeen: null, declines: 0, retryAt: null, pending: null, status: 'switching', message: null, confirmed: v, switch: { from: '0.0.1', to: v, at: Date.now(), phase: 'switched' } });
   writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false }));
   const again = run();
   assert.equal(loadState(home).switch?.phase, 'superseded');
+  assert.equal(loadState(home).confirmed, null);
   assert.equal(again.status, 0, again.stderr);
   assert.doesNotMatch(again.stdout, /One-time step/);
   assert.match(again.stdout, /auto-update  : off/);
