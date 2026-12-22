@@ -43,12 +43,20 @@ export interface KeyDetail {
 
 export interface RequestNote { requestId: string; purpose?: string; fields?: Field[]; note?: string }
 
+/** The element a note points at: its box in the view (CSS pixels) when the note was made, whether
+ *  it is in a frame, and the view then, as captured and with the box and the note's text drawn on it
+ *  (see markedShot). */
+export interface Mark { note: string; element: string; box: { x: number; y: number; w: number; h: number }; framed?: boolean; at: number; plain: Buffer; marked?: Buffer }
+/** File names in an exported report. */
+interface MarkFiles { picture: string; plain?: string }
+
 export interface Step {
   n: number;
   title: string;
   how?: string;
   expect?: string;
   notes: string[];
+  marks?: Mark[];
   startedAt: number;
   endedAt?: number;
   actions: ActionEvent[];
@@ -75,6 +83,8 @@ export interface Report {
   rows: Map<string, ReqRow>; // every request a note or a detail refers to
   details: Map<string, KeyDetail>;
   exported?: { dir: string; at: number };
+  /** Holds something no export has written yet (a new report, step, note or changed field). */
+  unsaved?: boolean;
 }
 
 /** What the side panel shows for a report (no screenshots, bodies or headers). */
@@ -92,6 +102,7 @@ export interface PanelReport {
 
 const MAX_STEPS = 60;
 const MAX_ACTIONS = 200;
+const MAX_MARKS = 20; // each holds two pictures until the export
 const MAX_DETAILS_PER_STEP = 5;
 const BODY_LIMIT = 3000;
 
@@ -102,9 +113,10 @@ const NOISE_TYPES = new Set(['Ping', 'CSPViolationReport', 'Preflight']);
 const PAGE_TYPES = new Set(['Document', 'XHR', 'Fetch']);
 
 /** Requests worth a row: pages, XHR and fetch, anything that writes, and anything that failed.
- *  Images, scripts, styles, fonts and beacons are only counted. */
-export function isRelevant(e: { type?: string; method: string; status?: number; failed?: string; url: string }): boolean {
-  if (/^(data|blob):/.test(e.url)) return false;
+ *  Images, scripts, styles, fonts and beacons are only counted. What the page did while the person
+ *  had it is not part of the agent's steps. */
+export function isRelevant(e: { type?: string; method: string; status?: number; failed?: string; url: string; byPerson?: boolean }): boolean {
+  if (e.byPerson || /^(data|blob):/.test(e.url)) return false;
   if (e.failed || (e.status ?? 0) >= 400) return true;
   if (NOISE_TYPES.has(e.type || '') || e.method === 'OPTIONS') return false;
   return PAGE_TYPES.has(e.type || '') || e.method !== 'GET';
@@ -168,7 +180,7 @@ export function describeAction(e: ActionEvent): string {
       return e.submit ? `${what} and press Enter` : what;
     }
     case 'select': return `Choose ${(e.values ?? []).map((v) => `"${v}"`).join(', ')} in ${target(e.desc)}`;
-    case 'press': return `Press ${e.keys}${e.count && e.count > 1 ? ` ${e.count} times` : ''}`;
+    case 'press': return e.secret ? 'Press a key (value hidden)' : `Press ${e.keys}${e.count && e.count > 1 ? ` ${e.count} times` : ''}`;
     case 'hover': return `Hover over ${target(e.desc)}`;
     case 'scroll': return `Scroll ${e.desc || 'down'}`;
     case 'drag': return `Drag ${target(e.desc)} onto ${target(e.to)}`;
@@ -180,15 +192,30 @@ export function describeAction(e: ActionEvent): string {
 
 /** The actions of a step as instructions: a hover right before a click on the same element
  *  is part of the click, and a run of scrolls is one scroll. */
-export function instructions(actions: ActionEvent[]): string[] {
+export function instructions(actions: ActionEvent[], say = describeAction): string[] {
   const out: string[] = [];
   actions.forEach((a, i) => {
     const next = actions[i + 1];
     if (a.kind === 'hover' && next && next.kind !== 'hover' && next.desc === a.desc) return;
     if (a.kind === 'scroll' && next?.kind === 'scroll' && next.desc === a.desc) return;
-    out.push(describeAction(a));
+    out.push(say(a));
   });
   return out;
+}
+
+/** Text from the page or its server as plain text in Markdown: no formatting, links with another
+ *  text, images or HTML, and no mention of a person or an issue (a zero-width space breaks those). */
+function plain(s: string): string {
+  return s.replace(/\s+/g, ' ').replace(/[\\`*[\]<>!~]|(?<![^\W_])_|_(?![^\W_])/g, '\\$&').replace(/(?<!\w)(?:@(?=\w)|#(?=\d))/g, '$&\u200b');
+}
+
+/** A URL in Markdown text: it still works, but holds nothing that formats. */
+function plainUrl(url: string): string {
+  return url.replace(/[ \t\r\n\\`*[\]<>()!|]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+}
+
+function plainAction(e: ActionEvent): string {
+  return e.kind === 'navigate' && !e.reload ? `Open ${plainUrl(redactUrl(e.url ?? ''))}` : plain(describeAction(e));
 }
 
 const CURL_HEADERS = /^(content-type|accept|accept-language|x-requested-with|origin|referer|x-[\w-]+)$/i;
@@ -197,7 +224,7 @@ const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 /** A cURL command to replay a request: its URL, method, useful headers and body, all already
  *  redacted, with placeholders where the developer adds their own session. */
 export function toCurl(e: { method: string; url: string; requestHeaders?: Record<string, unknown>; postData?: string }): string {
-  const parts = [`curl${e.method === 'GET' ? '' : ` -X ${e.method}`} ${sq(e.url)}`];
+  const parts = [`curl${e.method === 'GET' ? '' : ` -X ${/^[A-Z]+$/i.test(e.method) ? e.method : sq(e.method)}`} ${sq(e.url)}`];
   for (const [k, v] of Object.entries(e.requestHeaders ?? {})) {
     const lower = k.toLowerCase();
     if (lower.startsWith(':') || lower === 'cookie') continue;
@@ -246,7 +273,8 @@ function code(s: string): string {
 }
 
 function fence(text: string, lang = ''): string {
-  const ticks = text.includes('```') ? '````' : '```';
+  // Longer than any run of backticks in the text, which could end the block.
+  const ticks = '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
   return `${ticks}${lang}\n${text}\n${ticks}`;
 }
 
@@ -303,7 +331,7 @@ export function panelReport(r: Report, openRows: (s: Step) => ReqRow[]): PanelRe
   };
 }
 
-export function renderMarkdown(r: Report, shots: Map<number, string>): string {
+export function renderMarkdown(r: Report, shots: Map<number, string>, markFiles = new Map<Mark, MarkFiles>()): string {
   const base = r.auto.url;
   const L: string[] = [];
   L.push(`# ${r.bugId ? `${r.bugId} · ` : ''}${r.title}`, '');
@@ -312,7 +340,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>): string {
     r.environment || '', r.auto.browser || '', r.auto.viewport || '', r.auto.date,
   ].filter(Boolean);
   L.push(meta.join(' · '));
-  if (base) L.push('', `Start page: ${redactUrl(base)}`);
+  if (base) L.push('', `Start page: ${plainUrl(redactUrl(base))}`);
   if (r.preconditions.length) L.push('', '## Before you start', '', ...r.preconditions.map((p) => `- ${p}`));
   if (r.expected) L.push('', '## Expected', '', r.expected);
   if (r.actual) L.push('', '## Actual', '', r.actual);
@@ -321,16 +349,22 @@ export function renderMarkdown(r: Report, shots: Map<number, string>): string {
   for (const s of r.steps) {
     L.push('', `### ${s.n}. ${s.title}`);
     const blocks: string[] = [];
-    const how = s.how ? [s.how] : instructions(s.actions).map((h) => `- ${h}`);
+    const how = s.how ? [s.how] : instructions(s.actions, plainAction).map((h) => `- ${h}`);
     if (how.length) blocks.push(how.join('\n'));
     if (s.expect) blocks.push(`Expect: ${s.expect}`);
-    for (const n of s.notes) blocks.push(`> Note: ${n}`);
+    const marks = [...(s.marks ?? [])];
+    for (const n of s.notes) {
+      blocks.push(`> Note: ${n}`);
+      const f = marks[0]?.note === n ? markFiles.get(marks.shift()!) : undefined;
+      if (f) blocks.push(`![Step ${s.n}, what the note points at](${f.picture})${f.plain ? `\n\n[The same picture without the mark](${f.plain})` : ''}`);
+    }
     const shot = shots.get(s.n);
-    if (shot) blocks.push(`![After step ${s.n}](${shot})`);
+    // The step ended on the very picture a note is drawn on: it is shown above.
+    if (shot && ![...markFiles.values()].some((f) => f.plain === shot || f.picture === shot)) blocks.push(`![After step ${s.n}](${shot})`);
     if (s.requests.length) {
       blocks.push(['| Request | Status | Time | What it does |', '|---|---|---|---|', ...foldRepeats(s.requests, (q) => r.notes.has(q.requestId)).map(({ row: q, repeats }) => {
         const purpose = purposeOf(q) ?? '';
-        return `| ${code(`${q.method} ${shortUrl(q.url, base)}`)}${repeats > 1 ? ` ×${repeats}` : ''} | ${cell(statusText(q, base))} | ${duration(q.ms)} | ${cell(purpose)} |`;
+        return `| ${cell(code(`${q.method} ${shortUrl(q.url, base)}`))}${repeats > 1 ? ` ×${repeats}` : ''} | ${cell(plain(statusText(q, base)))} | ${duration(q.ms)} | ${cell(purpose)} |`;
       })].join('\n'));
     }
     const others = othersLine(s.others);
@@ -346,7 +380,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>): string {
     const n = r.notes.get(id);
     const d = r.details.get(id);
     const at = stepOf(r, id);
-    L.push('', `### ${code(`${q.method} ${shortUrl(q.url, base)}`)} → ${statusText(q, base)}${at ? ` (step ${at})` : ''}`);
+    L.push('', `### ${code(`${q.method} ${shortUrl(q.url, base)}`)} → ${plain(statusText(q, base))}${at ? ` (step ${at})` : ''}`);
     if (n?.purpose) L.push('', `What it does: ${n.purpose}`);
     if (n?.note) L.push('', n.note);
     if (n?.fields?.length) {
@@ -355,7 +389,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>): string {
     }
     if (d) {
       if (d.postData) L.push('', 'Request body:', '', fence(d.postData));
-      const resp = [q.status !== undefined ? `${q.status}${d.statusText ? ` ${d.statusText}` : ''}` : statusText(q, base), d.location ? `Location: ${d.location}` : ''].filter(Boolean).join(' · ');
+      const resp = [q.status !== undefined ? `${q.status}${d.statusText ? ` ${plain(d.statusText)}` : ''}` : plain(statusText(q, base)), d.location ? `Location: ${plainUrl(d.location)}` : ''].filter(Boolean).join(' · ');
       L.push('', `Response: ${resp}`);
       if (d.responseBody) L.push('', fence(d.responseBody, /^\s*[[{]/.test(d.responseBody) ? 'json' : ''));
       else if (d.bodyNote) L.push('', `_${d.bodyNote}_`);
@@ -479,6 +513,11 @@ export class Reports {
     return this.#byTab.has(tabId);
   }
 
+  /** A report was started or changed and not exported since: only this process has it. */
+  get unsaved(): boolean {
+    return [...this.#byTab.values()].some((r) => r.unsaved);
+  }
+
   #need(tabId: number): Report {
     const r = this.#byTab.get(tabId);
     if (!r) throw new OvertakeError(ErrorCode.BAD_REQUEST, `No report on tab ${tabId}. Start one with browser_report action "start".`);
@@ -499,7 +538,7 @@ export class Reports {
     const r: Report = {
       tabId, title: o.title, bugId: o.bugId, environment: o.environment, preconditions: o.preconditions ?? [], expected: o.expected, actual: o.actual, attempts: o.attempts, hypothesis: o.hypothesis,
       auto: { url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, browser: chrome ? `Chrome ${chrome}` : undefined, viewport: v ? `${v.w}×${v.h}` : undefined, date: localDate(), agent: agentIdentity(this.#agent()).label },
-      startedAt: Date.now(), steps: [], notes: new Map(), rows: new Map(), details: new Map(),
+      startedAt: Date.now(), steps: [], notes: new Map(), rows: new Map(), details: new Map(), unsaved: true,
     };
     this.#byTab.set(tabId, r);
     this.#push(tabId);
@@ -511,6 +550,7 @@ export class Reports {
     for (const k of ['title', 'bugId', 'environment', 'preconditions', 'expected', 'actual', 'attempts', 'hypothesis'] as const) {
       if (o[k] !== undefined) (r as unknown as Record<string, unknown>)[k] = o[k];
     }
+    r.unsaved = true;
     this.#push(tabId);
     return { updated: true };
   }
@@ -524,6 +564,7 @@ export class Reports {
     if (this.#open(tabId) !== r) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The report was replaced while the step was pending.');
     const s: Step = { n: r.steps.length + 1, title: o.title, how: o.how, expect: o.expect, notes: [], startedAt: Date.now(), actions: [], requests: [], others: {} };
     r.steps.push(s);
+    r.unsaved = true;
     this.#push(tabId);
     return { step: s.n, ...(closed ? { closed } : {}) };
   }
@@ -558,7 +599,7 @@ export class Reports {
     s.others = {};
     for (const e of entries.filter((e) => e.startedAt >= s.startedAt && e.startedAt <= (s.endedAt ?? Date.now()))) {
       if (isRelevant(e) || r.notes.has(e.requestId)) s.requests.push(rowOf(e));
-      else if (!/^(data|blob):/.test(e.url)) s.others[e.type || 'Other'] = (s.others[e.type || 'Other'] ?? 0) + 1;
+      else if (!e.byPerson && !/^(data|blob):/.test(e.url)) s.others[e.type || 'Other'] = (s.others[e.type || 'Other'] ?? 0) + 1;
     }
   }
 
@@ -615,13 +656,16 @@ export class Reports {
     });
   }
 
-  async note(tabId: number, o: { requestId?: string; purpose?: string; fields?: Field[]; note?: string }) {
+  async note(tabId: number, o: { target?: string; requestId?: string; purpose?: string; fields?: Field[]; note?: string }) {
     const r = this.#open(tabId);
+    if (o.target !== undefined && o.requestId) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Give target (an element) or requestId (a request), not both.');
     if (!o.requestId) {
       const s = r.steps.at(-1);
       if (!s) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'A note without requestId goes on the current step; add a step first.');
       if (!o.note) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Give note (text), or a requestId to note a request.');
+      if (o.target !== undefined) return this.#mark(r, s, o.target, o.note);
       s.notes.push(o.note);
+      r.unsaved = true;
       this.#push(tabId);
       return { noted: `step ${s.n}` };
     }
@@ -641,11 +685,29 @@ export class Reports {
       }
     }
     r.rows.set(q.requestId, q);
+    r.unsaved = true;
     const prev = r.notes.get(q.requestId) ?? { requestId: q.requestId };
     r.notes.set(q.requestId, { ...prev, ...(o.purpose !== undefined ? { purpose: o.purpose } : {}), ...(o.fields !== undefined ? { fields: o.fields } : {}), ...(o.note !== undefined ? { note: o.note } : {}) });
     await this.#detail(r, q);
     this.#push(tabId);
     return { noted: `${q.method} ${shortUrl(q.url, r.auto.url)}`, status: statusText(q, r.auto.url) };
+  }
+
+  /** A note that points at an element. Nothing is added when the element cannot be marked. */
+  async #mark(r: Report, s: Step, target: string, note: string) {
+    const check = () => {
+      if (this.#open(r.tabId) !== r) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The report was replaced while the note was pending.');
+      if (s.endedAt || r.steps.at(-1) !== s) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Step ${s.n} is closed; a note with target goes on an open step. Add a step first, or leave out target.`);
+      if (r.steps.reduce((n, x) => n + (x.marks?.length ?? 0), 0) >= MAX_MARKS) throw new OvertakeError(ErrorCode.BAD_REQUEST, `A report holds at most ${MAX_MARKS} notes with target.`);
+    };
+    check();
+    const m = await this.#engine.markedShot(r.tabId, target, note);
+    check();
+    s.notes.push(note);
+    r.unsaved = true;
+    (s.marks ??= []).push({ note, element: m.element, box: m.box, framed: m.framed, at: m.at, plain: Buffer.from(m.data, 'base64'), ...(m.marked ? { marked: Buffer.from(m.marked, 'base64') } : {}) });
+    this.#push(r.tabId);
+    return { noted: `step ${s.n}`, pointsAt: m.element, ...(m.marked ? {} : { warning: 'The box could not be drawn on the picture (the extension may be older than this server); the report shows the picture without it.' }) };
   }
 
   /** The report's steps with their times and requests, for a recording of the same tab (the
@@ -661,6 +723,7 @@ export class Reports {
         const rows = s.endedAt ? s.requests : this.#engine.requestEntries(tabId).filter((e) => e.startedAt >= s.startedAt && isRelevant(e)).map(rowOf);
         return {
           n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, startedAt: s.startedAt, endedAt: s.endedAt,
+          marks: (s.marks ?? []).map(({ note, box, framed, at }) => ({ note, box, framed, at })),
           requests: rows.map((q) => ({ request: `${q.method} ${shortUrl(q.url, r.auto.url, 80)}`, status: statusText(q, r.auto.url), purpose: purposeOf(q), startedAt: q.startedAt, ms: q.ms, failed: !!q.failed || (q.status ?? 0) >= 400 })),
         };
       }),
@@ -684,6 +747,17 @@ export class Reports {
     const r = this.#need(tabId);
     if (dir && !isAbsolute(dir)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `dir must be an absolute path: ${dir}`);
     if (dir) checkHostPath(dir, 'write');
+    const before = r.unsaved;
+    r.unsaved = false; // a change while the files are written sets it again
+    try {
+      return await this.#write(r, tabId, dir);
+    } catch (e) {
+      r.unsaved ||= before;
+      throw e;
+    }
+  }
+
+  async #write(r: Report, tabId: number, dir?: string) {
     const open = r.steps.at(-1);
     if (open) await this.#close(r, open);
     for (const id of keyRequests(r)) {
@@ -693,18 +767,26 @@ export class Reports {
     const folder = join(dir ?? join(overtakeHome(), 'reports'), `${stamp()}-${slug(r.bugId ? `${r.bugId} ${r.title}` : r.title)}`);
     await mkdir(folder, { recursive: true, mode: 0o700 });
     const shots = new Map<number, string>();
+    const markFiles = new Map<Mark, MarkFiles>();
     const files: string[] = [];
-    for (const s of r.steps) {
-      if (!s.screenshot) continue;
-      const name = `step-${s.n}.png`;
-      await writeFile(join(folder, name), s.screenshot, { mode: 0o600 });
-      shots.set(s.n, name);
+    const save = async (name: string, png: Buffer) => {
+      await writeFile(join(folder, name), png, { mode: 0o600 });
       files.push(name);
+      return name;
+    };
+    for (const s of r.steps) {
+      if (s.screenshot) shots.set(s.n, await save(`step-${s.n}.png`, s.screenshot));
+      for (const [i, m] of (s.marks ?? []).entries()) {
+        const name = `step-${s.n}-mark-${i + 1}`;
+        // The step's own picture is the unmarked one, unless the page changed after the note.
+        const plain = s.screenshot?.equals(m.plain) ? shots.get(s.n)! : await save(`${name}-plain.png`, m.plain);
+        markFiles.set(m, m.marked ? { picture: await save(`${name}.png`, m.marked), plain } : { picture: plain });
+      }
     }
-    await writeFile(join(folder, 'report.md'), renderMarkdown(r, shots), { mode: 0o600 });
+    await writeFile(join(folder, 'report.md'), renderMarkdown(r, shots, markFiles), { mode: 0o600 });
     const json = {
       title: r.title, bugId: r.bugId, environment: r.environment, auto: r.auto, preconditions: r.preconditions, expected: r.expected, actual: r.actual, attempts: r.attempts, hypothesis: r.hypothesis,
-      steps: r.steps.map((s) => ({ n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, startedAt: s.startedAt, endedAt: s.endedAt, actions: s.actions.map(({ tabId: _t, ...a }) => ({ ...a, says: describeAction(a as ActionEvent) })), requests: s.requests, others: s.others, screenshot: shots.get(s.n) })),
+      steps: r.steps.map((s) => ({ n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, ...(s.marks ? { marks: s.marks.map((m) => ({ note: m.note, element: m.element, box: m.box, at: m.at, ...markFiles.get(m) })) } : {}), startedAt: s.startedAt, endedAt: s.endedAt, actions: s.actions.map(({ tabId: _t, ...a }) => ({ ...a, says: describeAction(a as ActionEvent) })), requests: s.requests, others: s.others, screenshot: shots.get(s.n) })),
       keyRequests: keyRequests(r).map((id) => ({ ...(r.rows.get(id) ?? r.steps.flatMap((s) => s.requests).find((x) => x.requestId === id)), note: r.notes.get(id), detail: r.details.get(id) })),
     };
     await writeFile(join(folder, 'report.json'), JSON.stringify(json, null, 2), { mode: 0o600 });

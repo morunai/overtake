@@ -4,7 +4,7 @@
 //   frames/      screencast frames (JPEG), written as the page changes, at most MAX_FPS
 //                (MOTION_FPS while the page scrolls)
 //   timeline.json  frame times, the agent's actions (with points) and, when a browser_report
-//                runs on the same tab, its steps and requests
+//                runs on the same tab, its steps, requests and the boxes of notes with a target
 // While recording, the Overtake dock, dot field and edge light are hidden (the person watching can
 // move the mouse over the page to show the dock). live: true keeps the agent's real cursor in the
 // frames; live: false hides it too, and export draws a cursor and clicks from the timeline.
@@ -24,10 +24,14 @@ import type { Reports } from './report.ts';
 import { describeAction } from './report.ts';
 import { redactUrl } from './redact.ts';
 import { overtakeHome } from '../bridge/paths.ts';
-import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
+import { OvertakeError, ErrorCode, type ControlState } from '../shared/protocol.ts';
 import { agentIdentity } from '../extension/src/ui/identity.ts';
 
+const MARK_MS = 4000; // a note's box on the page, at most
+const KEEP_MOVED_MS = 3000; // long enough for the frame with the overlay back
+const SHOWN_MS = 3000; // for the browser to show the page without the effects, at most
 const REDUCE_RETRY_MS = 2000;
+const MISFIT_MS = 3000;
 const MAX_FPS = 10;
 const MOTION_FPS = 25; // while the page scrolls
 const MAX_BYTES = 400 * 1024 * 1024;
@@ -38,12 +42,17 @@ const KEEP_DAYS = 7;
 const EMBED_LIMIT = 60 * 1024 * 1024; // frames above this stay files next to recording.html
 const ID_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
 
-export interface TimelineFrame { file: string; t: number; w: number; h: number }
+/** zoom: the page's own scale in the frame, when it is not 1 (a page wider than a phone's screen):
+ *  the points of actions are in the page's pixels, w and h in the view's. */
+export interface TimelineFrame { file: string; t: number; w: number; h: number; zoom?: number }
 export interface TimelineAction extends Omit<ActionEvent, 'tabId' | 'at' | 'endedAt'> { t: number; tEnd: number; says: string }
 export interface TimelineStep {
   n: number; title: string; how?: string; expect?: string; notes: string[]; t: number; tEnd?: number;
+  /** Elements that notes point at: a box in the page's pixels (as the points of actions), shown from t to tEnd. */
+  marks?: TimelineMark[];
   requests: { request: string; status: string; purpose?: string; t: number; ms?: number; failed: boolean }[];
 }
+export interface TimelineMark { note: string; box: { x: number; y: number; w: number; h: number }; t: number; tEnd: number }
 export interface Timeline {
   version: 1;
   id: string;
@@ -70,7 +79,7 @@ interface Rec {
   dir: string;
   live: boolean;
   startedAt: number;
-  frames: TimelineFrame[];
+  frames: (TimelineFrame & { misfit?: boolean })[];
   actions: TimelineAction[];
   bytes: number;
   lastWritten: number;
@@ -82,26 +91,57 @@ interface Rec {
   title?: string;
   viewport: { w: number; h: number };
   scale: number;
+  /** The page's own scale at the start, for a first frame taken as a screenshot. */
+  zoom: number;
   reduced: boolean;
   smooth: boolean;
   motionUntil: number;
+  /** What the screencast last showed of the page (its scroll position, size and scale), and when
+   *  that changed or a document was replaced: a box around an element may be wrong from then on. */
+  view: number[];
+  moved: number[];
+  /** When a frame in the page was navigated: only a box around something in a frame can be wrong. */
+  frameNavs: number[];
+  /** The latest frame left out because the overlay was hidden for a screenshot, and until when such
+   *  frames are kept: the page moved meanwhile, and a still page sends no other frame of that. */
+  skipped: ScreencastFrame | null;
+  keepUntil: number;
+  /** Who has the page: a pause leaves it to the agent, but its commands wait. */
+  control: ControlState;
   stopping: Promise<Timeline> | null;
 }
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit tested)
 
-/** When something happened: actions, steps and requests (start and end). Not frames: a blinking
- *  caret or the live overlay repaints all the time. Frames only when nothing else is known. */
+/** When something happened: actions, steps, notes that point at an element, and requests (start and
+ *  end). Not frames: a blinking caret or the live overlay repaints all the time. Frames only when
+ *  nothing else is known. */
 export function moments(tl: Pick<Timeline, 'frames' | 'actions' | 'steps'>): number[] {
   const m: number[] = [];
   for (const a of tl.actions) m.push(a.t, a.tEnd);
   for (const s of tl.steps) {
     m.push(s.t);
+    // All the time a box is shown, so that skipping idle time does not cut it short.
+    for (const k of s.marks ?? []) for (let t = k.t; t <= k.tEnd; t += 500) m.push(t);
     for (const q of s.requests) m.push(q.t, q.t + (q.ms ?? 0));
   }
   if (!m.length) for (const f of tl.frames) m.push(f.t);
   return m;
+}
+
+/** Frames of the wrong size are recorded when nothing better comes for a while (a slow computer).
+ *  One that the right size follows soon after is left out: the frame before it, or the one after it
+ *  at the start, stands for that time. */
+export function withoutMisfits<F extends { t: number; misfit?: boolean }>(frames: F[]): Omit<F, 'misfit'>[] {
+  let good = Infinity;
+  const kept: Omit<F, 'misfit'>[] = [];
+  for (const { misfit, ...f } of frames.toReversed()) {
+    if (!misfit) good = f.t;
+    else if (good - f.t <= MISFIT_MS) continue;
+    kept.push(f);
+  }
+  return kept.reverse();
 }
 
 /** The size most frames have (the viewport can change while recording, e.g. when Chrome shows
@@ -147,6 +187,19 @@ export function actionList(actions: TimelineAction[]): { title: string; t: numbe
     out.push({ title: a.says, t: a.t });
   });
   return out;
+}
+
+/** When the box of each note shows: from the note until its step ends, the page moves (`moved`: a
+ *  scroll, another size, a navigation), the agent acts elsewhere, another note points at
+ *  something, or MARK_MS passed. For an element in a frame also until a frame navigates
+ *  (`frameNavs`). Times are in the recording's; one made before it is left out. */
+export function markTimes(marks: (Omit<TimelineMark, 'tEnd'> & { framed?: boolean })[], stepEnd: number, moved: number[], actions: Pick<TimelineAction, 't' | 'point'>[], frameNavs: number[] = []): TimelineMark[] {
+  return marks.filter((m) => m.t >= 0).map(({ framed, ...m }) => {
+    const { x, y, w, h } = m.box;
+    const elsewhere = actions.filter(({ point: p }) => p && (p.x < x || p.y < y || p.x > x + w || p.y > y + h)).map((a) => a.t);
+    const ends = [stepEnd, ...moved, ...(framed ? frameNavs : []), ...elsewhere, ...marks.map((o) => o.t)].filter((t) => t > m.t);
+    return { ...m, tEnd: Math.min(m.t + MARK_MS, ...ends) };
+  });
 }
 
 /** Output time for a recording with long idle gaps shortened: between two moments where
@@ -247,6 +300,12 @@ export class Recorder {
       const r = this.#active.get(tabId);
       if (r) r.motionUntil = Date.now() + ms;
     };
+    engine.onMarkMoved = (tabId) => {
+      const r = this.#active.get(tabId);
+      if (!r) return;
+      r.keepUntil = Date.now() + KEEP_MOVED_MS;
+      if (r.skipped) this.#frame(r.skipped);
+    };
     engine.onFrame((f) => this.#frame(f));
     engine.onAction((e) => {
       const r = this.#active.get(e.tabId);
@@ -259,6 +318,19 @@ export class Recorder {
         this.#disconnectGeneration++;
         for (const r of this.#active.values()) void this.#finish(r.tabId, 'the browser connection was lost', true).catch(() => {});
       }
+      if (e.type === 'cdp' && (e.method === 'Page.frameNavigated' || e.method === 'Page.navigatedWithinDocument')) {
+        const r = this.#active.get(e.tabId);
+        if (r) (engine.isPageNavigation(e) ? r.moved : r.frameNavs).push(Date.now() - r.startedAt);
+      }
+      if (e.type === 'control') for (const t of e.space.tabs) {
+        const r = this.#active.get(t.tabId);
+        if (!r) continue;
+        r.control = e.space.control;
+        // Over for good, whoever gets the Space next: a recording is never resumed by itself.
+        if (e.space.owner !== engine.client.agentKey) void this.#finish(t.tabId, e.space.control === 'STOPPED' ? 'the user' : 'the release of the Space', true).catch(() => {});
+        // Nothing of the person's own use of the page: the last frame of the agent stands for it.
+        else if (r.control === 'USER_CONTROL') r.pending = r.skipped = null;
+      }
       if (e.type === 'tab-closed') void this.#finish(e.tabId, 'the tab was closed').catch(() => {});
       if (e.type === 'space-closed') for (const r of this.#active.values()) void this.#engine.spaceOf(r.tabId).catch(() => this.#finish(r.tabId, 'the Space was closed')).catch(() => {});
     });
@@ -266,6 +338,11 @@ export class Recorder {
 
   active(tabId: number): boolean {
     return this.#active.has(tabId);
+  }
+
+  /** A recording runs or is being written. */
+  get running(): boolean {
+    return this.#active.size > 0;
   }
 
   async start(tabId: number, o: { live?: boolean; maxMinutes?: number; smoothScroll?: boolean } = {}) {
@@ -276,13 +353,15 @@ export class Recorder {
       if (generation !== this.#disconnectGeneration) throw new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'The browser disconnected while the recording was starting.');
       if (r && (r.stopping || this.#active.get(tabId) !== r)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The recording was stopped while it was starting.');
     };
-    await this.#cleanup();
+    await this.cleanup();
     checkStarting();
-    const env = await this.#engine.evaluate(tabId, '({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, url: location.href, title: document.title })').catch(() => null);
+    const env = await this.#engine.evaluate(tabId, '({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, url: location.href, title: document.title, zoom: visualViewport?.scale })').catch(() => null);
     checkStarting();
-    const v = (env?.ok ? env.value : null) as { w: number; h: number; dpr?: number; url: string; title: string } | null;
-    const viewport = { w: v?.w || 1280, h: v?.h || 800 };
-    const scale = captureScale(viewport, v?.dpr ?? 1);
+    const v = (env?.ok ? env.value : null) as { w: number; h: number; dpr?: number; url: string; title: string; zoom?: number } | null;
+    // On an emulated device: its screen. A page without a viewport tag is laid out wider than that.
+    const device = this.#engine.emulatedView(tabId);
+    const viewport = device ? { w: device.w, h: device.h } : { w: v?.w || 1280, h: v?.h || 800 };
+    const scale = captureScale(viewport, Math.max(v?.dpr ?? 1, device?.screenDpr ?? 1));
     const live = o.live ?? true;
     const id = `${stamp()}-${Math.random().toString(36).slice(2, 6).padEnd(4, '0')}`;
     const dir = join(this.root, id);
@@ -293,10 +372,14 @@ export class Recorder {
       r = {
         id, tabId, dir, live, startedAt: Date.now(), frames: [], actions: [], bytes: 0, lastWritten: 0, pending: null, flushTimer: null, writing: Promise.resolve(),
         limitTimer: setTimeout(() => void this.#finish(tabId, `the ${minutes}-minute limit`).catch(() => {}), minutes * 60_000),
-        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, reduced: false, smooth: o.smoothScroll ?? true, motionUntil: 0, stopping: null,
+        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, zoom: v?.zoom ?? 1, reduced: false, smooth: o.smoothScroll ?? true, motionUntil: 0, view: [], moved: [], frameNavs: [], skipped: null, keepUntil: 0, control: 'AGENT_CONTROL', stopping: null,
       };
       this.#active.set(tabId, r);
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
+      checkStarting();
+      // The page has painted without the effects, but the screencast starts with what the browser
+      // shows, and that can still be the picture from before. Without an answer, start anyway.
+      await this.#engine.pictureNow(tabId, SHOWN_MS).catch(() => {});
       checkStarting();
       await this.#screencast(r, scale);
       checkStarting();
@@ -323,7 +406,9 @@ export class Recorder {
   }
 
   #screencast(r: Rec, scale: number) {
-    return this.#engine.startScreencast(r.tabId, { format: 'jpeg', quality: 75, maxWidth: Math.round(r.viewport.w * scale), maxHeight: Math.round(r.viewport.h * scale) });
+    // A square: the view can turn from a wide window to a tall phone while recording.
+    const side = Math.round(Math.max(r.viewport.w, r.viewport.h, 1280) * scale);
+    return this.#engine.startScreencast(r.tabId, { format: 'jpeg', quality: 75, maxWidth: side, maxHeight: side });
   }
 
   status(tabId: number) {
@@ -354,11 +439,19 @@ export class Recorder {
 
   #frame(f: ScreencastFrame) {
     const r = this.#active.get(f.tabId);
-    if (!r || r.stopping) return;
+    if (!r || r.stopping || r.control === 'USER_CONTROL') return;
     // Prefer the browser's timestamp (same wall clock, no transport delay) when it is sane.
     const ts = f.metadata.timestamp ? f.metadata.timestamp * 1000 : 0;
     const at = ts && Math.abs(ts - f.receivedAt) < 2000 ? ts : f.receivedAt;
-    if (r.live && this.#engine.overlayHiddenAt(f.tabId, at)) return;
+    const m = f.metadata, view = [m.scrollOffsetX, m.scrollOffsetY, m.deviceWidth, m.deviceHeight, m.pageScaleFactor * 100];
+    const hidden = r.live && this.#engine.overlayHiddenAt(f.tabId, at);
+    if (view.some((v, i) => Math.abs(v - r.view[i]) > 1)) {
+      r.moved.push(at - r.startedAt);
+      if (hidden) r.keepUntil = at + KEEP_MOVED_MS;
+    }
+    r.view = view;
+    r.skipped = hidden && at >= r.keepUntil ? f : null;
+    if (r.skipped) return;
     const frame = { ...f, receivedAt: at };
     const gap = 1000 / (at < r.motionUntil ? MOTION_FPS : MAX_FPS);
     if (at - r.lastWritten >= gap && !r.pending) {
@@ -380,10 +473,18 @@ export class Recorder {
 
   /** A frame of the page as it is, when the screencast has sent none yet. */
   async #firstFrame(r: Rec, finishing = false) {
-    if ((r.stopping && !finishing) || !this.#active.has(r.tabId) || r.frames.length || r.pending) return;
-    const shot = await this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }).catch(() => null);
-    if (!shot?.data || (r.stopping && !finishing) || !this.#active.has(r.tabId) || r.frames.length || r.pending) return;
-    this.#write(r, { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: 1, deviceWidth: r.viewport.w, deviceHeight: r.viewport.h, scrollOffsetX: 0, scrollOffsetY: 0 } });
+    const wanted = () => (!r.stopping || finishing) && this.#active.has(r.tabId) && !r.frames.length && !r.pending && !this.#engine.holdsFrame(r.tabId);
+    if (!wanted()) return;
+    const f = await this.#capture(r, r.zoom);
+    if (f && wanted()) this.#write(r, f);
+  }
+
+  async #capture(r: Rec, zoom: number): Promise<ScreencastFrame | null> {
+    const take = () => this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 });
+    // Once more when the page was replaced meanwhile.
+    const shot = await take().catch((e) => (e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED ? take() : null)).catch(() => null);
+    const view = this.#engine.emulatedView(r.tabId) ?? r.viewport;
+    return shot?.data ? { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: zoom, deviceWidth: view.w, deviceHeight: view.h, scrollOffsetX: 0, scrollOffsetY: 0 } } : null;
   }
 
   #write(r: Rec, f: ScreencastFrame) {
@@ -391,7 +492,8 @@ export class Recorder {
     const file = `frames/${String(r.frames.length + 1).padStart(6, '0')}.jpg`;
     r.lastWritten = f.receivedAt;
     r.bytes += buf.length;
-    r.frames.push({ file, t: Math.max(0, f.receivedAt - r.startedAt), w: f.metadata.deviceWidth, h: f.metadata.deviceHeight });
+    const zoom = f.metadata.pageScaleFactor ?? 1;
+    r.frames.push({ file, t: Math.max(r.frames.at(-1)?.t ?? 0, f.receivedAt - r.startedAt), w: f.metadata.deviceWidth, h: f.metadata.deviceHeight, ...(zoom !== 1 ? { zoom } : {}), ...(f.misfit ? { misfit: true } : {}) });
     r.writing = r.writing.then(() => writeFile(join(r.dir, file), buf, { mode: 0o600 })).catch(() => {});
     // A page that never stops moving: go on with smaller frames rather than stop early.
     if (r.scale > 1 && !r.reduced && !r.stopping && r.bytes > MAX_BYTES / 2) {
@@ -408,16 +510,25 @@ export class Recorder {
     this.#screencast(r, 1).catch(() => { setTimeout(() => this.#reduce(r), REDUCE_RETRY_MS).unref(); });
   }
 
-  #finish(tabId: number, by: string, disconnected = false): Promise<Timeline> {
+  /** `lost`: the agent no longer has the tab, so nothing is asked of the browser. */
+  #finish(tabId: number, by: string, lost = false): Promise<Timeline> {
     const r = this.#active.get(tabId);
     if (!r) return Promise.reject(new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is not being recorded.`));
     if (r.stopping) return r.stopping;
     r.stopping = (async () => {
       clearTimeout(r.limitTimer);
-      if (!disconnected) {
-        if (!r.frames.length && !r.pending) await this.#firstFrame(r, true);
-        await this.#engine.stopScreencast(tabId);
+      let last: ScreencastFrame | null = null;
+      if (!lost) {
+        // The end of the recording is in a frame of the wrong size: take one of the right size. Not
+        // during a pause: the capture would wait for its end, and the recording with it.
+        const misfit = this.#engine.takeMisfit(tabId);
+        const paused = r.control === 'AGENT_PAUSED';
+        if (misfit) last = (paused ? null : await this.#capture(r, misfit.metadata.pageScaleFactor)) ?? misfit;
+        else if (!paused && !r.frames.length && !r.pending) await this.#firstFrame(r, true);
+        // The extension stops the screencast with this, also while the agent's commands wait or are
+        // refused. The engine's own stop is for an older extension.
         await this.#engine.recordState(tabId, null).catch(() => {});
+        void this.#engine.stopScreencast(tabId).catch(() => {});
       }
       if (r.flushTimer) clearTimeout(r.flushTimer);
       if (r.pending) {
@@ -426,6 +537,7 @@ export class Recorder {
         r.pending = null;
         this.#write(r, p);
       }
+      if (last) this.#write(r, last);
       await r.writing;
       const endedAt = Date.now();
       const rep = this.#reports.timeline(tabId);
@@ -433,23 +545,24 @@ export class Recorder {
         .filter((s) => (s.endedAt ?? endedAt) >= r.startedAt && s.startedAt <= endedAt)
         .map((s) => ({
           n: s.n, title: s.title, how: s.how, expect: s.expect, notes: s.notes, t: Math.max(0, s.startedAt - r.startedAt), tEnd: s.endedAt ? s.endedAt - r.startedAt : undefined,
+          ...(s.marks.length ? { marks: markTimes(s.marks.map((m) => ({ note: m.note, box: m.box, framed: m.framed, t: m.at - r.startedAt })), (s.endedAt ?? endedAt) - r.startedAt, r.moved, r.actions, r.frameNavs) } : {}),
           requests: s.requests.map((q) => ({ request: q.request, status: q.status, purpose: q.purpose, t: q.startedAt - r.startedAt, ms: q.ms, failed: q.failed })),
         }));
       const tl: Timeline = {
         version: 1, id: r.id, live: r.live, startedAt: r.startedAt, durationMs: endedAt - r.startedAt, stoppedBy: by, url: r.url, title: rep?.title ?? r.title,
-        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, scale: r.scale, frames: r.frames, actions: r.actions, steps, ...(rep?.report && steps.length ? { report: rep.report } : {}),
+        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, scale: r.scale, frames: withoutMisfits(r.frames) as TimelineFrame[], actions: r.actions, steps, ...(rep?.report && steps.length ? { report: rep.report } : {}),
       };
       await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
       this.#active.delete(tabId);
       this.#stopped.set(tabId, tl);
-      if (!disconnected) void this.#engine.panelData(tabId, { recording: { id: tl.id, dir: r.dir, seconds: Math.round(tl.durationMs / 1000), stoppedBy: by } }).catch(() => {});
+      if (!lost) void this.#engine.panelData(tabId, { recording: { id: tl.id, dir: r.dir, seconds: Math.round(tl.durationMs / 1000), stoppedBy: by } }).catch(() => {});
       return tl;
     })();
     return r.stopping;
   }
 
   /** Remove recordings older than KEEP_DAYS. */
-  async #cleanup() {
+  async cleanup() {
     const names = await readdir(this.root).catch(() => [] as string[]);
     const cutoff = Date.now() - KEEP_DAYS * 86_400_000;
     for (const n of names) {
@@ -483,7 +596,9 @@ export class Recorder {
     const layout = (o.sidebar ?? true) && (tl.steps.length || list.length) ? columnLayout(canvas, format) : { col: 0, ui: 1 };
     const picture = { w: canvas.w + layout.col, h: canvas.h };
     const scale = Math.max(1, Math.min(tl.scale ?? 1, MAX_VIDEO_WIDTH / picture.w));
-    const base = { ...tl, scale, canvas, layout, list, credits: o.credits ?? true, moments: moments(tl), trim };
+    // Without the column the page is left alone: no boxes, and no time for them.
+    const steps = layout.col ? tl.steps : tl.steps.map(({ marks: _m, ...s }) => s);
+    const base = { ...tl, steps, scale, canvas, layout, list, credits: o.credits ?? true, moments: moments({ ...tl, steps }), trim };
     if (format === 'html') {
       const sizes = await Promise.all(tl.frames.map((f) => stat(join(dir, f.file)).then((s) => s.size, () => 0)));
       const total = sizes.reduce((a, b) => a + b, 0);

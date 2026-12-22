@@ -7,17 +7,29 @@
  *  computer (a folder listing links to its parent), so none is safe to hand an agent.
  *  Chrome ignores tabs and newlines in a URL and spaces before it, and schemes are case-blind. */
 export function isLocalUrl(url: unknown): boolean {
-  if (typeof url !== 'string') return false;
+  return typeof url === 'string' && /^(file|externalfile|content):/.test(innerUrl(url));
+}
+
+/** The URL as Chrome reads its scheme, without what wraps it. */
+function innerUrl(url: string): string {
   const trim = (s: string) => s.replace(/^[\x00-\x20]+/, '');
   let s = trim(url.replace(/[\t\n\r]/g, '')).toLowerCase();
   while (s.startsWith('view-source:')) s = trim(s.slice('view-source:'.length));
   for (const wrapper of ['filesystem:', 'blob:']) {
     if (s.startsWith(wrapper)) s = trim(s.slice(wrapper.length));
   }
-  return /^(file|externalfile|content):/.test(s);
+  return s;
+}
+
+/** Why no navigation of an agent may go to url, or null when it may. A javascript: URL opens no page:
+ *  it runs in the one that is there, whenever that gets to it. */
+export function refusedPageUrl(url: unknown): string | null {
+  if (typeof url !== 'string') return null;
+  if (isLocalUrl(url)) return localPageMessage(url);
+  return innerUrl(url).startsWith('javascript:') ? 'javascript: URLs are not allowed: they open no page. Use browser_evaluate to run script in the page.' : null;
 }
 
 /** Why a local URL is refused, for the agent. */
-export function localPageMessage(url: string): string {
+function localPageMessage(url: string): string {
   return `${url.slice(0, 200)} is not allowed: a local file opened as a page can open any other file on this computer. Serve the folder over http (for example npx serve <folder>) and open that, or use browser_upload to give a file to a page.`;
 }

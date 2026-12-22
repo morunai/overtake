@@ -3,7 +3,7 @@
 // tile, and an empty state that walks through setup.
 import { apply, loadChoice, parseChoice, readMirror, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
 import { NOTIFY_KEY } from '../background/handoff-notice.ts';
-import { human, identityOf, el, activeTab, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
+import { canGiveBack, human, identityOf, el, activeTab, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
 type Filter = 'all' | 'needs' | 'paused';
@@ -94,7 +94,7 @@ function lastLine(s: SpaceV): string {
   if (s.control === 'AGENT_PAUSED') return 'paused by you';
   if (s.control === 'STOPPED') return 'stopped';
   if (s.userReason === 'handoff') return 'waiting for you';
-  if (s.userReason === 'takeover') return s.ownerConnected ? 'you took over · agent waiting' : 'you took over';
+  if (s.userReason === 'takeover') return s.ownerConnected ? 'you took over · agent waiting' : 'yours until you give it back';
   if (s.userReason === 'agent-disconnected') return 'agent disconnected';
   const title = activeTab(s)?.title;
   return title && title !== 'New Tab' ? title : 'idle';
@@ -126,12 +126,11 @@ function where(s: SpaceV): { text: string; secure: boolean } {
 /** Contextual actions only: one primary button and the icons that make sense in this state. */
 function actions(s: SpaceV): { primary: Act; icons: Act[] } {
   const k = kind(s).key;
-  const canGiveBack = !!s.owner && s.ownerConnected;
   if (k === 'failed') return { primary: { action: 'dismissError', label: 'Dismiss' }, icons: [] };
   if (k === 'agent') return { primary: { action: 'takeover', label: 'Take over' }, icons: [{ action: 'pause', label: 'Pause', icon: ICONS.pause }] };
   if (k === 'paused') return { primary: { action: 'resume', label: 'Resume' }, icons: [] };
-  if (k === 'needs') return { primary: { action: 'switch', label: 'Open Space' }, icons: canGiveBack ? [{ action: 'giveback', label: 'Hand back to agent', icon: ICONS.giveback }] : [] };
-  if (k === 'human' && canGiveBack) return { primary: { action: 'giveback', label: 'Hand back to agent' }, icons: [] };
+  if (k === 'needs') return { primary: { action: 'switch', label: 'Open Space' }, icons: canGiveBack(s) ? [{ action: 'giveback', label: 'Hand back to agent', icon: ICONS.giveback }] : [] };
+  if (k === 'human' && canGiveBack(s)) return { primary: { action: 'giveback', label: s.ownerConnected ? 'Hand back to agent' : 'Give back to agents' }, icons: [] };
   return { primary: { action: 'switch', label: 'Open Space' }, icons: [] };
 }
 
@@ -287,7 +286,7 @@ function renameInput(s: SpaceV): HTMLElement {
  *  classes are patched in place (patchCard), so frequent agent updates never rebuild it. */
 function cardKey(s: SpaceV): string {
   const a = actions(s);
-  return [kind(s).key, a.primary.action, a.icons.map((x) => x.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId].join('|');
+  return [kind(s).key, a.primary.label, a.icons.map((x) => x.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId].join('|');
 }
 
 function setText(root: Element, sel: string, text: string, title = false) {

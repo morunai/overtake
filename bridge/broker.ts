@@ -18,11 +18,11 @@ import { join } from 'node:path';
 import { appendFileSync, unlinkSync, chmodSync, existsSync, realpathSync, readFileSync } from 'node:fs';
 import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 import { ensureHome, readOrCreateToken, paths, overtakeHome } from './paths.ts';
-import { NativeReader, writeNative } from './native-io.ts';
+import { NativeReader, encodeNative } from './native-io.ts';
 import { FocusGuard, gnomeWayland, guardEnabledInSettings } from './focus-guard.ts';
 import { identifyBrowser } from './browser.ts';
 import { PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, ErrorCode, OPERATIONS, protocolSupported } from '../shared/protocol.ts';
-import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation, WelcomeMessage } from '../shared/protocol.ts';
+import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation, WelcomeMessage, WireError } from '../shared/protocol.ts';
 import { OVERTAKE_VERSION } from '../shared/version.ts';
 import { Updater, runWatchdog, spawnWatchdog, WATCHDOG_READY, loadState, markStarted } from './updater.ts';
 import { runsFromRelease, currentVersion, layout, restoreExtensionFolder, withUpdateLock } from './layout.ts';
@@ -72,7 +72,8 @@ if (process.argv[2] === '--update-watchdog') {
   process.exit(String(outcome).startsWith('error') ? 1 : 0);
 }
 
-const MAX_LINE = 1_000_000; // Chrome refuses host->extension messages over 1 MB.
+const MAX_LINE = 1_000_000; // Chrome ends the host on a message to the extension over 1 MB (in bytes).
+const TOO_LARGE = 'Request exceeds 1 MB.';
 const AGENT_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 const p = ensureHome();
@@ -138,11 +139,15 @@ const focusGuard = new FocusGuard({ stateFile: join(p.run, 'focus-guard.json'), 
 // Set once this broker owns the socket: a second broker must not touch another's lease.
 let focusGuardReady: Promise<boolean> = Promise.resolve(false);
 
-function sendToExtension(msg: BrokerToExtension) {
-  writeNative(process.stdout, msg);
+/** False when the message is too large for Chrome: it was not sent. */
+function sendToExtension(msg: BrokerToExtension): boolean {
+  const frame = encodeNative(msg);
+  if (frame.length > MAX_LINE) return false;
+  process.stdout.write(frame);
+  return true;
 }
 
-function sendToClient(c: Client, msg: ResponseMessage | EventMessage | WelcomeMessage | { t: 'bye'; error: { code: string; message: string } }) {
+function sendToClient(c: Client, msg: ResponseMessage | EventMessage | WelcomeMessage | { t: 'bye'; error: WireError }) {
   if (c.sock.destroyed) return;
   c.sock.write(JSON.stringify(msg) + '\n');
 }
@@ -168,7 +173,7 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
     if (!protocolSupported(msg.protocol, PROTOCOL_VERSION, minProtocol)) {
       const low = Math.max(minProtocol, PROTOCOL_VERSION - 1);
       const speaks = low === PROTOCOL_VERSION ? `${PROTOCOL_VERSION}` : `${low} to ${PROTOCOL_VERSION}`;
-      sendToClient(c, { t: 'bye', error: { code: ErrorCode.BAD_REQUEST, message: `Protocol ${msg.protocol} unsupported; broker ${OVERTAKE_VERSION} speaks ${speaks}. Restart the agent session.` } });
+      sendToClient(c, { t: 'bye', error: { code: ErrorCode.BAD_REQUEST, message: `Protocol ${msg.protocol} unsupported; broker ${OVERTAKE_VERSION} speaks ${speaks}. Restart the agent session, or only reconnect its MCP server (in Claude Code: /mcp, then reconnect overtake).`, data: { protocolRefused: true } } });
       c.sock.end();
       return;
     }
@@ -210,8 +215,11 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
     return;
   }
   const id = nextId++;
+  if (!sendToExtension({ t: 'req', id, agentKey: c.agentKey, op: msg.op, args: msg.args && typeof msg.args === 'object' ? msg.args : {} })) {
+    reject(c, msg.id, ErrorCode.BAD_REQUEST, TOO_LARGE);
+    return;
+  }
   pending.set(id, { client: c, id: msg.id });
-  sendToExtension({ t: 'req', id, agentKey: c.agentKey, op: msg.op, args: msg.args && typeof msg.args === 'object' ? msg.args : {} });
 }
 
 function dropClient(c: Client) {
@@ -337,11 +345,6 @@ async function listen() {
     sock.setEncoding('utf8');
     sock.on('data', (chunk: string) => {
       c.buf += chunk;
-      if (c.buf.length > MAX_LINE * 4) {
-        log('client exceeded buffer limit');
-        sock.destroy();
-        return;
-      }
       let nl: number;
       while ((nl = c.buf.indexOf('\n')) >= 0) {
         const line = c.buf.slice(0, nl);
@@ -350,21 +353,24 @@ async function listen() {
         if (line.length > MAX_LINE) {
           try {
             const id = JSON.parse(line.slice(0, 200).replace(/,"op".*$/, '}'))?.id;
-            if (typeof id === 'number') reject(c, id, ErrorCode.BAD_REQUEST, 'Request exceeds 1 MB.');
+            if (typeof id === 'number') reject(c, id, ErrorCode.BAD_REQUEST, TOO_LARGE);
           } catch {
             /* ignore */
           }
           continue;
         }
-        let msg: ClientMessage;
+        // Whatever a client sends, it can end only its own connection, never the broker.
         try {
-          msg = JSON.parse(line);
-        } catch {
+          handleClientMessage(c, JSON.parse(line));
+        } catch (e) {
+          log('dropped a client after a malformed message:', (e as Error).name);
           sock.destroy();
           return;
         }
-        handleClientMessage(c, msg);
       }
+      // A request far over the limit is refused like any other, once its end is here: only its start
+      // (with its id) is kept. Its connection stays, and so does the agent's Space.
+      if (c.buf.length > MAX_LINE * 2) c.buf = c.buf.slice(0, MAX_LINE + 1);
     });
     sock.on('close', () => {
       clearTimeout(authTimer);
@@ -423,6 +429,8 @@ const reader = new NativeReader((msg) => onExtensionMessage(msg as ExtensionToBr
 process.stdin.on('data', (chunk: Buffer) => reader.push(chunk));
 process.stdin.on('end', shutdown);
 process.stdin.on('error', shutdown);
+// Chrome went away with a message still to be written: the rest of the shutdown must run.
+process.stdout.on('error', shutdown);
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 

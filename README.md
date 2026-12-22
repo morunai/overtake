@@ -229,20 +229,34 @@ profile's cookies and saved passwords out of the Keychain, so isolated mode refu
 `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_drag`,
 `browser_navigate`, `browser_wait` and `browser_run` take `snapshot: true` to also return a
 snapshot of the page after the action, so the agent does not need a separate `browser_snapshot`
-call. An element keeps its `@ref` across snapshots until the page navigates. `browser_snapshot`
+call. An element keeps its `@ref` across snapshots until the page navigates. When a list reuses its
+elements for other items (a virtual list that scrolled, rows that were sorted or deleted), a click,
+type, select, drag or upload on an old `@ref` is refused before any input, also with `force`, and asks
+for a new snapshot. The proof is the item's name and its neighbours' names, so rows whose buttons all
+have the same name ("Delete") are not told apart. `browser_snapshot`
 takes `root` (an element or an iframe, by `@ref` or selector) to show only that part of a big
 page; `browser_frames` gives each frame's `<iframe>` as an `@ref` (`owner`) for that. Links to the page itself print short (a path, or just the `#fragment`), and a snapshot
 after an action repeats the URL and title only when they changed.
 
+`browser_scroll` says what it scrolled (`moved`): the page, or an element under the pointer with
+its new position and its end (`y`, `maxY`). When no scroll was seen it says so: the element is at
+its end, or it moved in a way the page does not report (inside an iframe, or an editor or map that
+handles the wheel itself). When the page opens a JavaScript dialog as it scrolls, the result has
+`dialog` in place of the position: the scroll was done, so do not repeat it.
+
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
 A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
 and a click on a disabled control returns `disabled: true`, since the page most likely ignored it.
+When something covers the target (a sticky header, a cookie bar), a click, type or select scrolls it to
+the middle of the view once and checks again; what is still covered, or still moving, is refused unless
+a click or select has `force`. A link wrapped over several lines is clicked on a line that is on top.
 In a repro report, identical reads (GET or HEAD) in one step, such as a page polling for news, show as one row with
 a count.
 
 To check that an action worked, the input tools take `waitForText` (for example `"Saved"`): it
 waits for that text to appear because of the action, so a "Saved" left over from an earlier save
-does not count. Their results also list the requests the page made (method, URL, status), and
+does not count. Line breaks and non-breaking spaces compare as plain spaces, as in
+`browser_wait`. Their results also list the requests the page made (method, URL, status), and
 include the page URL and title only when they changed, so apps that keep long state in the URL
 do not repeat it after every click. Snapshots mark native drag sources `[draggable]` and give
 them `@refs`.
@@ -251,12 +265,21 @@ Apps that put their UI in iframes (cloud consoles, embedded editors) work like a
 Selectors (CSS, `text=`, `xpath=`) search the top document first, then same-origin iframes, then
 cross-site ones. `browser_wait` checks every frame, and snapshots follow nested iframes.
 `browser_type` clears and reads the focused field wherever it is. It returns that field's value,
-capped in length, or `null` when focus is not on a text field.
+capped in length, or `null` when focus is not on a text field. When the page moves the focus while
+the text goes in, the rest is not typed and the error says how much was; one-time code boxes are
+followed from box to box (`acrossFields` says how many fields took the text), and `note` says what
+could not be confirmed, or that the field does not show the text as it was typed. With `clear`,
+`submit` does not press Enter while the page has put text back in the field beside the new one. A
+target that typed text does not fill (a date, color, range, file, checkbox or `<select>`, for
+example) is refused before the click, and the error says what to use instead.
 
 Screenshots are in CSS pixels, the same units as click coordinates, also on HiDPI screens
 (`hiDpi: true` gives device pixels). A viewport capture of a pinch-zoomed page is left as it is,
 so the zoom is not reset, and its `scale` says how to convert. `browser_evaluate` awaits a returned Promise, so an async
 IIFE returns its value.
+
+A tool result over 8 MB is not returned, since it could end the agent's session: the agent gets
+`RESULT_TOO_LARGE`, which tells it to check what the call already did and to ask for less.
 
 ### Repro reports
 
@@ -269,15 +292,18 @@ make a repro report for QC"*. It calls `browser_report` as it goes:
    styles are only counted) and takes a screenshot when the step ends. Inside `browser_run`,
    scripts mark steps with `step(title, { how })`.
 3. `note` on the key requests, by `requestId`: what the API does, and fields compared as
-   expected vs actual.
+   expected vs actual. A `note` with a `target` points at an element of the page: the report gets
+   a picture with a box around it, the rest dimmed and the note beside it.
 4. `export` writes `report.md`, `report.json` and one PNG per step to
-   `~/.overtake/reports/<time>-<title>/` (or a folder you choose).
+   `~/.overtake/reports/<time>-<title>/` (or a folder you choose). A picture with a box is a file
+   of its own (`step-2-mark-1.png`); the original is kept next to it.
 
 The report keeps facts and claims apart. Requests, statuses, timings and screenshots come from
 Overtake's capture; the agent refers to requests by id and never types them. The step text, API
 notes, expected values and the likely cause are labelled as the agent's, and the cause is shown
 as a hypothesis for a developer to confirm. Each key request comes with its body and a cURL
-command, with a placeholder for the developer's own session cookies. Credentials are masked as
+command, with a placeholder for the developer's own session cookies. Requests made while you had
+control are left out, unless the agent notes one by its id. Credentials are masked as
 in `browser_network`, and long token-like values in compared fields are shortened. Page content
 in screenshots is not masked, so use a test account when the report will be shared.
 
@@ -290,16 +316,27 @@ To show the bug instead of describing it, the agent records the page with `brows
   (the input shield still works). Move your mouse over the page to show the dock for a moment,
   with a REC mark; the toolbar icon shows REC too. When the agent hands off to you, the dock
   shows as usual.
+- **Not while you have the page.** After a hand-off or when you take over, no frames are kept
+  until the agent gets control back; the recording then goes on. Stop, a release, another agent or
+  a lost connection ends it for good, with what it had so far. Each recorded tab has its own REC
+  mark, and a tab without one is not recorded.
 - **Two modes.** `live: true` (the default) keeps the agent's real cursor in the recording, without
   its label. `live: false` hides the cursor too and draws one, with click rings, from the
   recorded actions at export.
 - **Scrolling you can follow.** While recording, an action on an element out of view scrolls there
   in a short motion instead of a jump. `smoothScroll: false` turns it off, for bugs that depend
   on timing. Without a recording nothing changes.
+- **Phones too.** Under `browser_emulate` the recording is the device's screen, whole and at your
+  screen's density, not the browser window around it.
 - **Steps beside the page.** With a `browser_report` on the same tab, a column to the right shows
   the bug, the numbered steps with the current one marked, and that step's requests with their
-  status and what each API does. Nothing is drawn over the page. Without a report, the column
-  lists the agent's actions. `sidebar: false` at export leaves the page alone.
+  status and what each API does. Without a report, the column lists the agent's actions.
+- **A box on what matters.** A `note` with a `target` (see [Repro reports](#repro-reports)) puts a
+  box around that element and dims the rest of the page, for up to 4 seconds: it ends earlier when
+  the step ends, the page scrolls or navigates, or the agent acts elsewhere. For an element in a
+  frame it also ends when a frame navigates. The note itself is highlighted in the column. Nothing
+  else is drawn over the page, and the frames are recorded without the box; it is added at export.
+- **The page alone.** `sidebar: false` at export leaves out the column and the boxes.
 - **Export.** `html` (the default) writes `recording.html`, a player with the steps beside the
   video, a scrubber with step marks, speeds, a "skip idle time" switch that shortens long waits,
   and a button that saves a WebM. It needs nothing installed. `mp4` and `gif` need
@@ -307,9 +344,10 @@ To show the bug instead of describing it, the agent records the page with `brows
   `FFMPEG_MISSING` and asks you first. Video frames are rendered by the same player in a headless
   Chrome with a temporary profile.
 
-Recordings are kept for 7 days in `~/.overtake/recordings/` (owner-only files) and stop by
-themselves after 5 minutes (up to 15) or 400 MB. As with screenshots, page content in the frames
-is not masked.
+Recordings are kept for 7 days in `~/.overtake/recordings/` (owner-only files; older ones are
+deleted when the agent's server starts and with each new recording) and stop by themselves after
+5 minutes (up to 15) or 400 MB. As with screenshots, page content in the frames is not masked.
+What the agent types or presses into a password or code field is listed without its value.
 
 ### Side panel
 
@@ -399,7 +437,8 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   for the same folder (such as `/System/Volumes/Data/Users/...` on macOS) is held to the same
   rule. `browser_navigate`, `browser_tabs` new, `spaces_create` and raw `Page.navigate` refuse
   `file:` URLs (and `view-source:` of them): a local file opened as a page can open any other
-  file, so serve a local folder over http instead. To allow a project that lives under a
+  file, so serve a local folder over http instead. They refuse `javascript:` URLs too; use
+  `browser_evaluate`. To allow a project that lives under a
   dot-folder, or writes into one, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
   separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state folder
   stays protected even then.
@@ -420,7 +459,12 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   when a tab starts a trace, so a wider trace could hold other tabs' addresses.
 - **Secrets masked in network results.** `browser_network`, `browser_events` and raw
   `browser_cdp` results mask auth headers, cookie values, and token, password and API-key
-  fields in URLs and bodies before they reach the agent.
+  fields in URLs and bodies before they reach the agent. In bodies it knows JSON (also cut, or
+  inside other text), form data, XML, and `name=value` lines of plain text. This goes by the names
+  of the fields: a secret under another name or in another format is not recognized.
+- **Network and console go on while you have control.** `browser_network` and `browser_console`
+  also hold what the page did in that time, so the agent can see how a sign-in ended. Those
+  requests are masked like all others and marked `whileUserHadControl`.
 - **`browser_evaluate` is not filtered.** It runs JavaScript with the page's own access, so it
   can read anything the page can (including non-HttpOnly cookies and local storage). Output
   filtering cannot make that safe; use the isolated profile for sites you do not trust.
@@ -560,6 +604,8 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   drags there work.
 - A cross-site iframe inside another cross-site iframe is not searched by selectors or followed
   by snapshots.
+- Gestures sent with `browser_cdp` are kept short, so that none goes on after you take over: scrolls
+  and pinches run at least as fast as needed to end in about 0.3 s, and a tap holds for 500 ms at most.
 - Input permits are scoped to the destination document, including for cross-origin frames. If
   Chrome cannot identify or reach the document in time, the input step fails. Pointer input
   through iframes with 3D or perspective transforms is unsupported.
@@ -574,6 +620,9 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   reclaim an eligible Space when it reconnects; a new process, even with the same agent name,
   needs a human assignment in the overview. A prior takeover, pause or stop also needs human
   assignment.
+- A take-over or a pause holds for every agent, also after its own agent released the Space, was
+  restarted or lost the connection. If that agent is gone, press Give back: the Space is then free
+  for any agent to claim. Or assign an agent in the overview's details.
 - A service worker restart or an extension reload also hands every Space back to you: the agent
   gets `NOT_OWNER` and must call `space_claim` again. Reports and recordings in progress end
   whenever the browser connection is lost, including on a service worker restart.
@@ -596,6 +645,11 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   sign-in prompt, a warning that a submitted password appeared in a data breach). The agent then
   gets `INPUT_BLOCKED` instead of a click or a typed character that did nothing, and hands off so
   you close the dialog.
+- While a page shows a JavaScript dialog (`alert`, `confirm`, `prompt`, "Leave site?"), it answers
+  nothing else. The agent gets the dialog in the click's result, or `DIALOG_OPEN`, and answers it with
+  `browser_dialog`. Input the dialog cut short is not finished afterwards. After Stop, or anything
+  else that ends the debugger session, only you can answer a dialog that is still open. A dialog that was open
+  before the agent's first command on the tab is not seen.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
 - macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)

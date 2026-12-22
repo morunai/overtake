@@ -1,5 +1,6 @@
 // The view's size is read again after a screenshot. A failure of that read keeps the image,
 // unless it is a hard stop or the one-time LOCAL_FILE notice: those reach the agent.
+// A screenshot with a box around an element reads the element's place again too.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
@@ -41,4 +42,50 @@ test('an ordinary failure of the check after a screenshot keeps the image', asyn
     const shot = await setup(err).screenshot(7, {});
     assert.equal(Buffer.from(shot.data!, 'base64').toString(), 'image', err.message);
   }
+});
+
+/** An engine whose element #el is at the next of `places` (the last one stays) each time its box is read. */
+function marking(places: number[][]) {
+  const shots: { x: number; y: number; w: number; h: number; scale: number; text: string }[] = [];
+  let read = -1; // the look at whether something covers the element comes first
+  const client = Object.assign(new EventEmitter(), {
+    async request(op: string, args: any) {
+      if (op === 'spaces.list') return { spaces: [{ spaceId: 1, tabs: [{ tabId: 7 }] }] };
+      if (op === 'screenshot') { shots.push(args.mark); return { data: 'cGFnZQ==', marked: 'Ym94' }; }
+      switch (args.method) {
+        case 'Page.getLayoutMetrics': return METRICS;
+        case 'Page.getFrameTree': return { frameTree: { frame: { id: 'main' } } };
+        case 'DOM.describeNode': return { node: { backendNodeId: 5, nodeName: 'BUTTON' } };
+        case 'DOM.getContentQuads': {
+          const [x, y, w, h] = places[Math.min(Math.max(read++, 0), places.length - 1)];
+          return { quads: [[x, y, x + w, y, x + w, y + h, x, y + h]] };
+        }
+        case 'Runtime.evaluate': return /devicePixelRatio/.test(args.params.expression) ? { result: { value: [1, 800, 600] } } : { result: { type: 'object', subtype: 'node', objectId: 'o1' } };
+        case 'Runtime.callFunctionOn': return { result: { value: null } };
+        default: return {};
+      }
+    },
+  });
+  return { engine: new Engine(client as unknown as BrokerClient), shots };
+}
+
+test('a marked screenshot is taken again until the element stayed where the box is', async () => {
+  const still = marking([[10, 20, 30, 40]]);
+  const r = await still.engine.markedShot(7, '#el', 'Here');
+  assert.deepEqual(still.shots, [{ x: 10, y: 20, w: 30, h: 40, text: 'Here', scale: 1 }]);
+  assert.deepEqual([r.box, r.data, r.marked], [{ x: 10, y: 20, w: 30, h: 40 }, 'cGFnZQ==', 'Ym94']);
+
+  const moved = marking([[10, 20, 30, 40], [10, 90, 30, 40]]);
+  assert.equal((await moved.engine.markedShot(7, '#el', 'Here')).box.y, 90);
+  assert.deepEqual(moved.shots.map((m) => m.y), [20, 90]);
+
+  const moving = marking(Array.from({ length: 30 }, (_, i) => [10, 20 + i * 5, 30, 40]));
+  await assert.rejects(moving.engine.markedShot(7, '#el', 'Here'), /keeps moving/);
+  assert.equal(moving.shots.length, 4);
+});
+
+test('coordinates and an element out of view cannot be marked', async () => {
+  await assert.rejects(marking([[0, 0, 1, 1]]).engine.markedShot(7, '10,20', 'Here'), /must be an element/);
+  await assert.rejects(marking([[-500, 20, 30, 40]]).engine.markedShot(7, '#el', 'Here'), /not in view/);
+  await assert.rejects(marking([[10, 20, 0, 0]]).engine.markedShot(7, '#el', 'Here'), /not in view/);
 });

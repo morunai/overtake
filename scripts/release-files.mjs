@@ -1,7 +1,8 @@
 // Builds the files of a release (docs/auto-update.md) from this checkout:
 //
 //   broker.mjs              the native host, one self-contained file
-//   mcp/server.mjs          the MCP server, with mcp/run-worker.mjs and mcp/recording-player.html
+//   mcp/server.mjs          what agent clients start: the launcher (mcp/launcher.ts)
+//   mcp/server-main.mjs     the MCP server behind it, with mcp/run-worker.mjs and mcp/recording-player.html
 //   extension/              the built extension
 //   bin/recover.mjs         the launcher's recovery script (the updater refreshes ~/.overtake/bin/recover.mjs from it)
 //   manifest.json           version, protocol range, SHA-256 of every other file
@@ -14,7 +15,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
-import { OVERTAKE_VERSION } from '../shared/version.ts';
+import { MIN_SESSION_VERSION, OVERTAKE_VERSION } from '../shared/version.ts';
 import { PROTOCOL_VERSION, MIN_PROTOCOL_VERSION } from '../shared/protocol.ts';
 import { MANIFEST_NAME, makeManifest } from '../bridge/release.ts';
 
@@ -48,13 +49,15 @@ export async function releaseFiles(root) {
   try {
     const gen = `Overtake ${OVERTAKE_VERSION}`;
     await build(nodeBundle(root, join(root, 'bridge', 'broker.ts'), join(dir, 'broker.mjs'), `${gen} broker`));
-    await build(nodeBundle(root, join(root, 'mcp', 'server.ts'), join(dir, 'mcp', 'server.mjs'), `${gen} MCP server`));
+    // Clients are registered with mcp/server.mjs, so that is the launcher's name.
+    await build(nodeBundle(root, join(root, 'mcp', 'launcher.ts'), join(dir, 'mcp', 'server.mjs'), `${gen} MCP launcher`));
+    await build(nodeBundle(root, join(root, 'mcp', 'server.ts'), join(dir, 'mcp', 'server-main.mjs'), `${gen} MCP server`));
     await build(nodeBundle(root, join(root, 'mcp', 'run-worker.ts'), join(dir, 'mcp', 'run-worker.mjs'), `${gen} browser_run worker`));
     execFileSync(process.execPath, [join(root, 'scripts', 'build.mjs'), '--out', join(dir, 'extension')], { stdio: 'ignore' });
     const files = walk(dir);
     files.set('bin/recover.mjs', readFileSync(join(root, 'bridge', 'recover.mjs')));
     files.set('mcp/recording-player.html', readFileSync(join(root, 'mcp', 'recording-player.html')));
-    const manifest = makeManifest(OVERTAKE_VERSION, { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION }, files);
+    const manifest = makeManifest(OVERTAKE_VERSION, { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION }, files, MIN_SESSION_VERSION);
     files.set(MANIFEST_NAME, Buffer.from(JSON.stringify(manifest, null, 1) + '\n'));
     return { version: OVERTAKE_VERSION, files };
   } finally {

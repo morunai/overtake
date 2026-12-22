@@ -6,8 +6,8 @@ import { Engine } from '../../mcp/engine.ts';
 import { OvertakeError } from '../../shared/protocol.ts';
 
 /** A page behind a fake broker. idle: what the watcher answers each time it is asked (ms since
- *  the last scroll event, -1 for none seen); 'hang' never answers. */
-function rig(opts: { idle?: (asked: number) => number | 'hang'; watcher?: 'none' | 'user-in-control'; input?: 'fails' } = {}) {
+ *  the last scroll event, -1 for none seen); 'hang' never answers. moved: what it says scrolled. */
+function rig(opts: { idle?: (asked: number) => number | 'hang'; moved?: unknown; watcher?: 'none' | 'user-in-control'; input?: 'fails' } = {}) {
   const log: string[] = [];
   let asked = 0;
   const client = Object.assign(new EventEmitter(), {
@@ -38,7 +38,7 @@ function rig(opts: { idle?: (asked: number) => number | 'hang'; watcher?: 'none'
           log.push('idle');
           const v = (opts.idle ?? (() => 100))(++asked);
           if (v === 'hang') return new Promise(() => {});
-          return { result: { value: v } };
+          return { result: { value: { idle: v, moved: v < 0 ? null : opts.moved ?? 'page' } } };
         }
         default: assert.fail(`Unexpected CDP method ${args.method}`);
       }
@@ -51,7 +51,8 @@ const timed = async <T>(p: Promise<T>) => { const t0 = performance.now(); const 
 test('scroll returns as soon as the page has been still for 60 ms', async () => {
   const { engine, log } = rig({ idle: (n) => (n < 3 ? 10 : 70) });
   const r = await timed(engine.scroll(2, { dy: 300 }));
-  assert.equal(r.value.scroll.y, 300);
+  assert.equal(r.value.scroll?.y, 300);
+  assert.equal(r.value.moved, 'page');
   assert.ok(r.ms < 200, `took ${Math.round(r.ms)} ms`);
   assert.equal(log.filter((x) => x === 'idle').length, 3, 'asked until it was still');
   assert.ok(log.indexOf('watch') < log.indexOf('input'), 'the watcher is there before the wheel input');
@@ -62,6 +63,7 @@ test('scroll waits the full 250 ms when the top document saw no scroll event', a
   // The wheel scrolled inside an iframe, or nothing could scroll: as before the change.
   const { engine } = rig({ idle: () => -1 });
   const r = await timed(engine.scroll(2, { dy: 300 }));
+  assert.match(String(r.value.moved), /^nothing seen/);
   assert.ok(r.ms >= 240 && r.ms < 450, `took ${Math.round(r.ms)} ms`);
 });
 
@@ -69,13 +71,28 @@ test('scroll keeps to 250 ms when the page does not answer', async () => {
   const { engine, log } = rig({ idle: () => 'hang' });
   const r = await timed(engine.scroll(2, { dy: 300 }));
   assert.ok(r.ms >= 240 && r.ms < 450, `took ${Math.round(r.ms)} ms`);
+  assert.ok(!('moved' in r.value), 'and says nothing about what scrolled');
   assert.ok(log.includes('stop') && log.includes('release'));
+});
+
+test('an answer from before the page stopped answering is not reported', async () => {
+  const { engine } = rig({ idle: (n) => (n === 1 ? -1 : 'hang') });
+  const r = await timed(engine.scroll(2, { dy: 300 }));
+  assert.ok(r.ms < 450, `took ${Math.round(r.ms)} ms`);
+  assert.ok(!('moved' in r.value));
+});
+
+test('the element that scrolled is reported with its position, from the same answer', async () => {
+  const moved = { element: 'main#list', x: 0, y: 600, maxY: 3400 };
+  const { engine, log } = rig({ moved });
+  assert.deepEqual((await engine.scroll(2, { dy: 600 })).moved, moved);
+  assert.deepEqual(log.filter((x) => x === 'position' || x === 'idle'), ['idle', 'position'], 'no further question to the page');
 });
 
 test('scroll still works, with the old fixed wait, when the watcher cannot be installed', async () => {
   const { engine, log } = rig({ watcher: 'none' });
   const r = await timed(engine.scroll(2, { dy: 300 }));
-  assert.equal(r.value.scroll.y, 300);
+  assert.equal(r.value.scroll?.y, 300);
   assert.ok(r.ms >= 240, `took ${Math.round(r.ms)} ms`);
   assert.ok(!log.includes('idle'));
 });

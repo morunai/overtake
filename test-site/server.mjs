@@ -83,6 +83,11 @@ export function startTestServer(p = port, { sitePort = p } = {}) {
       res.end(JSON.stringify({ message: 'hello from api', query: Object.fromEntries(url.searchParams) }));
       return;
     }
+    if (url.pathname === '/api/echo-header') {
+      res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
+      res.end(String(req.headers['x-from-agent'] ?? ''));
+      return;
+    }
     if (url.pathname === '/api/auth-required') {
       // HTTP authentication: Chrome answers with its sign-in dialog over the tab.
       res.writeHead(401, { 'content-type': 'text/plain', 'www-authenticate': 'Basic realm="Overtake test"' });
@@ -109,6 +114,12 @@ export function startTestServer(p = port, { sitePort = p } = {}) {
       // that redirects after its own load (auth checks, client routing).
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end(`<!doctype html><title>Loading</title><p>Loading...</p><script>setTimeout(() => location.replace('/?from=late'), 400)</script>`);
+      return;
+    }
+    if (url.pathname === '/moved') {
+      // The server answers with another address.
+      res.writeHead(302, { location: '/?from=moved' });
+      res.end();
       return;
     }
     if (url.pathname === '/api/session') {

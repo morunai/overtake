@@ -31,6 +31,9 @@
   <input type="submit" id="upload" value="Upload">
   <select id="layout"><option>List</option><option>Grid</option></select>
   <input id="search" placeholder="Search">
+  <input id="code" placeholder="Code">
+  <button id="save-late">Save late</button>
+  <button id="save-ask">Save and ask</button>
   <div id="handle" style="display:inline-block; padding:8px; border:1px solid">Drag me</div>
   <div id="dropzone" style="display:inline-block; padding:8px 40px; border:1px dashed">Drop here</div>
   <color-picker></color-picker>
@@ -65,6 +68,14 @@
       byId('status').textContent = 'Published';
     });
     byId('timer').onclick = () => setTimeout(() => byId('after-timer').hidden = false, 50);
+    // A check that runs a moment after the typing.
+    byId('code').oninput = byId('timer').onclick;
+    byId('save-late').onclick = () => setTimeout(() => byId('status').textContent = 'Saved late', 1000);
+    // The text comes first, the dialog after it.
+    byId('save-ask').onclick = () => {
+      byId('status').textContent = 'Saved, one question';
+      setTimeout(() => byId('after-timer').hidden = false, 50);
+    };
     byId('fadein').onclick = () => byId('fade').style.opacity = 1;
     // Route changes from a select, typing and a drag.
     byId('layout').onchange = (e) => history.pushState({}, '', '?layout=' + e.target.value);

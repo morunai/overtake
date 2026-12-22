@@ -137,8 +137,7 @@ export class AgentField {
       }
       this.#wake();
     });
-    addEventListener('resize', () => this.#resize(), { passive: true });
-    this.#resize();
+    this.resize();
   }
 
   /** The DOM cursor (arrow + label) that follows the simulated position. */
@@ -200,7 +199,8 @@ export class AgentField {
     return Math.hypot(this.#target.x - this.#pos.x, this.#target.y - this.#pos.y) > 14;
   }
 
-  #resize() {
+  /** The size of the window changed. */
+  resize() {
     this.#dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.#w = innerWidth;
     this.#h = innerHeight;
