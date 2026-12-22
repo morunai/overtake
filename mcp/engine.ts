@@ -857,13 +857,21 @@ export class Engine {
     await this.ensureTab(tabId);
     if (generation !== this.#disconnectGeneration) throw new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'The browser disconnected while the screencast was starting.');
     // Chrome refuses a second start ("Screencast is already active"): other settings need a stop.
-    const running = this.#screencasts.has(tabId);
-    this.#screencasts.set(tabId, { ...params, everyNthFrame: 1 });
+    const running = this.#screencasts.get(tabId);
+    const next: Json = { ...params, everyNthFrame: 1 };
+    this.#screencasts.set(tabId, next);
     try {
       if (running) await this.cdp(tabId, 'Page.stopScreencast');
-      await this.cdp(tabId, 'Page.startScreencast', this.#screencasts.get(tabId));
+      // Ended while the stop was on its way: do not start another one.
+      if (this.#screencasts.get(tabId) !== next) return;
+      await this.cdp(tabId, 'Page.startScreencast', next);
     } catch (e) {
-      if (generation === this.#disconnectGeneration) this.#screencasts.delete(tabId);
+      // A refused restart (the person has control) can leave the old one running: keep it known,
+      // so that it is stopped at the end and before the next start.
+      if (generation === this.#disconnectGeneration && this.#screencasts.get(tabId) === next) {
+        if (running) this.#screencasts.set(tabId, running);
+        else this.#screencasts.delete(tabId);
+      }
       throw e;
     }
   }
