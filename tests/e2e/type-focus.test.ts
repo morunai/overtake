@@ -139,13 +139,53 @@ test('the page moves the focus between two characters: the rest is not typed, an
   }
 });
 
-test('a password field never takes over text that started in another kind of field', async () => {
+test('a timer that was due when the key came takes no text either, on a page that is busy', async () => {
+  // The third key arrives while a long task runs, with the timer already waiting behind it.
+  const page = await open(FORM);
+  const r = await heldAt(KEY, 3, () => type('#user', 'abcdef', { slowly: true }), () => h.eval(page, `setTimeout(() => {
+    setTimeout(() => document.getElementById('other').focus(), 5);
+    for (const end = performance.now() + 400; performance.now() < end;);
+  }); 1`));
+  await expect(page, r, { code: 'INPUT_INTERRUPTED', message: /of 6 characters.*textbox "Other"/, values: { other: '' } });
+  assert.match((await state(page)).values.user, /^abc?$/, r.message);
+});
+
+test('a field the page removes does not hand its text to one that only looks like it', async () => {
+  for (const [name, rows] of [['in another row', '<p><input></p><p><input id="second"></p>'], ['beside it', '<input><input id="second">'], ['with the same text', '<p><input></p><p><input id="second" value="abc"></p>']]) {
+    const page = await open(rows, `
+      const [first, second] = document.querySelectorAll('input');
+      second.removeAttribute('id'); first.className = 'first'; window.second = second; window.first = first;
+      let k = 0;
+      first.addEventListener('input', () => { if (++k === 3) setTimeout(() => { first.remove(); second.focus(); }, 5); });`);
+    const r = await type('.first', 'abcdefgh', { slowly: true });
+    const held = await h.eval(page, '[first.value, second.value]');
+    assert.equal(r.code, 'INPUT_INTERRUPTED', `${name}: ${JSON.stringify([r, held])}`);
+    assert.match(r.message, /3 of 8 characters/, name);
+    assert.deepEqual(held, ['abc', name === 'with the same text' ? 'abc' : ''], name);
+  }
+  // A new one, drawn somewhere else.
+  for (const value of ['', '1']) {
+    const page = await open('<p id="one"><input class="first"></p><p id="two"></p>', `
+      const first = document.querySelector('input');
+      let k = 0;
+      first.addEventListener('input', () => { if (++k === 3) setTimeout(() => { first.remove(); two.innerHTML = '<input value="${value}">'; two.firstChild.focus(); }, 5); });`);
+    const r = await type('.first', 'abcdefgh', { slowly: true });
+    assert.equal(r.code, 'INPUT_INTERRUPTED', r.message);
+    assert.equal(await h.eval(page, 'two.firstChild.value'), value);
+  }
+});
+
+test('a password field never takes over text that started in another kind of field, nor hands its own on', async () => {
   // Moved by the handler of the character itself, which a field that is not a password may follow.
   const page = await open(FORM, `at('user', 3, () => document.getElementById('pass').focus());`);
   await expect(page, await type('#user', 'abcdef', { slowly: true }), { code: 'INPUT_INTERRUPTED', message: /3 of 6 characters/, values: { user: 'abc', pass: '' } });
   // Moved by the key itself: the page got that key, so the error does not say nothing happened.
   const keyed = await open(FORM, `document.getElementById('user').addEventListener('keydown', () => document.getElementById('pass').focus());`);
   await expect(keyed, await type('#user', 'abcdef', { slowly: true }), { code: 'INPUT_INTERRUPTED', message: /0 of 6 characters went into the field, 1 went to the page as key presses only/, values: { user: '', pass: '' } });
+  const secret = await open(FORM, `at('pass', 3, () => document.getElementById('other').focus());`);
+  const r = await type('#pass', 'secret12', { slowly: true });
+  await expect(secret, r, { code: 'INPUT_INTERRUPTED', message: /3 of 8 characters/, values: { pass: 'sec', other: '' } });
+  assert.ok(!/ret12/.test(r.message), r.message);
 });
 
 test('one-time code boxes: the text follows the page from box to box', async () => {
@@ -170,6 +210,13 @@ test('a field the page replaces at every key, and a code whose last box hands on
   let r = await type('#user', 'abcd', { slowly: true, submit: true });
   await expect(page, r, { code: undefined, values: { user: 'abcd' } });
   assert.equal(r.result!.acrossFields, undefined, 'one field, drawn anew');
+  // The clearing key makes the page draw it anew too.
+  for (const slowly of [true, false]) {
+    await h.eval(page, `document.getElementById('user').value = 'old'`);
+    r = await type('#user', 'abcd', { slowly, clear: true });
+    await expect(page, r, { code: undefined, values: { user: 'abcd' } });
+    assert.equal(r.result!.acrossFields, undefined, r.message);
+  }
   const form = await open('<form id="form"><input id="b0" maxlength="1"><input id="b1" maxlength="1"><button id="go">Go</button></form>', `
     const [form, b0, b1, go] = ['form', 'b0', 'b1', 'go'].map((id) => document.getElementById(id));
     form.addEventListener('submit', (e) => { e.preventDefault(); window.sent = (window.sent || 0) + 1; });
@@ -187,6 +234,24 @@ test('Enter does not go to what the page focused after the text', async () => {
   await expect(page, r, { code: 'INPUT_INTERRUPTED', message: /text was typed.*Enter was not pressed/s, values: { user: 'abc', other: '' } });
 });
 
+test('an Enter whose own handler moves the focus was pressed, and does what it does for a person', async () => {
+  for (const text of ['alice', '']) {
+    const page = await open('<form id="form"><input id="user" aria-label="User"><input id="pass" type="password" aria-label="Pass"><button>Go</button></form>', `
+      window.sent = window.entered = 0;
+      document.getElementById('form').addEventListener('submit', (e) => { e.preventDefault(); window.sent++; });
+      document.getElementById('user').addEventListener('keydown', (e) => { if (e.key === 'Enter') { window.entered++; document.getElementById('pass').focus(); } });`);
+    await expect(page, await type('#user', text, { submit: true }), { code: undefined, values: { user: text, pass: '' } });
+    assert.deepEqual(await h.eval(page, '[entered, sent]'), [1, 1], `text "${text}"`);
+  }
+  // Enter as part of the text: the page got it, and a field for one line takes no text from it.
+  for (const text of ['ab\n', '\n']) {
+    const page = await open('<input id="user">');
+    const r = await type('#user', text, { slowly: true });
+    await expect(page, r, { code: undefined, values: { user: text.trim() } });
+    assert.equal(r.result!.note, undefined, r.message);
+  }
+});
+
 test('text that the field refuses is not a success', async () => {
   for (const slowly of [false, true]) {
     for (const html of ['<input id="user" readonly value="fixed">', '<input id="user" type="number" value="7">']) {
@@ -200,6 +265,13 @@ test('text that the field refuses is not a success', async () => {
   const r = await type('#user', 'abcde', { slowly: true });
   await expect(page, r, { code: undefined, values: { user: 'abc' } });
   assert.match(r.result!.note, /2 of 5 characters/, r.message);
+  // The field took it, and does not show it: the page put the old value back, or the text was cut.
+  const digits = await open('<input id="user" value="12"><input id="one" maxlength="1">', `document.getElementById('user').addEventListener('input', (e) => { if (/\\D/.test(e.target.value)) e.target.value = '12'; });`);
+  for (const [target, text, value] of [['#user', 'abc', '12'], ['#one', '123456', '1']]) {
+    const put = await type(target, text);
+    await expect(digits, put, { code: undefined, values: { [target.slice(1)]: value } });
+    assert.match(put.result!.note, /does not show the text as it was typed/, put.message);
+  }
 });
 
 test('clear: nothing is typed or submitted when the old text did not go', async () => {
@@ -232,6 +304,20 @@ test('clear: a handler that drops the selection does not leave the old text in p
   }
 });
 
+test('clear: a key handler that drops the selection does not leave the old text in place either', async () => {
+  for (const at of [3, 0]) {
+    const page = await open('<input id="user" value="old">', `document.getElementById('user').addEventListener('keydown', (e) => e.target.setSelectionRange(${at}, ${at}));`);
+    await expect(page, await type('#user', 'new', { clear: true }), { code: undefined, values: { user: 'new' } });
+  }
+  // Dropped at the very last moment: the Backspace deletes one character, and that is no clear.
+  const page = await open('<input id="user" value="old">', `document.getElementById('user').addEventListener('beforeinput', (e) => { if (e.inputType.startsWith('delete')) e.target.setSelectionRange(3, 3); });`);
+  await expect(page, await type('#user', 'new', { clear: true, submit: true }), { code: 'INPUT_INTERRUPTED', message: /could not confirm that .* was cleared/, values: { user: 'ol' } });
+  assert.ok(!(await state(page)).seen.some(([e]) => /Enter/.test(e)), 'no Enter');
+  // A field that is never empty is cleared all the same.
+  const zero = await open('<input id="user" value="0">', `document.getElementById('user').addEventListener('input', (e) => { e.target.value = String(Number(e.target.value) || 0); });`);
+  await expect(zero, await type('#user', '5', { clear: true }), { code: undefined, values: { user: '5' } });
+});
+
 test('clear: a take-over during it ends the input, and what the person types stays', async () => {
   const page = await open(FORM, `document.getElementById('user').value = 'old';`);
   const r = await heldAt(`method === 'Input.setIgnoreInputEvents' && params.ignore === false && globalThis.pressed`, 1, async () => {
@@ -250,10 +336,27 @@ test('clear: a take-over during it ends the input, and what the person types sta
   }
 });
 
-test('Chrome stalls while it opens the gate: the step is made ready again, and typed once', async () => {
-  for (const [slowly, match] of [[false, 1], [true, 1]] as const) {
-    const page = await open(FORM);
-    const r = await heldAt(`method === 'Input.setIgnoreInputEvents' && params.ignore === false`, match, () => type('#user', 'abc', { slowly }), () => sleep(1700));
-    await expect(page, r, { code: undefined, values: { user: 'abc' } });
+test('Chrome stalls while it opens the gate for a typing step: it is made ready again, and typed once', async () => {
+  for (const more of [{}, { slowly: true }, { clear: true }]) {
+    const page = await open(FORM, `document.getElementById('user').value = ${JSON.stringify('clear' in more ? 'old' : '')};`);
+    try {
+      // After the click's release the gate opens once for the end of that burst, then for the first typing step.
+      const r = await heldAt(`globalThis.gateLog?.length && method === 'Input.setIgnoreInputEvents' && params.ignore === false`, 2, async () => {
+        await h.eval(sw, `(() => { const send = chrome.debugger.sendCommand; globalThis.gateLog = []; chrome.debugger.sendCommand = (...a) => {
+          const what = a[1] === 'Input.setIgnoreInputEvents' ? (a[2].ignore ? 'close' : 'open') : a[1] === 'Input.insertText' || a[1] === 'Input.dispatchKeyEvent' ? 'type' : a[2]?.type === 'mouseReleased' ? 'release' : '';
+          if (what && (gateLog.length || what === 'release')) gateLog.push(what);
+          return send.apply(chrome.debugger, a);
+        }; })()`);
+        return type('#user', 'abc', more);
+      }, () => sleep(1700));
+      await expect(page, r, { code: undefined, values: { user: 'abc' } });
+      // The stalled opening is closed again with nothing sent, and the next one lets the step out.
+      const log = await h.eval<string[]>(sw, 'gateLog');
+      assert.match(log.join(' '), /^release close open close open close open type close /, JSON.stringify(log));
+      const keys = (await state(page)).seen.filter(([e]) => /^keydown /.test(e)).map(([e, count]) => `${e} ${count}`);
+      assert.deepEqual(keys, 'slowly' in more ? Array(3).fill('keydown user 1') : 'clear' in more ? ['keydown user Backspace 1'] : [], 'each key once');
+    } finally {
+      await h.eval(sw, 'delete globalThis.gateLog');
+    }
   }
 });

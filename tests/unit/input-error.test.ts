@@ -80,6 +80,12 @@ test('typing that stopped: ELEMENT_NOT_ACTIONABLE only when nothing went in', ()
   }
   assert.match(fail('moved', { landed: 3, fields: 1 }).message, /^3 of 9 characters went into the field, then the page moved the focus/);
   assert.match(fail('moved', { landed: 9, fields: 1 }).message, /^The text was typed, but then .* so Enter was not pressed/);
+  // "The text was typed" only when the field took all of it.
+  for (const problem of ['moved', 'enter'] as const) {
+    assert.match(fail(problem, { landed: 7, refused: 2, fields: 1 }).message, /^7 of 9 characters went into the field, 2 were not taken, but /);
+    assert.match(fail(problem, { unknown: 9 }).message, /for 9 it is not known, but /);
+    for (const typed of [{ unknown: 1 }, { handled: 1 }, { refused: 1 }]) assert.doesNotMatch(fail(problem, typed, { slowly: false, chars: 1 }).message, /was typed/);
+  }
 });
 
 test('a finished browser_type says what it cannot vouch for, unless the field shows the text', () => {
@@ -88,4 +94,9 @@ test('a finished browser_type says what it cannot vouch for, unless the field sh
   assert.equal(typingNote({ ...typed, refused: 0, handled: 5 }, 'abcde', 'abcde'), undefined);
   assert.match(typingNote({ ...typed, landed: 0, refused: 0, unknown: 1 }, 'abcde', '(password, 5 chars)')!, /Whether the text went in is not known/);
   assert.equal(typingNote({ ...typed, refused: 0 }, 'abc', '(password, 3 chars)'), undefined);
+  // Everything landed: the note is about a field that shows something else, however it formats the text.
+  const all = { ...typed, refused: 0 };
+  for (const value of ['12', '', 'ab']) assert.match(typingNote(all, 'abc', value, true)!, /does not show the text as it was typed/, value);
+  for (const [text, value] of [['5551234', '555-1234'], ['1.50', '$ 1.50'], ['ab c', 'AB-C'], ['\n', '']]) assert.equal(typingNote(all, text, value, true), undefined, text);
+  assert.equal(typingNote(all, 'abc', '12'), undefined, 'a value that cannot be compared');
 });
