@@ -175,6 +175,8 @@ export class TypingGuard {
       const submits = step.kind === 'submit' && this.#move.typed > 0 && isField(from) && !!from.form
         && (now instanceof HTMLButtonElement || isInput(now)) && now.form === from.form && (now.type === 'submit' || now.type === 'image');
       if (!submits && !mayFollow(facts, to, { ...this.#move, gone: !from.isConnected })) return false;
+      // A copy the page put in the field's place is no other field.
+      if (!from.isConnected && to.identity === facts.identity && this.#took.has(from)) this.#took.add(now);
     }
     this.#bind(now);
     return true;
@@ -236,7 +238,7 @@ export class TypingGuard {
   #count(entered: boolean) {
     this.#move = { typed: this.#move.typed + 1, entered, handling: false };
     const field = this.#receiver!;
-    if (this.#bound && !this.#took.has(field)) {
+    if (this.#seen?.step.kind === 'text' && isText(field) && !this.#took.has(field)) {
       this.#took.add(field);
       this.#fields++;
     }

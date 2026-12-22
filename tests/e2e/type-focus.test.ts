@@ -162,6 +162,25 @@ test('one-time code boxes: the text follows the page from box to box', async () 
   }
 });
 
+test('a field the page replaces at every key, and a code whose last box hands on to the submit button', async () => {
+  const page = await open('<div id="w"><input id="user" name="q"></div>', `
+    const w = document.getElementById('w');
+    const redraw = (e) => { const { value } = e.target; w.innerHTML = '<input id="user" name="q">'; const next = w.firstChild; next.value = value; next.addEventListener('input', redraw); next.focus(); };
+    document.getElementById('user').addEventListener('input', redraw);`);
+  let r = await type('#user', 'abcd', { slowly: true, submit: true });
+  await expect(page, r, { code: undefined, values: { user: 'abcd' } });
+  assert.equal(r.result!.acrossFields, undefined, 'one field, drawn anew');
+  const form = await open('<form id="form"><input id="b0" maxlength="1"><input id="b1" maxlength="1"><button id="go">Go</button></form>', `
+    const [form, b0, b1, go] = ['form', 'b0', 'b1', 'go'].map((id) => document.getElementById(id));
+    form.addEventListener('submit', (e) => { e.preventDefault(); window.sent = (window.sent || 0) + 1; });
+    b0.addEventListener('input', () => b1.focus());
+    b1.addEventListener('input', () => setTimeout(() => go.focus()));`);
+  r = await type('#b0', '42', { slowly: true, submit: true });
+  await expect(form, r, { code: undefined, values: { b0: '4', b1: '2' } });
+  assert.equal(r.result!.acrossFields, 2, r.message);
+  assert.equal(await h.eval(form, 'window.sent'), 1, 'Enter on the submit button sent the form once');
+});
+
 test('Enter does not go to what the page focused after the text', async () => {
   const page = await open(FORM, `at('user', 3, () => setTimeout(() => document.getElementById('del').focus())); document.getElementById('del').addEventListener('click', () => { document.getElementById('other').value = 'deleted'; });`);
   const r = await type('#user', 'abc', { slowly: true, submit: true });
