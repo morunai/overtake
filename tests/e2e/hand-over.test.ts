@@ -53,6 +53,20 @@ async function open(owner: 'raw' | 'mcp' = 'raw') {
   await h.eval(page, `${RECORD}; ${BUTTON}`);
   return { raw, spaceId: made.spaceId, tabId, page, cdp: <T = any>(method: string, params: object = {}) => raw.request<T>('cdp', { tabId, method, params }) };
 }
+/** Adds a cross-site iframe to the page, over its button with `over`: the harness's session on it. */
+async function addFrame(page: string, over = false) {
+  const mark = `inner-${n}`;
+  await h.eval(page, `document.body.insertAdjacentHTML('beforeend', '<iframe src="${REMOTE_SITE}/?${mark}" style="position:fixed;left:${over ? 100 : 600}px;top:200px;width:300px;height:200px"></iframe>')`);
+  let frame = '';
+  await until('the frame', async () => {
+    const { targetInfos } = await h.browser.send<{ targetInfos: { targetId: string; url: string }[] }>('Target.getTargets');
+    const target = targetInfos.find((t) => t.url.includes(mark));
+    if (target) ({ sessionId: frame } = await h.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId: target.targetId, flatten: true }));
+    return frame;
+  });
+  await until('the frame to load', () => h.eval(frame, `document.readyState === 'complete'`));
+  return frame;
+}
 const seen = (page: string, type: string) => h.eval<number>(page, `window.seen.filter((t) => t === '${type}').length`);
 async function until(what: string, ok: () => Promise<unknown>, ms = 5000) {
   const end = Date.now() + ms;
@@ -201,12 +215,18 @@ for (const how of ['takeover', 'stop', 'handoff', 'disconnect']) {
   });
 }
 
-for (const pressed of [false, true]) {
-  test(`after a take-over the agent's press is let go${pressed ? ", but not once the person pressed the button: their own press goes on" : ''}`, async () => {
+for (const [name, pressed, busy] of [
+  ['', false, false],
+  [', also while a cross-site frame is busy', false, true],
+  [', but not once the person pressed the button: their own press goes on', true, false],
+] as const) {
+  test(`after a take-over the agent's press is let go${name}`, async () => {
     const { raw, spaceId, tabId, page } = await open();
+    const frame = busy ? await addFrame(page) : '';
     await hook(tabId, `const r = await go(); if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') await new Promise((f) => { globalThis.answerPress = f; }); return r;`);
     const click = outcome(raw.request('input.batch', { tabId, steps: ['mousePressed', 'mouseReleased'].map((type) => ({ method: 'Input.dispatchMouseEvent', params: { type, ...AT, button: 'left', clickCount: 1 } })) }));
     await until('the press', () => h.eval(sw, `typeof globalThis.answerPress === 'function'`));
+    if (busy) await h.eval(frame, `setTimeout(() => { const end = Date.now() + 2500; while (Date.now() < end); })`);
     await h.humanAction(ext, 'takeover', spaceId);
     const mouse = (type: string) => h.browser.send('Input.dispatchMouseEvent', { type, ...AT, button: 'left', clickCount: 1 }, page);
     if (pressed) await mouse('mousePressed');
@@ -234,6 +254,51 @@ for (const action of ['takeover', 'stop']) {
   });
 }
 
+for (const action of ['takeover', 'stop', 'handoff']) {
+  test(`a navigation that a click of the agent began ${action === 'handoff' ? 'goes on after a hand-off' : `ends with the agent (${action})`}`, async () => {
+    const { raw, spaceId, tabId, page } = await open();
+    await h.eval(page, `document.getElementById('b').onclick = () => location.assign('/api/data?delay=1500')`);
+    await raw.request('input.batch', { tabId, steps: ['mousePressed', 'mouseReleased'].map((type) => ({ method: 'Input.dispatchMouseEvent', params: { type, ...AT, button: 'left', clickCount: 1 } })) });
+    await sleep(200); // the page answers nothing while it waits for the other one
+    if (action === 'handoff') await raw.request('space.handoff', { spaceId, reason: 'Sign in' });
+    else await h.humanAction(ext, action, spaceId);
+    await sleep(2500);
+    assert.match(await h.eval(page, 'location.href'), action === 'handoff' ? /api\/data/ : /hand-over-/);
+  });
+}
+
+test('a navigation that begins in the same moment as the take-over is stopped too', async () => {
+  const { spaceId, tabId, page, cdp } = await open();
+  await cdp('Runtime.evaluate', { expression: '1' });
+  // Sent with what gives the page to the person, so the worker hears of it only afterwards.
+  await hook(tabId, `if (method === 'Page.setInterceptFileChooserDialog') void send.call(chrome.debugger, target, 'Runtime.evaluate', { expression: "location.assign('/api/data?delay=1500')" }); return go();`);
+  await h.humanAction(ext, 'takeover', spaceId);
+  await sleep(2500);
+  assert.match(await h.eval(page, 'location.href'), /hand-over-/);
+});
+
+for (const [name, step] of [
+  ['a navigation Chrome refused', async (cdp) => assert.ok((await outcome(cdp('Page.navigate', { url: 'http://exa mple.invalid:99999/' }))).error)],
+  ['a step in the history inside the document', async (cdp, page) => {
+    await h.eval(page, `history.pushState({}, '', location.search + '&step')`);
+    const { currentIndex, entries } = await cdp('Page.getNavigationHistory');
+    await cdp('Page.navigateToHistoryEntry', { entryId: entries[currentIndex - 1].id });
+    await until('the step', () => h.eval(page, `!location.search.endsWith('step')`));
+  }],
+] as [string, (cdp: Awaited<ReturnType<typeof open>>['cdp'], page: string) => Promise<unknown>][]) {
+  test(`${name} leaves nothing to stop: the page's own requests go on after a take-over`, async () => {
+    const { spaceId, tabId, page, cdp } = await open();
+    await step(cdp, page);
+    await hook(tabId);
+    await h.eval(page, `fetch('/api/data?delay=1000').then((r) => r.text()).then(() => { window.got = 'data'; }, (e) => { window.got = String(e); }); void 0`);
+    await sleep(200);
+    await h.humanAction(ext, 'takeover', spaceId);
+    await until('the answer to the page', () => h.eval(page, '!!window.got'));
+    assert.equal(await h.eval(page, 'window.got'), 'data');
+    assert.ok(!(await h.eval<string[]>(sw, 'sent')).includes('Page.stopLoading'));
+  });
+}
+
 test('a page that already came up goes on loading after a take-over', async () => {
   const { spaceId, page, cdp } = await open();
   await cdp('Page.navigate', { url: `${SITE}/?came-up-${n}` });
@@ -242,10 +307,12 @@ test('a page that already came up goes on loading after a take-over', async () =
   await until('the stylesheet', () => h.eval(page, 'window.styled === true'));
 });
 
-test('a dialog that outlives the debugger session is reported at once, and is over when the person answers it', async () => {
+for (const inFrame of [false, true]) test(`a dialog${inFrame ? ' of a cross-site frame' : ''} that outlives the debugger session is reported at once, and is over when the person answers it`, async () => {
   const { spaceId, tabId, page } = await open('mcp');
-  await h.eval(page, `document.getElementById('b').onclick = () => { window.answer = confirm('Delete it?'); }`);
-  assert.ok((await A.call('browser_click', { tabId, target: '#b' })).dialog);
+  const asker = inFrame ? await addFrame(page, true) : page;
+  if (inFrame) await h.eval(asker, `document.body.innerHTML = '<button id="ask" style="position:fixed;inset:0">Ask</button>'`);
+  await h.eval(asker, `document.querySelector('#ask, #b').onclick = () => { window.answer = confirm('Delete it?'); }`);
+  assert.match(JSON.stringify(await A.call('browser_click', { tabId, target: inFrame ? '#ask' : '#b' })), /Delete it/);
   await h.humanAction(ext, 'stop', spaceId);
   await A.call('space_claim', { spaceId });
   const at = Date.now();
@@ -255,7 +322,8 @@ test('a dialog that outlives the debugger session is reported at once, and is ov
   }
   assert.ok(Date.now() - at < 10_000, `answered after ${Date.now() - at} ms`);
   await h.browser.send('Page.handleJavaScriptDialog', { accept: true }, page);
-  assert.equal((await A.call('browser_evaluate', { tabId, expression: 'window.answer' })).value, true);
+  await until('the answer', () => h.eval(asker, 'window.answer === true'));
+  assert.equal((await A.call('browser_evaluate', { tabId, expression: '1' })).value, 1);
 });
 
 test('an agent can leave a page held by a dialog that outlived the debugger session', async () => {

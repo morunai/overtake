@@ -117,15 +117,9 @@ export function permitFor(step: InputStep, held: boolean): Permit {
     const touchType = p.type === 'mousePressed' ? 'touchStart' : p.type === 'mouseReleased' ? 'touchEnd' : p.type === 'mouseMoved' ? 'touchMove' : undefined;
     return { types: [...new Set([...eventTypes(MOUSE_TYPES, p.type), ...eventTypes(TOUCH_TYPES, touchType)])] };
   }
-  if (p.gestureSourceType === 'touch') {
-    if (step.method === 'Input.synthesizeTapGesture') {
-      return { types: [...new Set([...TOUCH_TYPES.touchStart, ...TOUCH_TYPES.touchEnd])], touch: true };
-    }
-    return { types: ['touchstart', 'touchmove', 'touchend', 'pointerdown', 'pointerup'], touch: true };
-  }
+  if (p.gestureSourceType === 'touch') return { types: ['touchstart', 'touchmove', 'touchend', 'pointerdown', 'pointerup'], touch: true };
   if (p.gestureSourceType !== undefined && p.gestureSourceType !== 'default' && p.gestureSourceType !== 'mouse') return { types: [] };
-  return step.method === 'Input.synthesizeTapGesture'
-    ? { types: [...MOUSE_TYPES.mousePressed, ...MOUSE_TYPES.mouseReleased] } : { types: ['wheel'] };
+  return { types: ['wheel'] };
 }
 
 function eventTypes(types: Record<string, string[]>, type: unknown): string[] {

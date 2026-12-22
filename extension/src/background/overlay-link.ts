@@ -167,6 +167,12 @@ export async function anyFrameSawInput(tabId: number, since: number, press = fal
   return seen.includes(true);
 }
 
+/** Whether any document of the tab gives no answer in time, such as one held by a dialog. */
+export async function anyFrameLate(tabId: number): Promise<boolean> {
+  const ids = await frameIds(tabId);
+  return (await Promise.all(ids.map((frameId) => askFrameOnce(tabId, { frameId }, { type: 'overtake:input-seen', since: 0 })))).includes('late');
+}
+
 export async function sendTopAcked(tabId: number, msg: OverlayMessage): Promise<boolean> {
   return await askFrame(tabId, { frameId: 0 }, msg) === 'ack';
 }

@@ -19,7 +19,7 @@ import { dialogOpenText, type PageDialog } from '../../../shared/page-dialog.ts'
 import { aheadOf, inputBlocked, mayFollowPage, mayHaveActed, mustReachPage } from './input-blocked.ts';
 import { scaledSize, type Size } from './scaled-size.ts';
 import { drawMark, readMark, type Mark } from './mark-image.ts';
-import { anyFrameSawInput, askFrameOnce, broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
+import { anyFrameLate, anyFrameSawInput, broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
 import { FOCUS_STATE_FN, HELD_FOCUS_STATES, IS_FOCUSED_FN } from '../../../shared/focus.ts';
@@ -452,6 +452,7 @@ attachNoticeListeners(handoffNotices);
 /** Commit a control transition: persist, update overlays, wake the executor, tell agents and UI. */
 function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; code: string; message: string } {
   const prevOwner = s.ctl.owner;
+  const agentHadPage = !humanHasPage(s);
   if ('agent' in ev && ev.type !== 'HUMAN_ASSIGN' && ev.type !== 'AGENT_DISCONNECTED' && s.reclaim && s.ctl.owner === ev.agent && !mayReclaim(s.reclaim, ev.agent, agents.get(ev.agent)?.reconnectProof)) {
     return { ok: false, code: ErrorCode.NOT_OWNER, message: 'This session cannot control the restored Space.' };
   }
@@ -474,7 +475,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
   if (r.changed || s.reclaim && ev.type === 'HUMAN_TAKEOVER') {
     if (prevOwner !== s.ctl.owner || !shieldActive(s.ctl)) {
       for (const tabId of s.tabs.keys()) forgetInputRoutes(tabId);
-      s.handedOverAt = Date.now();
+      if (agentHadPage) s.handedOverAt = Date.now();
     }
     s.activityAt = Date.now();
     persist();
@@ -718,10 +719,11 @@ function loseDialog(tabId: number) {
   if (dialog) openDialogs.set(tabId, { ...dialog, lost: true });
 }
 
-/** The dialog open in the tab. A lost one is over once the page answers again. */
+/** The dialog open in the tab. A lost one is over once every frame answers again: Chrome reports the
+ *  dialog of a cross-site frame on the tab too, and the top document goes on answering then. */
 async function openDialog(tabId: number): Promise<PageDialog | undefined> {
   const dialog = openDialogs.get(tabId);
-  if (!dialog?.lost || await askFrameOnce(tabId, { frameId: 0 }, { type: 'overtake:input-seen', since: 0 }) === 'late') return dialog;
+  if (!dialog?.lost || await anyFrameLate(tabId)) return dialog;
   if (openDialogs.get(tabId) === dialog) openDialogs.delete(tabId);
   return undefined;
 }
@@ -1386,12 +1388,13 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     if (pressed && ownsGate() && !heldByDialog && !openDialogs.has(tabId)) {
       const release: InputStep = { ...pressed, params: { ...pressed.params, type: 'mouseReleased', buttons: 0 } };
       await (async () => {
+        // Chrome has one mouse per page: once the human pressed it, the button is theirs to let go.
+        // Asked before the permit is made: a frame slow to answer would use up its short life.
+        if (humanHasPage(s) && await anyFrameSawInput(tabId, s.handedOverAt ?? 0, true)) return;
         // Use the press document even after the shield is lowered by a takeover.
         const route = await routing?.arm(locationFor(release), { types: ['pointerup', 'mouseup'], cleanup: true }, {
           sessionId: release.sessionId, captured: pressRoute,
         });
-        // Chrome has one mouse per page: once the human pressed it, the button is theirs to let go.
-        if (humanHasPage(s) && await anyFrameSawInput(tabId, s.handedOverAt ?? 0, true)) return;
         if (!ownsGate()) return;
         await setNativeIgnore(tabId, false);
         routing?.assertLive();
@@ -1643,7 +1646,13 @@ const agentClosingTabs = new Set<number>(); // tabs closed by the agent itself (
 // the agent; onLocalPage then stops it or takes the session off the tab.
 /** Local navigations started in each tab that have not committed or failed yet, by frame. */
 const localPending = new Map<number, Set<number>>();
-chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
+chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url, timeStamp }) => {
+  const s = spaceOfTab(tabId);
+  if (frameId === 0 && s?.tabs.get(tabId)?.managed) {
+    if (s.ctl.control === 'AGENT_CONTROL') agentNavigations.add(tabId);
+    // It began before the human got the page, or in the same moment: only the event is late.
+    else if (humanTookPage(s) && timeStamp < (s.handedOverAt ?? 0) + SAME_MOMENT_MS) stopNavigation(tabId);
+  }
   if (!isLocalUrl(url) || !spaceOfTab(tabId)) return;
   localPending.set(tabId, (localPending.get(tabId) ?? new Set()).add(frameId));
   dbg.markLocal(tabId, { url, phase: 'pending' });
@@ -1965,18 +1974,31 @@ function isSetting(method: string, sessionId: string | undefined) {
     || (!!sessionId && ['Runtime.enable', 'Network.enable', 'Page.enable'].includes(method));
 }
 
-/** Tabs where a navigation the agent asked for (LEAVE_PAGE) has not come up yet. */
+/** Managed tabs where a navigation that began while the agent had control, by a command, a click or
+ *  script, has not come up yet. Steps inside one document and refused URLs are none. */
 const agentNavigations = new Set<number>();
+/** A navigation this soon after the hand-over is still of what the agent did right before it. */
+const SAME_MOMENT_MS = 100;
+
+/** The human took the page from the agent, as against getting it by a hand-off or a disconnect. */
+function humanTookPage(s: Space) {
+  return s.ctl.control === 'STOPPED' || s.ctl.userReason === 'takeover';
+}
+
+function stopNavigation(tabId: number) {
+  if (dbg.isAttached(tabId)) void dbg.sendOwn(tabId, 'Page.stopLoading').catch(() => {});
+}
 
 /** The human has the page. Sent at once, whatever a burst, a detach or a lift still waits for:
- *  Chrome takes their input again, the page's file chooser opens for them, and a navigation the
- *  agent asked for does not replace the page under them. */
+ *  Chrome takes their input again, the page's file chooser opens for them, and when they took it, a
+ *  navigation of the agent does not replace the page under them. After a hand-off it goes on: it
+ *  may lead to the page the human is asked to act on. */
 function freeTabs(s: Space) {
   for (const tabId of s.tabs.keys()) {
+    if (agentNavigations.delete(tabId) && humanTookPage(s)) stopNavigation(tabId);
     if (!dbg.isAttached(tabId)) continue;
     const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) => void dbg.sendOwn(tabId, method, params, sessionId).catch(() => {});
     send('Input.setIgnoreInputEvents', { ignore: false });
-    if (agentNavigations.delete(tabId)) send('Page.stopLoading');
     for (const sid of [undefined, ...dbg.childSessions(tabId).map((c) => c.sessionId)]) send('Page.setInterceptFileChooserDialog', { enabled: false }, sid);
   }
 }
@@ -2276,7 +2298,6 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const url = args.url;
       if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'tabs.navigate only accepts http(s) URLs.');
       return gated(space, agentKey, 'navigating', async () => {
-        agentNavigations.add(tabId);
         await chrome.tabs.update(tabId, { url });
         return { navigating: true };
       }, { tabId });
@@ -2346,13 +2367,8 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent, deadline);
         // Before the tab's own: a frame that starts meanwhile gets no patterns.
         if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
-        const leaves = LEAVE_PAGE.has(method);
-        if (leaves) agentNavigations.add(tabId);
         const result = withoutLocalTitles(method, await dbg.send(tabId, method, sent, sessionId));
-        // Answered once the page came up, or did not. A reload or a step in the history is
-        // answered as it starts: their end is a webNavigation event.
-        if (method === 'Page.navigate') agentNavigations.delete(tabId);
-        if (leaves) ifHumanHasPage(); // the take-over stopped it, if it had not come up yet
+        if (LEAVE_PAGE.has(method) && humanTookPage(space)) ifHumanHasPage(); // that stopped it, if it had not come up yet
         if (!sessionId && method === 'Fetch.enable') framePatterns.set(tabId, (sent as { patterns?: unknown }).patterns ?? [{ urlPattern: '*' }]);
         return result;
       }, {

@@ -75,12 +75,16 @@ Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue
 - anything else: refuse (`USER_IN_CONTROL`, `NOT_OWNER`, `STOPPED`)
 
 The page is the human's at the moment of the transition. `freeTabs` sends, at once and without
-waiting for a burst, a capture or a detach, what gives it to them on every attached tab: native input
-on, file chooser interception off, and `Page.stopLoading` when a navigation the agent asked for has
-not committed yet (one that has goes on loading). The gate is never closed again while the human has
-the page, a burst from before the transition ends at its next check (a step's delay is cut into 50 ms
-parts for that) even if the agent gets control back meanwhile, and a command that was waiting for the
-debugger to attach is refused.
+waiting for a burst, a capture or a detach, what gives it to them on every attached tab: native
+input on, and file chooser interception off. When the human took it (take over, stop),
+`Page.stopLoading` also goes to a tab with a navigation that began while the agent had control, by a
+command, a click or script, and has not committed yet (`webNavigation.onBeforeNavigate`; a page that
+did commit goes on loading). After a hand-off or a disconnect such a navigation goes on: it may lead
+to the page the human is asked to act on. A tab without a debugger session is not stopped, and one
+the human started from the address bar while the agent had control cannot be told apart, so it is.
+The gate is never closed again while the human has the page, a burst from before the transition ends
+at its next check (a step's delay is cut into 50 ms parts for that) even if the agent gets control
+back meanwhile, and a command that was waiting for the debugger to attach is refused.
 
 Take over, hand-off, stop and disconnect also reject every queued command and lift
 agent request interception (`Fetch.disable` on the tab and on each of its cross-site iframe
@@ -159,12 +163,13 @@ with the count when something was, and the input's result only when Chrome had c
 `unconfirmed`, which says that Chrome had not answered for the last step. A take-over or a pause
 is reported before the dialog.
 
-A dialog outlives the debugger session that saw it open (Stop, a detach): Chrome does not dismiss it,
-a new session cannot answer it, and most commands get no reply until it is gone. So the extension
-keeps it, marked as lost, and goes on refusing commands with `DIALOG_OPEN`, `Page.handleJavaScriptDialog`
-included, saying that only the user can answer it. Before each refusal it asks the page: once the
-content script answers, or another document commits, the dialog is over. `browser_navigate` leaves
-such a page through the tabs API. An attach waits at most 5 s for the page.
+A dialog outlives the debugger session that saw it open (Stop, a detach): Chrome does not dismiss
+it, a new session cannot answer it, and most commands get no reply until it is gone. So the
+extension keeps it, marked as lost, and goes on refusing commands with `DIALOG_OPEN`,
+`Page.handleJavaScriptDialog` included, saying that only the user can answer it. Before each refusal
+it asks the page: once the content script of every frame answers (a dialog of a cross-site frame
+does not hold the top document), or another document commits, the dialog is over. `browser_navigate`
+leaves such a page through the tabs API. An attach waits at most 5 s for the page.
 
 ## Input gate
 
@@ -207,7 +212,8 @@ Two layers follow from that:
      and reopens native input. When an interrupted burst must release a pressed button,
      its cleanup permit allows the release events and shields against click activation at
      the release point even after Take over lowers the ordinary shield. It is not sent once the
-     human pressed the button themselves: it would end their press.
+     human pressed the button themselves: it would end their press. The worker asks the frames
+     that before it makes the cleanup permit, so that a busy one does not use up its life.
   5. A burst belongs to the top document it began in. When another one replaced it, only steps that
      end what an earlier one began (a release, a key up) and plain moves still go out; a press, a
      key, text, a wheel step or a gesture fails with `PAGE_NAVIGATED`. The worker asks for the
@@ -215,7 +221,8 @@ Two layers follow from that:
      document it picked the target in with the batch (`loaderId`), so a page that was replaced
      before the burst began is refused too.
 
-Top-document steps use the same acknowledgement path without CDP frame lookups. A request the
+Top-document steps use the same acknowledgement path without CDP frame lookups
+(a burst with a `loaderId` asks Chrome once for the current one). A request the
 destination has not answered within 400 ms is sent again with a fresh permit lifetime, after the
 control check, for up to about 3 s and never past the command's deadline: Chrome can stall for
 over a second while the frame itself is fine. Each wait gets only the time left, so no answer is
