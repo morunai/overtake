@@ -202,6 +202,11 @@ export class TypingGuard {
     return true;
   }
 
+  /** Another kind of step is made ready: its keys go where the focus is. */
+  rest() {
+    this.#seen = undefined;
+  }
+
   /** A trusted key or text event of the step, before the page gets it. False: turn it away. */
   admit(e: Event): boolean {
     const seen = this.#seen;

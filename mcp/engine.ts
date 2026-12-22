@@ -3235,6 +3235,7 @@ export class Engine {
       steps.push(...clearSteps, ...textSteps);
       if (opts.submit) steps.push(...mark(chordSteps('Enter'), 'submit'));
       let typed: TypedSoFar | undefined;
+      const acted = (text: string, submit: boolean) => this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text }), ...(submit ? { submit: true } : {}) });
       const navBefore = t.navFrom = Date.now();
       if (steps.length) {
         try {
@@ -3242,6 +3243,9 @@ export class Engine {
         } catch (e) {
           const at = e instanceof OvertakeError ? (e.data as { typing?: TypedSoFar & { problem?: TypingProblem } } | undefined)?.typing : undefined;
           if (!at?.problem) throw e;
+          // What did go in is part of what the report and a recording show.
+          const gone = at.landed + at.handled + at.unknown;
+          if (gone) acted(opts.slowly ? [...opts.text].slice(0, gone + at.refused).join('') : opts.text, false);
           const now = at.problem === 'moved' || at.problem === 'enter' ? await moved('nothing on the page has the focus any more') : '';
           throw typingFailure(at.problem, at, { desc, clicked: !!opts.target, now, slowly: !!opts.slowly, chars: textSteps.filter((s) => s.typing).length, data: (e as OvertakeError).data });
         }
@@ -3254,7 +3258,7 @@ export class Engine {
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
       const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : await this.#navReceiptIf(t, navBefore);
-      this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
+      acted(opts.text, !!opts.submit);
       // The element that took the text, when it is not the target itself (a field inside it, the
       // field a label is for, or wherever a custom control put the focus).
       const note = typed && typingNote(typed, opts.text, value);

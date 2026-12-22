@@ -1010,6 +1010,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           sendResponse(child);
           return false;
         }
+        if (!msg.typing) typing.rest();
         // A cleanup release is dispatched right after it is armed: keep its window short.
         const until = msg.permit.cleanup ? Math.min(msg.until, Date.now() + 500) : msg.until;
         permit = { ...msg.permit, ...('points' in location ? location : {}), until, burstId: msg.burstId };
@@ -1034,7 +1035,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         return false;
       }
       case 'overtake:frame': {
-        // The page's handlers for a selection run with the next frame; a hidden page draws none.
+        // The page's handlers for a selection run with the next frame. A hidden page draws none, so
+        // there is nothing to wait for.
+        if (document.visibilityState === 'hidden') {
+          sendResponse(true);
+          return false;
+        }
         const none = setTimeout(() => sendResponse(false), 100);
         requestAnimationFrame(() => setTimeout(() => { clearTimeout(none); sendResponse(true); }));
         return true;

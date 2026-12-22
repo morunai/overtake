@@ -30,7 +30,7 @@ const WHEEL_WAIT_MS = 500;
 const CLEANUP_PERMIT_MS = 500;
 /** How long the clearing key waits for the page to draw a frame, which its handlers for the
  *  selection run with (see settleSelection). */
-const SELECTION_WAIT_MS = 500;
+const SELECTION_WAIT_MS = 1000;
 /** How long an editor that handles the clearing key itself may take to show the result. */
 const CLEARED_WAIT_MS = 500;
 
@@ -90,7 +90,7 @@ export class FrameInput {
    *  (a 'select' handler that moves the focus, say) run with the next frame Chrome draws, not at
    *  once. Waits for one from here, with `check` (the step's control check) between the questions,
    *  so the wait ends when the person takes over and cannot be held up by the page. A page that
-   *  draws none (hidden, or very slow) is not waited for longer: the document that gets the key
+   *  draws none (hidden, or very slow) is not waited for any longer: the document that gets the key
    *  checks the focus once more. */
   async settleSelection(route: FrameRoute, check: () => void): Promise<void> {
     const end = Date.now() + SELECTION_WAIT_MS;

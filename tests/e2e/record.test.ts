@@ -216,7 +216,13 @@ test('a removed password field keeps the secret out of the report and recording 
   await A.call('browser_report', { tabId, action: 'step', step: 'Submit the access code' });
   await A.call('browser_record', { tabId, action: 'start', live: false });
   const secret = 'recording-dummy-secret-3948';
-  await A.call('browser_type', { tabId, target: '#record-secret', text: secret, submit: true });
+  // The form takes the text and is gone before the Enter: that is said, and the typing is recorded.
+  await assert.rejects(A.call('browser_type', { tabId, target: '#record-secret', text: secret, submit: true }), (e: Error & { code?: string }) => {
+    assert.equal(e.code, 'INPUT_INTERRUPTED', e.message);
+    assert.match(e.message, /The text was typed, but .*so Enter was not pressed/);
+    assert.ok(!e.message.includes(secret));
+    return true;
+  });
   const removed = await A.call('browser_evaluate', { tabId, expression: '!document.getElementById("record-secret")' });
   assert.equal(removed.value, true, 'the original password field disappeared before receipt');
   const draft = await A.call('browser_report', { tabId, action: 'get' });

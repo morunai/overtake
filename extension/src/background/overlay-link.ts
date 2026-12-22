@@ -84,7 +84,8 @@ export type OverlayMessage =
   // while this permit was current.
   // `typing`: the answer carries what the typing step led to ({ reply, typing }).
   | { type: 'overtake:permit'; permit: Permit | null; burstId: string; expect?: boolean; typing?: boolean }
-  // Answered true once the document has drawn a frame, false when none came within a moment.
+  // Answered true once the document has drawn a frame (or is hidden, and draws none), false when
+  // none came within a moment.
   | { type: 'overtake:frame' }
   // Whether the clearing key of this burst did its work by now.
   | { type: 'overtake:cleared'; burstId: string }

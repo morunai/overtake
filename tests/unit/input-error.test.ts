@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { inputFailure } from '../../mcp/input-error.ts';
-import { ErrorCode, OvertakeError } from '../../shared/protocol.ts';
+import { inputFailure, typingFailure, typingNote } from '../../mcp/input-error.ts';
+import { ErrorCode, OvertakeError, type TypingProblem } from '../../shared/protocol.ts';
 
 test('a TIMEOUT from the extension stays TIMEOUT when no earlier batch of the action ran', () => {
   const e = new OvertakeError(ErrorCode.TIMEOUT, 'The input burst expired before dispatch.');
@@ -63,4 +63,29 @@ test('a dialog that kept back the text after the click of the same action says t
   const e = inputFailure(held, '#name was clicked') as OvertakeError;
   assert.equal(e.code, ErrorCode.INPUT_INTERRUPTED);
   assert.match(e.message, /^#name was clicked, but the rest of the input was not dispatched: A JavaScript alert dialog is open/);
+});
+
+test('typing that stopped: ELEMENT_NOT_ACTIONABLE only when nothing went in', () => {
+  const none = { landed: 0, handled: 0, refused: 0, unknown: 0, fields: 0, cleared: false };
+  const c = { desc: '#user', clicked: true, now: 'the focus is now on textbox "Pass"', slowly: true, chars: 9 };
+  const fail = (problem: TypingProblem, typed = {}, more = {}) => typingFailure(problem, { ...none, ...typed }, { ...c, ...more });
+  assert.deepEqual([fail('moved').code, fail('moved').message], [ErrorCode.ELEMENT_NOT_ACTIONABLE, '#user was clicked, but the focus is now on textbox "Pass", so nothing was typed. The page moved the focus; check the page before you retry.']);
+  assert.equal(fail('refused').code, ErrorCode.ELEMENT_NOT_ACTIONABLE);
+  assert.equal(fail('nowhere').code, ErrorCode.ELEMENT_NOT_ACTIONABLE);
+  // The page may have changed: never "nothing was typed".
+  for (const [problem, typed] of [['moved', { cleared: true }], ['moved', { landed: 3, fields: 1 }], ['moved', { handled: 1 }], ['moved', { unknown: 1 }], ['refused', { cleared: true }], ['nowhere', { landed: 1 }], ['clear', {}], ['enter', { landed: 9 }]] as const) {
+    const e = fail(problem, typed);
+    assert.equal(e.code, ErrorCode.INPUT_INTERRUPTED, e.message);
+    assert.doesNotMatch(e.message, /nothing was typed/i);
+  }
+  assert.match(fail('moved', { landed: 3, fields: 1 }).message, /^3 of 9 characters went into the field, then the page moved the focus/);
+  assert.match(fail('moved', { landed: 9, fields: 1 }).message, /^The text was typed, but then .* so Enter was not pressed/);
+});
+
+test('a finished browser_type says what it cannot vouch for, unless the field shows the text', () => {
+  const typed = { landed: 3, handled: 0, refused: 2, unknown: 0, fields: 1, cleared: false };
+  assert.match(typingNote(typed, 'abcde', 'abc')!, /did not take 2 of 5 characters/);
+  assert.equal(typingNote({ ...typed, refused: 0, handled: 5 }, 'abcde', 'abcde'), undefined);
+  assert.match(typingNote({ ...typed, landed: 0, refused: 0, unknown: 1 }, 'abcde', '(password, 5 chars)')!, /Whether the text went in is not known/);
+  assert.equal(typingNote({ ...typed, refused: 0 }, 'abc', '(password, 3 chars)'), undefined);
 });

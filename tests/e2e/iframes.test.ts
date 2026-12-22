@@ -85,8 +85,11 @@ test('browser_type clears and reports the focused field inside iframes, with sma
   assert.equal(r.value, '(password, 7 chars)');
   // Focus on something that is not a text field: no value (not the page's whole text).
   await A.call('browser_click', { tabId, target: '#top' });
-  r = await A.call('browser_type', { tabId, text: 'q' });
+  r = await A.call('browser_type', { tabId, text: 'q', slowly: true });
   assert.equal(r.value, null);
+  assert.match(r.note, /no text input followed/);
+  // Inserted at once, the text goes nowhere there: that is no success.
+  await assert.rejects(A.call('browser_type', { tabId, text: 'q' }), (e: Error) => code(e) === 'ELEMENT_NOT_ACTIONABLE' && /did not reach a text field/.test(e.message));
   // A cross-site iframe's field.
   r = await A.call('browser_type', { tabId, target: 'text=Remote search', text: 'abc' });
   assert.equal(r.value, 'abc');

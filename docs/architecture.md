@@ -235,7 +235,33 @@ them, so two more rules keep it from changing the agent's click:
   on the element that had it after the click, not on another field inside the target. A page
   that moved the focus in between (on a timer, after a re-render, in a select handler) gets nothing typed:
   `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
-  cleared. Later steps follow the focus, as a code field that moves to the next box expects.
+  cleared.
+* The page can still move the focus between that check and the input, or between two characters.
+  So the document that gets a typing step (`InputStep.typing`) has the last word
+  (`content/typing-guard.ts`): in the shield's capture listeners, before any listener of the page,
+  a `keydown` or `beforeinput` is turned away when the focus is not on the field the text belongs
+  in, and the burst stops. The text goes on in another field only where the page reacts to the
+  typing: the field is full (`maxlength`, or a box for one character), the page moved the focus
+  while it handled the character, the last key was Enter, or the page replaced the field by a copy
+  of itself. It never goes on into a password field from another kind of field. Enter after the
+  text (`submit`) goes to the field that has the text, or to the submit button of its form. Text
+  that began where no text field had the focus (a canvas, a grid) follows the focus as the page
+  moves it, but not into a password field.
+* With the revocation of its permit, each typing step says what it led to: an `input` event
+  (landed), a key or text the page cancelled (handled), a `beforeinput` with no `input` (refused:
+  read-only, full, a letter in a number field), a key with no text field to take it, nothing, or
+  not known (a document that did not answer, or one whose listeners come after the page's). The
+  burst stops when a whole text was refused or reached no text field, and before Enter when none of
+  the text was taken. The error or the result of `browser_type` says how much went in.
+* `clear` selects the field's text, then presses Backspace. Chrome runs the page's `select`
+  handlers with the next frame it draws, not at once, so before the Backspace the worker waits for
+  a frame, at most a second, with the control check between its questions. The wait is not in the
+  page: a take-over ends it. If a handler dropped the selection, the destination document selects the
+  text again inside the agent's own admitted `keydown`, where no input of a person can come
+  between. The text and Enter are sent only once the field is known to be empty, or to have taken the
+  Backspace with everything selected.
+* Opening Chrome's gate can stall for longer than a permit lives. The step is then made ready
+  again, at most three times, with the gate closed in between: nothing had been dispatched.
 
 Chrome drops all input to a tab while one of its tab-modal dialogs covers it (the HTTP sign-in
 prompt, the warning that a submitted password appeared in a data breach), and still answers

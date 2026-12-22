@@ -265,7 +265,10 @@ Apps that put their UI in iframes (cloud consoles, embedded editors) work like a
 Selectors (CSS, `text=`, `xpath=`) search the top document first, then same-origin iframes, then
 cross-site ones. `browser_wait` checks every frame, and snapshots follow nested iframes.
 `browser_type` clears and reads the focused field wherever it is. It returns that field's value,
-capped in length, or `null` when focus is not on a text field. A target that typed text does not
+capped in length, or `null` when focus is not on a text field. When the page moves the focus while
+the text goes in, the rest is not typed and the error says how much was; one-time code boxes are
+followed from box to box (`acrossFields` says how many fields took the text), and `note` says what
+could not be confirmed. A target that typed text does not
 fill (a date, color, range, file, checkbox or `<select>`, for example) is refused before the click,
 and the error says what to use instead.
 
