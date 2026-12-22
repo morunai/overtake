@@ -21,7 +21,7 @@ async function advance(t: TestContext, ms: number) {
 
 /** FrameInput for a page with one iframe under the point. `stall`: the CDP command (or, for
  *  Runtime.evaluate, what its expression contains) that Chrome answers only after `ms`. */
-function routing(t: TestContext, stall?: { what: string; ms: number }, frame: (type: string) => Promise<unknown> = async () => 'ack') {
+function routing(t: TestContext, stall?: { what: string; ms: number }, frame: (type: string) => Promise<unknown> = async () => 'ack', passed: unknown = false) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const messages: { type: string; documentId?: string }[] = [];
   const commands: string[] = [];
@@ -30,6 +30,7 @@ function routing(t: TestContext, stall?: { what: string; ms: number }, frame: (t
     sendMessage: async (_tabId: number, message: { type: string }, target: { documentId?: string }) => {
       messages.push({ type: message.type, documentId: target.documentId });
       if (target.documentId) return frame(message.type);
+      if (message.type === 'overtake:same-ahead') return passed;
       return message.type === 'overtake:route-input' ? { ownerKey: 'owner', location: POINT } : 'ack';
     },
   } } });
@@ -105,8 +106,8 @@ test('a person who takes over while a lookup stalls: no permit is asked for in t
 const ROUTE: FrameRoute = { target: { documentId: 'child-document' }, owners: ['owner'] };
 
 /** How the wait for a move's reply ends within 20 s, and after how long. */
-async function moveOutcome(t: TestContext, frame: () => Promise<unknown>, replyAfter?: number, refused?: Error, check?: () => void) {
-  const { input, messages } = routing(t, undefined, frame);
+async function moveOutcome(t: TestContext, frame: () => Promise<unknown>, replyAfter?: number, refused?: Error, check?: () => void, passed?: unknown) {
+  const { input, messages } = routing(t, undefined, frame, passed);
   const started = Date.now();
   let outcome: string | undefined;
   const reply = replyAfter === undefined ? never() : new Promise((r, reject) => setTimeout(() => refused ? reject(refused) : r({}), replyAfter));
@@ -148,4 +149,31 @@ test('a move whose document was replaced before Chrome replied fails the burst',
   const r = await moveOutcome(t, async () => { throw new Error('No document with that id'); });
   assert.match(r.outcome!, /Could not acknowledge input.*replaced while the pointer moved over it/);
   assert.ok(r.ms <= 3200, `after ${r.ms} ms`);
+});
+
+for (const [what, frame] of [['changed', async () => false], ['was replaced', async () => { throw new Error('No document with that id'); }]] as const) {
+  test(`what a move only passed over ${what}, and the target is still there: the burst goes on`, async (t) => {
+    const r = await moveOutcome(t, frame, undefined, undefined, undefined, true);
+    assert.equal(r.outcome, 'goes on');
+    assert.ok(r.ms <= 3200, `after ${r.ms} ms`);
+    assert.deepEqual(r.asked, ['overtake:same-target', 'overtake:same-ahead']);
+  });
+}
+
+test('a person who takes over while the top document is asked about the target: that is what the burst ends with', async (t) => {
+  let checks = 0;
+  const r = await moveOutcome(t, async () => false, undefined, undefined, () => { if (++checks > 1) throw new Error('USER_IN_CONTROL'); }, true);
+  assert.match(r.outcome!, /USER_IN_CONTROL/);
+});
+
+test('only the top document is told the point an action is for', async (t) => {
+  const { input } = routing(t);
+  const asked: { ahead?: unknown }[] = [];
+  const { sendMessage } = chrome.tabs;
+  chrome.tabs.sendMessage = ((tabId: number, message: { type: string; ahead?: unknown }, target: object) => {
+    if (message.type === 'overtake:route-input') asked.push({ ahead: message.ahead });
+    return (sendMessage as (...a: unknown[]) => unknown)(tabId, message, target);
+  }) as typeof sendMessage;
+  await input.arm(POINT, PRESS, { ahead: { x: 50, y: 80 }, deadline: Date.now() + 45_000 });
+  assert.deepEqual(asked, [{ ahead: { x: 50, y: 80 } }, { ahead: undefined }]);
 });

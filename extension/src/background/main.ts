@@ -15,7 +15,7 @@ import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, DragDecision, InputLedger } from './input-deadline.ts';
 import { dialogOpenText, type PageDialog } from '../../../shared/page-dialog.ts';
-import { inputBlocked, mayHaveActed, mustReachPage } from './input-blocked.ts';
+import { aheadOf, inputBlocked, mayHaveActed, mustReachPage } from './input-blocked.ts';
 import { scaledSize, type Size } from './scaled-size.ts';
 import { drawMark, readMark, type Mark } from './mark-image.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
@@ -1123,7 +1123,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             scale = zoom * cssVisualViewport.scale;
           }
           route = await routing.arm(locationFor(step, activeTouch?.points, scale), permit, {
-            sessionId: step.sessionId, captured, deadline: deadline.at, check: () => checkControl(),
+            sessionId: step.sessionId, captured, ahead: aheadOf(steps, index), deadline: deadline.at, check: () => checkControl(),
           });
           if (permit.loose?.includes('dragstart')) {
             const press = activeMousePresses.get(tabId);

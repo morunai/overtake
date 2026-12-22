@@ -223,8 +223,10 @@ export class FrameInput {
    * While it does not answer, it is busy and the reply may still come. When it says yes, the reply
    * is taken for lost, and the burst goes on: the move is not sent again, and nothing depends on
    * it. When the element or the whole document is not there any more (an <embed> or <object> has
-   * no route of its own: its parent document is the destination), the press would hit something
-   * else: the burst fails. `check` is the step's control check: a takeover is told as such.
+   * no route of its own: its parent document is the destination), the press could hit something
+   * else: the burst fails, unless the move only passed over it on the way to another element of the
+   * top document that is still there (see `ahead` in arm). `check` is the step's control check: a
+   * takeover is told as such.
    */
   async moveAnswered(route: FrameRoute, reply: Promise<unknown>, deadline: number, check?: () => void): Promise<void> {
     const got: { answered: boolean; error?: unknown } = { answered: false };
@@ -237,8 +239,14 @@ export class FrameInput {
       if (got.answered) break;
       check?.();
       if (same === true) return;
+      if (same === 'late') continue;
+      const passed = await askFrameOnce<boolean>(this.#tabId, TOP, { type: 'overtake:same-ahead', burstId: this.#burstId });
+      if (got.answered) break;
+      check?.();
+      if (passed === true) return;
+      if (passed === 'late') continue;
       if (same === false) throw unavailable('what was under the pointer changed while it moved there');
-      if (same === undefined) throw unavailable('it was replaced while the pointer moved over it');
+      throw unavailable('it was replaced while the pointer moved over it');
     }
     if (got.error) throw got.error;
   }
@@ -282,9 +290,10 @@ export class FrameInput {
     this.#dragStart = armed;
   }
 
-  /** Each ancestor only hit-tests. The final document installs and acknowledges the permit. */
-  async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; deadline?: number; check?: () => void } = {}): Promise<FrameRoute> {
-    const { sessionId, captured, deadline, check } = options;
+  /** Each ancestor only hit-tests. The final document installs and acknowledges the permit.
+   *  `ahead`: for a move in the top page, the point the rest of the action is for (see moveAnswered). */
+  async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; ahead?: Point; deadline?: number; check?: () => void } = {}): Promise<FrameRoute> {
+    const { sessionId, captured, ahead, deadline, check } = options;
     const owners: string[] = [];
     let dispatch: FrameRoute['dispatch'];
     let context: OverlayContext | undefined;
@@ -311,6 +320,7 @@ export class FrameInput {
       const { reply, armed } = await this.#askRoute<RouteReply>(target, (until) => ({
         type: 'overtake:route-input', location, root: depth === 0, permit, burstId: this.#burstId, until,
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
+        ...(ahead && target === TOP ? { ahead } : {}),
       }), deadline, check, Infinity, permit.cleanup ? CLEANUP_PERMIT_MS : PERMIT_MS);
       if (reply === 'ack') {
         this.#pending = armed;

@@ -35,6 +35,17 @@ export function mayHaveActed(step: InputStep): boolean {
   return (buttons ?? 0) > 0 || (button !== undefined && button !== 'none');
 }
 
+/** The point the burst is for, seen from its move `steps[index]`: that of the next step that may
+ *  act (the press of a click), or of the last move of a hover. Undefined when there is none, or
+ *  when the points are not both in the top page. */
+export function aheadOf(steps: InputStep[], index: number): { x: number; y: number } | undefined {
+  if (mayHaveActed(steps[index]) || index >= steps.length - 1) return undefined;
+  const next = steps.slice(index + 1).find(mayHaveActed) ?? steps[steps.length - 1];
+  const { x, y } = next.params;
+  if (steps[index].sessionId || next.sessionId || next.method !== 'Input.dispatchMouseEvent') return undefined;
+  return typeof x === 'number' && typeof y === 'number' ? { x, y } : undefined;
+}
+
 /**
  * What the agent is told when Chrome took a press or a key down that no document of the tab ever
  * saw. `earlier`: steps of this action that may have acted went out before it, so repeating the

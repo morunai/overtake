@@ -65,6 +65,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   // Every document filters trusted input against its own current step.
   // `aimed`: the element at the step's point when the permit came (see 'overtake:same-target').
   let permit: (Permit & { until: number; burstId: string; aimed?: Element | null }) | null = null;
+  // What was at the point the rest of the action is for when a move was routed, unless the move was
+  // at that element itself (see 'overtake:same-ahead').
+  let ahead: { point: { x: number; y: number }; element: Element; burstId: string } | null = null;
   // Trusted input reaching this document, whether it was let through or not: tells a press or
   // key that reached the tab from one Chrome held back (see 'overtake:permit').
   // `reachedDuring`: the permit current when input last arrived; `reachedAt`: when.
@@ -961,6 +964,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         pass = !!msg.pass;
         passBurst = pass ? msg.burstId : undefined;
         if (!pass && permit?.burstId === msg.burstId) permit = null;
+        if (!pass) ahead = null;
         if (host) host.inert = pass;
         // Chrome routes input to out-of-process iframes by the hit-test data of the last
         // painted frame, so until a frame without the blocker is painted, agent clicks into a
@@ -976,6 +980,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         return false;
       case 'overtake:same-target':
         sendResponse(permit?.burstId === msg.burstId && !!permit.points && targetAt(permit.points[0]) === permit.aimed);
+        return false;
+      case 'overtake:same-ahead':
+        sendResponse(ahead?.burstId === msg.burstId && targetAt(ahead.point) === ahead.element);
         return false;
       case 'overtake:renew-permit':
         if (state?.control === 'AGENT_CONTROL' && permit?.burstId === msg.burstId && Date.now() <= permit.until) {
@@ -995,6 +1002,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         const location = viewport && 'points' in msg.location
           ? { points: msg.location.points.map(offset), paths: msg.location.paths?.map((path) => path.map(offset)) }
           : msg.location;
+        ahead = null;
+        if (viewport && msg.ahead && 'points' in location) {
+          const point = offset(msg.ahead);
+          const element = targetAt(point);
+          if (element && element !== targetAt(location.points[0])) ahead = { point, element, burstId: msg.burstId };
+        }
         const child = childAt(location, msg.captured);
         if (child) {
           sendResponse(child);

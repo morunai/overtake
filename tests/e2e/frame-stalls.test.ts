@@ -94,9 +94,9 @@ async function busyFrame(page: string, tag: 'iframe' | 'object') {
   }, { once: true }), 1)`);
 }
 
-/** Clicks `target`, and has the page run `then` with the busy element as `el` while Chrome still
- *  waits for that document to handle the pointer move. */
-async function clickWhile(tabId: number, page: string, target: string, then: string) {
+/** Clicks `target` (or runs `tool` on it), and has the page run `then` with the busy element as `el`
+ *  while Chrome still waits for that document to handle the pointer move. */
+async function clickWhile(tabId: number, page: string, target: string, then: string, tool = 'browser_click', args: object = {}) {
   let release = () => {};
   const held = new Promise<void>((resolve) => {
     onHold = (res) => {
@@ -106,7 +106,7 @@ async function clickWhile(tabId: number, page: string, target: string, then: str
   });
   try {
     const started = Date.now();
-    const click = A.call('browser_click', { tabId, target }).then(() => null, (err: Error) => err);
+    const click = A.call(tool, { tabId, target, ...args }).then(() => null, (err: Error) => err);
     await Promise.race([held, click.then((err) => assert.fail(`the click ended before its move reached the document: ${err}`))]);
     await h.eval(page, `(() => { const el = document.getElementById('busy'); ${then} })()`);
     return { e: await click, took: Date.now() - started };
@@ -173,6 +173,41 @@ test('a click on an embedded document that is removed under the pointer fails so
     // The tab takes input again.
     await A.call('browser_click', { tabId, target: '#btn' });
     assert.equal(await count(page), '1');
+  });
+});
+
+for (const [name, tool, args, tag] of [
+  ['hover', 'browser_hover', {}, 'iframe'],
+  ['scroll', 'browser_scroll', { dy: 200 }, 'iframe'],
+  ['humanlike click', 'browser_click', { humanlike: true }, 'iframe'],
+  ['humanlike click', 'browser_click', { humanlike: true }, 'object'],
+] as const) test(`a ${name} whose pointer passes over an <${tag}> that goes away still reaches its target`, async () => {
+  await inSpace('passing', `?passing=${tool}-${tag}`, 'return send(...args);', async (tabId, page) => {
+    await busyFrame(page, tag);
+    // The pointer starts 160 px left of the target and 90 px above it: its first move is over #busy.
+    await h.eval(page, `(document.getElementById('btn').style = 'position:fixed;left:310px;top:160px;width:80px;height:40px;z-index:10', 1)`);
+    const { e, took } = await clickWhile(tabId, page, '#btn', 'el.remove();', tool, args);
+    assert.equal(e, null, String(e));
+    assert.ok(took >= 3000, `Chrome replied to the move after all (${took} ms): this no longer tests a lost reply`);
+    assert.ok(took < 15_000, `the action took ${took} ms`);
+    assert.deepEqual(await sent(), ['mouseMoved', 'mouseMoved', ...(tool === 'browser_click' ? ['mousePressed', 'mouseReleased'] : tool === 'browser_scroll' ? ['mouseWheel'] : [])]);
+    assert.equal(await count(page), tool === 'browser_click' ? '1' : '0');
+  });
+});
+
+for (const [what, then] of [
+  ['goes away', 'el.remove();'],
+  ['loads another document', `el.src = '${SITE}/input-blocked-frame.html?in=next';`],
+]) test(`a humanlike click into an iframe that ${what} on an earlier move fails, without a press on what is there now`, async () => {
+  await inSpace('target gone', `?target-gone=${what.split(' ')[0]}`, 'return send(...args);', async (tabId, page) => {
+    await busyFrame(page, 'iframe');
+    await h.eval(page, `(document.getElementById('btn').style = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:8', 1)`);
+    const { e, took } = await clickWhile(tabId, page, 'text=Hit busy', then, 'browser_click', { humanlike: true });
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', String(e));
+    assert.match(e!.message, /1 of 4 input steps had been dispatched/);
+    assert.ok(took < 15_000, `the click took ${took} ms`);
+    assert.deepEqual(await sent(), ['mouseMoved']);
+    assert.equal(await count(page), '0');
   });
 });
 

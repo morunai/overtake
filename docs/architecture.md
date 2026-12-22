@@ -214,7 +214,11 @@ After 3 s without one, the worker asks the destination document whether the elem
 move's point when the permit came is still there. A document that does not answer is busy, and the
 reply is still waited for. When the element is still there, the reply is taken for lost: the move is
 not sent again, and the next step goes on after the usual checks. When another element is there, or
-the document is gone, the burst fails without a press. An `<embed>` or `<object>` has no route of
+the document is gone, the burst fails without a press, unless the move only passed over it: hovers,
+scrolls and humanlike clicks move in several steps. The top document notes, when it routes such a
+move, which element is at the point the action is for. If that is another element than the one the
+move was at, and it is still there, the action goes on. A move inside the iframe that holds the
+target is not passing, so losing that iframe still fails the action. An `<embed>` or `<object>` has no route of
 its own: the document it is in answers for it, so one that was removed or covered fails the burst,
 and one that only loaded another document or changed process (a PDF viewer, say) does not. Presses,
 releases, keys and moves with a button held wait for their reply as before.

@@ -58,9 +58,13 @@ export type OverlayMessage =
   // Whether the element that was at the step's point when its permit came is still there (answered
   // true or false; false also when the document does not hold a permit of this burst).
   | { type: 'overtake:same-target'; burstId: string }
+  // The same for `ahead` of the last 'overtake:route-input' this document got: whether what was there
+  // is still there, and is another element than the one the step itself was at.
+  | { type: 'overtake:same-ahead'; burstId: string }
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
   | { type: 'overtake:paint'; since?: number; timeoutMs?: number }
-  | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number }
+  // `ahead`: for a move, the point the rest of the action is for (with `root` only).
+  | { type: 'overtake:route-input'; location: InputLocation; ahead?: Point; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }
   | { type: 'overtake:busy'; busy: boolean; label?: string }
