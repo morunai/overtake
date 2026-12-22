@@ -47,7 +47,7 @@ test('an MCP server tells its agent once that a newer broker runs, and never oth
   assert.equal(notice(null), null, 'a broker before 0.2.0 sends no version');
   assert.equal(notice('0.2.0'), null);
   assert.equal(notice('0.1.9'), null, 'an older broker (after a rollback) is not news');
-  assert.equal(notice('0.3.0'), 'Overtake was updated to 0.3.0; restart this agent session to use the new tools.');
+  assert.equal(notice('0.3.0'), 'Overtake was updated to 0.3.0; to use the new tools, reconnect the MCP server (in Claude Code: /mcp, then reconnect overtake) or restart the agent session.');
   assert.equal(notice('0.3.0'), null, 'once');
   assert.match(notice('0.3.1') ?? '', /0\.3\.1/);
 });

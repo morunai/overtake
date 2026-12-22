@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { paths, readToken } from '../bridge/paths.ts';
 import { OvertakeError, ErrorCode, PROTOCOL_VERSION } from '../shared/protocol.ts';
-import type { AgentEvent, Operation, ResponseMessage, BrowserIdentity } from '../shared/protocol.ts';
+import type { AgentEvent, Operation, ResponseMessage, BrowserIdentity, WireError } from '../shared/protocol.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 /** Per-call context for requests: browser_run tags its requests with its runId, so the
@@ -28,6 +28,8 @@ export class BrokerClient extends EventEmitter {
   browser: BrowserIdentity | null = null;
   /** Release version of the broker last connected to (null for brokers before 0.2.0). */
   brokerVersion: string | null = null;
+  /** The broker refused this server's protocol: it serves nothing for this process any more. */
+  protocolRefused = false;
   #opts: BrokerClientOptions;
   #sock: net.Socket | null = null;
   #ready: Promise<void> | null = null;
@@ -84,10 +86,12 @@ export class BrokerClient extends EventEmitter {
             this.browser = browser && typeof browser.key === 'string' && typeof browser.name === 'string' ? browser : null;
             this.brokerVersion = typeof msg.version === 'string' ? msg.version : null;
             welcomed = true;
+            this.protocolRefused = false;
             this.#sock = sock;
             resolve();
           } else if (msg.t === 'bye') {
-            const err = msg.error as { code: string; message: string };
+            const err = msg.error as WireError;
+            this.protocolRefused = (err.data as { protocolRefused?: unknown } | undefined)?.protocolRefused === true;
             reject(new OvertakeError(err.code, err.message));
           } else if (msg.t === 'res') this.#onResponse(msg as unknown as ResponseMessage);
           else if (msg.t === 'evt') this.emit('event', msg.event as AgentEvent);

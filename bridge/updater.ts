@@ -83,6 +83,9 @@ export interface PersistedState {
   pending: string | null;
   /** A switch in progress or just finished. */
   switch: { from: string; to: string; at: number; phase: 'switched' | 'applied' | 'rolled-back' | 'superseded'; reloadAskedAt?: number; reloadAttempts?: number } | null;
+  /** The version whose broker and extension came up together while it was the active one, and
+   *  that is not on trial. The MCP launcher moves sessions to no other (mcp/launcher.ts). */
+  confirmed?: string | null;
   status: UpdateState['status'];
   message: string | null;
 }
@@ -117,6 +120,7 @@ export function loadStateStrict(home: string): PersistedState | null {
       retryAt: typeof s.retryAt === 'number' ? s.retryAt : null,
       pending: typeof s.pending === 'string' && parseVersion(s.pending) ? s.pending : null,
       switch: s.switch && typeof s.switch === 'object' && parseVersion(s.switch.from) && parseVersion(s.switch.to) ? s.switch : null,
+      confirmed: parseVersion(s.confirmed) ? s.confirmed : null,
       status: typeof s.status === 'string' ? s.status : 'idle',
       message: typeof s.message === 'string' ? s.message : null,
     };
@@ -345,6 +349,7 @@ export class Updater {
         s.pending = null;
         s.declines = 0;
         s.retryAt = null;
+        if (currentVersion(this.#o.home) === this.#o.version) s.confirmed = this.#o.version;
         saveState(this.#o.home, s);
         this.#o.log('update: now running', this.#o.version, 'after', sw.from);
         try {
@@ -354,6 +359,7 @@ export class Updater {
         }
       }
       this.#refreshRecover(extensionVersion);
+      this.#recordConfirmed(s, extensionVersion);
       this.#state = s;
       this.#status = s.status;
       this.#message = s.message;
@@ -369,19 +375,9 @@ export class Updater {
    *  script keeps working. Under the update lock. Not for a development install, whose launcher
    *  does not run it. */
   #refreshRecover(extensionVersion: string) {
-    // An unreadable or corrupt state file is not a confirmation: read it strictly.
-    const strict = loadStateStrict(this.#o.home);
+    const strict = this.#soundState();
     const sw = strict?.switch;
-    // loadStateStrict drops a malformed switch record to null, which would read as "no switch":
-    // here a record that is present but malformed is not a confirmation either.
-    let malformedSwitch = false;
-    try {
-      const raw = JSON.parse(readFileSync(layout(this.#o.home).state, 'utf8'));
-      malformedSwitch = raw?.switch != null && !sw;
-    } catch (e) {
-      malformedSwitch = (e as NodeJS.ErrnoException).code !== 'ENOENT';
-    }
-    const confirmed = strict !== null && !malformedSwitch && (!sw || (sw.phase === 'applied' && sw.to === this.#o.version));
+    const confirmed = strict !== null && (!sw || (sw.phase === 'applied' && sw.to === this.#o.version));
     if (!confirmed || extensionVersion !== this.#o.version) return;
     try {
       if (installedLayout(this.#o.home) !== 'release' || currentVersion(this.#o.home) !== this.#o.version) return;
@@ -390,6 +386,36 @@ export class Updater {
     } catch (e) {
       if (e instanceof RecoverDurabilityError) this.#o.log('update: bin/recover.mjs was replaced with', this.#o.version + "'s, but", String(e));
       else this.#o.log('update: could not refresh bin/recover.mjs; the old one stays', String(e));
+    }
+  }
+
+  /** The state on disk, or null when it is unreadable, corrupt, or holds a malformed switch
+   *  record (loadStateStrict drops that to null, which would read as "no switch"): none of these
+   *  is a confirmation. */
+  #soundState(): PersistedState | null {
+    const strict = loadStateStrict(this.#o.home);
+    try {
+      const raw = JSON.parse(readFileSync(layout(this.#o.home).state, 'utf8'));
+      return raw?.switch != null && !strict?.switch ? null : strict;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ENOENT' ? strict : null;
+    }
+  }
+
+  /** Records that this version came up as the active one, also after an install by hand, which has
+   *  no switch record. Not on trial (the switch above confirms that) and not when the state on
+   *  disk is in doubt. Under the update lock. */
+  #recordConfirmed(s: PersistedState, extensionVersion: string) {
+    const v = this.#o.version;
+    if (s.confirmed === v || extensionVersion !== v || currentVersion(this.#o.home) !== v) return;
+    const sound = this.#soundState();
+    if (!sound || sound.switch?.phase === 'switched') return;
+    s.confirmed = v;
+    try {
+      saveState(this.#o.home, s);
+    } catch (e) {
+      s.confirmed = null;
+      this.#o.log('update: cannot record', v, 'as confirmed', String(e));
     }
   }
 

@@ -310,6 +310,11 @@ export class Recorder {
     return this.#active.has(tabId);
   }
 
+  /** A recording runs or is being written. */
+  get running(): boolean {
+    return this.#active.size > 0;
+  }
+
   async start(tabId: number, o: { live?: boolean; maxMinutes?: number; smoothScroll?: boolean } = {}) {
     if (this.#active.has(tabId)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is already being recorded (${this.#active.get(tabId)!.id}). Stop it first.`);
     const generation = this.#disconnectGeneration;

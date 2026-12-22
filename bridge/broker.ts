@@ -22,7 +22,7 @@ import { NativeReader, writeNative } from './native-io.ts';
 import { FocusGuard, gnomeWayland, guardEnabledInSettings } from './focus-guard.ts';
 import { identifyBrowser } from './browser.ts';
 import { PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, ErrorCode, OPERATIONS, protocolSupported } from '../shared/protocol.ts';
-import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation, WelcomeMessage } from '../shared/protocol.ts';
+import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation, WelcomeMessage, WireError } from '../shared/protocol.ts';
 import { OVERTAKE_VERSION } from '../shared/version.ts';
 import { Updater, runWatchdog, spawnWatchdog, WATCHDOG_READY, loadState, markStarted } from './updater.ts';
 import { runsFromRelease, currentVersion, layout, restoreExtensionFolder, withUpdateLock } from './layout.ts';
@@ -142,7 +142,7 @@ function sendToExtension(msg: BrokerToExtension) {
   writeNative(process.stdout, msg);
 }
 
-function sendToClient(c: Client, msg: ResponseMessage | EventMessage | WelcomeMessage | { t: 'bye'; error: { code: string; message: string } }) {
+function sendToClient(c: Client, msg: ResponseMessage | EventMessage | WelcomeMessage | { t: 'bye'; error: WireError }) {
   if (c.sock.destroyed) return;
   c.sock.write(JSON.stringify(msg) + '\n');
 }
@@ -168,7 +168,7 @@ function handleClientMessage(c: Client, msg: ClientMessage) {
     if (!protocolSupported(msg.protocol, PROTOCOL_VERSION, minProtocol)) {
       const low = Math.max(minProtocol, PROTOCOL_VERSION - 1);
       const speaks = low === PROTOCOL_VERSION ? `${PROTOCOL_VERSION}` : `${low} to ${PROTOCOL_VERSION}`;
-      sendToClient(c, { t: 'bye', error: { code: ErrorCode.BAD_REQUEST, message: `Protocol ${msg.protocol} unsupported; broker ${OVERTAKE_VERSION} speaks ${speaks}. Restart the agent session.` } });
+      sendToClient(c, { t: 'bye', error: { code: ErrorCode.BAD_REQUEST, message: `Protocol ${msg.protocol} unsupported; broker ${OVERTAKE_VERSION} speaks ${speaks}. Restart the agent session, or only reconnect its MCP server (in Claude Code: /mcp, then reconnect overtake).`, data: { protocolRefused: true } } });
       c.sock.end();
       return;
     }
