@@ -28,9 +28,12 @@ const DISPATCH_MARGIN_MS = 100;
 const WHEEL_WAIT_MS = 500;
 /** The lifetime the overlay gives a cleanup permit (see overlay.ts, 'overtake:route-input'). */
 const CLEANUP_PERMIT_MS = 500;
+/** How long the lookups for a cleanup release may take: a held button is let go soon or not at all. */
+const CLEANUP_LOOKUP_MS = 400;
 
-function unavailable(): OvertakeError {
-  return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Could not acknowledge input in the destination document. The frame may be unavailable or changing.');
+/** `why`: what exactly failed, so that a report of it can be told from the other ways to get here. */
+function unavailable(why?: string): OvertakeError {
+  return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Could not acknowledge input in the destination document${why ? ` (${why})` : ''}. The frame may be unavailable or changing.`);
 }
 
 export class FrameInput {
@@ -140,13 +143,16 @@ export class FrameInput {
     return await sendTopAcked(this.#tabId, { type: 'overtake:pass', pass: true, burstId: this.#burstId });
   }
 
-  async #send<T = unknown>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
-    const result = await withFrameTimeout(this.#debugger.send<T>(this.#tabId, method, params, sessionId));
-    if (result === undefined) throw unavailable();
+  /** One of the reads that find the way into a child frame. They change nothing in the page, and
+   *  Chrome can stall for over a second here as anywhere (see ACK_WAIT_MS), so each may take until
+   *  `end`, which all lookups for one frame share. */
+  async #lookup<T = unknown>(end: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+    const result = await withFrameTimeout(this.#debugger.send<T>(this.#tabId, method, params, sessionId), Math.max(0, end - Date.now()));
+    if (result === undefined) throw unavailable(`no answer to ${method} in time`);
     return result;
   }
 
-  async #context(frameId: string, parentSession?: string): Promise<OverlayContext> {
+  async #context(end: number, frameId: string, parentSession?: string): Promise<OverlayContext> {
     const session = () => this.#debugger.childSessions(this.#tabId).find((c) => c.type === 'iframe' && c.targetId === frameId)?.sessionId ?? parentSession;
     const find = () => {
       const sessionId = session();
@@ -154,29 +160,29 @@ export class FrameInput {
     };
     const known = find();
     if (known) return known;
-    await withFrameTimeout(this.#debugger.send(this.#tabId, 'Runtime.enable', {}, session()));
+    await withFrameTimeout(this.#debugger.send(this.#tabId, 'Runtime.enable', {}, session()), Math.max(0, end - Date.now()));
     const discovered = find();
-    if (!discovered) throw unavailable();
+    if (!discovered) throw unavailable('its extension context was not found');
     return discovered;
   }
 
-  async #child(ownerKey: string, parent?: OverlayContext): Promise<OverlayContext> {
+  async #child(end: number, ownerKey: string, parent?: OverlayContext): Promise<OverlayContext> {
     if (!parent) {
       if (!this.#topFrameId) {
-        const { frameTree } = await this.#send<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
+        const { frameTree } = await this.#lookup<{ frameTree: { frame: { id: string } } }>(end, 'Page.getFrameTree');
         this.#topFrameId = frameTree.frame.id;
       }
-      parent = await this.#context(this.#topFrameId);
+      parent = await this.#context(end, this.#topFrameId);
     }
     const cacheKey = `${parent.uniqueId}:${ownerKey}`;
     let frameId = this.#owners.get(cacheKey);
     if (!frameId) {
-      const { result } = await this.#send<{ result: { objectId?: string } }>('Runtime.evaluate', {
+      const { result } = await this.#lookup<{ result: { objectId?: string } }>(end, 'Runtime.evaluate', {
         uniqueContextId: parent.uniqueId, expression: `globalThis.__overtakeInputFrameOwner(${JSON.stringify(ownerKey)})`,
       }, parent.sessionId);
       if (!result.objectId) throw unavailable();
       try {
-        const { node } = await this.#send<{ node: { frameId?: string } }>('DOM.describeNode', { objectId: result.objectId }, parent.sessionId);
+        const { node } = await this.#lookup<{ node: { frameId?: string } }>(end, 'DOM.describeNode', { objectId: result.objectId }, parent.sessionId);
         frameId = node.frameId;
         if (!frameId) throw unavailable();
         this.#owners.set(cacheKey, frameId);
@@ -184,15 +190,15 @@ export class FrameInput {
         void this.#debugger.send(this.#tabId, 'Runtime.releaseObject', { objectId: result.objectId }, parent.sessionId).catch(() => {});
       }
     }
-    return this.#context(frameId, parent.sessionId);
+    return this.#context(end, frameId, parent.sessionId);
   }
 
-  async #target(context: OverlayContext): Promise<Target> {
+  async #target(end: number, context: OverlayContext): Promise<Target> {
     // Chrome attaches its document ID to the content script's own message. Cache only
     // for this execution context, so a navigation gets a fresh document target.
     let documentId = this.#documents.get(context.uniqueId);
     if (!documentId) {
-      const { result } = await this.#send<{ result: { value?: string } }>('Runtime.evaluate', {
+      const { result } = await this.#lookup<{ result: { value?: string } }>(end, 'Runtime.evaluate', {
         uniqueContextId: context.uniqueId, expression: "chrome.runtime.sendMessage({ type: 'overtake:document-id' })",
         awaitPromise: true, returnByValue: true,
       }, context.sessionId);
@@ -252,14 +258,18 @@ export class FrameInput {
     const owners: string[] = [];
     let dispatch: FrameRoute['dispatch'];
     let context: OverlayContext | undefined;
+    const lookupEnd = () => Math.min((deadline ?? Infinity) - DISPATCH_MARGIN_MS, Date.now() + (permit.cleanup ? CLEANUP_LOOKUP_MS : ACK_WAIT_MS));
+    let end = lookupEnd();
     if (sessionId) {
       const child = this.#debugger.childSessions(this.#tabId).find((c) => c.sessionId === sessionId && c.type === 'iframe');
       if (!child) throw unavailable();
-      context = await this.#context(child.targetId, sessionId);
+      context = await this.#context(end, child.targetId, sessionId);
     }
     let rearmed = false;
     for (let depth = 0; depth < 32; depth++) {
-      const target = context ? await this.#target(context) : TOP;
+      const target = context ? await this.#target(end, context) : TOP;
+      // The person may have taken over during the lookups: no permit is asked for then.
+      if (context) check?.();
       // CDP hit-tests target widgets before Blink applies pointer capture. A release
       // outside an OOPIF needs its own session to reach the captured document.
       if (captured && context?.sessionId && context.sessionId !== sessionId &&
@@ -288,7 +298,8 @@ export class FrameInput {
       // while native input is still ignored, not only when the step ends.
       if (armed.late) await this.#revokeNow(armed);
       owners.push(reply.ownerKey);
-      context = await this.#child(reply.ownerKey, context);
+      end = lookupEnd();
+      context = await this.#child(end, reply.ownerKey, context);
       location = reply.location;
     }
     throw unavailable();

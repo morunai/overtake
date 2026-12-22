@@ -193,8 +193,9 @@ destination has not answered within 400 ms is sent again with a fresh permit lif
 control check, for up to about 3 s and never past the command's deadline: Chrome can stall for
 over a second while the frame itself is fine. Each wait gets only the time left, so no answer is
 taken after the bound. Native input stays ignored while the worker waits, and a destination that
-does not acknowledge within that bound leaves the step undispatched. A request that was not
-answered may still have installed its permit, so every document asked during a step is revoked at
+does not acknowledge within that bound leaves the step undispatched. The CDP lookups that find a
+child frame (step 2) are reads: each is sent once, and together they get up to 3 s per frame. A
+request that was not answered may still have installed its permit, so every document asked during a step is revoked at
 its end. When a repeated request is routed on into a child frame, the permit the late one may
 have installed above it is revoked right away, while native input is still ignored; if that
 document does not confirm, the step fails before the gate opens. An answer the
