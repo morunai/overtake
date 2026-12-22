@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mayFollow, type FieldFacts, type Move } from '../../extension/src/content/typing-guard.ts';
 
-const field = (more: Partial<FieldFacts> = {}): FieldFacts => ({ text: true, typable: true, kind: 'input text', password: false, identity: 'a', length: 0, max: 0, box: false, ...more });
+const field = (more: Partial<FieldFacts> = {}): FieldFacts => ({ typable: true, kind: 'input text', password: false, identity: 'a', length: 0, max: 0, box: false, ...more });
 const move = (more: Partial<Move> = {}): Move => ({ typed: 1, entered: false, handling: false, gone: false, ...more });
 
 test('a focus that moves for no reason of the typing takes no text', () => {

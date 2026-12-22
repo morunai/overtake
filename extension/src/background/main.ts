@@ -961,7 +961,12 @@ async function typingProblem(step: InputStep, routing: FrameInput | undefined, r
   // The document did not answer: it was replaced (Enter that submits), or it is very slow.
   const outcome = seen?.outcome ?? 'unknown';
   if (seen) tally.fields = seen.fields;
-  if (outcome === 'strayed') return 'moved';
+  if (outcome === 'strayed') {
+    // The page got the key and moved the focus while it handled it: something may have happened.
+    if (seen?.reached && step.typing === 'clear') return 'clear';
+    if (seen?.reached && step.typing === 'text') tally.handled++;
+    return 'moved';
+  }
   if (step.typing === 'clear') {
     if (seen && routing && route && outcome !== 'none') tally.cleared = seen.cleared === true || await routing.cleared(route, check);
     return tally.cleared ? undefined : 'clear';

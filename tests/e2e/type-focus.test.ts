@@ -143,6 +143,9 @@ test('a password field never takes over text that started in another kind of fie
   // Moved by the handler of the character itself, which a field that is not a password may follow.
   const page = await open(FORM, `at('user', 3, () => document.getElementById('pass').focus());`);
   await expect(page, await type('#user', 'abcdef', { slowly: true }), { code: 'INPUT_INTERRUPTED', message: /3 of 6 characters/, values: { user: 'abc', pass: '' } });
+  // Moved by the key itself: the page got that key, so the error does not say nothing happened.
+  const keyed = await open(FORM, `document.getElementById('user').addEventListener('keydown', () => document.getElementById('pass').focus());`);
+  await expect(keyed, await type('#user', 'abcdef', { slowly: true }), { code: 'INPUT_INTERRUPTED', message: /0 of 6 characters went into the field, 1 went to the page as key presses only/, values: { user: '', pass: '' } });
 });
 
 test('one-time code boxes: the text follows the page from box to box', async () => {

@@ -570,7 +570,7 @@ test('a typing step whose focus moved gets no permit, and says so', async (t) =>
 });
 
 test('what a typing step led to comes with the revocation of its permit', async (t) => {
-  const evidence = { outcome: 'landed', bound: true, away: false, fields: 1 };
+  const evidence = { outcome: 'landed', bound: true, away: false, reached: true, fields: 1 };
   const { routing } = await onTop(t, (m) => (m.type === 'overtake:permit' ? { reply: 'ack', typing: evidence } : 'ack'));
   await routing.arm({ focus: true }, { types: ['keydown'] }, { typing: { kind: 'text' } });
   assert.equal(await routing.clear(), undefined);

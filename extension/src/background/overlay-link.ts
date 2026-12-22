@@ -61,7 +61,7 @@ export interface TypingEvidence {
    * - handled: the page cancelled the key or the text, and may have used it itself.
    * - refused: the field took nothing (read-only, full, a letter in a number field).
    * - keyed: the page got the key, and no text field was there to take it.
-   * - strayed: the focus was not where the text belongs, and the page did not get the step.
+   * - strayed: the focus was not where the text belongs, and the text was turned away.
    * - none: nothing of the step came to this document.
    * - unknown: this document cannot tell.
    */
@@ -69,6 +69,8 @@ export interface TypingEvidence {
   bound: boolean;
   /** The text belongs in one field, and the focus is not on it now. */
   away: boolean;
+  /** The page got the key or the text, or its start (a strayed step whose keydown moved the focus). */
+  reached: boolean;
   /** How many fields the text went to so far. */
   fields: number;
   /** For the clearing key: whether the old text is gone. */

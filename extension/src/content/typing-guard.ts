@@ -14,8 +14,6 @@ export const EMBEDDED = ['iframe', 'frame', 'embed', 'object', 'fencedframe', 'p
 
 /** What the rule below needs to know about an element. */
 export interface FieldFacts {
-  /** A text field or an editable element (disabled and read-only ones too). */
-  text: boolean;
   /** A person could type into it now. */
   typable: boolean;
   /** localName and type: a field of the same kind has the same. */
@@ -83,7 +81,6 @@ function factsOf(e: Element): FieldFacts {
   const field = isField(e);
   const { width, height } = e.getBoundingClientRect();
   return {
-    text: isText(e),
     typable: isText(e) && !(field && (e.disabled || e.readOnly)),
     kind: `${e.localName} ${field ? e.type : ''}`,
     password: isInput(e) && e.type === 'password',
@@ -128,7 +125,6 @@ export class TypingGuard {
    *  outside a text field (a spreadsheet's grid, a canvas), where the page places the keys. */
   #receiver: Element | null = null;
   #bound = false;
-  #facts: FieldFacts | undefined;
   #move: Omit<Move, 'gone'> = { typed: 0, entered: false, handling: false };
   #took = new WeakSet<Element>();
   #fields = 0;
@@ -151,7 +147,6 @@ export class TypingGuard {
   #bind(e: Element | null) {
     this.#unwatch?.();
     this.#receiver = e;
-    this.#facts = e ? factsOf(e) : undefined;
     this.#move = { typed: 0, entered: false, handling: false };
     if (!e) return;
     // On the element itself: a move inside one shadow root does not reach window.
@@ -167,17 +162,16 @@ export class TypingGuard {
     if (!now || !from) return false;
     if (now === from) {
       // The page may have put the focus back: what it did before is no reason to follow later.
-      this.#facts = factsOf(from);
       this.#move.handling = false;
       return true;
     }
+    // An element that left the page still tells what it was.
+    const facts = factsOf(from);
     const to = factsOf(now);
     if (!this.#bound) {
-      if (to.password && !this.#facts!.password) return false;
+      if (to.password && !facts.password) return false;
     } else {
       if (step.kind === 'clear') return false;
-      // The field as it is now, unless it left the page: then as it last was.
-      const facts = from.isConnected ? factsOf(from) : this.#facts!;
       const submits = step.kind === 'submit' && this.#move.typed > 0 && isField(from) && !!from.form
         && (now instanceof HTMLButtonElement || isInput(now)) && now.form === from.form && (now.type === 'submit' || now.type === 'image');
       if (!submits && !mayFollow(facts, to, { ...this.#move, gone: !from.isConnected })) return false;
@@ -195,8 +189,9 @@ export class TypingGuard {
       this.#burst = burst;
       this.#took = new WeakSet();
       this.#fields = 0;
-      this.#bind(this.#focused());
-      this.#bound = step.bound === undefined && !!this.#facts?.text;
+      const now = this.#focused();
+      this.#bind(now);
+      this.#bound = step.bound === undefined && !!now && isText(now);
     } else if (this.#burst !== burst || !this.#admits(step)) return false;
     this.#seen = { step, strayed: false, landed: false };
     return true;
@@ -272,6 +267,6 @@ export class TypingGuard {
     const now = this.#focused();
     const outcome = s.strayed ? 'strayed' : s.landed ? 'landed' : taken ? 'handled' : s.before ? 'refused' : s.key ? 'keyed'
       : this.#late || (now && EMBEDDED.includes(now.localName)) ? 'unknown' : 'none';
-    return { outcome, bound: this.#bound, away: this.#bound && now !== this.#receiver, fields: this.#fields, ...(s.step.kind === 'clear' ? { cleared: this.cleared() } : {}) };
+    return { outcome, bound: this.#bound, away: this.#bound && now !== this.#receiver, reached: !!(s.key || s.before), fields: this.#fields, ...(s.step.kind === 'clear' ? { cleared: this.cleared() } : {}) };
   }
 }
