@@ -523,7 +523,8 @@ type OtherDoc = { sid?: string; contextId?: number; guard: boolean; targetId?: s
  *  Returns { remote: true } when focus is inside a frame this document cannot reach
  *  (cross-site), and then `op` runs on the element: 'clear' selects an editable field's
  *  contents (true if it did), 'value' reads an editable field's value (null otherwise, capped,
- *  and only the length for a password), 'secret' classifies the field before input,
+ *  and only the length for a password), 'secret' classifies the field before input
+ *  ('none' when the focus is on no field for sure, null when that is not known),
  *  'describe' names the focused element (role and visible name, as nameOf gives them; never
  *  its value), or null when nothing but the page has focus. */
 const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => string) {
@@ -554,6 +555,10 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
       }
       const field = e.localName === 'input' || e.localName === 'textarea';
       const editable = field || (e as HTMLElement).isContentEditable;
+      // The page itself, or an element that takes keys and holds no field: not a host whose closed
+      // shadow root may hold one.
+      if (op === 'secret' && !editable && (e === d.body || e === d.documentElement || !e.localName.includes('-')
+        && (['button', 'a', 'summary', 'select', 'canvas', 'video', 'audio'].includes(e.localName) || e.hasAttribute('tabindex')))) return { remote: true, result: 'none' };
       // Not a text field: focus may be past a closed shadow root this document cannot follow
       // (an iframe inside it, say), so let the caller ask the other documents too.
       if (!editable || e === d.body && !(e as HTMLElement).isContentEditable) return { remote: true, result: op === 'clear' ? false : null };
@@ -3241,7 +3246,7 @@ export class Engine {
           // the press. When no click reached the page and the target itself has the focus (or
           // holds it, for an editable container), type on; never into another field.
           const lost = e instanceof OvertakeError && e.code === ErrorCode.INPUT_INTERRUPTED && (e.data as { clickReached?: unknown } | undefined)?.clickReached === false;
-          if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || (await this.#onFocused(t, 'secret').catch(() => null)) === null) {
+          if (!lost || !field || !(await this.#holdsFocus(tabId, field)) || [null, 'none'].includes(await this.#onFocused(t, 'secret').catch(() => null) as string | null)) {
             // The message counts the steps of this batch, which had no text in it.
             if (e instanceof OvertakeError && e.code === ErrorCode.INPUT_INTERRUPTED) e.message += ` This was only the click on ${desc}: nothing was typed.`;
             throw e;
@@ -3282,7 +3287,8 @@ export class Engine {
       }
       // Classify the actual input before typing: submit or page scripts may remove it or
       // move focus, and a password's visible label need not say 'password'. Fail closed.
-      const sensitive = await this.#onFocused(t, 'secret').catch(() => null);
+      const focused = await this.#onFocused(t, 'secret').catch(() => null);
+      const sensitive = focused === 'none' ? null : focused;
       // Null: focus is on no text field. Keys sent now go to the page body and Chrome still
       // reports them as dispatched, so check that the click focused the field it was meant for.
       if (sensitive === null && field && (await this.#unfocusedField(tabId, field))) {
@@ -3449,7 +3455,7 @@ export class Engine {
     }, sid).catch(() => null);
     const top = (await run())?.result.value;
     if (!top?.remote) return top?.result ?? null;
-    const fallback = top.result ?? null;
+    let fallback = top.result ?? null;
     // Focus is in a frame the page cannot reach: a same-process one of another origin, or one
     // in a cross-site frame's session. Ask each such document that has focus; ancestors of the
     // focused frame have focus too, and answer remote.
@@ -3459,6 +3465,7 @@ export class Engine {
       }, o.sid).catch(() => null);
       const v = r?.result.value as { remote?: boolean; result?: unknown; away?: boolean } | undefined;
       if (v && !v.away && !v.remote) return v.result ?? null;
+      if (op === 'secret' && v?.result === 'none') fallback = 'none';
     }
     return fallback;
   }
@@ -3469,9 +3476,11 @@ export class Engine {
       for (let i = 0; i < Math.min(repeat, 50); i++) steps.push(...chordSteps(keys));
       // A character pressed into a password or code field is part of the secret, as typed text is.
       // Asked before the input (the page may move the focus after it), and only for a report or a
-      // recording. Null: the focus is on no text field, and the key is a shortcut of the page.
+      // recording. 'none': the focus is on no text field, and the key is a shortcut of the page. When
+      // that is not known (a field in a closed shadow root, say), the key is not listed either.
       const text = steps.some((s) => typeof s.params.text === 'string' && s.params.text >= ' ');
-      const secret = text && this.wantsActionNames(tabId) && (await this.#onFocused(t, 'secret')) === true;
+      const focused = text && this.wantsActionNames(tabId) ? await this.#onFocused(t, 'secret') : 'none';
+      const secret = focused !== false && focused !== 'none';
       const navBefore = t.navFrom = Date.now();
       await this.#input({ tabId, steps });
       const receipt = await this.#receiptAfter(t, navBefore);

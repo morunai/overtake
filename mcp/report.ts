@@ -224,7 +224,7 @@ const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 /** A cURL command to replay a request: its URL, method, useful headers and body, all already
  *  redacted, with placeholders where the developer adds their own session. */
 export function toCurl(e: { method: string; url: string; requestHeaders?: Record<string, unknown>; postData?: string }): string {
-  const parts = [`curl${e.method === 'GET' ? '' : ` -X ${e.method}`} ${sq(e.url)}`];
+  const parts = [`curl${e.method === 'GET' ? '' : ` -X ${/^[A-Z]+$/i.test(e.method) ? e.method : sq(e.method)}`} ${sq(e.url)}`];
   for (const [k, v] of Object.entries(e.requestHeaders ?? {})) {
     const lower = k.toLowerCase();
     if (lower.startsWith(':') || lower === 'cookie') continue;
