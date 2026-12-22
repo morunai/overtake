@@ -9,6 +9,7 @@ import { downloadCloseMessage, matchesDownload, type RecentDownload } from './do
 import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { waitForFirstCommit } from './tab-commit.ts';
+import { captureUnlessReplaced } from './capture.ts';
 import { PanelHub } from './panel-hub.ts';
 import { HandoffNotices, attachNoticeListeners, chromeHost } from './handoff-notice.ts';
 import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
@@ -1526,6 +1527,17 @@ chrome.webNavigation.onErrorOccurred.addListener(({ tabId, frameId }) => {
   }, () => {});
 });
 
+/** Captures in flight: each is told when a new top document is committed in its tab. */
+const commitWaiters = new Map<number, Set<() => void>>();
+function onCommit(tabId: number, fn: () => void): () => void {
+  const set = commitWaiters.get(tabId) ?? new Set();
+  commitWaiters.set(tabId, set.add(fn));
+  return () => {
+    set.delete(fn);
+    if (!set.size && commitWaiters.get(tabId) === set) commitWaiters.delete(tabId);
+  };
+}
+
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
   settleLocal(tabId, frameId);
   if (isLocalUrl(url)) {
@@ -1537,6 +1549,7 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
     localPending.delete(tabId);
   }
   if (frameId !== 0) return;
+  for (const fn of [...(commitWaiters.get(tabId) ?? [])]) fn();
   freshTabs.delete(tabId);
   forgetInputRoutes(tabId);
   removals.forget(tabId); // a new document: the question of the old one is over
@@ -1834,9 +1847,12 @@ function humanHasPage(s: Space) {
 
 /** Page.captureScreenshot on the tab's own session. At the end of a capture Chrome puts back the
  *  emulation it started with: lift it again when the human got the page meanwhile. */
-async function captureTab<T>(s: Space, tabId: number, params: Record<string, unknown>): Promise<T> {
+async function captureTab<T>(s: Space, tabId: number, params: Record<string, unknown>, deadline: CommandDeadline): Promise<T> {
   try {
-    return await dbg.send<T>(tabId, 'Page.captureScreenshot', params);
+    return await captureUnlessReplaced(() => dbg.send<T>(tabId, 'Page.captureScreenshot', params), {
+      onCommit: (fn) => onCommit(tabId, fn),
+      over: () => deadline.passed() || humanHasPage(s),
+    });
   } finally {
     if (humanHasPage(s)) await liftTabEmulation(s, tabId);
   }
@@ -2155,7 +2171,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           }
           emulatedTabs.add(tabId);
         }
-        if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent);
+        if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent, deadline);
         // Before the tab's own: a frame that starts meanwhile gets no patterns.
         if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
         const result = withoutLocalTitles(method, await dbg.send(tabId, method, sent, sessionId));
@@ -2229,14 +2245,14 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const size: Size | undefined = sz && Number.isSafeInteger(sz.width) && Number.isSafeInteger(sz.height) && (sz.width as number) > 0 && (sz.height as number) > 0
         ? { width: sz.width as number, height: sz.height as number } : undefined;
       const mark = readMark(args.mark);
-      return gated(space, agentKey, 'screenshot', async () => {
+      return gated(space, agentKey, 'screenshot', async (_deadlineAt, deadline) => {
         takeLocalNotice(tabId);
         await dbg.ensureAttached(tabId);
         const hide = !includeOverlay && shieldActive(space.ctl);
         if (hide) await sendTopAcked(tabId, { type: 'overtake:hidden', hidden: true });
         let shot: { data: string };
         try {
-          shot = await captureTab<{ data: string }>(space, tabId, params);
+          shot = await captureTab<{ data: string }>(space, tabId, params, deadline);
         } finally {
           if (hide) sendTop(tabId, { type: 'overtake:hidden', hidden: false });
         }

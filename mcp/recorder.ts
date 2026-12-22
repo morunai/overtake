@@ -449,7 +449,9 @@ export class Recorder {
   }
 
   async #capture(r: Rec, zoom: number): Promise<ScreencastFrame | null> {
-    const shot = await this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }).catch(() => null);
+    const take = () => this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 });
+    // Once more when the page was replaced meanwhile.
+    const shot = await take().catch((e) => (e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED ? take() : null)).catch(() => null);
     const view = this.#engine.emulatedView(r.tabId) ?? r.viewport;
     return shot?.data ? { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: zoom, deviceWidth: view.w, deviceHeight: view.h, scrollOffsetX: 0, scrollOffsetY: 0 } } : null;
   }

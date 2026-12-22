@@ -3626,8 +3626,9 @@ export class Engine {
     await this.cdp(tabId, 'Page.captureScreenshot', params, undefined, timeoutMs);
   }
 
-  /** One try: null when the window changed size during it and another try follows. `hiddenFrom`
-   *  keeps when the first try hid the overlay, so a recording leaves out the frames of them all. */
+  /** One try: null when the window changed size or the page was replaced during it and another try
+   *  follows. `hiddenFrom` keeps when the first try hid the overlay, so a recording leaves out the
+   *  frames of them all. */
   async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; mark?: { x: number; y: number; w: number; h: number; text: string } }, tries: { last: boolean; hiddenFrom?: number }) {
     // Refused before the capture, so a bad path costs nothing; the write checks again.
     if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
@@ -3688,6 +3689,10 @@ export class Engine {
       // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
       const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
       r = await this.client.request<{ data: string; rescaled?: boolean; marked?: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}), ...(opts.mark ? { mark: { ...opts.mark, scale } } : {}) }, 60_000);
+    } catch (e) {
+      // Another document came up meanwhile: what to capture has to be worked out on that one.
+      if (!tries.last && e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED) return null;
+      throw e;
     } finally {
       if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
     }
