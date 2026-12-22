@@ -113,3 +113,42 @@ test('what typing fills still works', async () => {
     assert.equal((await type('#b', 'abc')).value, 'abc', b);
   }
 });
+
+// A snapshot lists the parts of a date field (month, day, year) as elements of their own, so
+// agents type into them. They take key presses only; plain text was turned away as "read-only or full".
+test('the parts of a date or time field take text without slowly', async () => {
+  const parts = async () => {
+    const snap: string = await A.call('browser_snapshot', { tabId, scope: 'full_page' });
+    return (name: string) => new RegExp(`spinbutton "[^"]*${name}[^"]*" (@\\d+)`, 'i').exec(snap)?.[1] ?? assert.fail(`no ${name} in ${snap}`);
+  };
+  for (const src of [null, `${REMOTE_SITE}/frame.html?in`]) {
+    const html = '<label>Start <input id="d" type="date"></label> <label>At <input id="t" type="time"></label>';
+    let frame: string | undefined;
+    if (src) {
+      await page(`<iframe id="outer" src="${src}" style="width:500px;height:300px"></iframe>`);
+      await A.call('browser_wait', { tabId, selector: '#inner', state: 'attached', timeoutMs: 15_000 });
+      frame = (await A.call('browser_frames', { tabId })).frames.find((f: { url: string }) => f.url === src).frameId;
+      await js(SET(html), frame);
+    } else await page(html);
+    let at = await parts();
+    // One part at a time, in any order.
+    await type(at('year'), '2027');
+    assert.equal((await type(at('month'), '03')).partShows, '03');
+    assert.equal((await type(at('day'), '14')).value, '2027-03-14');
+    assert.equal(await js('d.value', frame), '2027-03-14');
+    // Over a value that is there, with and without clear.
+    await type(at('day'), '21', { clear: true });
+    assert.equal(await js('d.value', frame), '2027-03-21');
+    await type(at('month'), '11');
+    assert.equal(await js('d.value', frame), '2027-11-21');
+    await type(at('hour'), '09');
+    await type(at('minute'), '45');
+    if (/spinbutton "[^"]*AM/.test(await A.call('browser_snapshot', { tabId, scope: 'full_page' }))) await type(at('AM/PM'), 'AM');
+    assert.equal(await js('t.value', frame), '09:45');
+  }
+  // What a part cannot take is refused with what it does take.
+  await page('<input id="d" type="date">');
+  const at = await parts();
+  await assert.rejects(type(at('day'), 'Monday'), (e: Error & { code?: string }) => { assert.equal(e.code, 'INPUT_INTERRUPTED'); assert.match(e.message, /one part of a date field.*digits.*Check the page/); return true; });
+  assert.equal(await js('d.value'), '');
+});
