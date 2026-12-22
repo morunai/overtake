@@ -109,7 +109,7 @@ test('snapshots include table rows inside iframes, in the viewport scope too', a
 
 test('snapshots follow nested iframes, and their refs click in the right place', async () => {
   const s = await A.call('browser_snapshot', { tabId, scope: 'full_page' });
-  const refs = [...s.matchAll(/iframe "Nested frame" @\d+\n\s+- button "Inner frame button" (@\d+)/g)].map((m) => m[1]);
+  const refs = [...s.matchAll(/iframe "Nested frame" @\d+(?: \[origin=\S+\])?\n\s+- button "Inner frame button" (@\d+)/g)].map((m) => m[1]);
   assert.equal(refs.length, 2, s); // one in the same-origin frame, one in the cross-site frame
   await A.call('browser_click', { tabId, target: refs[0] });
   assert.equal(await inFeature(`document.getElementById('nested').contentDocument.getElementById('innerOut').textContent`), 'inner: 1');
@@ -829,4 +829,70 @@ test('browser_intercept clear lifts the rules from a cross-site iframe that atta
   } finally {
     await A.call('spaces_close', { spaceId: s.spaceId }).catch(() => {});
   }
+});
+
+const timesOut = (p: Promise<unknown>) => assert.rejects(p, (e: Error) => code(e) === 'TIMEOUT' && /The action ran/.test(e.message));
+const inFrameAt = async (urlPart: string, expression: string) => {
+  const f = (await A.call('browser_frames', { tabId })).frames.find((x: { url: string }) => x.url.includes(urlPart));
+  return (await A.call('browser_evaluate', { tabId, frameId: f.frameId, expression })).value;
+};
+
+test('waitForText sees text an action makes appear in frames of another origin, not text already there', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?alt=${ALT_PORT}` });
+  await A.call('browser_wait', { tabId, selector: 'text=Run alt query' });
+  await A.call('browser_wait', { tabId, selector: 'text=Run remote query', timeoutMs: 15_000 });
+  // Another site (its own process), then another origin on the same site (the page's process).
+  for (const target of ['text=Run remote query', 'text=Run alt query']) {
+    await timesOut(A.call('browser_click', { tabId, target, waitForText: 'Select up to 50 log groups', waitTimeoutMs: 500 }));
+    await A.call('browser_navigate', { tabId, reload: true, waitFor: target });
+    const r = await A.call('browser_click', { tabId, target, waitForText: 'row 1 for all', waitTimeoutMs: 5000 });
+    assert.equal(r.appeared, 'row 1 for all');
+  }
+  // A frame that loads another document: what the new one shows counts.
+  await inRemote(`document.getElementById('run').onclick = () => { location.href = '/iframe-app-inner.html?alt=1'; }`);
+  assert.equal((await A.call('browser_click', { tabId, target: 'text=Run remote query', waitForText: 'Select up to 50 log groups', waitTimeoutMs: 5000 })).appeared, 'Select up to 50 log groups');
+});
+
+test('waitForText: text in a hidden frame of another origin counts only once the frame is shown', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?alt=${ALT_PORT}&althidden=1` });
+  await A.call('browser_wait', { tabId, selector: 'text=Run alt query', state: 'attached' });
+  await inFrameAt(`:${ALT_PORT}/`, `document.body.append('Hidden result'); window.flash = () => { const p = document.createElement('p'); p.textContent = 'Flash'; document.body.append(p); setTimeout(() => p.remove(), 100); }; 1`);
+  await A.call('browser_evaluate', { tabId, expression: `document.getElementById('top').onclick = () => { if (window.reveal) setTimeout(() => { document.getElementById('alt').style.visibility = 'visible'; }, 400); }; 1` });
+  await timesOut(A.call('browser_click', { tabId, target: '#top', waitForText: 'Hidden result', waitTimeoutMs: 500 }));
+  await A.call('browser_evaluate', { tabId, expression: 'window.reveal = 1' });
+  // Text that came and went while the frame was hidden never showed.
+  await inFrameAt(`:${ALT_PORT}/`, 'setTimeout(flash, 300); 1');
+  await timesOut(A.call('browser_click', { tabId, target: '#top', waitForText: 'Flash', waitTimeoutMs: 1200 }));
+  await A.call('browser_evaluate', { tabId, expression: `document.getElementById('alt').style.visibility = 'hidden'` });
+  assert.equal((await A.call('browser_click', { tabId, target: '#top', waitForText: 'Hidden result', waitTimeoutMs: 5000 })).appeared, 'Hidden result');
+});
+
+test('a frame that hangs holds up neither a click nor the text it waits for elsewhere', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html` });
+  await A.call('browser_wait', { tabId, selector: 'text=Run remote query', timeoutMs: 15_000 });
+  await A.call('browser_evaluate', { tabId, expression: `document.getElementById('top').onclick = () => setTimeout(() => { document.getElementById('banner').textContent = 'Top done'; }, 300); 1` });
+  await inRemote('setTimeout(() => { const end = Date.now() + 6000; while (Date.now() < end) {} }, 0); 1');
+  const t0 = Date.now();
+  assert.equal((await A.call('browser_click', { tabId, target: '#top', waitForText: 'Top done', requests: false })).appeared, 'Top done');
+  assert.ok(Date.now() - t0 < 3500, `took ${Date.now() - t0} ms`);
+});
+
+test('a modal opened in a frame of another origin is reported with that origin', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html` });
+  // Frames the page reaches do not use up the number of frames asked.
+  await A.call('browser_evaluate', { tabId, expression: `for (let i = 0; i < 12; i++) { const f = document.createElement('iframe'); f.srcdoc = 'x'; f.style.width = '20px'; document.body.append(f); } 1` });
+  await A.call('browser_wait', { tabId, selector: 'text=Run remote query', timeoutMs: 15_000 });
+  await inRemote(`(() => { const d = document.createElement('dialog'); d.innerHTML = '<h2>Approve this?</h2><button id=yes>Yes</button>'; document.body.append(d); d.querySelector('#yes').onclick = () => d.close(); document.getElementById('run').onclick = () => d.showModal(); })()`);
+  assert.deepEqual((await A.call('browser_click', { tabId, target: 'text=Run remote query' })).modal, { name: 'Approve this?', buttons: ['Yes'], origin: REMOTE_SITE });
+  assert.equal((await A.call('browser_click', { tabId, target: '#yes' })).modal, undefined);
+});
+
+test('a snapshot marks the iframes of another origin with it', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/iframe-app.html?alt=${ALT_PORT}` });
+  await A.call('browser_wait', { tabId, selector: 'text=Run alt query' });
+  await A.call('browser_wait', { tabId, selector: 'text=Run remote query', timeoutMs: 15_000 });
+  const snap = (await A.callRaw('browser_snapshot', { tabId, scope: 'full_page' })).content[0].text;
+  assert.match(snap, new RegExp(`iframe "Remote frame" @\\d+ \\[origin=${reEscape(REMOTE_SITE)}\\]`));
+  assert.match(snap, new RegExp(`iframe "Alt frame" @\\d+ \\[origin=http://127\\.0\\.0\\.1:${ALT_PORT}\\]`));
+  assert.match(snap, /iframe "Feature frame" @\d+\n/);
 });

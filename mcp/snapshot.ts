@@ -40,6 +40,8 @@ export interface FrameTree {
   sessionId?: string;
   frameId?: string;
   ownerBackendNodeId?: number;
+  /** The document's origin, when it is a web one: printed on its <iframe> when not the page's. */
+  origin?: string;
 }
 
 /** Key of a child frame document in SnapshotInput.children: its owner <iframe>'s backend node
@@ -288,9 +290,10 @@ export function buildSnapshot(input: SnapshotInput): SnapshotOutput {
         refs.set(id, { backendNodeId: n.backendDOMNodeId, sessionId: tree.sessionId, frameId: tree.frameId, ownerBackendNodeId: tree.ownerBackendNodeId, role, name });
         ref = ` @${id}`;
       }
+      const sub = n.backendDOMNodeId !== undefined ? input.children.get(frameKey(tree.sessionId, n.backendDOMNodeId)) : undefined;
+      if (sub?.origin && input.pageUrl && URL.canParse(input.pageUrl) && sub.origin !== new URL(input.pageUrl).origin) props.push(`origin=${sub.origin}`);
       const label = role === 'Iframe' ? 'iframe' : !role || n.ignored ? 'generic' : role;
       lines.push(`${'  '.repeat(d)}- ${label}${name ? ` "${name.slice(0, 160)}"` : ''}${ref}${value && value !== name ? ` value="${value.slice(0, 120)}"` : ''}${props.length ? ` [${props.join(', ')}]` : ''}`);
-      const sub = n.backendDOMNodeId !== undefined ? input.children.get(frameKey(tree.sessionId, n.backendDOMNodeId)) : undefined;
       if (sub) walkTree(sub, d + 1, undefined);
       // A draggable named from its own text: its text-only subtree would repeat that name.
       if ((onlyText || (drag && !str(n.name))) && name && !hasInteractive(n, byId, input.draggable)) return;

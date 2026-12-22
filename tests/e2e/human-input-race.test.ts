@@ -310,7 +310,7 @@ for (const [id, title] of [['frame', 'child frame'], ['xframe', 'cross-site fram
   test(`a human click in a ${title} is never counted as the agent's click there`, async () => {
     const page = await openPage(id);
     const snap: string = await A.call('browser_snapshot', { tabId: space.tabId, scope: 'full_page' });
-    const ref = new RegExp(`iframe "${title}" @\\d+\\n\\s+- button "Inner frame button" (@\\d+)`).exec(snap)![1];
+    const ref = new RegExp(`iframe "${title}" @\\d+(?: \\[origin=\\S+\\])?\\n\\s+- button "Inner frame button" (@\\d+)`).exec(snap)![1];
     const r = await race('after', 'mousePressed', () => A.call('browser_click', { tabId: space.tabId, target: ref }), async () => {
       // The agent scrolled the frame into view; the human clicks in it, below the button.
       const f = await center(page, `#${id}`);

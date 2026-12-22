@@ -83,6 +83,10 @@ test('snapshot: iframe subtree is inlined with its session for refs', () => {
   assert.match(out.text, /- iframe "child" @1\n  - button "Inner" @2/);
   assert.equal(out.refs.get(2)?.sessionId, 'S1');
   assert.equal(out.refs.get(2)?.ownerBackendNodeId, 10);
+  const withOrigin = (origin?: string) => buildSnapshot({ main: { nodes: main }, children: new Map([[frameKey(undefined, 10), { nodes: child, origin }]]), nextRef: () => ++n, pageUrl: 'https://shop.example/cart' }).text;
+  assert.match(withOrigin('https://ads.example'), /- iframe "child" @\d+ \[origin=https:\/\/ads\.example\]\n/);
+  assert.doesNotMatch(withOrigin('https://shop.example'), /origin=/);
+  assert.doesNotMatch(withOrigin(), /origin=/);
 });
 
 test('snapshot: the Overtake overlay subtree is excluded', () => {
