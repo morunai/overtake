@@ -82,7 +82,7 @@ test('a take-over outlives its agent: a new session gets the Space only after th
   assert.doesNotMatch(await h.overlayClasses(page, 'wrap'), /\bon\b/, 'the page stays open to the person');
   const btn = (await until(() => h.overlayButton(page, 'Give back'), 'Give back in the dock'))!;
   await h.humanClick(page, btn.x, btn.y);
-  await until(async () => (await look(D, s.spaceId)).userReason === 'agent-disconnected', 'free Space');
+  await until(async () => (await look(D, s.spaceId)).userReason === 'released', 'free Space');
   await D.call('space_claim', { spaceId: s.spaceId });
   assert.equal((await D.call('browser_evaluate', { tabId: s.tabId, expression: '1+1' })).value, 2);
   await D.call('spaces_close', { spaceId: s.spaceId });
@@ -92,7 +92,9 @@ test('a take-over outlives its agent: a new session gets the Space only after th
 test('a take-over and a pause outlive a restart of the broker; the agent that comes back gets the Space from the person', async () => {
   const taken = await space();
   const paused = await space();
+  const early = await space();
   await human('takeover', taken.spaceId);
+  await human('takeover', early.spaceId);
   await human('pause', paused.spaceId);
   // Only the broker this test's own Chrome started.
   const pids = execFileSync('ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8' }).split('\n')
@@ -100,11 +102,19 @@ test('a take-over and a pause outlive a restart of the broker; the agent that co
   assert.equal(pids.length, 1);
   process.kill(pids[0]);
   await until(() => B.call('spaces_list').then(() => true, () => false), 'new broker');
-  for (const s of [taken, paused]) { // before its own agent is back
+  for (const s of [taken, paused, early]) { // before its own agent is back
     const now = await look(B, s.spaceId);
     assert.deepEqual([now.control, now.userReason, now.ownerConnected], ['USER_CONTROL', 'takeover', false]);
     await refused(B.call('space_claim', { spaceId: s.spaceId }), 'another agent');
   }
+  // Given back while its agent is away: when it comes back it is told to claim the Space, and can.
+  await human('giveback', early.spaceId);
+  const e = await failure(A.call('browser_evaluate', { tabId: early.tabId, expression: '1' }));
+  assert.equal(e.code, 'NOT_OWNER');
+  assert.match(e.message, /space_claim/);
+  await A.call('space_claim', { spaceId: early.spaceId });
+  assert.equal((await A.call('browser_evaluate', { tabId: early.tabId, expression: '1+1' })).value, 2);
+  await A.call('spaces_close', { spaceId: early.spaceId });
   for (const s of [taken, paused]) {
     await refused(A.call('space_claim', { spaceId: s.spaceId }), 'its own agent, back');
     await refused(A.call('space_resume', { spaceId: s.spaceId }), 'resume');
@@ -198,9 +208,16 @@ test('while paused, the agent\'s answer to a dialog waits for Resume, and never 
 test('while paused, no script of the agent runs at a breakpoint, but the page can be let go', async () => {
   const s = await space();
   await A.call('browser_debug', { tabId: s.tabId, action: 'enable' });
-  await A.call('browser_evaluate', { tabId: s.tabId, expression: `(() => { window.log = []; setTimeout(() => { debugger; log.push('went on'); }, 50); })()` });
+  await A.call('browser_evaluate', { tabId: s.tabId, expression: `(() => { window.log = []; setTimeout(() => { const n = 42; debugger; log.push('went on'); }, 50); })()` });
   await until(async () => (await A.call('browser_debug', { tabId: s.tabId, action: 'state' })).paused, 'breakpoint');
+  assert.equal((await A.call('browser_debug', { tabId: s.tabId, action: 'state' })).locals.n, 42);
   await human('pause', s.spaceId);
+  const asked = Date.now();
+  const state = await A.call('browser_debug', { tabId: s.tabId, action: 'state' });
+  assert.ok(Date.now() - asked < 5000, 'answered during the pause');
+  assert.equal(state.paused, true);
+  assert.equal(state.locals, undefined);
+  assert.match(state.note, /human paused the agent.*not read/);
   const ran = watch(A.call('browser_debug', { tabId: s.tabId, action: 'evaluate', expression: `log.push('agent')` }));
   await sleep(1000);
   assert.equal(ran.done, false, 'held by the pause');

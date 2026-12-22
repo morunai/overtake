@@ -74,8 +74,9 @@ Give back, Resume, Stop or assigning an agent in the overview does. `space_relea
 a lost connection during a pause (its agent went away, or the broker restarted), leave the Space in
 USER(takeover), with no owner after a release. When the owner reconnects with its key it is the one
 that Give back returns the Space to. With no agent connected, Give back (in the dock, the popup, the
-side panel and the overview) ends the take-over and leaves the Space with the person, free for any
-agent to claim, a restored Space included. An agent also cannot close a Space during a take-over or a
+side panel and the overview) ends the take-over and leaves the Space with the person, without an
+owner and free for any agent to claim, a restored Space included. The old owner is told to claim it
+too when it comes back. An agent also cannot close a Space during a take-over or a
 pause; during its own hand-off it can.
 
 Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue*:

@@ -124,6 +124,9 @@ test('from every state a take-over or pause can end in, the human has a way back
       else {
         // Nobody waits: the Space stays with the human, and any agent may claim it.
         assert.equal(back.control, 'USER_CONTROL');
+        // Also the old owner, when it comes back after that, is told to claim it.
+        const later = step(back, { type: 'AGENT_RECONNECTED', agent: A });
+        for (const agent of [A, B]) assert.match(JSON.stringify(gate(later, agent)), /NOT_OWNER.*space_claim/);
         for (const agent of [A, B]) assert.equal(step(back, { type: 'AGENT_CLAIM', agent }).owner, agent);
       }
     }

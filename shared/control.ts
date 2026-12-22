@@ -120,8 +120,9 @@ export function transition(s: ControlSnapshot, e: ControlEvent): TransitionResul
     }
     case 'HUMAN_GIVE_BACK': {
       if (s.control !== 'USER_CONTROL') return fail(ErrorCode.BAD_REQUEST, 'Only a space under human control can be given back.');
-      // Nobody to give it to: the take-over ends, and an agent may claim the Space.
-      if (s.userReason === 'takeover' && !s.ownerConnected) return ok(s, { ...s, userReason: s.owner ? 'agent-disconnected' : 'released' });
+      // Nobody to give it to: the take-over ends, and any agent may claim the Space. The old owner
+      // has no part in it any more, so that one coming back is told to claim it like the others.
+      if (s.userReason === 'takeover' && !s.ownerConnected) return ok(s, { ...s, owner: null, userReason: 'released' });
       if (!s.owner) return fail(ErrorCode.BAD_REQUEST, 'No agent owns this space; assign one first.');
       if (!s.ownerConnected) return fail(ErrorCode.BAD_REQUEST, 'The owning agent is disconnected.');
       return ok(s, agentState(s.owner));
