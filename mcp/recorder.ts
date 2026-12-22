@@ -29,6 +29,7 @@ import { agentIdentity } from '../extension/src/ui/identity.ts';
 
 const MARK_MS = 4000; // a note's box on the page, at most
 const KEEP_MOVED_MS = 3000; // long enough for the frame with the overlay back
+const SHOWN_MS = 3000; // for the browser to show the page without the effects, at most
 const MAX_FPS = 10;
 const MOTION_FPS = 25; // while the page scrolls
 const MAX_BYTES = 400 * 1024 * 1024;
@@ -341,6 +342,10 @@ export class Recorder {
       };
       this.#active.set(tabId, r);
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
+      checkStarting();
+      // The page has painted without the effects, but the screencast starts with what the browser
+      // shows, and that can still be the picture from before. Without an answer, start anyway.
+      await this.#engine.pictureNow(tabId, SHOWN_MS).catch(() => {});
       checkStarting();
       await this.#screencast(r, scale);
       checkStarting();

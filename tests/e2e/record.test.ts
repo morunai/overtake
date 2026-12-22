@@ -76,20 +76,15 @@ test('a live recording and an MP4 export (when ffmpeg is installed)', async (t) 
   assert.ok(mp4.frames > 0);
 });
 
-test('the first frame of a recording does not show the dock and effects', async () => {
+/** Four recordings, each on a newly loaded page that `setup` changed: how red the top edge of
+ *  each first frame is. The effects tint the edges of the page red; the page is white there. */
+async function firstFrameTints(setup: string): Promise<number[]> {
   const first: string[] = [];
   for (let i = 0; i < 4; i++) {
-    // Each on a newly loaded page. The start reads the viewport size, then hides the effects. This
-    // page is busy for a moment right after that read, so it paints without them late: a recording
-    // that does not wait for that paint starts with them.
     await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
     await A.call('browser_evaluate', { tabId, expression: `(() => {
       document.documentElement.style.background = '#fff';
-      const width = innerWidth;
-      Object.defineProperty(window, 'innerWidth', { configurable: true, get() {
-        setTimeout(() => { const until = performance.now() + 200; while (performance.now() < until); }, 0);
-        return width;
-      } });
+      ${setup}
       return true;
     })()` });
     await sleep(700); // the effects have faded in
@@ -98,7 +93,6 @@ test('the first frame of a recording does not show the dock and effects', async 
     const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
     first.push(readFileSync(join(dir, 'frames', '000001.jpg')).toString('base64'));
   }
-  // The effects tint the edges of the page red; the page itself is white there.
   const tints: number[] = [];
   for (const data of first) {
     const r = await A.call('browser_evaluate', { tabId, expression: `(async () => {
@@ -113,6 +107,29 @@ test('the first frame of a recording does not show the dock and effects', async 
     })()` });
     tints.push(Math.round(r.value * 10) / 10);
   }
+  return tints;
+}
+
+test('the first frame of a recording does not show the dock and effects', async () => {
+  // The start reads the viewport size, then hides the effects. This page is busy for a moment
+  // right after that read, so it paints without them late: a recording that does not wait for that
+  // paint starts with them.
+  const tints = await firstFrameTints(`const width = innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, get() {
+      setTimeout(() => { const until = performance.now() + 200; while (performance.now() < until); }, 0);
+      return width;
+    } });`);
+  assert.ok(tints.every((x) => x < 3), `red tint at the top edge per recording: ${tints.join(', ')}`);
+});
+
+test('nor on a page that is slow to draw', async () => {
+  // Noise that changes with every frame: the page is done with a frame long before the browser
+  // shows it. A recording that waits only for the page starts with the picture from before.
+  const tints = await firstFrameTints(`document.body.insertAdjacentHTML('beforeend', '<svg style="position:fixed;left:0;top:100px;width:100%;height:500px;pointer-events:none"><filter id="noise" x="0" y="0" width="1" height="1"><feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="10"/></filter><rect width="100%" height="100%" filter="url(#noise)"/></svg>');
+    const noise = document.querySelector('#noise feTurbulence');
+    let seed = 0;
+    const next = () => { noise.setAttribute('seed', ++seed); requestAnimationFrame(next); };
+    next();`);
   assert.ok(tints.every((x) => x < 3), `red tint at the top edge per recording: ${tints.join(', ')}`);
 });
 

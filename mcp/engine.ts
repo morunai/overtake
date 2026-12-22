@@ -3587,6 +3587,36 @@ export class Engine {
     });
   }
 
+  /** The page's pixel ratio, its pinch zoom, and the whole view in CSS pixels, scrollbars included. */
+  async #viewNow(tabId: number, vv: { pageX: number; pageY: number; clientWidth: number; clientHeight: number; scale?: number }) {
+    const r = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
+    const [dprV, innerW, innerH] = Array.isArray(r?.result.value) ? r.result.value : [];
+    // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
+    // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
+    const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
+    return {
+      dpr: typeof dprV === 'number' && dprV > 0 ? dprV : 1,
+      pinch: vv.scale && vv.scale > 0 ? vv.scale : 1,
+      whole: { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) },
+    };
+  }
+
+  /** Wait until the browser shows the page as it is now, not a picture from before: the page can
+   *  be done with a frame well before that (slow drawing: a busy machine, a heavy page). Chrome
+   *  answers a screenshot only once it shows a picture drawn after the request, so take one. */
+  async pictureNow(tabId: number, timeoutMs: number): Promise<void> {
+    const t = this.#tab(tabId);
+    const params: Json = { format: 'jpeg', quality: 10 };
+    if (t.emulation?.has(METRICS)) {
+      // The clip that keeps the emulated view's size in its window (see #screenshotOnce).
+      const { cssVisualViewport: vv } = await this.cdp<{ cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number; scale?: number } }>(tabId, 'Page.getLayoutMetrics');
+      const { dpr, pinch, whole } = await this.#viewNow(tabId, vv);
+      const screen = t.screenDpr ?? 1;
+      if (Math.abs(pinch - 1) <= 0.01 && Math.abs(screen - dpr) > 0.01) params.clip = { ...whole, scale: screen / dpr };
+    }
+    await this.cdp(tabId, 'Page.captureScreenshot', params, undefined, timeoutMs);
+  }
+
   /** One try: null when the window changed size during it and another try follows. `hiddenFrom`
    *  keeps when the first try hid the overlay, so a recording leaves out the frames of them all. */
   async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; mark?: { x: number; y: number; w: number; h: number; text: string } }, tries: { last: boolean; hiddenFrom?: number }) {
@@ -3611,10 +3641,7 @@ export class Engine {
     // pinch-zoomed one, a device-pixel image would need every coordinate divided by the
     // device pixel ratio times the pinch zoom.
     // The view's size with its scrollbars (cssVisualViewport leaves out classic ones).
-    const dprR = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
-    const [dprV, innerW, innerH] = Array.isArray(dprR?.result.value) ? dprR.result.value : [];
-    const dpr = typeof dprV === 'number' && dprV > 0 ? dprV : 1;
-    const pinch = m.cssVisualViewport.scale && m.cssVisualViewport.scale > 0 ? m.cssVisualViewport.scale : 1;
+    const { dpr, pinch, whole } = await this.#viewNow(tabId, m.cssVisualViewport);
     const factor = dpr * pinch;
     // A capture with a clip comes out at clip size times devicePixelRatio (pinch zoom does not
     // apply); one without, at the window's device pixels (pinch zoom applies).
@@ -3638,14 +3665,9 @@ export class Engine {
     // not emulated as mobile) would still resize the view by the scrollbar's width.
     let rescale: number | undefined;
     if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
-      const vv = m.cssVisualViewport;
-      // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
-      // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
-      const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
-      const viewport = { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) };
-      if (emulated) params.clip = { ...viewport, scale: screen / dpr };
+      if (emulated) params.clip = { ...whole, scale: screen / dpr };
       if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
-      clip = viewport;
+      clip = whole;
     } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
     const from = (tries.hiddenFrom ??= Date.now());
     // Image pixels per CSS pixel: 1 unless hiDpi or pinched.
