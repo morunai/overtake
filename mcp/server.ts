@@ -47,17 +47,23 @@ Rules:
 
 const client = new BrokerClient();
 const engine = new Engine(client);
+/** Tool calls and panel buttons this server is working on (see overtake/idle below). */
+let running = 0;
 const reports = new Reports(engine, () => client.agentName);
 const recorder = new Recorder(engine, reports, () => client.agentName);
+void recorder.cleanup().catch(() => {});
 // Buttons in the side panel that this server carries out for the human.
 engine.subscribe((e) => {
   if (e.type !== 'panel') return;
-  if (e.action === 'save-report' && reports.active(e.tabId)) void reports.export(e.tabId).catch(() => {});
+  const work = (p: Promise<unknown>) => {
+    running++;
+    void p.catch(() => {}).finally(() => running--);
+  };
+  if (e.action === 'save-report' && reports.active(e.tabId)) work(reports.export(e.tabId));
   if (e.action === 'stop-recording' && recorder.active(e.tabId)) {
-    void recorder.stop(e.tabId, 'the user')
+    work(recorder.stop(e.tabId, 'the user')
       .then((r) => recorder.export(r.recording))
-      .then((x) => engine.panelData(e.tabId, { recording: { file: x.file } }))
-      .catch(() => {});
+      .then((x) => engine.panelData(e.tabId, { recording: { file: x.file } })));
   }
 });
 const server = new McpServer({ name: 'overtake', version: OVERTAKE_VERSION }, { instructions: INSTRUCTIONS });
@@ -96,14 +102,17 @@ function wrap<A>(fn: (args: A) => Promise<ToolResult | unknown>) {
   };
 }
 
-const noticeOnce = updateNotice(OVERTAKE_VERSION);
+// Behind the launcher the session moves to a new version by itself, and the launcher says so when
+// it cannot (mcp/launcher.ts).
+const noticeOnce = process.env.OVERTAKE_LAUNCHER ? () => null : updateNotice(OVERTAKE_VERSION);
 
 // Time every tool call by name, and keep its result to a size the client can read.
 const register = server.registerTool.bind(server);
 (server as unknown as { registerTool: typeof register }).registerTool = ((name: string, config: never, cb: (a: unknown) => Promise<ToolResult>) => {
   const timed = async (a: unknown) => {
     const t0 = Date.now();
-    const r = capResult(await cb(a));
+    running++;
+    const r = capResult(await cb(a).finally(() => running--));
     logCall(name, Date.now() - t0, r.isError ? (r.content[0] as { text: string }).text.split(':')[0] : 'ok');
     // After an update the broker is newer than this process: say so once. Tools keep working.
     const notice = noticeOnce(client.brokerVersion);
@@ -236,7 +245,7 @@ server.registerTool('spaces_create', {
   return { ...s, tabId: s.tabs[0]?.tabId };
 }));
 
-server.registerTool('spaces_close', { description: 'Close a Space you own and its agent tabs. User-opened tabs are protected: then the Space is released instead. closed: false means the window is still open; note says why.', inputSchema: { spaceId } },
+server.registerTool('spaces_close', { description: 'Close a Space you own and its agent tabs. Refused while the user has taken it over or paused you. User-opened tabs are protected: then the Space is released instead. closed: false means the window is still open; note says why.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('spaces.close', { spaceId })));
 
 server.registerTool('spaces_switch', { description: 'Bring a Space window you own to the front (this takes focus from the user; only do it when asked). Returns switched: false when the window manager refuses (some Wayland desktops do).', inputSchema: { spaceId } },
@@ -245,14 +254,14 @@ server.registerTool('spaces_switch', { description: 'Bring a Space window you ow
 server.registerTool('spaces_rename', { description: 'Rename a Space you own.', inputSchema: { spaceId, name: z.string().min(1).max(80) } },
   wrap(async (a: { spaceId: number; name: string }) => client.request('spaces.rename', a)));
 
-server.registerTool('space_claim', { description: 'Claim an existing Space (one you released, an unowned one, or one whose agent disconnected). Never claim a Space the user took over; claim other Spaces only when the user asks.', inputSchema: { spaceId } },
+server.registerTool('space_claim', { description: 'Claim an existing Space (one you released, an unowned one, or one whose agent disconnected). Refused while the user has it (took over, or paused its agent), also after a release or a reconnect, until they give it back; claim other Spaces only when the user asks.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.claim', { spaceId })));
 
-server.registerTool('space_release', { description: 'Release ownership of a Space, keeping its tabs open for the user.', inputSchema: { spaceId } },
+server.registerTool('space_release', { description: 'Release ownership of a Space, keeping its tabs open for the user. If the user took it over or paused you, it stays theirs until they give it back.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.release', { spaceId })));
 
 server.registerTool('space_handoff', {
-  description: 'Hand control to the human (e.g. login, CAPTCHA, 2FA, a decision). The page shows "Need your action" with your reason and unblocks human input. End your turn afterwards; resume with space_resume when the user says so.',
+  description: 'Hand control to the human (e.g. login, CAPTCHA, 2FA, a decision). The page shows "Need your action" with your reason and unblocks human input. End your turn afterwards; resume with space_resume when the user says so. Refused while the user has paused you.',
   inputSchema: { spaceId, reason: z.string().max(200).describe('What the user should do, shown in the dock.') },
 }, wrap(async (a: { spaceId: number; reason: string }) => client.request('space.handoff', a)));
 
@@ -260,7 +269,7 @@ server.registerTool('space_resume', { description: 'Take control back after your
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.resume', { spaceId })));
 
 server.registerTool('space_wait_for_control', {
-  description: 'Wait (without taking control) until the human gives this Space back to you, or until timeout. Returns inControl.',
+  description: 'Wait (without taking control) until the human gives this Space back to you, or until timeout. Returns inControl. If they gave it back while you were not connected, it is free: the wait ends early with a note, and space_claim takes it.',
   inputSchema: { spaceId, timeoutMs: z.number().int().min(0).max(600_000).default(60_000) },
 }, wrap(async ({ spaceId, timeoutMs }: { spaceId: number; timeoutMs: number }) => engine.waitForControl(spaceId, timeoutMs)));
 
@@ -407,7 +416,7 @@ server.registerTool('browser_run', {
 }));
 
 server.registerTool('browser_network', {
-  description: 'Inspect network traffic captured since the tab was first used: list (filters), get (headers, post data, response body), or clear. Credentials (auth headers, cookies, token/password fields) are masked.',
+  description: 'Inspect network traffic captured since the tab was first used: list (filters), get (headers, post data, response body), or clear. Credentials (auth headers, cookies, token/password fields) are masked. Requests made while the user had control are listed too, with whileUserHadControl.',
   inputSchema: { tabId, action: z.enum(['list', 'get', 'clear']).default('list'), requestId: z.string().optional(), urlIncludes: z.string().optional(), type: z.string().optional(), status: z.number().int().optional(), failedOnly: z.boolean().optional(), includeBody: z.boolean().default(true), limit: z.number().int().max(400).default(50) },
 }, wrap(async (a: { tabId: number; action: string; requestId?: string; urlIncludes?: string; type?: string; status?: number; failedOnly?: boolean; includeBody: boolean; limit: number }) => {
   await engine.ensureTab(a.tabId);
@@ -423,7 +432,7 @@ server.registerTool('browser_network', {
 }));
 
 server.registerTool('browser_console', {
-  description: 'Console messages, uncaught exceptions (with stacks) and browser log entries for a tab.',
+  description: 'Console messages, uncaught exceptions (with stacks) and browser log entries for a tab, also from while the user had control.',
   inputSchema: { tabId, level: z.string().optional().describe('Filter, e.g. "error", "exception", "warning".'), sinceSeq: z.number().int().optional(), limit: z.number().int().max(400).default(100) },
 }, wrap(async (a: { tabId: number; level?: string; sinceSeq?: number; limit: number }) => {
   await engine.ensureTab(a.tabId);
@@ -447,7 +456,7 @@ server.registerTool('browser_frames', { description: 'Frame tree of a tab, inclu
 const field = z.object({ name: z.string().max(100), expected: z.string().max(300).optional(), actual: z.string().max(300).optional(), note: z.string().max(300).optional() });
 server.registerTool('browser_report', {
   description: [
-    'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
+    'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked; not those made while the user had control, unless you note one by requestId), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
     'start: begin on this tab with title (and bugId, environment, preconditions, expected, actual). step: call BEFORE doing each step, with step (a short title) and how (what a person does, in plain words, with the details that matter, e.g. "normal reload, not a hard reload"); without how, the report lists your actions. The previous step is closed with its requests (with requestIds) and a screenshot, and returned.',
     'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step; with target too, the report shows the page as it is now with a box around that element, the rest dimmed and your note beside it (in a recording: the box on the page, the note in the column). Use target for the one thing the reader has to see (usually once per report), while it is on screen, and keep that note to one short sentence.',
     'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder, not inside any "." folder under the home folder, ~/Library or the Overtake state folder; default ~/.overtake/reports).',
@@ -494,7 +503,7 @@ server.registerTool('browser_report', {
 
 server.registerTool('browser_record', {
   description: [
-    'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and in a column beside it the steps and requests of a browser_report on the same tab (start one: without it the column only lists your actions). A browser_report note with target puts a box around that element for up to 4 seconds. Never add captions or banners to the page itself.',
+    'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and in a column beside it the steps and requests of a browser_report on the same tab (start one: without it the column only lists your actions). A browser_report note with target puts a box around that element for up to 4 seconds. Never add captions or banners to the page itself. Nothing is recorded while the user has control; it goes on when you get it back. Stop, a release or another owner ends the recording: start a new one.',
     'start: begin on this tab. The Overtake dock and visual effects are hidden while recording. live (default true) keeps your real cursor in the recording; live false hides it too and draws a cursor and clicks at export. smoothScroll (default true): an action on an element out of view scrolls there in a short motion (up to 0.5 s) instead of a jump, so a person can follow; set false when the bug depends on timing or on scroll events. maxMinutes: stops by itself after it (default 5, max 15).',
     'stop: end it; returns the recording id. status: frames and size so far.',
     'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; frames up to 60 MB are embedded (one file to share), above that the page reads the frames/ folder next to it (selfContained false: share the whole folder); mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs. sidebar (default true): the column of steps, and the boxes of notes with target; set false only when the user wants the page alone (a product demo, their own subtitles). It is applied at export, so one recording can be exported both ways. credits (default true, html): a small line at the bottom that says what was captured and what you wrote; set false only when the user asks.',
@@ -544,7 +553,7 @@ server.registerTool('browser_select', {
 }, wrap(async (a: { tabId: number; target: string; values: string | string[]; force: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.select(a.tabId, a.target, a.values, a))));
 
 server.registerTool('browser_type', {
-  description: 'Type text. With target, clicks it first; when the target is a text field and the page then moves the focus elsewhere or removes the field, nothing is typed and the error names what has the focus (retrying is safe). receivedBy names the element that took the text when it is not the target itself (the field a label is for, a field inside the target). Targets that take no text (date, time, color, range, file, checkbox, radio, submit, <select>) are refused before the click, and the error names what to use instead; slowly still sends its keys to date, time and <select> fields. clear replaces existing text; submit presses Enter; slowly sends per-key events instead of a single insertText; use it for canvas-based editors (spreadsheets, some code editors), which often ignore bulk text insertion. Returns the focused field\'s value afterwards (also inside iframes; null when focus is not on an editable field; long values are cut).',
+  description: 'Type text. With target, clicks it first; when the target is a text field and the page then moves the focus elsewhere or removes the field, nothing is typed and the error names what has the focus (retrying is safe). receivedBy names the element that took the text when it is not the target itself (the field a label is for, a field inside the target). Targets that take no text (date, time, color, range, file, checkbox, radio, submit, <select>) are refused before the click, and the error names what to use instead; slowly still sends its keys to date, time and <select> fields. When the page moves the focus while the text goes in, the rest is not typed (INPUT_INTERRUPTED says how much was); a page that moves on after each character, as one-time code boxes do, is followed with slowly, and acrossFields says how many fields took the text. note says what could not be confirmed, or that the field does not show the text as it was typed. clear replaces existing text, and nothing is typed when the old text could not be deleted; submit presses Enter, but not when the page put text back in the field after clear; slowly sends per-key events instead of a single insertText; use it for canvas-based editors (spreadsheets, some code editors), which often ignore bulk text insertion. Returns the focused field\'s value afterwards (also inside iframes; null when focus is not on an editable field; long values are cut).',
   inputSchema: { tabId, text: z.string(), target: target.optional(), clear: z.boolean().default(false), submit: z.boolean().default(false), slowly: z.boolean().default(false), label: z.string().max(60).optional(), ...actionOpts, ...snapshotOpts },
 }, wrap(async (a: { tabId: number; text: string; target?: string; clear: boolean; submit: boolean; slowly: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.type(a.tabId, a))));
 
@@ -608,7 +617,7 @@ server.registerTool('browser_debug', {
 }, wrap(async (a: { tabId: number; action: string } & Record<string, unknown>) => engine.debug(a.tabId, a as Parameters<Engine['debug']>[1])));
 
 server.registerTool('browser_cdp', {
-  description: 'Send any Chrome DevTools Protocol command to a tab you control (validated; Input.* goes through the input gate; profile-wide commands (cookies, cache, background services, web apps, extensions) are denied, and commands that name an origin, url to load, storage key or cookie domain must name the tab\'s own site; credentials in results such as headers, cookie values and token fields are masked). Use sessionId (browser_frames) for out-of-process iframes. Events arrive in browser_events.',
+  description: 'Send any Chrome DevTools Protocol command to a tab you control (validated; Input.* goes through the input gate, and synthesized gestures are kept short; profile-wide commands (cookies, cache, background services, web apps, extensions) are denied, and commands that name an origin, url to load, storage key or cookie domain must name the tab\'s own site; credentials in results such as headers, cookie values and token fields are masked). Use sessionId (browser_frames) for out-of-process iframes. Events arrive in browser_events.',
   inputSchema: { tabId, method: z.string().regex(/^[A-Z][A-Za-z]+\.[a-z][A-Za-z]+$/), params: z.record(z.string(), z.unknown()).default({}), sessionId: z.string().optional() },
 }, wrap(async (a: { tabId: number; method: string; params: Record<string, unknown>; sessionId?: string }) => {
   if (a.method.startsWith('Network.') || a.method.startsWith('Runtime.') || a.method.startsWith('Page.')) await engine.ensureTab(a.tabId);
@@ -618,6 +627,24 @@ server.registerTool('browser_cdp', {
 
 server.registerTool('browser_capabilities', { description: 'Probe which CDP domains work on this tab through the extension-owned debugger, and whether the browser-level input gate is available.', inputSchema: { tabId } },
   wrap(async ({ tabId }: { tabId: number }) => client.request('capabilities', { tabId }, 60_000)));
+
+// The launcher asks this before it ends this server for a newer one: does the agent hold a Space,
+// or is anything going on that only this process has? Anything unclear is a reason. `human` says
+// that the person has control of a Space of this agent.
+server.server.setRequestHandler(z.object({ method: z.literal('overtake/idle') }), async () => {
+  const reason = (): string | null =>
+    running ? 'a call or script is still running'
+      : recorder.running ? 'a recording is running (browser_record stop ends it)'
+        : reports.unsaved ? 'a report is not exported yet (browser_report export)' : null;
+  // Refused for its protocol, this agent has no Space and gets none; other errors say nothing.
+  const space = await engine.holdsSpace(4000).catch(() => (client.protocolRefused ? null : 'unclear'));
+  const why = reason()
+    ?? (space === 'human' ? 'the person has control of a Space of this agent'
+      : space === 'held' ? 'this agent holds a Space (spaces_close or space_release ends that)'
+        : space === 'kept' ? 'a Space this agent held before the browser connection was lost is still kept for it (space_claim it, then spaces_close or space_release ends that)'
+          : space === 'unclear' ? 'the browser did not say whether this agent holds a Space' : null);
+  return { idle: !why, ...(why ? { reason: why } : {}), ...(space === 'human' ? { human: true } : {}) };
+});
 
 // While this server runs, its release folder is kept (browser_run and recording export load
 // files from it). No-op when it runs from the checkout.

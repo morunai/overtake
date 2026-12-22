@@ -1,6 +1,6 @@
 import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
 import type { DebuggerManager, OverlayContext } from './debugger.ts';
-import { anyFrameSawInput, askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
+import { anyFrameSawInput, askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply, type TypingEvidence, type TypingStep } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
 /** A document a permit request went to. `late`: a request was not answered in time, so whether
@@ -28,9 +28,29 @@ const DISPATCH_MARGIN_MS = 100;
 const WHEEL_WAIT_MS = 500;
 /** The lifetime the overlay gives a cleanup permit (see overlay.ts, 'overtake:route-input'). */
 const CLEANUP_PERMIT_MS = 500;
+/** How long the lookups for a cleanup release may take: a held button is let go soon or not at all. */
+const CLEANUP_LOOKUP_MS = 400;
+/** How long a pointer move may go without Chrome's reply before the page is asked (see moveAnswered). */
+const MOVE_REPLY_MS = 3000;
+/** How long the clearing key waits for the page to draw a frame, which its handlers for the
+ *  selection run with (see settleSelection). */
+const SELECTION_WAIT_MS = 1000;
+/** How long an editor that handles the clearing key itself may take to show the result. */
+const CLEARED_WAIT_MS = 500;
 
-function unavailable(): OvertakeError {
-  return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Could not acknowledge input in the destination document. The frame may be unavailable or changing.');
+/** `why`: what exactly failed, so that a report of it can be told from the other ways to get here. */
+function unavailable(why?: string): OvertakeError {
+  return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Could not acknowledge input in the destination document${why ? ` (${why})` : ''}. The frame may be unavailable or changing.`);
+}
+
+/** The focus is not where the text of a typing step belongs; the step did not go out, or was
+ *  turned away before the page got it. */
+export function focusMoved(): OvertakeError {
+  return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page moved the focus off the target before the input went out.', { focusMoved: true });
+}
+
+export function pageReplaced(): OvertakeError {
+  return new OvertakeError(ErrorCode.PAGE_NAVIGATED, 'Another document replaced the page, so input meant for the one before was not sent to it. Check the page before you go on.');
 }
 
 export class FrameInput {
@@ -46,10 +66,15 @@ export class FrameInput {
   #pending: Armed | undefined;
   /** The press document's dragstart permit, when a held-button move leaves it. */
   #dragStart: Armed | undefined;
+  /** The step being made ready or dispatched is a typing step, and what the last one led to. */
+  #typing: TypingStep | undefined;
+  typed: TypingEvidence | undefined;
   /** Whether the burst still owns the tab's input gate: a superseded burst asks nothing more. */
   #owns: () => boolean;
   /** The top document that holds this burst's pass. */
   #topDocument: string | undefined;
+  /** The top document this burst began in. */
+  #firstDocument: string | undefined;
 
   constructor(tabId: number, dbg: FrameDebugger, burstId: string, owns: () => boolean = () => true) {
     this.#tabId = tabId;
@@ -58,12 +83,38 @@ export class FrameInput {
     this.#owns = owns;
   }
 
-  /** Called right before the step is dispatched, with the gate already open: throws when a permit
-   *  the step needs has less than DISPATCH_MARGIN_MS left, so input is never sent to a document
-   *  that would no longer admit it. */
+  /** Asked right before the step is dispatched, with the gate already open: false when a permit
+   *  the step needs has less than DISPATCH_MARGIN_MS left. Input is never sent to a document that
+   *  would no longer admit it: the caller closes the gate and makes the step ready again. */
+  live(): boolean {
+    return [this.#pending, this.#dragStart].every((p) => !p || p.until - Date.now() >= DISPATCH_MARGIN_MS);
+  }
+
   assertLive(): void {
-    for (const p of [this.#pending, this.#dragStart]) {
-      if (p && p.until - Date.now() < DISPATCH_MARGIN_MS) throw unavailable();
+    if (!this.live()) {
+      throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Could not acknowledge input in the destination document in time: Chrome took too long to open its input gate, so this step was not sent. The browser or the computer may be very busy.');
+    }
+  }
+
+  /** Before the clearing key: the engine selected the field's text, and the page's handlers for that
+   *  (a 'select' handler that moves the focus, say) run with the next frame Chrome draws, not at
+   *  once. Waits for one from here, with `check` (the step's control check) between the questions,
+   *  so the wait ends when the person takes over and cannot be held up by the page. A page that
+   *  draws none (hidden, or very slow) is not waited for any longer: the document that gets the key
+   *  checks the focus once more. */
+  async settleSelection(route: FrameRoute, check: () => void): Promise<void> {
+    const end = Date.now() + SELECTION_WAIT_MS;
+    while (Date.now() < end && await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:frame' }) !== true) check();
+    check();
+  }
+
+  /** After the clearing key: whether the old text is gone, asked again for a moment. */
+  async cleared(route: FrameRoute, check: () => void): Promise<boolean> {
+    for (const end = Date.now() + CLEARED_WAIT_MS; ;) {
+      if (await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:cleared', burstId: this.#burstId }) === true) return true;
+      check();
+      if (Date.now() >= end) return false;
+      await new Promise((r) => setTimeout(r, 50));
     }
   }
 
@@ -73,7 +124,7 @@ export class FrameInput {
   async #revokeNow(armed: Armed): Promise<void> {
     const reply = await askFrame<string>(this.#tabId, armed.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId });
     // A click report also confirms the revocation.
-    if (reply !== 'ack' && reply !== 'click-lost' && reply !== 'click-unclear') throw unavailable();
+    if (reply !== 'ack' && reply !== 'click-lost' && reply !== 'click-unclear') throw unavailable('a parent document did not take back its permit');
     this.#armed.delete(targetKey(armed.target));
   }
 
@@ -120,10 +171,23 @@ export class FrameInput {
     return frame?.documentId;
   }
 
-  /** Lowers the top document's blocker for this burst and remembers which document that was. */
-  async begin(paint: boolean): Promise<void> {
+  /** Lowers the top document's blocker for this burst and remembers which document that was.
+   *  `loaderId`: the document the sender aimed at (its CDP loader), if it said; fails when that is
+   *  not the page any more. */
+  async begin(paint: boolean, loaderId?: string): Promise<void> {
     await sendTopAcked(this.#tabId, { type: 'overtake:pass', pass: true, burstId: this.#burstId, paint });
-    this.#topDocument = await this.#currentTop();
+    this.#firstDocument = this.#topDocument = await this.#currentTop();
+    if (loaderId === undefined) return;
+    const { frameTree } = await this.#lookup<{ frameTree: { frame: { id: string; loaderId: string } } }>(Date.now() + ACK_WAIT_MS, 'top document', 'Page.getFrameTree');
+    this.#topFrameId = frameTree.frame.id;
+    if (frameTree.frame.loaderId !== loaderId) throw pageReplaced();
+  }
+
+  /** Asked right before a step that may act goes out: fails when the page is not the document the
+   *  burst began in. */
+  async sameDocument(): Promise<void> {
+    const current = this.#firstDocument && await this.#currentTop();
+    if (current && current !== this.#firstDocument) throw pageReplaced();
   }
 
   /**
@@ -140,13 +204,16 @@ export class FrameInput {
     return await sendTopAcked(this.#tabId, { type: 'overtake:pass', pass: true, burstId: this.#burstId });
   }
 
-  async #send<T = unknown>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
-    const result = await withFrameTimeout(this.#debugger.send<T>(this.#tabId, method, params, sessionId));
-    if (result === undefined) throw unavailable();
+  /** One of the reads that find the way into a child frame. They change nothing in the page, and
+   *  Chrome can stall for over a second here as anywhere (see ACK_WAIT_MS), so each may take until
+   *  `end`, which all lookups for one frame share. `what` names the read in the error. */
+  async #lookup<T = unknown>(end: number, what: string, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+    const result = await withFrameTimeout(this.#debugger.send<T>(this.#tabId, method, params, sessionId), Math.max(0, end - Date.now()));
+    if (result === undefined) throw unavailable(`Chrome did not tell the ${what} in time`);
     return result;
   }
 
-  async #context(frameId: string, parentSession?: string): Promise<OverlayContext> {
+  async #context(end: number, frameId: string, parentSession?: string): Promise<OverlayContext> {
     const session = () => this.#debugger.childSessions(this.#tabId).find((c) => c.type === 'iframe' && c.targetId === frameId)?.sessionId ?? parentSession;
     const find = () => {
       const sessionId = session();
@@ -154,50 +221,50 @@ export class FrameInput {
     };
     const known = find();
     if (known) return known;
-    await withFrameTimeout(this.#debugger.send(this.#tabId, 'Runtime.enable', {}, session()));
+    const enabled = await withFrameTimeout(this.#debugger.send(this.#tabId, 'Runtime.enable', {}, session()).then(() => true), Math.max(0, end - Date.now()));
     const discovered = find();
-    if (!discovered) throw unavailable();
+    if (!discovered) throw unavailable(enabled ? 'its extension context was not found' : 'Chrome did not tell the extension contexts in time');
     return discovered;
   }
 
-  async #child(ownerKey: string, parent?: OverlayContext): Promise<OverlayContext> {
+  async #child(end: number, ownerKey: string, parent?: OverlayContext): Promise<OverlayContext> {
     if (!parent) {
       if (!this.#topFrameId) {
-        const { frameTree } = await this.#send<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
+        const { frameTree } = await this.#lookup<{ frameTree: { frame: { id: string } } }>(end, 'top frame', 'Page.getFrameTree');
         this.#topFrameId = frameTree.frame.id;
       }
-      parent = await this.#context(this.#topFrameId);
+      parent = await this.#context(end, this.#topFrameId);
     }
     const cacheKey = `${parent.uniqueId}:${ownerKey}`;
     let frameId = this.#owners.get(cacheKey);
     if (!frameId) {
-      const { result } = await this.#send<{ result: { objectId?: string } }>('Runtime.evaluate', {
+      const { result } = await this.#lookup<{ result: { objectId?: string } }>(end, 'frame owner', 'Runtime.evaluate', {
         uniqueContextId: parent.uniqueId, expression: `globalThis.__overtakeInputFrameOwner(${JSON.stringify(ownerKey)})`,
       }, parent.sessionId);
-      if (!result.objectId) throw unavailable();
+      if (!result.objectId) throw unavailable('its frame element is gone');
       try {
-        const { node } = await this.#send<{ node: { frameId?: string } }>('DOM.describeNode', { objectId: result.objectId }, parent.sessionId);
+        const { node } = await this.#lookup<{ node: { frameId?: string } }>(end, 'frame ID', 'DOM.describeNode', { objectId: result.objectId }, parent.sessionId);
         frameId = node.frameId;
-        if (!frameId) throw unavailable();
+        if (!frameId) throw unavailable('its frame element holds no frame');
         this.#owners.set(cacheKey, frameId);
       } finally {
         void this.#debugger.send(this.#tabId, 'Runtime.releaseObject', { objectId: result.objectId }, parent.sessionId).catch(() => {});
       }
     }
-    return this.#context(frameId, parent.sessionId);
+    return this.#context(end, frameId, parent.sessionId);
   }
 
-  async #target(context: OverlayContext): Promise<Target> {
+  async #target(end: number, context: OverlayContext): Promise<Target> {
     // Chrome attaches its document ID to the content script's own message. Cache only
     // for this execution context, so a navigation gets a fresh document target.
     let documentId = this.#documents.get(context.uniqueId);
     if (!documentId) {
-      const { result } = await this.#send<{ result: { value?: string } }>('Runtime.evaluate', {
+      const { result } = await this.#lookup<{ result: { value?: string } }>(end, 'document ID', 'Runtime.evaluate', {
         uniqueContextId: context.uniqueId, expression: "chrome.runtime.sendMessage({ type: 'overtake:document-id' })",
         awaitPromise: true, returnByValue: true,
       }, context.sessionId);
       documentId = result.value;
-      if (!documentId) throw unavailable();
+      if (!documentId) throw unavailable('it has no document ID');
       this.#documents.set(context.uniqueId, documentId);
     }
     return { documentId };
@@ -205,6 +272,42 @@ export class FrameInput {
 
   async mouseCapture(route: FrameRoute, pointerType: PointerKind): Promise<FrameRoute | undefined> {
     return await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:mouse-capture', pointerType }) === true ? route : undefined;
+  }
+
+  /**
+   * Waits for Chrome's `reply` to a pointer move with no button held, when more of the burst
+   * follows. Chrome never replies when the frame it sent the move to went away, or moved to another
+   * process, before that frame answered; later input works. So when the reply takes long, ask the
+   * destination document whether the element the move was aimed at is still under the pointer.
+   * While it does not answer, it is busy and the reply may still come. When it says yes, the reply
+   * is taken for lost, and the burst goes on: the move is not sent again, and nothing depends on
+   * it. When the element or the whole document is not there any more (an <embed> or <object> has
+   * no route of its own: its parent document is the destination), the press could hit something
+   * else: the burst fails, unless the move only passed over it on the way to another element of the
+   * top document that is still there (see `ahead` in arm). `check` is the step's control check: a
+   * takeover is told as such.
+   */
+  async moveAnswered(route: FrameRoute, reply: Promise<unknown>, deadline: number, check?: () => void): Promise<void> {
+    const got: { answered: boolean; error?: unknown } = { answered: false };
+    const settled = reply.then(() => { got.answered = true; }, (error: unknown) => { got.answered = true; got.error = error; });
+    // Once the time is up or another burst has the gate, the caller's own check ends the burst.
+    while (!got.answered && this.#owns() && Date.now() < deadline) {
+      await withFrameTimeout(settled, Math.min(MOVE_REPLY_MS, deadline - Date.now()));
+      if (got.answered) break;
+      const same = await askFrameOnce<boolean>(this.#tabId, route.target, { type: 'overtake:same-target', burstId: this.#burstId });
+      if (got.answered) break;
+      check?.();
+      if (same === true) return;
+      if (same === 'late') continue;
+      const passed = await askFrameOnce<boolean>(this.#tabId, TOP, { type: 'overtake:same-ahead', burstId: this.#burstId });
+      if (got.answered) break;
+      check?.();
+      if (passed === true) return;
+      if (passed === 'late') continue;
+      if (same === false) throw unavailable('what was under the pointer changed while it moved there');
+      throw unavailable('it was replaced while the pointer moved over it');
+    }
+    if (got.error) throw got.error;
   }
 
   /** Wait until the destination saw input that its permit admitted since `since`, or painted
@@ -242,24 +345,31 @@ export class FrameInput {
     const { reply, armed } = await this.#askRoute(source.target, (until) => ({
       type: 'overtake:route-input', location: { focus: true }, captured: true, permit: { types: ['dragstart'] }, burstId: this.#burstId, until,
     }), deadline, check, destinationUntil - DISPATCH_MARGIN_MS);
-    if (reply !== 'ack') throw unavailable();
+    if (reply !== 'ack') throw unavailable('the document of the press did not answer for the drag');
     this.#dragStart = armed;
   }
 
-  /** Each ancestor only hit-tests. The final document installs and acknowledges the permit. */
-  async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; deadline?: number; check?: () => void } = {}): Promise<FrameRoute> {
-    const { sessionId, captured, deadline, check } = options;
+  /** Each ancestor only hit-tests. The final document installs and acknowledges the permit.
+   *  `ahead`: for a move in the top page, the point the rest of the action is for (see moveAnswered). */
+  async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; ahead?: Point; deadline?: number; check?: () => void; typing?: TypingStep } = {}): Promise<FrameRoute> {
+    const { sessionId, captured, ahead, deadline, check, typing } = options;
+    this.#typing = typing;
+    this.typed = undefined;
     const owners: string[] = [];
     let dispatch: FrameRoute['dispatch'];
     let context: OverlayContext | undefined;
+    const lookupEnd = () => Math.min((deadline ?? Infinity) - DISPATCH_MARGIN_MS, Date.now() + (permit.cleanup ? CLEANUP_LOOKUP_MS : ACK_WAIT_MS));
+    let end = lookupEnd();
     if (sessionId) {
       const child = this.#debugger.childSessions(this.#tabId).find((c) => c.sessionId === sessionId && c.type === 'iframe');
-      if (!child) throw unavailable();
-      context = await this.#context(child.targetId, sessionId);
+      if (!child) throw unavailable('its frame session is gone');
+      context = await this.#context(end, child.targetId, sessionId);
     }
     let rearmed = false;
     for (let depth = 0; depth < 32; depth++) {
-      const target = context ? await this.#target(context) : TOP;
+      const target = context ? await this.#target(end, context) : TOP;
+      // The person may have taken over during the lookups: no permit is asked for then.
+      if (context) check?.();
       // CDP hit-tests target widgets before Blink applies pointer capture. A release
       // outside an OOPIF needs its own session to reach the captured document.
       if (captured && context?.sessionId && context.sessionId !== sessionId &&
@@ -267,31 +377,35 @@ export class FrameInput {
         dispatch = { sessionId: context.sessionId, point: location.points[0] };
       }
       if (captured && depth === captured.owners.length && 'documentId' in captured.target &&
-          (!('documentId' in target) || target.documentId !== captured.target.documentId)) throw unavailable();
+          (!('documentId' in target) || target.documentId !== captured.target.documentId)) throw unavailable('the document of the press was replaced');
       const { reply, armed } = await this.#askRoute<RouteReply>(target, (until) => ({
         type: 'overtake:route-input', location, root: depth === 0, permit, burstId: this.#burstId, until,
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
+        ...(ahead && target === TOP ? { ahead } : {}),
+        ...(typing ? { typing } : {}),
       }), deadline, check, Infinity, permit.cleanup ? CLEANUP_PERMIT_MS : PERMIT_MS);
       if (reply === 'ack') {
         this.#pending = armed;
         return { target, owners, dispatch };
       }
+      if (reply === 'focus-moved') throw focusMoved();
       if (!reply || reply === 'unavailable') {
         if (depth === 0 && !context && !rearmed && await this.#rearmTop()) {
           rearmed = true;
           depth--;
           continue;
         }
-        throw unavailable();
+        throw unavailable(reply ? 'it refused the step' : armed.late ? 'no answer in time' : 'no answer');
       }
       // A late request may have installed a permit here before this one routed on: revoke it now,
       // while native input is still ignored, not only when the step ends.
       if (armed.late) await this.#revokeNow(armed);
       owners.push(reply.ownerKey);
-      context = await this.#child(reply.ownerKey, context);
+      end = lookupEnd();
+      context = await this.#child(end, reply.ownerKey, context);
       location = reply.location;
     }
-    throw unavailable();
+    throw unavailable('too many nested frames');
   }
 
   /** A long CDP gesture retains its original scope, renewing only while it is still live. */
@@ -327,7 +441,9 @@ export class FrameInput {
     this.#armed.clear();
     this.#pending = undefined;
     this.#dragStart = undefined;
-    const outcomes = await Promise.all(armed.map((p) => this.#clear(p, !!expect && p === destination)));
+    const typing = this.#typing;
+    this.#typing = undefined;
+    const outcomes = await Promise.all(armed.map((p) => this.#clear(p, !!expect && p === destination, !!typing && p === destination)));
     if (outcomes.includes('blocked') && expect && await anyFrameSawInput(this.#tabId, expect.since)) {
       outcomes.splice(outcomes.indexOf('blocked'), 1, undefined);
     }
@@ -335,8 +451,11 @@ export class FrameInput {
     return undefined;
   }
 
-  async #clear(pending: Armed, expect: boolean): Promise<ClickOutcome> {
-    const reply = await askFrame<string>(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId, ...(expect ? { expect } : {}) });
+  async #clear(pending: Armed, expect: boolean, typing: boolean): Promise<ClickOutcome> {
+    const answer = await askFrame<string | { reply: string; typing?: TypingEvidence }>(this.#tabId, pending.target,
+      { type: 'overtake:permit', permit: null, burstId: this.#burstId, ...(expect ? { expect } : {}), ...(typing ? { typing } : {}) });
+    const reply = typeof answer === 'object' ? answer?.reply : answer;
+    if (typeof answer === 'object') this.typed = answer?.typing;
     if (reply === 'blocked') return 'blocked';
     if (reply === 'click-lost') return 'lost';
     if (reply === 'click-unclear') return 'unclear';

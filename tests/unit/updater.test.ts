@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { writeSync, chmodSync, existsSync, lstatSync, symlinkSync, mkdirSync, renameSync, utimesSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall, markStarted, nodeSupportsUpdater, RELEASE_COOLDOWN_MS } from '../../bridge/updater.ts';
+import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall, unconfirmForInstall, markStarted, nodeSupportsUpdater, RELEASE_COOLDOWN_MS } from '../../bridge/updater.ts';
 import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, assertManagedLayout, withUpdateLock, restoreExtensionFolder, refreshRecoverScript, RecoverDurabilityError, RELEASE_MARKER } from '../../bridge/layout.ts';
 import { tarballName, bundleName } from '../../bridge/release.ts';
 import { FakeSigstore, OVERTAKE_IDENTITY } from './fake-sigstore.ts';
@@ -1222,6 +1222,86 @@ test('a switch record that is present but malformed is not a confirmation, and a
     writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ...m, version: '0.2.5' }));
     assert.throws(() => refreshRecoverScript(home, NEW), /holds 0\.2\.5/);
     assert.equal(readFileSync(recoverPath(home), 'utf8'), '// recover old\n');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a version counts as confirmed only when it came up as the active one: after an update, after an install by hand, never on trial or after a rollback', async () => {
+  const home = installedHome();
+  const confirmed = () => loadState(home).confirmed ?? null;
+  try {
+    // An install by hand has no switch record: its own extension connecting confirms it.
+    await updater(home, OLD).u.onExtensionReady(NEW, true);
+    assert.equal(confirmed(), null, 'an extension of another version confirms nothing');
+    await updater(home, OLD).u.onExtensionReady(OLD, true);
+    assert.equal(confirmed(), OLD);
+
+    // An update: the old version stays the confirmed one until the new one has come up.
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    const { u, setIdle } = updater(home, OLD, { fetch: gh.fetchFn });
+    await u.onExtensionReady(OLD, true);
+    await u.maybeCheck(true);
+    setIdle(true);
+    assert.equal(await u.tryApply(), true);
+    assert.equal(currentVersion(home), NEW);
+    assert.equal(confirmed(), OLD);
+    await updater(home, NEW).u.onExtensionReady(OLD, true);
+    assert.equal(confirmed(), OLD, 'still on trial');
+
+    // Rolled back: the late broker of the new version is not the active one any more.
+    await runWatchdog(home, { timeoutMs: 1, pollMs: 1 });
+    assert.equal(currentVersion(home), OLD);
+    await updater(home, NEW).u.onExtensionReady(NEW, true);
+    assert.equal(confirmed(), OLD);
+
+    // Tried again, and up this time.
+    writeVersion(home, NEW, releaseFiles(NEW));
+    saveState(home, { ...loadState(home), switch: { from: OLD, to: NEW, at: Date.now(), phase: 'switched' } });
+    activate(home, NEW);
+    await updater(home, NEW).u.onExtensionReady(NEW, true);
+    assert.equal(confirmed(), NEW);
+    assert.equal(loadState(home).switch?.phase, 'applied');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a state file in doubt is neither a confirmation nor overwritten by one', async () => {
+  const home = installedHome();
+  try {
+    for (const doubt of ['{ not json', JSON.stringify({ bad: [NEW], switch: { from: 'x', to: OLD, at: Date.now(), phase: 'switched' } })]) {
+      writeFileSync(layout(home).state, doubt);
+      await updater(home, OLD).u.onExtensionReady(OLD, true);
+      assert.equal(readFileSync(layout(home).state, 'utf8'), doubt);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an install by hand under the confirmed version number takes the confirmation back, and a check that was running does not restore it', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'ot-u-'));
+  try {
+    writeVersion(home, OLD, releaseFiles(OLD));
+    activate(home, OLD);
+    let installed = () => {};
+    const u = new Updater({
+      home, version: OLD, installed: true, log: () => {}, isIdle: async () => true, prepare: async () => ({ ok: true }), beginSwitch: () => true, endSwitch: () => {},
+      requestReload: () => {}, onState: () => {}, spawnWatchdog: async () => {}, nodeVersion: '24.15.0',
+      fetch: (async () => { installed(); throw new Error('offline'); }) as unknown as typeof fetch,
+    });
+    await u.onExtensionReady(OLD, true);
+    assert.equal(loadState(home).confirmed, OLD);
+    unconfirmForInstall(home, NEW);
+    assert.equal(loadState(home).confirmed, OLD, 'another version: nothing to take back');
+    installed = () => unconfirmForInstall(home, OLD);
+    await u.check();
+    assert.match(loadState(home).message ?? '', /Last check failed: offline/);
+    assert.equal(loadState(home).confirmed ?? null, null);
+    // The broker and extension that come up with the new files confirm them.
+    await u.onExtensionReady(OLD, true);
+    assert.equal(loadState(home).confirmed, OLD);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

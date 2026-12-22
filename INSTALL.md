@@ -140,7 +140,8 @@ browser executable in this mode. `--host-dir` overrides `--browser`; it cannot b
 
 ## 4. Register the MCP server with your agent
 
-The MCP server is the installed one, `~/.overtake/current/mcp/server.mjs`, so it follows updates.
+The MCP server is the installed one, `~/.overtake/current/mcp/server.mjs`, so it follows updates,
+also within a running session ([docs/auto-update.md](docs/auto-update.md#mcp-server)).
 The last lines of `npm run install:host` print the exact command with the node path filled in.
 
 Claude Code:
@@ -213,9 +214,11 @@ Overtake folder and ask the agent to reproduce SHOP-12.
 
 ## Updating
 
-Updates install by themselves, once no agent controls a Space. An agent session started before
-an update keeps working and is told once, in a tool result, to restart. To update by hand (or
-with `autoUpdate` off):
+Updates install by themselves, once no agent controls a Space. A running agent session moves to
+the new version by itself, on a tool call made while it holds no Space and has no script, recording
+or unexported report open; if it cannot, a tool result says why. Sessions started with 0.3.1 or
+earlier need one reconnect first (in Claude Code: `/mcp`, then reconnect `overtake`). To update by
+hand (or with `autoUpdate` off):
 
 ```bash
 cd ~/overtake
@@ -224,8 +227,8 @@ npm install
 npm run install:host
 ```
 
-Then restart the agent. The extension reloads itself when the broker switches versions; if it
-does not, the person clicks the reload button on Overtake in `chrome://extensions`.
+Then the person clicks the reload button on Overtake in `chrome://extensions`. Agent sessions
+follow once the new version runs there. (After an automatic update the extension reloads itself.)
 
 ### From 0.1.x
 

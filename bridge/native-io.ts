@@ -1,8 +1,6 @@
 // Chrome native messaging framing: 32-bit native-endian (little-endian on
 // supported Macs) length prefix followed by UTF-8 JSON.
 
-import type { Writable } from 'node:stream';
-
 export class NativeReader {
   /** Bytes not read yet, in the chunks they came in: joined once a whole message is here. */
   #chunks: Buffer[] = [];
@@ -45,8 +43,4 @@ export function encodeNative(msg: unknown): Buffer {
   const head = Buffer.alloc(4);
   head.writeUInt32LE(body.length, 0);
   return Buffer.concat([head, body]);
-}
-
-export function writeNative(out: Writable, msg: unknown) {
-  out.write(encodeNative(msg));
 }

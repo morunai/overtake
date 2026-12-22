@@ -1,5 +1,7 @@
 // Messaging between the service worker and the in-page overlay content script.
 
+import type { TypingKind } from '../../../shared/protocol.ts';
+
 export interface OverlayState {
   shield: boolean; // block human page input + show glow
   control: string;
@@ -44,6 +46,45 @@ export interface Permit {
   wheel?: { x: number; y: number };
 }
 
+/** A step of browser_type that puts something in a field, for the document that gets it (see
+ *  content/typing-guard.ts). `bound`: what the step before it found, whether the text belongs in
+ *  one field; undefined for the first such step of a burst. */
+export interface TypingStep {
+  kind: TypingKind;
+  bound?: boolean;
+  /** The first step is made ready once more: the document that was asked before knows the field, and
+   *  no other one may take the text. */
+  again?: true;
+}
+
+/** What a typing step led to in its document. */
+export interface TypingEvidence {
+  /**
+   * - landed: an input event, so the field took it.
+   * - handled: the page cancelled the key or the text, and may have used it itself.
+   * - refused: the field took nothing (read-only, full, a letter in a number field).
+   * - keyed: the page got the key, and no text field was there to take it.
+   * - strayed: the focus was not where the text belongs, or `refilled`, and the text or the key was
+   *   turned away.
+   * - elsewhere: the page moved the focus as it got the text, which went into another field, or may
+   *   have.
+   * - none: nothing of the step came to this document.
+   * - unknown: this document cannot tell.
+   */
+  outcome: 'landed' | 'handled' | 'refused' | 'keyed' | 'strayed' | 'elsewhere' | 'none' | 'unknown';
+  bound: boolean;
+  /** The text belongs in one field, and the focus is not on it now. */
+  away: boolean;
+  /** The page got the key or the text, or its start (a strayed step whose keydown moved the focus). */
+  reached: boolean;
+  /** How many fields the text went to so far. */
+  fields: number;
+  /** For the clearing key: whether the old text is gone. */
+  cleared?: boolean;
+  /** The field was cleared, and holds more than the new text now: the page put something back. */
+  refilled?: boolean;
+}
+
 export type OverlayMessage =
   // paint: the top frame answers once it has painted the new state.
   | { type: 'overtake:state'; state: OverlayState; paint?: boolean }
@@ -51,19 +92,34 @@ export type OverlayMessage =
   // A native drop, or a revocation. `expect`: the step went out and must have produced a page
   // event (a press, a key down); the answer is 'blocked' when no input reached the document
   // while this permit was current.
-  | { type: 'overtake:permit'; permit: Permit | null; burstId: string; expect?: boolean }
+  // `typing`: the answer carries what the typing step led to ({ reply, typing }).
+  | { type: 'overtake:permit'; permit: Permit | null; burstId: string; expect?: boolean; typing?: boolean }
+  // Answered true once the document has drawn a frame (or is hidden, and draws none), false when
+  // none came within a moment.
+  | { type: 'overtake:frame' }
+  // Whether the clearing key of this burst did its work by now.
+  | { type: 'overtake:cleared'; burstId: string }
   // Whether trusted input reached the document since `since` (answered true or false).
-  | { type: 'overtake:input-seen'; since: number }
+  // `press`: only a mouse press the shield was not up for, which is the person's.
+  | { type: 'overtake:input-seen'; since: number; press?: boolean }
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
+  // Whether the element that was at the step's point when its permit came is still there (answered
+  // true or false; false also when the document does not hold a permit of this burst).
+  | { type: 'overtake:same-target'; burstId: string }
+  // The same for `ahead` of the last 'overtake:route-input' this document got: whether what was there
+  // is still there, and is another element than the one the step itself was at.
+  | { type: 'overtake:same-ahead'; burstId: string }
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
   | { type: 'overtake:paint'; since?: number; timeoutMs?: number }
-  | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number }
+  // `ahead`: for a move, the point the rest of the action is for (with `root` only).
+  | { type: 'overtake:route-input'; location: InputLocation; ahead?: Point; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number; typing?: TypingStep }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }
   | { type: 'overtake:busy'; busy: boolean; label?: string }
   | { type: 'overtake:purge' }; // remove foreign extension frames now (acknowledged)
 
-export type RouteReply = 'ack' | 'unavailable' | { ownerKey: string; location: InputLocation };
+/** 'focus-moved': the focus is not where the text of the typing step belongs; no permit was given. */
+export type RouteReply = 'ack' | 'unavailable' | 'focus-moved' | { ownerKey: string; location: InputLocation };
 
 const FRAME_TIMEOUT_MS = 400;
 
@@ -105,10 +161,16 @@ export async function sendAllFramesAcked(tabId: number, msg: OverlayMessage): Pr
 
 /** Whether any document of the tab says trusted input reached it since `since`. A frame that does
  *  not answer says nothing. */
-export async function anyFrameSawInput(tabId: number, since: number): Promise<boolean> {
+export async function anyFrameSawInput(tabId: number, since: number, press = false): Promise<boolean> {
   const ids = await frameIds(tabId);
-  const seen = await Promise.all(ids.map((frameId) => askFrame<boolean>(tabId, { frameId }, { type: 'overtake:input-seen', since })));
+  const seen = await Promise.all(ids.map((frameId) => askFrame<boolean>(tabId, { frameId }, { type: 'overtake:input-seen', since, press })));
   return seen.includes(true);
+}
+
+/** Whether any document of the tab gives no answer in time, such as one held by a dialog. */
+export async function anyFrameLate(tabId: number): Promise<boolean> {
+  const ids = await frameIds(tabId);
+  return (await Promise.all(ids.map((frameId) => askFrameOnce(tabId, { frameId }, { type: 'overtake:input-seen', since: 0 })))).includes('late');
 }
 
 export async function sendTopAcked(tabId: number, msg: OverlayMessage): Promise<boolean> {

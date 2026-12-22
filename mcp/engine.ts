@@ -10,11 +10,11 @@ import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHos
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { axName, buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, showsAnotherItem, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
-import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSummary } from '../shared/protocol.ts';
+import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, type SpaceSummary, type TypedSoFar, type TypingKind, type TypingProblem } from '../shared/protocol.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
-import { inputFailure } from './input-error.ts';
-import { dialogOpenText } from '../shared/page-dialog.ts';
+import { inputFailure, shownText, typingFailure, typingNote } from './input-error.ts';
+import { dialogOpenText, type PageDialog } from '../shared/page-dialog.ts';
 import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
 type Json = Record<string, unknown>;
@@ -41,6 +41,8 @@ export interface NetEntry {
   sessionId?: string;
   /** Set on a redirect hop (a POST answered by a 302, say): where it redirected to. */
   redirectedTo?: string;
+  /** Made while the person had the page (a hand-off or a take-over): left out of reports. */
+  byPerson?: boolean;
 }
 
 /** An input or navigation action, as a person would describe it. For repro reports (and later
@@ -62,7 +64,8 @@ export interface ActionEvent {
   endedAt: number;
   desc?: string;
   point?: { x: number; y: number };
-  /** Typed text; omitted for password fields and fields that look secret (secret is set). */
+  /** Typed text; omitted for password fields and fields that look secret (secret is set). So are
+   *  the keys of a press there. */
   text?: string;
   secret?: boolean;
   submit?: boolean;
@@ -121,6 +124,10 @@ interface TabState {
   downloadAt: number; // a navigation turned into a download
   navFrom: number; // when the latest action started its input: navigations after it are its doing
   mainFrameId: string | null;
+  /** The top document (its CDP loader), and the one the running action is aimed at: its input must not
+   *  land in another. */
+  loaderId: string | undefined;
+  aim: { loaderId: string | undefined; resolved: boolean };
   chooserWaiters: Set<(p: { backendNodeId: number; mode: string; sessionId?: string }) => void>;
   tracing: { chunks: string[]; done: ((stream?: string) => void) | null; lost?: boolean } | null;
   /** The emulation browser_emulate (or browser_cdp) set on this tab: the last parameters of each
@@ -553,7 +560,11 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
       if (op === 'secret') {
         const names = ['type', 'name', 'id', 'autocomplete', 'aria-label', 'placeholder'].map((a) => e!.getAttribute(a) || '');
         names.push(...Array.from((e as HTMLInputElement).labels || [], (l) => l.textContent || ''));
-        return { result: names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
+        // A box of a code that is entered digit by digit: it takes one character, and a digit or
+        // there are more such boxes beside it. One alone is a grade or an initial.
+        const box = field && (e as HTMLInputElement).maxLength === 1 && ((e as HTMLElement).inputMode === 'numeric'
+          || (e.closest('form, fieldset, [role=group]') ?? e.getRootNode() as Document).querySelectorAll('input[maxlength="1"]').length >= 3);
+        return { result: box || names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
       }
       if (op === 'clear') {
         if (field) (e as HTMLInputElement).select();
@@ -769,6 +780,9 @@ export class Engine {
   #mutex = new KeyedMutex();
   #controlWaiters = new Set<() => void>();
   #tabSpace = new Map<number, number>();
+  /** Spaces this agent held when the browser connection went away, until it is known what became
+   *  of them: the extension keeps them for this process alone (docs/architecture.md). */
+  #heldBefore = new Set<number>();
   /** Why a tab left its Space, from the extension's close events (see rememberGone there). */
   #gone = new Map<number, { code: string; message: string }>();
   /** Tabs whose debugger session ended with reason target_closed, and when (the close event follows
@@ -788,7 +802,7 @@ export class Engine {
     if (!t) {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
-        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
+        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, loaderId: undefined, aim: { loaderId: undefined, resolved: false }, chooserWaiters: new Set(), tracing: null,
         emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false, emulating: 0, unfit: null, castStopped: false,
       };
       this.#tabs.set(tabId, t);
@@ -944,6 +958,12 @@ export class Engine {
     return true;
   }
 
+  /** Whether the person has the tab's page now (a pause leaves it to the agent). */
+  #personHas(tabId: number): boolean {
+    const s = this.#spaces.get(this.#tabSpace.get(tabId) ?? -1);
+    return !!s && s.control !== 'AGENT_CONTROL' && s.control !== 'AGENT_PAUSED';
+  }
+
   /** Whether the metrics may be sent again now: only while the agent drives the page. */
   #mayRefit(t: TabState): boolean {
     const spaceId = this.#tabSpace.get(t.tabId);
@@ -1097,6 +1117,7 @@ export class Engine {
       case 'control': {
         const before = this.#spaces.get(e.space.spaceId);
         this.#spaces.set(e.space.spaceId, e.space);
+        if (e.space.owner) this.#heldBefore.delete(e.space.spaceId);
         for (const tab of e.space.tabs) this.#joined(tab.tabId, e.space.spaceId);
         if (e.space.control === 'AGENT_CONTROL' && e.space.owner === this.client.agentKey) {
           // Interception and emulation are lifted while the human has control; restore them on return.
@@ -1113,11 +1134,15 @@ export class Engine {
             }
           }
         }
+        // Stopped, released or given to another agent: the recordings of this Space are over (see
+        // Recorder), and a later debugger session must not start their screencasts again.
+        if (e.space.owner !== this.client.agentKey) for (const tab of e.space.tabs) this.#screencasts.delete(tab.tabId);
         for (const w of this.#controlWaiters) w();
         return;
       }
       case 'space-closed':
         this.#spaces.delete(e.spaceId);
+        this.#heldBefore.delete(e.spaceId);
         for (const [tabId, spaceId] of this.#tabSpace) {
           if (spaceId !== e.spaceId) continue;
           this.#tabSpace.delete(tabId);
@@ -1141,7 +1166,7 @@ export class Engine {
         const t = this.#tabs.get(e.tabId);
         if (t) {
           t.enabled = false;
-          t.dialog = null; // Chrome dismisses it with the session
+          t.dialog = null; // it may still be open, but a new session cannot answer it: the extension says so
           // A trace lives in the session: a new one has none (browser_trace start works again,
           // and a stop that waits for it fails).
           if (t.tracing) {
@@ -1176,7 +1201,10 @@ export class Engine {
           const params = this.#screencasts.get(e.tabId)!;
           void this.ensureTab(e.tabId).then(() => {
             if (this.#screencasts.get(e.tabId) === params) return this.cdp(e.tabId, 'Page.startScreencast', params);
-          }).catch(() => {});
+          }).catch(() => {
+            // Refused while the person has the page: started when the agent has it again.
+            if (this.#screencasts.get(e.tabId) === params) this.#tab(e.tabId).castStopped = true;
+          });
         }
         return;
       }
@@ -1187,6 +1215,7 @@ export class Engine {
           // Chrome can reuse tab ids on the next run. No refs, sessions, captured
           // data or interception rules may carry over to a different page.
           this.#tabs.clear();
+          for (const s of this.#spaces.values()) if (s.owner === this.client.agentKey) this.#heldBefore.add(s.spaceId);
           this.#spaces.clear();
           this.#tabSpace.clear();
           this.#gone.clear();
@@ -1235,6 +1264,7 @@ export class Engine {
           ...(prev && !redirect ? prev : {}),
           requestId: id, url: req.url as string, method: req.method as string, type: p.type as string, requestHeaders: req.headers as Json,
           hasPostData: !!req.hasPostData, postData: req.postData as string | undefined, startedAt: Date.now(), frameId: p.frameId as string, sessionId,
+          ...(this.#personHas(tabId) ? { byPerson: true } : {}),
         });
         if (t.net.size > MAX_NET) t.net.delete(t.net.keys().next().value!);
         break;
@@ -1331,6 +1361,7 @@ export class Engine {
           t.refIds.clear();
           t.lastNavAt = Date.now();
           t.mainFrameId = frame.id as string;
+          t.loaderId = frame.loaderId as string | undefined;
         }
         break;
       }
@@ -1395,8 +1426,11 @@ export class Engine {
   /** One input batch. `earlier` says what this action's previous batch already did. */
   async #input<T = unknown>(args: { tabId: number; steps: InputStep[]; label?: string }, earlier?: string): Promise<T> {
     try {
-      return await this.client.request<T>('input.batch', args);
+      const { loaderId } = this.#tab(args.tabId).aim;
+      return await this.client.request<T>('input.batch', { ...args, ...(loaderId ? { loaderId } : {}) });
     } catch (e) {
+      // Read the document again before the next action: its event may have been missed.
+      if (e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED) this.#tab(args.tabId).enabled = false;
       throw inputFailure(e, earlier);
     }
   }
@@ -1414,8 +1448,9 @@ export class Engine {
         await this.cdp(tabId, 'Page.enable');
         await this.cdp(tabId, 'Page.setLifecycleEventsEnabled', { enabled: true }).catch(() => {});
         // The main frame, also for a page that loaded before we attached (no navigation event).
-        const tree = await this.cdp<{ frameTree: { frame: { id: string } } }>(tabId, 'Page.getFrameTree').catch(() => null);
+        const tree = await this.cdp<{ frameTree: { frame: { id: string; loaderId: string } } }>(tabId, 'Page.getFrameTree').catch(() => null);
         if (tree && !t.mainFrameId) t.mainFrameId = tree.frameTree.frame.id;
+        t.loaderId = tree?.frameTree.frame.loaderId;
         await this.cdp(tabId, 'Runtime.enable');
         await this.cdp(tabId, 'Network.enable', { maxPostDataSize: 65536 });
         await this.cdp(tabId, 'Log.enable').catch(() => {});
@@ -1450,6 +1485,7 @@ export class Engine {
     const spaceId = await this.spaceOf(tabId);
     return this.#mutex.run(spaceId, async () => {
       const t = await this.ensureTab(tabId);
+      t.aim = { loaderId: t.loaderId, resolved: false };
       try {
         return await fn(t);
       } catch (e) {
@@ -1473,13 +1509,33 @@ export class Engine {
     return spaces;
   }
 
-  async waitForControl(spaceId: number, timeoutMs: number): Promise<{ inControl: boolean; space: SpaceSummary | null }> {
+  /** Whether this agent holds a Space ('held', or 'human' when the person has one of them now: a
+   *  hand-off, a take-over, a pause), or held one before the connection was lost and may still get
+   *  it back ('kept'). One it only has to claim again after a lost connection is 'held'. Asks the
+   *  extension; rejects if it does not answer. */
+  async holdsSpace(timeoutMs: number): Promise<'held' | 'human' | 'kept' | null> {
+    const { spaces, reclaimable } = await this.client.request<{ spaces: SpaceSummary[]; reclaimable?: number[] }>('spaces.list', {}, timeoutMs);
+    const mine = spaces.filter((s) => s.owner === this.client.agentKey);
+    if (mine.length) return mine.some((s) => s.control === 'AGENT_PAUSED' || s.userReason === 'takeover' || s.userReason === 'handoff') ? 'human' : 'held';
+    // The extension knows what became of them, also while this process was not connected. An
+    // older one does not say: then only an owner or a close that was seen settles it.
+    if (Array.isArray(reclaimable)) this.#heldBefore = new Set(reclaimable);
+    else for (const s of spaces) if (s.owner) this.#heldBefore.delete(s.spaceId);
+    return this.#heldBefore.size ? 'kept' : null;
+  }
+
+  /** Ends early when the wait has no end: the person does not hold the Space, and no give back will
+   *  hand it to this agent, which has to claim it. One reserved after a restart waits on, for an assignment. */
+  async waitForControl(spaceId: number, timeoutMs: number): Promise<{ inControl: boolean; space: SpaceSummary | null; note?: string }> {
     const deadline = Date.now() + timeoutMs;
     await this.listSpaces();
     for (;;) {
       const s = this.#spaces.get(spaceId) || null;
       if (!s) return { inControl: false, space: null };
       if (s.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) return { inControl: true, space: s };
+      if (s.userReason === 'released' ? !s.reserved : s.userReason === 'agent-disconnected' && s.owner === this.client.agentKey) {
+        return { inControl: false, space: s, note: 'The user does not hold this Space, and no agent is in control of it. Waiting longer changes nothing: take it with space_claim if your task is in it.' };
+      }
       const left = deadline - Date.now();
       if (left <= 0) return { inControl: false, space: s };
       await new Promise<void>((resolve) => {
@@ -1503,9 +1559,11 @@ export class Engine {
     try {
       return await this.#navigate(tabId, url, opts);
     } catch (e) {
-      // The tab shows a local file, so the extension keeps the debugger off it: leave it through
-      // the tabs API (web pages only), then go on as usual on the new page.
-      if (!(e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) || (e as { afterNavigation?: boolean }).afterNavigation || !/^https?:\/\//i.test(url)) throw e;
+      // The tab shows a local file, so the extension keeps the debugger off it, or a dialog that no
+      // debugger session can answer any more: leave it through the tabs API (web pages only), then
+      // go on as usual on the new page.
+      const lost = e instanceof OvertakeError && e.code === ErrorCode.DIALOG_OPEN ? (e.data as { dialog?: PageDialog } | undefined)?.dialog : undefined;
+      if (!(e instanceof OvertakeError && (e.code === ErrorCode.LOCAL_FILE || (lost?.lost && lost.type !== 'beforeunload'))) || (e as { afterNavigation?: boolean }).afterNavigation || !/^https?:\/\//i.test(url)) throw e;
     }
     const spaceId = await this.spaceOf(tabId);
     return this.#mutex.run(spaceId, async () => {
@@ -1521,7 +1579,7 @@ export class Engine {
         if (state && (opts.waitUntil === 'commit' || opts.waitUntil === 'none' || state === 'complete')) break;
         await sleep(150);
       }
-      if (!state) throw new OvertakeError(ErrorCode.TIMEOUT, `The tab did not leave its local file for ${url} within ${timeoutMs} ms.`);
+      if (!state) throw new OvertakeError(ErrorCode.TIMEOUT, `The tab did not get to ${url} within ${timeoutMs} ms.`);
       const t = await this.ensureTab(tabId);
       let found: { found: string; matched?: string } | undefined;
       if (opts.waitFor) {
@@ -2223,6 +2281,11 @@ export class Engine {
 
   async #resolve(t: TabState, target: string, onlyVisible = false): Promise<{ point?: { x: number; y: number }; node?: RefTarget & { objectId?: string }; desc: string }> {
     const tabId = t.tabId;
+    // The input is aimed at the document of its first target.
+    const { aim } = t;
+    const first = !aim.resolved;
+    aim.resolved = true;
+    if (first) aim.loaderId = t.loaderId;
     const coord = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(target);
     if (coord) return { point: { x: Number(coord[1]), y: Number(coord[2]) }, desc: `point ${coord[1]},${coord[2]}` };
     const ref = /^@(\d+)$|^ref=(\d+)$/.exec(target.trim());
@@ -2254,6 +2317,7 @@ export class Engine {
       const r = await find().catch(async (e) => {
         if (!contextGone(e)) throw e;
         await sleep(300);
+        if (first) aim.loaderId = t.loaderId;
         return find();
       });
       if (r.exceptionDetails) throw badSelector(target);
@@ -3226,38 +3290,59 @@ export class Engine {
       }
       const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
-      const clearSteps: InputStep[] = opts.clear && (await this.#onFocused(t, 'clear')) ? chordSteps('Backspace') : [];
-      const textSteps: InputStep[] = opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [];
+      if (opts.clear && !(await this.#onFocused(t, 'clear'))) {
+        const on = await moved('nothing on the page has the focus');
+        throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `clear works on a text field only, and ${on}, so nothing was typed${opts.target ? ` (${desc} was clicked)` : ''}. Without clear, slowly sends the keys to whatever has the focus.`);
+      }
+      // Marked, so that the document that gets a key or the text turns it away when the focus is
+      // not where the text belongs, and the extension says what each one led to (InputStep.typing).
+      const mark = (list: InputStep[], typing: TypingKind) => list.map((s): InputStep => (s.params.type === 'keyUp' ? s : { ...s, typing }));
+      const clearSteps = opts.clear ? mark(chordSteps('Backspace'), 'clear') : [];
+      const textSteps = mark(opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [], 'text');
+      const submitSteps = opts.submit ? mark(chordSteps('Enter'), 'submit') : [];
       // The page can still move the focus after the check above (on a timer, in an effect after a
       // re-render, in a select handler): the extension checks again right before the clearing
-      // key and the first text go out. Once the text started in the target, the focus may
-      // follow the page (a code field that moves to the next box after each digit).
+      // key and the first text go out, or Enter when there is neither. Once the text started in the target, it may follow the
+      // page only where the page reacts to the typing (a code field that moves to the next box
+      // after each digit).
       if (held && field && focusedNodeId !== null) {
         const focus = { backendNodeId: field.backendNodeId, ...(field.sessionId ? { sessionId: field.sessionId } : {}), state: held, focusedNodeId };
-        for (const list of [clearSteps, textSteps]) if (list[0]) list[0] = { ...list[0], focus };
+        for (const list of clearSteps.length || textSteps.length ? [clearSteps, textSteps] : [submitSteps]) if (list[0]) list[0] = { ...list[0], focus };
       }
-      steps.push(...clearSteps, ...textSteps);
-      if (opts.submit) steps.push(...chordSteps('Enter'));
+      steps.push(...clearSteps, ...textSteps, ...submitSteps);
+      let typed: TypedSoFar | undefined;
+      const acted = (text: string, submit: boolean) => this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text }), ...(submit ? { submit: true } : {}) });
       const navBefore = t.navFrom = Date.now();
       if (steps.length) {
         try {
-          await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
+          ({ typed } = await this.#input<{ typed?: TypedSoFar }>({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined));
         } catch (e) {
-          if (!(e instanceof OvertakeError) || !(e.data as { focusMoved?: unknown } | undefined)?.focusMoved) throw e;
-          const now = await moved('nothing on the page has the focus any more');
-          const cleared = Number((e.data as { dispatched?: unknown }).dispatched) > 0;
-          if (cleared) throw new OvertakeError(ErrorCode.INPUT_INTERRUPTED, `${desc} was clicked and cleared, but then the page moved the focus (${now}), so the text was not typed. Check the page before you retry.`, e.data);
-          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but ${now}, so nothing was typed. The page moved the focus; check the page before you retry.`, { focusMoved: true, dispatched: 0 });
+          const at = e instanceof OvertakeError ? (e.data as { typing?: TypedSoFar & { problem?: TypingProblem } } | undefined)?.typing : undefined;
+          if (!at?.problem) throw e;
+          // What did go in is part of what the report and a recording show.
+          const gone = at.landed + at.handled + at.unknown;
+          if (gone) acted(opts.slowly ? [...opts.text].slice(0, gone + at.refused).join('') : opts.text, false);
+          const now = at.problem === 'moved' || at.problem === 'enter' || at.problem === 'elsewhere' ? await moved('nothing on the page has the focus any more') : '';
+          throw typingFailure(at.problem, at, { desc, clicked: !!opts.target, now, slowly: !!opts.slowly, chars: textSteps.filter((s) => s.typing).length, data: (e as OvertakeError).data });
+        }
+        // Every key went to the field, and it took none of them.
+        if (typed && noneTaken(typed)) {
+          throw typingFailure('refused', typed, { desc, clicked: !!opts.target, now: '', slowly: !!opts.slowly, chars: typed.refused, data: { typing: typed } });
         }
       }
       // The field's value, to check what was typed. Null when focus is not on an editable
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
       const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : await this.#navReceiptIf(t, navBefore);
-      this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
+      acted(opts.text, !!opts.submit);
       // The element that took the text, when it is not the target itself (a field inside it, the
       // field a label is for, or wherever a custom control put the focus).
-      return { typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value, ...receipt };
+      const readable = !opts.submit && (typed?.fields ?? 0) <= 1 && typeof value === 'string' && shownText(value) === value;
+      const note = typed && typingNote(typed, opts.text, value, readable);
+      return {
+        typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value,
+        ...(typed && typed.fields > 1 ? { acrossFields: typed.fields } : {}), ...(note ? { note } : {}), ...receipt,
+      };
     });
   }
 
@@ -3382,10 +3467,15 @@ export class Engine {
     return this.action(tabId, async (t) => {
       const steps: InputStep[] = [];
       for (let i = 0; i < Math.min(repeat, 50); i++) steps.push(...chordSteps(keys));
+      // A character pressed into a password or code field is part of the secret, as typed text is.
+      // Asked before the input (the page may move the focus after it), and only for a report or a
+      // recording. Null: the focus is on no text field, and the key is a shortcut of the page.
+      const text = steps.some((s) => typeof s.params.text === 'string' && s.params.text >= ' ');
+      const secret = text && this.wantsActionNames(tabId) && (await this.#onFocused(t, 'secret')) === true;
       const navBefore = t.navFrom = Date.now();
       await this.#input({ tabId, steps });
       const receipt = await this.#receiptAfter(t, navBefore);
-      this.#acted({ tabId, kind: 'press', at: navBefore, keys, ...(repeat > 1 ? { count: Math.min(repeat, 50) } : {}) });
+      this.#acted({ tabId, kind: 'press', at: navBefore, ...(secret ? { secret: true } : { keys, ...(repeat > 1 ? { count: Math.min(repeat, 50) } : {}) }) });
       return { pressed: keys, repeat, ...receipt };
     });
   }
@@ -3599,8 +3689,39 @@ export class Engine {
     });
   }
 
-  /** One try: null when the window changed size during it and another try follows. `hiddenFrom`
-   *  keeps when the first try hid the overlay, so a recording leaves out the frames of them all. */
+  /** The page's pixel ratio, its pinch zoom, and the whole view in CSS pixels, scrollbars included. */
+  async #viewNow(tabId: number, vv: { pageX: number; pageY: number; clientWidth: number; clientHeight: number; scale?: number }) {
+    const r = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
+    const [dprV, innerW, innerH] = Array.isArray(r?.result.value) ? r.result.value : [];
+    // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
+    // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
+    const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
+    return {
+      dpr: typeof dprV === 'number' && dprV > 0 ? dprV : 1,
+      pinch: vv.scale && vv.scale > 0 ? vv.scale : 1,
+      whole: { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) },
+    };
+  }
+
+  /** Wait until the browser shows the page as it is now, not a picture from before: the page can
+   *  be done with a frame well before that (slow drawing: a busy machine, a heavy page). Chrome
+   *  answers a screenshot only once it shows a picture drawn after the request, so take one. */
+  async pictureNow(tabId: number, timeoutMs: number): Promise<void> {
+    const t = this.#tab(tabId);
+    const params: Json = { format: 'jpeg', quality: 10 };
+    if (t.emulation?.has(METRICS)) {
+      // The clip that keeps the emulated view's size in its window (see #screenshotOnce).
+      const { cssVisualViewport: vv } = await this.cdp<{ cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number; scale?: number } }>(tabId, 'Page.getLayoutMetrics');
+      const { dpr, pinch, whole } = await this.#viewNow(tabId, vv);
+      const screen = t.screenDpr ?? 1;
+      if (Math.abs(pinch - 1) <= 0.01 && Math.abs(screen - dpr) > 0.01) params.clip = { ...whole, scale: screen / dpr };
+    }
+    await this.cdp(tabId, 'Page.captureScreenshot', params, undefined, timeoutMs);
+  }
+
+  /** One try: null when the window changed size or the page was replaced during it and another try
+   *  follows. `hiddenFrom` keeps when the first try hid the overlay, so a recording leaves out the
+   *  frames of them all. */
   async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; mark?: { x: number; y: number; w: number; h: number; text: string } }, tries: { last: boolean; hiddenFrom?: number }) {
     // Refused before the capture, so a bad path costs nothing; the write checks again.
     if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
@@ -3623,10 +3744,7 @@ export class Engine {
     // pinch-zoomed one, a device-pixel image would need every coordinate divided by the
     // device pixel ratio times the pinch zoom.
     // The view's size with its scrollbars (cssVisualViewport leaves out classic ones).
-    const dprR = await this.cdp<{ result: { value?: [number, number, number] } }>(tabId, 'Runtime.evaluate', { expression: '[devicePixelRatio, innerWidth, innerHeight]', returnByValue: true }).catch(() => null);
-    const [dprV, innerW, innerH] = Array.isArray(dprR?.result.value) ? dprR.result.value : [];
-    const dpr = typeof dprV === 'number' && dprV > 0 ? dprV : 1;
-    const pinch = m.cssVisualViewport.scale && m.cssVisualViewport.scale > 0 ? m.cssVisualViewport.scale : 1;
+    const { dpr, pinch, whole } = await this.#viewNow(tabId, m.cssVisualViewport);
     const factor = dpr * pinch;
     // A capture with a clip comes out at clip size times devicePixelRatio (pinch zoom does not
     // apply); one without, at the window's device pixels (pinch zoom applies).
@@ -3650,14 +3768,9 @@ export class Engine {
     // not emulated as mobile) would still resize the view by the scrollbar's width.
     let rescale: number | undefined;
     if (!clip && (cssScale || (emulated && !opts.hiDpi && !pinched && Math.abs(screen - dpr) > 0.01))) {
-      const vv = m.cssVisualViewport;
-      // innerWidth and innerHeight are whole numbers, rounded down: at a browser zoom the view can
-      // be a fraction of a CSS pixel larger (898.75 for 719 device pixels at 80%).
-      const view = (inner: unknown, client: number) => typeof inner === 'number' && inner >= Math.floor(client) ? inner : client;
-      const viewport = { x: vv.pageX, y: vv.pageY, width: view(innerW, vv.clientWidth), height: view(innerH, vv.clientHeight) };
-      if (emulated) params.clip = { ...viewport, scale: screen / dpr };
+      if (emulated) params.clip = { ...whole, scale: screen / dpr };
       if (Math.abs(screen - 1) > 0.01) rescale = 1 / screen;
-      clip = viewport;
+      clip = whole;
     } else if (clip) params.clip = { ...clip, scale: cssScale ? 1 / dpr : 1 };
     const from = (tries.hiddenFrom ??= Date.now());
     // Image pixels per CSS pixel: 1 unless hiDpi or pinched.
@@ -3669,6 +3782,10 @@ export class Engine {
       // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
       const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
       r = await this.client.request<{ data: string; rescaled?: boolean; marked?: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}), ...(opts.mark ? { mark: { ...opts.mark, scale } } : {}) }, 60_000);
+    } catch (e) {
+      // Another document came up meanwhile: what to capture has to be worked out on that one.
+      if (!tries.last && e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED) return null;
+      throw e;
     } finally {
       if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Date.now() });
     }
@@ -3861,7 +3978,7 @@ export class Engine {
     if (opts.status !== undefined) list = list.filter((e) => e.status === opts.status);
     if (opts.failedOnly) list = list.filter((e) => e.failed || (e.status ?? 0) >= 400);
     list = list.slice(-(opts.limit ?? 50));
-    return list.map((e) => ({ requestId: e.requestId, method: e.method, url: redactUrl(e.url).slice(0, 300), type: e.type, status: e.status ?? (e.failed ? 'failed' : 'pending'), mimeType: e.mimeType, ms: e.endedAt ? e.endedAt - e.startedAt : undefined, bytes: e.encodedDataLength, failed: e.failed, fromCache: e.fromCache || undefined }));
+    return list.map((e) => ({ requestId: e.requestId, method: e.method, url: redactUrl(e.url).slice(0, 300), type: e.type, status: e.status ?? (e.failed ? 'failed' : 'pending'), mimeType: e.mimeType, ms: e.endedAt ? e.endedAt - e.startedAt : undefined, bytes: e.encodedDataLength, failed: e.failed, fromCache: e.fromCache || undefined, whileUserHadControl: e.byPerson }));
   }
 
   async networkDetail(tabId: number, requestId: string, includeBody = true) {
@@ -3880,7 +3997,9 @@ export class Engine {
       if (!postData && e.hasPostData && !e.redirectedTo) postData = (await this.cdp<{ postData: string }>(tabId, 'Network.getRequestPostData', { requestId }, e.sessionId).catch(() => null))?.postData;
       const text = body ? (body.base64Encoded ? `[base64 ${body.body.length} chars]` : body.body) : undefined;
       // Credentials (auth headers, cookies, tokens, passwords) are masked: tool results reach the model and its logs.
-      return redactNetworkEntry({ ...e, postData: postData?.slice(0, 20_000), responseBody: text?.slice(0, 100_000), responseBodyTruncated: (text?.length ?? 0) > 100_000, bodyError, redacted: true });
+      // Masked before they are cut: the start of a JSON body does not parse.
+      const { byPerson, ...d } = redactNetworkEntry({ ...e, postData, responseBody: text, bodyError, redacted: true });
+      return { ...d, postData: d.postData?.slice(0, 20_000), responseBody: d.responseBody?.slice(0, 100_000), responseBodyTruncated: (d.responseBody?.length ?? 0) > 100_000, whileUserHadControl: byPerson };
     });
   }
 
@@ -4203,12 +4322,20 @@ export class Engine {
     if (!p) return { paused: false };
     const frames = p.callFrames.slice(0, 6).map((f) => ({ function: f.functionName || '<anonymous>', url: f.url, line: f.location.lineNumber + 1, column: f.location.columnNumber + 1 }));
     let locals: Record<string, unknown> = {};
+    const state = { paused: true, reason: p.reason, hitBreakpoints: p.hitBreakpoints, callFrames: frames };
     const local = p.callFrames[0]?.scopeChain.find((s) => s.type === 'local');
     if (local?.object.objectId) {
-      const props = await this.cdp<{ result: { name: string; value?: { value?: unknown; description?: string; type: string } }[] }>(t.tabId, 'Runtime.getProperties', { objectId: local.object.objectId, ownProperties: true }).catch(() => ({ result: [] }));
+      // The read would wait for Resume. What is known is answered now, and that the locals are not in it.
+      if (this.isPaused(this.#tabSpace.get(t.tabId) ?? -1)) return { ...state, note: 'The human paused the agent, so the locals were not read. Ask for the state again after Resume.' };
+      let held: string | undefined;
+      const props = await this.cdp<{ result: { name: string; value?: { value?: unknown; description?: string; type: string } }[] }>(t.tabId, 'Runtime.getProperties', { objectId: local.object.objectId, ownProperties: true }).catch((e) => {
+        if (e instanceof OvertakeError && HARD_STOP.has(e.code)) held = e.message;
+        return { result: [] };
+      });
+      if (held) return { ...state, note: `The locals were not read: ${held}` };
       locals = Object.fromEntries(props.result.slice(0, 30).map((pr) => [pr.name, pr.value ? pr.value.value ?? pr.value.description ?? pr.value.type : undefined]));
     }
-    return { paused: true, reason: p.reason, hitBreakpoints: p.hitBreakpoints, callFrames: frames, locals };
+    return { ...state, locals };
   }
 
   // -------------------------------------------------------------------------

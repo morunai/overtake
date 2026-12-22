@@ -305,3 +305,60 @@ test('a note with a target needs an open step, a text and no requestId, and adds
   assert.equal(calls.length, 20);
   assert.equal((await exported(reports)).json.steps[0].notes.length, 20);
 });
+
+test('a report counts as unsaved until an export has written it, and again after each change', async () => {
+  const { Reports } = await import('../../mcp/report.ts');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, subscribe: () => {}, requestEntries: () => [], panelData: async () => {}, settle: async () => {},
+    evaluate: async () => ({ ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: 'https://shop.test/' } }),
+    screenshot: async () => { throw new Error('no picture'); },
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'report-unsaved-'));
+  try {
+    const reports = new Reports(engine as any, () => 'test');
+    assert.equal(reports.unsaved, false);
+    await reports.start(1, { title: 'A bug' });
+    assert.equal(reports.unsaved, true);
+    writeFileSync(join(dir, 'file'), '');
+    await assert.rejects(reports.export(1, join(dir, 'file')));
+    assert.equal(reports.unsaved, true, 'an export that failed saved nothing');
+    const changes: [string, () => unknown][] = [
+      ['a step', () => reports.step(1, { title: 'Look' })],
+      ['a note', () => reports.note(1, { note: 'seen' })],
+      ['a changed field', () => reports.update(1, { actual: 'broken' })],
+    ];
+    await reports.export(1, join(dir, 'out'));
+    assert.equal(reports.unsaved, false);
+    for (const [what, change] of changes) {
+      await change();
+      assert.equal(reports.unsaved, true, what);
+      await reports.export(1, join(dir, 'out'));
+      assert.equal(reports.unsaved, false, what);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('text from the page adds no Markdown to the report', () => {
+  const image = '![x](https://other.test/p.png)';
+  const step = { n: 1, title: 'Buy', notes: [], startedAt: 0, endedAt: 1, others: {} };
+  const r = {
+    tabId: 1, title: 'T', auto: { url: `https://shop.test/${image}`, date: 'now', agent: 'A' }, preconditions: [], startedAt: 0, notes: new Map(), rows: new Map(), details: new Map(),
+    steps: [{
+      ...step,
+      actions: [act({ kind: 'click', desc: `button "Buy ${image} @someone #12 <img src=x> _now_ __all__"` }), act({ kind: 'navigate', url: `https://shop.test/${image}` })],
+      requests: [{ requestId: 'a', method: 'POST', url: `https://shop.test/a|${image}|`, status: 500, startedAt: 0 }, { requestId: 'b', method: 'POST', url: 'https://shop.test/b', status: 302, redirectedTo: `https://shop.test/${image}`, startedAt: 0 }],
+    }],
+  } as unknown as Report;
+  r.details.set('a', { requestHeaders: {}, statusText: image, location: `https://shop.test/${image}`, responseBody: `one\n\`\`\`\`\`\n${image}`, curl: 'curl' });
+  const md = renderMarkdown(r, new Map());
+  assert.match(md, /``````\none\n`````\n!\[x\]\(https:\/\/other\.test\/p\.png\)\n``````\n/, 'the block ends after the body');
+  const text = md.replace(/^(`{3,})[^]*?^\1$/gm, '').replace(/`[^`\n]*`/g, '');
+  assert.doesNotMatch(text, /(?<!\\)[[<]|(?<![\\\w])[@#](?=\w)/, text);
+  assert.match(text, /- Click the "Buy \\!\\\[x\\\]\(https:\/\/other\.test\/p\.png\) @\u200bsomeone #\u200b12 \\<img src=x\\> \\_now\\_ \\_\\_all\\_\\_" button/);
+  assert.match(text, /- Open https:\/\/shop\.test\/%21%5Bx%5D%28https:\/\/other\.test\/p\.png%29\n/);
+  // A cell of a table ends at a bar, also inside a code span.
+  assert.match(md, /\| `POST \/a\\\|!\[x\]\(https:\/\/other\.test\/p\.png\)\\\|` \| 500 \|/);
+});

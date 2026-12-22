@@ -98,6 +98,17 @@ test('a viewport screenshot of an emulated size at deviceScaleFactor 1 on a HiDP
   assert.deepEqual(images, Array(3).fill('390x844 scale 1'));
 });
 
+test('starting a recording of an emulated phone does not resize the page in its window', async () => {
+  await A.call('browser_emulate', { tabId: space.tabId, device: 'iPhone 15' });
+  const during = await viewsDuring(async () => {
+    await A.call('browser_record', { tabId: space.tabId, action: 'start' });
+    await sleep(500);
+    await A.call('browser_record', { tabId: space.tabId, action: 'stop' });
+  });
+  await A.call('browser_emulate', { tabId: space.tabId, reset: true });
+  assert.deepEqual(during, ['393x852'], `the view went through ${during.join(' -> ')}`);
+});
+
 // The page is loaded under the emulation, so Chrome has given its view the window's size back, and
 // it stands still: no frame comes by itself once the view is right.
 test('a recording of an emulated phone on a HiDPI screen is sharp', async () => {

@@ -232,7 +232,7 @@ test('disconnect finalizes captured recording frames without reconnecting to any
     wantsActionNames: () => false, onAction: () => {},
     onFrame: (fn: typeof frame) => { frame = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
     evaluate: async () => ({ ok: true, value: { w: 800, h: 600, url: 'https://example.test/', title: 'Test' } }),
-    recordState: browserCall, startScreencast: browserCall, stopScreencast: browserCall, panelData: browserCall, cdp: browserCall,
+    recordState: browserCall, pictureNow: browserCall, startScreencast: browserCall, stopScreencast: browserCall, panelData: browserCall, cdp: browserCall,
     overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
     spaceOf: () => new Promise((_, reject) => { rejectSpace = reject; }),
   };
@@ -255,7 +255,7 @@ test('disconnect finalizes captured recording frames without reconnecting to any
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
+for (const phase of ['evaluate', 'recordState', 'pictureNow', 'startScreencast'] as const) {
   test(`disconnect cancels a recording start pending in ${phase} without disturbing a fresh start`, async () => {
     const { Recorder } = await import('../../mcp/recorder.ts');
     const { mkdtemp, rm } = await import('node:fs/promises');
@@ -276,6 +276,7 @@ for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
       subscribe: (fn: typeof listener) => { listener = fn; },
       evaluate: async () => { await wait('evaluate'); return { ok: true, value: { w: 800, h: 600 } }; },
       recordState: async (_tabId: number, mode: unknown) => { await wait(mode ? 'recordState' : 'clearState'); },
+      pictureNow: async () => { await wait('pictureNow'); },
       startScreencast: async () => { await wait('startScreencast'); },
       stopScreencast: async () => {}, panelData: async () => {}, cdp: async () => null,
       emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
@@ -304,6 +305,29 @@ for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
     }
   });
 }
+
+test('a recording starts without an answer about the picture, too', async () => {
+  const { Recorder } = await import('../../mcp/recorder.ts');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const calls: string[] = [];
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, onFrame: () => {}, subscribe: () => {},
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600 } }),
+    recordState: async (_tabId: number, mode: unknown) => { calls.push(mode ? 'hide' : 'show'); },
+    pictureNow: async () => { calls.push('picture'); throw new Error('no answer'); },
+    startScreencast: async () => { calls.push('screencast'); }, stopScreencast: async () => {}, panelData: async () => {}, cdp: async () => null,
+    emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'record-no-picture-'));
+  try {
+    const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
+    await recorder.start(1);
+    assert.deepEqual(calls, ['hide', 'picture', 'screencast']);
+    await recorder.stop(1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 test('a running screencast gets new settings: Chrome refuses a second start without a stop', async () => {
   const { EventEmitter } = await import('node:events');
@@ -626,7 +650,7 @@ for (const captured of [true, false]) {
     const engine = {
       wantsActionNames: () => false, onAction: () => {}, subscribe: () => {}, onFrame: (fn: typeof frame) => { frame = fn; },
       evaluate: async () => ({ ok: true, value: { w: 980, h: 2121, dpr: 1 } }),
-      recordState: async () => {}, stopScreencast: async () => {}, panelData: async () => {}, overlayHiddenAt: () => false,
+      recordState: async () => {}, pictureNow: async () => {}, stopScreencast: async () => {}, panelData: async () => {}, overlayHiddenAt: () => false,
       startScreencast: async (_tabId: number, params: unknown) => { casts.push(params); },
       emulatedView: () => ({ w: 390, h: 844, screenDpr: 2 }), holdsFrame: () => true, takeMisfit: () => held,
       cdp: async () => { if (!captured) throw new Error('gone'); return { data: Buffer.from('shot').toString('base64') }; },
@@ -649,6 +673,38 @@ for (const captured of [true, false]) {
   });
 }
 
+for (const [code, tries] of [['PAGE_NAVIGATED', 2], ['CDP_ERROR', 1]] as const) {
+  test(`a recording's own picture that fails with ${code} is ${tries > 1 ? 'taken once more' : 'not taken again'}`, async () => {
+    const { Recorder } = await import('../../mcp/recorder.ts');
+    const { OvertakeError, ErrorCode } = await import('../../shared/protocol.ts');
+    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    let shots = 0;
+    const engine = {
+      wantsActionNames: () => false, onAction: () => {}, subscribe: () => {}, onFrame: () => {},
+      evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }),
+      recordState: async () => {}, pictureNow: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
+      overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
+      cdp: async (_tabId: number, method: string) => {
+        assert.equal(method, 'Page.captureScreenshot');
+        if (!shots++) throw new OvertakeError(ErrorCode[code], 'no picture');
+        return { data: Buffer.from('the new page').toString('base64') };
+      },
+    };
+    const dir = await mkdtemp(join(tmpdir(), 'record-replaced-'));
+    try {
+      const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
+      const { recording } = await recorder.start(1);
+      await recorder.stop(1);
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      assert.equal(shots, tries);
+      assert.equal(tl.frames.length, tries - 1);
+      if (tries > 1) assert.equal(await readFile(join(dir, recording, tl.frames[0].file), 'utf8'), 'the new page');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}
+
 test('a scroll, a change of the view and a navigation while recording end the box of a note; without the column there is none', async () => {
   const { Recorder } = await import('../../mcp/recorder.ts');
   const { mkdtemp, readFile, rm } = await import('node:fs/promises');
@@ -657,7 +713,7 @@ test('a scroll, a change of the view and a navigation while recording end the bo
   let frame: (f: any) => void = () => {}, listener: (e: any) => void = () => {};
   const engine = {
     wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; }, onFrame: (fn: typeof frame) => { frame = fn; },
-    evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }), recordState: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }), recordState: async () => {}, pictureNow: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
     overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null, cdp: async () => null,
     isPageNavigation: (e: any) => e.params.frame.id === 'main',
   };
@@ -767,3 +823,113 @@ for (const [name, scroll, later, recorded] of [
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 }
+
+/** A recorder on a fake engine: tab 1 in a Space of this agent, whose control the test sets. */
+async function recorderFor() {
+  const { Recorder } = await import('../../mcp/recorder.ts');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  let listener: (e: any) => void = () => {};
+  let onFrame: (f: any) => void = () => {};
+  const calls: string[] = [];
+  const engine: any = {
+    client: { agentKey: 'me' }, wantsActionNames: () => false, onAction: () => {}, onFrame: (fn: typeof onFrame) => { onFrame = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600 } }), pictureNow: async () => {}, startScreencast: async () => {}, stopScreencast: async () => { calls.push('stop'); },
+    recordState: async (_tabId: number, mode: unknown) => { calls.push(`state ${mode}`); }, panelData: async () => { calls.push('panel'); }, cdp: async () => { calls.push('cdp'); return null; },
+    overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'record-control-'));
+  const recorder = new Recorder(engine, { timeline: () => null } as any, () => 'test', dir);
+  const { recording } = await recorder.start(1);
+  calls.length = 0;
+  return {
+    recorder, engine, dir, calls,
+    control: (state: string, owner: string | null = 'me') => listener({ type: 'control', space: { spaceId: 7, control: state, owner, tabs: [{ tabId: 1 }] } }),
+    frame: (word: string) => onFrame({ tabId: 1, data: Buffer.from(word).toString('base64'), receivedAt: Date.now(), metadata: { deviceWidth: 800, deviceHeight: 600 } }),
+    async shown() {
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      return { by: tl.stoppedBy, frames: await Promise.all(tl.frames.map((f: any) => readFile(join(dir, recording, f.file), 'utf8'))) };
+    },
+    end: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+test('frames of the time the person has the page are dropped, the ones still held too', async () => {
+  const p = await recorderFor();
+  try {
+    p.frame('agent 1');
+    p.frame('held'); // too soon after the first: waits for its turn
+    p.control('USER_CONTROL');
+    p.frame('person');
+    await wait(150);
+    p.control('AGENT_CONTROL');
+    p.frame('agent 2');
+    await p.recorder.stop(1);
+    assert.deepEqual(await p.shown(), { by: 'the agent', frames: ['agent 1', 'agent 2'] });
+  } finally { await p.end(); }
+});
+
+for (const [name, state, owner, by] of [['a stop', 'STOPPED', null, 'the user'], ['a release', 'USER_CONTROL', null, 'the release of the Space'], ['another agent', 'AGENT_CONTROL', 'other', 'the release of the Space']] as const) {
+  test(`${name} ends the recording with the frames so far, and asks nothing of the page`, async () => {
+    const p = await recorderFor();
+    try {
+      p.frame('agent');
+      p.control(state, owner);
+      p.control('AGENT_CONTROL');
+      p.frame('later');
+      assert.equal((await p.recorder.stop(1)).stoppedBy, by);
+      assert.equal(p.recorder.active(1), false);
+      assert.deepEqual(await p.shown(), { by, frames: ['agent'] });
+      assert.deepEqual(p.calls, []);
+    } finally { await p.end(); }
+  });
+}
+
+test('a stop during a pause does not wait for a command that waits for its end', async () => {
+  const p = await recorderFor();
+  try {
+    p.control('AGENT_PAUSED');
+    p.engine.cdp = p.engine.stopScreencast = () => new Promise(() => {});
+    const done = await Promise.race([p.recorder.stop(1), wait(1000)]);
+    assert.ok(done, 'stopped');
+    assert.equal(p.calls[0], 'state null');
+  } finally { await p.end(); }
+});
+
+test('recordings older than 7 days go, whether or not another one starts', async () => {
+  const { existsSync } = await import('node:fs');
+  const { mkdir, utimes } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const p = await recorderFor();
+  try {
+    await p.recorder.stop(1);
+    for (const [id, days] of [['20260101-000000-old0', 8], ['20260101-000000-new0', 6]] as const) {
+      await mkdir(join(p.dir, id));
+      const at = Date.now() / 1000 - days * 86_400;
+      await utimes(join(p.dir, id), at, at);
+    }
+    await p.recorder.cleanup();
+    assert.deepEqual([existsSync(join(p.dir, '20260101-000000-old0')), existsSync(join(p.dir, '20260101-000000-new0'))], [false, true]);
+  } finally { await p.end(); }
+});
+
+test('a new debugger session starts the screencast again once the agent has the page, and never after the Space was lost', async () => {
+  const p = await phone();
+  const starts = () => p.sent.filter((m) => m === 'Page.startScreencast').length;
+  p.control('USER_CONTROL');
+  p.answer.on = (m) => { if (m === 'Page.startScreencast') throw new Error('USER_IN_CONTROL'); };
+  p.event({ type: 'debugger-attached', tabId: 1 });
+  await wait(20);
+  p.answer.on = undefined;
+  p.sent.length = 0;
+  p.control('AGENT_CONTROL');
+  await wait(20);
+  assert.equal(starts(), 1);
+  p.control('STOPPED', null as any);
+  p.control('AGENT_CONTROL');
+  p.sent.length = 0;
+  p.event({ type: 'debugger-attached', tabId: 1 });
+  await wait(20);
+  assert.equal(starts(), 0);
+});

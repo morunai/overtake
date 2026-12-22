@@ -1,6 +1,6 @@
-import { locationFor, permitFor } from '../../extension/src/background/input-permit.ts';
+import { gestureSteps, locationFor, permitFor } from '../../extension/src/background/input-permit.ts';
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { framePoint, nearPath } from '../../extension/src/content/frame-input.ts';
 
 test('frame points use content coordinates through nested scales, borders and padding', () => {
@@ -548,4 +548,79 @@ test('a wheel step admits one wheel event, in its direction; a synthetic scroll 
   assert.deepEqual(permitFor({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: 3, y: 4, deltaX: -50, deltaY: 0 } }, false).wheel, { x: -1, y: 0 });
   assert.equal(permitFor({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 3, y: 4 } }, false).once, undefined);
   assert.equal(permitFor({ method: 'Input.synthesizeScrollGesture', params: { x: 3, y: 4, yDistance: -200 } }, false).once, undefined);
+});
+
+test('a synthesized gesture becomes steps that Chrome ends soon, whatever was asked for', () => {
+  const gesture = (name: string, params: object, extra: object = {}) => gestureSteps({ method: `Input.synthesize${name}Gesture`, params: { x: 3, y: 4, ...params }, ...extra } as unknown as Parameters<typeof gestureSteps>[0]);
+  const plain = { method: 'Input.insertText' as const, params: { text: 'a' } };
+  assert.deepEqual(gestureSteps(plain), [plain]);
+
+  const taps = gesture('Tap', { tapCount: 3, duration: 200 }, { sessionId: 'child' });
+  assert.deepEqual(taps.map((s) => s.params.type), ['touchStart', 'touchEnd', 'touchStart', 'touchEnd', 'touchStart', 'touchEnd']);
+  assert.ok(taps.every((s) => s.sessionId === 'child'));
+  assert.equal(taps[1].delayMs, 200);
+  assert.deepEqual(gesture('Tap', { tapCount: 2, gestureSourceType: 'mouse' }).map((s) => [s.params.type, s.params.clickCount]), [['mousePressed', 1], ['mouseReleased', 1], ['mousePressed', 2], ['mouseReleased', 2]]);
+
+  const scrolls = gesture('Scroll', { yDistance: -3000, speed: 1, repeatCount: 2, repeatDelayMs: 100 });
+  assert.equal(scrolls.length, 3);
+  assert.deepEqual(scrolls.map((s) => s.delayMs), [undefined, 100, 100]);
+  for (const { params } of scrolls) {
+    assert.equal(params.speed, 10_000);
+    assert.ok(!('repeatCount' in params) && !('repeatDelayMs' in params));
+  }
+  assert.equal(gesture('Scroll', { yDistance: -100 })[0].params.speed, 800, 'the speed Chrome uses by itself is enough');
+  for (const scaleFactor of [0.1, 10]) assert.ok(gesture('Pinch', { scaleFactor, relativeSpeed: 1 })[0].params.relativeSpeed as number > 3000);
+
+  for (const [name, params] of [
+    ['Tap', { duration: 60_000 }], ['Tap', { tapCount: 1e9 }], ['Tap', { tapCount: 0 }], ['Tap', { duration: 'long' }], ['Tap', { x: undefined }],
+    ['Scroll', { yDistance: -100, speed: 0 }], ['Scroll', { yDistance: -100, speed: -5 }], ['Scroll', { yDistance: Infinity }], ['Scroll', { yDistance: -9, preventFling: false }], ['Scroll', { repeatCount: 1e6 }],
+    ['Pinch', {}], ['Pinch', { scaleFactor: 0 }],
+  ] as const) assert.throws(() => gesture(name, params), /BAD_REQUEST|must be|not supported/, `${name} ${JSON.stringify(params)}`);
+});
+
+/** A FrameInput on a top document whose answers `reply` gives. */
+async function onTop(t: TestContext, reply: (message: { type: string }) => unknown) {
+  const { FrameInput } = await import('../../extension/src/background/frame-input.ts');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome');
+  const asked: string[] = [];
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { tabs: { sendMessage: async (_tab: number, message: { type: string }) => { asked.push(message.type); return reply(message); } } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'chrome', previous);
+    else Reflect.deleteProperty(globalThis, 'chrome');
+  });
+  const routing = new FrameInput(9, { overlayContexts: () => [], childSessions: () => [], send: async () => { throw new Error('not expected'); } }, 'typing-burst');
+  return { routing, asked, route: { target: { frameId: 0 }, owners: [] } };
+}
+
+test('a typing step whose focus moved gets no permit, and says so', async (t) => {
+  const { routing } = await onTop(t, (m) => (m.type === 'overtake:route-input' ? 'focus-moved' : 'ack'));
+  await assert.rejects(routing.arm({ focus: true }, { types: ['keydown'] }, { typing: { kind: 'text', bound: true } }), (e: Error & { data?: { focusMoved?: boolean } }) => e.data?.focusMoved === true);
+});
+
+test('what a typing step led to comes with the revocation of its permit', async (t) => {
+  const evidence = { outcome: 'landed', bound: true, away: false, reached: true, fields: 1 };
+  const { routing } = await onTop(t, (m) => (m.type === 'overtake:permit' ? { reply: 'ack', typing: evidence } : 'ack'));
+  await routing.arm({ focus: true }, { types: ['keydown'] }, { typing: { kind: 'text' } });
+  assert.equal(await routing.clear(), undefined);
+  assert.deepEqual(routing.typed, evidence);
+});
+
+test('the wait before and after a clearing key ends as soon as the person takes over', async (t) => {
+  // The page never draws a frame, and the old text never goes.
+  const { routing, asked, route } = await onTop(t, () => false);
+  const stop = new Error('USER_IN_CONTROL');
+  for (const wait of ['settleSelection', 'cleared'] as const) {
+    asked.length = 0;
+    let checks = 0;
+    await assert.rejects(routing[wait](route, () => { if (++checks === 2) throw stop; }), stop);
+    assert.equal(asked.length, 2, `${wait}: nothing is asked after the take-over`);
+  }
+});
+
+test('a clear is confirmed only by the document, within a bound', async (t) => {
+  let gone = false;
+  const { routing, route } = await onTop(t, (m) => m.type === 'overtake:cleared' && gone);
+  assert.equal(await routing.cleared(route, () => {}), false);
+  setTimeout(() => { gone = true; }, 60);
+  assert.equal(await routing.cleared(route, () => {}), true, 'an editor that needs a moment');
 });

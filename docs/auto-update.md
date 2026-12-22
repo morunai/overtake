@@ -10,7 +10,8 @@ unverified source, and can be turned off.
 
 ```
 ~/.overtake/
-  versions/0.2.0/          broker.mjs, mcp/server.mjs, mcp/run-worker.mjs,
+  versions/0.2.0/          broker.mjs, mcp/server.mjs (what agent clients start), mcp/server-main.mjs
+                           (releases after 0.3.1, see "MCP server"), mcp/run-worker.mjs,
                            mcp/recording-player.html, bin/recover.mjs (releases after 0.3.0),
                            extension/, manifest.json
   versions/0.2.1/
@@ -22,7 +23,7 @@ unverified source, and can be turned off.
   bin/recover.mjs          undoes a switch whose watchdog is gone (written by the installer, then
                            refreshed from each confirmed version, see "bin/recover.mjs" below)
   update.json              updater state: last check, failures, bad versions, a switch in
-                           progress; written with fsync
+                           progress, the confirmed version; written with fsync
   settings.json            {"autoUpdate": false} turns updates off (on by default)
 ```
 
@@ -63,10 +64,11 @@ or published:
   `overtake-X.Y.Z.tar.gz.sigstore.json`. No checkout, no Node, no npm.
 - **verify** (`contents: read`): checks both with `node scripts/verify-release.mjs` exactly as the
   updater will (runtime dependencies only, from the lockfile, `--omit=dev --ignore-scripts`), then
-  `node scripts/smoke-release.mjs` unpacks the tarball, registers its `broker.mjs` as the native
+  `node scripts/smoke-release.mjs` unpacks the tarball, starts its MCP server through the launcher
+  (nothing rolls a release back when only that is broken), registers its `broker.mjs` as the native
   host of a throwaway profile, loads its extension in headless Chrome and waits until the
   extension's service worker has started and reported ready to that broker. A release whose
-  extension cannot start is never published.
+  extension or MCP server cannot start is never published.
 - **publish** (`contents: write`): creates the release with both files (`gh release create`).
   No checkout, no npm.
 
@@ -89,7 +91,8 @@ Paths are relative, with no top-level folder; only regular files and directories
 ```
 manifest.json
 broker.mjs
-mcp/server.mjs
+mcp/server.mjs                   (the launcher; the server itself in releases up to 0.3.1)
+mcp/server-main.mjs              (releases after 0.3.1: required when the manifest has `session`)
 mcp/run-worker.mjs
 mcp/recording-player.html
 bin/recover.mjs                  (releases after 0.3.0; not required by the updater)
@@ -104,6 +107,7 @@ extension/background.js ... (the built extension, with source maps)
  "name": "overtake",
  "version": "0.2.0",
  "protocol": { "min": 1, "max": 1 },
+ "session": { "min": "0.0.0" },
  "files": {
   "broker.mjs": "<sha256 hex>",
   "extension/manifest.json": "<sha256 hex>",
@@ -114,10 +118,13 @@ extension/background.js ... (the built extension, with source maps)
 
 - `version` must equal the release tag without the `v`.
 - `protocol` is the range of wire protocols (`shared/protocol.ts`) the release's broker accepts.
+- `session.min` (releases after 0.3.1): agent sessions that started with an older MCP server need a
+  new session for this release, see [MCP server](#mcp-server). Not newer than `version`.
 - `files` lists every other file in the tarball with its SHA-256. A listed file that is missing,
   a file that does not match its hash, and a file that is not listed all reject the release.
 - `broker.mjs`, `mcp/server.mjs`, `mcp/run-worker.mjs` and `extension/manifest.json` are required,
-  and `extension/manifest.json` must carry the same version.
+  and `extension/manifest.json` must carry the same version. A manifest with `session` is one of a
+  release with the launcher, which also requires `mcp/server-main.mjs`.
 
 ## Update flow (bridge/updater.ts)
 
@@ -261,27 +268,121 @@ new" with a link to the release, or why the last update failed or was rolled bac
 
 ## MCP server
 
-A running MCP server keeps the code it started with: agent clients do not restart servers on
-their own. So:
+Agent clients start the MCP server once and keep it for the whole session. What they start,
+`current/mcp/server.mjs`, is a small launcher (`mcp/launcher.ts`); the server itself,
+`mcp/server-main.mjs` of a version folder, runs behind it as a child process, and the launcher
+passes the messages through. After an update the launcher moves the session to the new server, so
+nobody has to reconnect or restart anything. The file kept its name so that every existing
+registration gets the launcher with the update that brings it.
+
+### When a session moves
+
+Before each tool call (`tools/call`) the launcher reads `update.json` and `current`:
+
+1. **An update is being installed** (the update lock is held by a live process, or a switch waits
+   for its confirmation): the call is held, until 30 s after it arrived at most. It has not been
+   sent anywhere, so it simply goes on afterwards. After 30 s it goes to the server in use. Calls
+   that wait together wait at the same time, not one after the other.
+2. **A newer version is active and confirmed**: if the agent has nothing going on, the session
+   moves first, then the call runs. Confirmed means that `confirmed` in `update.json` names the
+   version `current` points at. The broker writes it when the extension of the same version has
+   connected to it while it was the active version: at the end of an update's trial, or after an
+   install by hand. An install by hand under the number of the confirmed version takes the
+   confirmation back first, since its files can be others. A version on trial, one that was rolled
+   back or marked bad, and any version while the state file is missing or unreadable are never
+   used. A session that starts during a trial runs the version before it.
+3. Otherwise the call goes to the server in use.
+
+"Nothing going on" is the server's own answer to a private request, `overtake/idle`. It says no
+while
+
+- a tool call or a `browser_run` script runs, also one the client has given up on;
+- a recording runs, or a report has something that was not exported yet;
+- the agent owns a Space, whoever controls it (paused, handed off, taken over). The extension is
+  asked each time. While the person has control of it, the agent is not told of the update: advice to
+  release, close or reconnect would be wrong then. It is told on a later call;
+- the agent held a Space when the browser connection was lost, and the extension still keeps it, open
+  or saved, for this process alone: a new server could not claim it. `spaces.list` answers with the
+  ids of these Spaces (`reclaimable`), so one that the person forgot or closed meanwhile no longer
+  counts. With an extension that does not send them, the Space counts until this process sees it
+  closed or with an owner.
+
+No answer, an error, or a server that does not know the request counts as no, and the session
+stays where it is. Two cases are clear without asking the extension: a server that was never sent
+a tool call, and one that the broker refuses for its protocol (it has no Space and gets none).
+
+### How it moves
+
+1. The new server is started and gets the client's own `initialize` again, asking for the MCP
+   protocol version that was agreed with the client. It must answer with its own version and that
+   protocol version. A server connects to the broker only for its first tool call, so it does not
+   at this point.
+2. The old server is asked again, then ended: its input closes, and a signal follows if that is not
+   enough. The next step waits until the process is gone.
+3. The client gets `notifications/tools/list_changed`, and the call goes to the new server. That
+   server is a new agent to the broker and the extension, with its own key and secret.
+
+A message is written to a server once. A call that was sent on is never repeated: if the server
+ends in the middle of it, the launcher ends too, and the client sees what it saw without a
+launcher.
+
+The client keeps what it learned from the first server's `initialize`: the instructions and the
+capabilities of the old version, until a reconnect.
+
+What a move drops is what the old server had in memory: `@refs`, captured requests, console and
+events, emulation and interception settings, all of tabs the agent no longer holds, and reports
+that were already exported. Finished recordings are on disk and can still be exported.
+
+### When it does not move
+
+- **The new server does not start**, not as the expected version, or does not speak the MCP protocol
+  version of the session: the old one was not touched and stays in use. The agent is told once, with
+  how to reconnect, and that version is not tried again in this session.
+- **The release asks for a new session.** The person approved the tools as they were. A release that
+  gives agents sensitive new abilities sets `MIN_SESSION_VERSION` (`shared/version.ts`) to its own
+  version; it goes into the manifest as `session.min` and stays there in later releases. A session
+  that started with an older server stays on it and tells the agent once how to reconnect.
+- **Something is going on**: the agent is told once what, and the session moves on a later call.
+
+The broker decides which protocols it speaks. The launcher never talks to it and cannot change
+that:
 
 - The broker accepts its own protocol and the one before it (`protocolSupported` in
-  `shared/protocol.ts`), so a server from the previous release keeps working after an update.
-  The release's `manifest.json` carries `protocol.min`, which the installed broker honours: a
-  release can drop the previous protocol (say, for a security fix) by raising it.
-  A client with any other protocol is refused with a message that asks for an agent restart.
-- 0.3.0 is such a release: it speaks protocol 2 and accepts only 2 (`MIN_PROTOCOL_VERSION`, and
-  `protocol.min` in its manifest), because a 0.2.0 server has neither the `browser_run` sandbox
-  nor the host path rules of 0.3.0. After the update to 0.3.0, every agent session that was
-  running must be restarted: until then, each tool call of a 0.2.0 server that needs the
-  browser fails at once with "Protocol 1 unsupported; broker 0.3.0 speaks 2. Restart the agent
-  session." (Work a 0.2.0 server does on its own, such as exporting a report it already holds,
-  still runs with 0.2.0's rules.) The restarted session runs the 0.3.0 server from `current`.
-- The broker's welcome carries its version. When an MCP server sees a broker newer than itself,
-  it adds one line to its next tool result: "Overtake was updated to X; restart this agent
-  session to use the new tools." It never stops working on its own.
-- `browser_run` and recording export load files from the server's own version folder, so a
-  server running from an installed release marks its version in `run/mcp-<pid>.version`, and
-  pruning keeps every version a live server runs from (marks of exited processes are removed).
+  `shared/protocol.ts`). The release's `manifest.json` carries `protocol.min`, which the installed
+  broker honours: a release can drop the previous protocol (say, for a security fix) by raising it.
+- A refused server fails at once with a message that names both ways out: restart the agent session,
+  or only reconnect the MCP server (in Claude Code: `/mcp`, then reconnect `overtake`). Behind the
+  launcher that is seen only while a report is still open: export it, and the next call moves.
+
+### The launcher itself
+
+- A running launcher cannot be updated. It is one file without dependencies, holds no secret, and
+  loads nothing after its start, so its version folder may be removed. It passes its version to the
+  server as `OVERTAKE_LAUNCHER`. A release that needs a newer launcher raises `MIN_SESSION_VERSION`.
+- A version folder without its server is damaged. The launcher then ends with an error that says to
+  install again; it does not start another version in its place, and it refuses to run behind another
+  launcher.
+- When the client goes away (its end of the pipe closes, SIGINT, SIGTERM, SIGHUP), the launcher ends
+  its servers and then itself. If it is killed, the server ends because its input closes.
+- Each server marks its version in `run/mcp-<pid>.version`, and pruning keeps every version a live
+  server runs from: `browser_run` and recording export load files from that folder. Marks of exited
+  processes are removed.
+- A development install (`--dev`) starts `mcp/server.ts` directly. So can a client, with
+  `mcp/server-main.mjs`. Such a server works as before the launcher: when it sees a newer broker it
+  says so once in a tool result, and it changes only with a reconnect.
+
+### Sessions from before the launcher
+
+A session that runs when the first release with the launcher is installed has no launcher and needs
+one last reconnect. 0.3.0 had already needed one: it speaks protocol 2 and accepts only 2, because
+a 0.2.0 server has neither the `browser_run` sandbox nor the host path rules of 0.3.0.
+
+### Clients and the tool list
+
+The launcher tells the client that the tool list changed; whether the client reads it again is up to
+the client. Claude Code documents that it does, in interactive and `-p` sessions. There are user
+reports that Cursor does not. A client that keeps the old list still gets the new server: known
+tools work with its behaviour and checks, and new tools show up after a reconnect.
 
 ## The person stays in control
 
@@ -342,6 +443,15 @@ releases signed under the new key verify only on installs whose trust root has i
 
 - An update reloads the extension: Space windows are adopted and released, as after any
   extension reload. Updates wait for no agent to hold a Space, so this does not interrupt work.
+- A tool call that reaches the broker in the instant it stops taking requests for a switch (the
+  launcher looked just before the update lock was taken) is refused with "Overtake is installing an
+  update"; it had no effect and can be made again.
+- A session that starts during a trial uses the launcher of the version on trial (the client starts
+  `current`), with the server of the version before it.
+- The confirmation covers the broker and the extension. A server that starts but then fails is not
+  noticed; the release smoke test and a reconnect after a fixed release are what is left.
+- A client that uses an MCP revision without `initialize` is passed through, but its session does not
+  move by itself.
 - Follow-up: a notice in MCP tool results when verification keeps failing (doctor and the
   overview already show it).
 - If Chrome starts while a crash has left `extension/` missing (before any broker or recovery

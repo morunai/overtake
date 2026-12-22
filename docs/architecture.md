@@ -5,7 +5,8 @@ the authority: it validates Space, ownership and control state before any agent 
 reaches a tab. The **MCP server (Node)** is the engine that turns tool calls into CDP commands.
 
 ```
-Claude Code session ──stdio MCP──▶ mcp/server.ts + engine.ts           (one per agent; stable agentKey)
+Claude Code session ──stdio MCP──▶ mcp/server.ts + engine.ts           (one per agent; stable agentKey;
+                                                                        an installed release puts mcp/launcher.ts in between)
 Claude Code session ──stdio MCP──▶ mcp/server.ts + engine.ts
                                         │  unix socket ~/.overtake/run/broker.sock (0600, dir 0700)
                                         │  first message must carry the 256-bit token (~/.overtake/token, 0600)
@@ -62,16 +63,44 @@ else is reachable through `browser_cdp`.
 | From \ event | agent claim | agent handoff | agent resume | human Take over | human Give back | human Pause / Resume | human Stop | owner disconnects |
 |---|---|---|---|---|---|---|---|---|
 | AGENT_CONTROL | – | USER(handoff) | – | USER(takeover) | – | → PAUSED | STOPPED, owner cleared | USER(agent-disconnected) |
-| AGENT_PAUSED | – | USER(handoff) | refused | USER(takeover) | – | → AGENT | STOPPED | USER(agent-disconnected) |
-| USER(takeover) | **refused** | – | **refused** | – | → AGENT | – | STOPPED | flag only |
+| AGENT_PAUSED | – | **refused** | **refused** | USER(takeover) | – | → AGENT | STOPPED | USER(takeover) |
+| USER(takeover) | **refused**, for every agent | – | **refused** | – | → AGENT; free to claim if no agent is connected | – | STOPPED | flag only |
 | USER(handoff) | → AGENT | – | → AGENT (owner) | – | → AGENT | – | STOPPED | flag only |
 | USER(unclaimed/released/disconnected) | → AGENT | – | – | – | if owner is connected | – | STOPPED | – |
 | STOPPED | → AGENT (explicit) | – | – | – | – | – | – | – |
+
+A take-over and a pause are the person's, and nothing an agent does ends them (`humanHolds()`): only
+Give back, Resume, Stop or assigning an agent in the overview does. `space_release` during either, and
+a lost connection during a pause (its agent went away, or the broker restarted), leave the Space in
+USER(takeover), with no owner after a release. When the owner reconnects with its key it is the one
+that Give back returns the Space to. With no agent connected, Give back (in the dock, the popup, the
+side panel and the overview) ends the take-over and leaves the Space with the person, without an
+owner and free for any agent to claim, a restored Space included. The old owner is told to claim it
+too when it comes back, and `space_wait_for_control` ends at once with that advice. It goes on
+waiting for a Space that is `reserved` after a restart, which the person can still assign. An agent also cannot close a Space during a take-over or a
+pause; during its own hand-off it can.
 
 Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue*:
 - owner and AGENT_CONTROL: run
 - owner and AGENT_PAUSED: wait (default 120 s, then `AGENT_PAUSED_TIMEOUT`)
 - anything else: refuse (`USER_IN_CONTROL`, `NOT_OWNER`, `STOPPED`)
+
+The page is the human's at the moment of the transition. `freeTabs` sends, at once and without
+waiting for a burst, a capture or a detach, what gives it to them on every attached tab: native
+input on, and file chooser interception off. When the human took it (take over, stop),
+`Page.stopLoading` also goes to a tab with a navigation that began while the agent had control, by a
+command, a click or script, and has not committed yet (`webNavigation.onBeforeNavigate`; a page that
+did commit goes on loading). A CDP command that leaves the page counts from when it is sent, since
+that event waits for the page's `beforeunload` handler. A navigation that begins within 300 ms after
+the human took the page is stopped too: Stop detaches the debugger after 100 ms, and from then on the
+page is told to stop by itself (`window.stop()`). After a
+hand-off or a disconnect such a navigation goes on: it may lead to the page the human is asked to act
+on. A command's navigation in a tab without a debugger session is not stopped, nor is a `tabs.navigate` still waiting for that
+handler, and one the human started from the address bar while the agent had control cannot be told
+apart, so it is.
+The gate is never closed again while the human has the page, a burst from before the transition ends
+at its next check (a step's delay is cut into 50 ms parts for that) even if the agent gets control
+back meanwhile, and a command that was waiting for the debugger to attach is refused.
 
 Take over, hand-off, stop and disconnect also reject every queued command and lift
 agent request interception (`Fetch.disable` on the tab and on each of its cross-site iframe
@@ -105,11 +134,24 @@ browser connection goes, and when the agent no longer has control (a pause inclu
 a change of the emulation is on its way, and stops after a reset. The held frame is recorded if no
 better one comes, and no frame is held for more than 1.5 s: the commands can wait behind a long one
 (a script of several seconds), and what the page does meanwhile is recorded as it is.
+The extension keeps which tabs are recorded (`record.state`, sent before the screencast starts), per
+tab, and sends frames of those tabs only; a frame of any other tab ends its screencast. While the
+human has the page it acknowledges frames and drops them, so the recording goes on after a give back
+or a resume; the recorder drops what it still held. When the owner changes or goes away (Stop,
+release, assignment, disconnect) the extension ends the recording and the screencast itself, and the
+recorder keeps the frames so far. A pause leaves the page to the agent, so frames go on. Stopping a
+recording needs no control: it does not wait for the end of a pause. A screenshot checks the
+control again when Chrome has taken it, and is not handed out if the human has the page by then.
 Commands that resolve work the
 queue head is waiting on bypass the FIFO but are still ownership-gated. These are
 `Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
 `Page.handleJavaScriptDialog`, `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
-or a paused request would deadlock the queue. Every queued command has a 45 s deadline
+or a paused request would deadlock the queue. During a pause only those that let held work go on as
+it is run at once: `Debugger.resume`, `Runtime.terminateExecution`, `Fetch.failRequest`, and
+`Fetch.continueRequest` and `continueResponse` without changes. The others wait for Resume beside the
+queue, for 50 s at most, then `AGENT_PAUSED_TIMEOUT` (an answer to a request the page made waits as
+long as the pause, since nothing would send it again). An answer to a dialog that waited is not given
+when another dialog, or none, is open by then. Every queued command has a 45 s deadline
 (callers can raise it to 300 s), so a hung CDP call fails with `TIMEOUT` instead of wedging
 a Space. A real Claude Code session hit exactly this before it was fixed.
 
@@ -150,6 +192,14 @@ with the count when something was, and the input's result only when Chrome had c
 `unconfirmed`, which says that Chrome had not answered for the last step. A take-over or a pause
 is reported before the dialog.
 
+A dialog outlives the debugger session that saw it open (Stop, a detach): Chrome does not dismiss
+it, a new session cannot answer it, and most commands get no reply until it is gone. So the
+extension keeps it, marked as lost, and goes on refusing commands with `DIALOG_OPEN`,
+`Page.handleJavaScriptDialog` included, saying that only the user can answer it. Before each refusal
+it asks the page: once the content script of every frame answers (a dialog of a cross-site frame
+does not hold the top document), or another document commits, the dialog is over. `browser_navigate`
+leaves such a page through the tabs API. An attach waits at most 5 s for the page.
+
 ## Input gate
 
 A native browser could block human input with a view above the page that CDP input bypasses.
@@ -176,6 +226,10 @@ Two layers follow from that:
      Synthesized touch scrolls and pinches admit touch events along their translated paths.
      The worker renews a synthetic gesture's short-lived permit while the gesture is running,
      the agent has control, and the command's deadline has not passed.
+     Chrome runs a synthesized gesture to its end by itself, even without the debugger, so none
+     is let run for long (`gestureSteps`): a tap is sent as its presses and releases, each repeat of
+     a scroll is a step with its own control check, and a scroll or pinch gets at least the speed
+     that ends it in about 0.3 s.
   2. CDP identifies the iframe by its owner element in the extension's isolated world. The
      destination content script supplies Chrome's document ID through extension messaging. The
      worker uses that ID for routing and caches the mapping for the current burst and execution
@@ -186,15 +240,25 @@ Two layers follow from that:
      revokes the permit. At the end of the burst, the worker restores the top hit-test blocker
      and reopens native input. When an interrupted burst must release a pressed button,
      its cleanup permit allows the release events and shields against click activation at
-     the release point even after Take over lowers the ordinary shield.
+     the release point even after Take over lowers the ordinary shield. It is not sent once the
+     human pressed the button themselves: it would end their press. The worker asks the frames
+     that before it makes the cleanup permit, so that a busy one does not use up its life.
+  5. A burst belongs to the top document it began in. When another one replaced it, only steps that
+     end what an earlier one began (a release, a key up) and plain moves still go out; a press, a
+     key, text, a wheel step or a gesture fails with `PAGE_NAVIGATED`. The worker asks for the
+     current document with the gate open, right before it sends the step. The engine sends the
+     document it picked the target in with the batch (`loaderId`), so a page that was replaced
+     before the burst began is refused too.
 
-Top-document steps use the same acknowledgement path without CDP frame lookups. A request the
+Top-document steps use the same acknowledgement path without CDP frame lookups
+(a burst with a `loaderId` asks Chrome once for the current one). A request the
 destination has not answered within 400 ms is sent again with a fresh permit lifetime, after the
 control check, for up to about 3 s and never past the command's deadline: Chrome can stall for
 over a second while the frame itself is fine. Each wait gets only the time left, so no answer is
 taken after the bound. Native input stays ignored while the worker waits, and a destination that
-does not acknowledge within that bound leaves the step undispatched. A request that was not
-answered may still have installed its permit, so every document asked during a step is revoked at
+does not acknowledge within that bound leaves the step undispatched. The CDP lookups that find a
+child frame (step 2) are reads: each is sent once, and together they get up to 3 s per frame. A
+request that was not answered may still have installed its permit, so every document asked during a step is revoked at
 its end. When a repeated request is routed on into a child frame, the permit the late one may
 have installed above it is revoked right away, while native input is still ignored; if that
 document does not confirm, the step fails before the gate opens. An answer the
@@ -205,6 +269,22 @@ undispatched, and no permit is asked for once the command's deadline is less tha
 covers the destination's permit while the press document answers its `dragstart` request. A burst
 that no longer owns the tab's gate asks for no permit, its first one included, and does not re-arm
 the top document, also when it releases an interrupted press.
+
+Chrome never answers `Input.dispatchMouseEvent` for a move when the frame it sent the move to goes
+away, or moves to another process, before that frame answered; later input works. So a move with
+no button held that more steps follow does not wait for its reply until the command's deadline.
+After 3 s without one, the worker asks the destination document whether the element that was at the
+move's point when the permit came is still there. A document that does not answer is busy, and the
+reply is still waited for. When the element is still there, the reply is taken for lost: the move is
+not sent again, and the next step goes on after the usual checks. When another element is there, or
+the document is gone, the burst fails without a press, unless the move only passed over it: hovers,
+scrolls and humanlike clicks move in several steps. The top document notes, when it routes such a
+move, which element is at the point the action is for. If that is another element than the one the
+move was at, and it is still there, the action goes on. A move inside the iframe that holds the
+target is not passing, so losing that iframe still fails the action. An `<embed>` or `<object>` has no route of
+its own: the document it is in answers for it, so one that was removed or covered fails the burst,
+and one that only loaded another document or changed process (a PDF viewer, say) does not. Presses,
+releases, keys and moves with a button held wait for their reply as before.
 
 While the native gate is open for a step, human input gets as far as the shield's listeners. They
 keep it from the page, but Chrome has one mouse per page and pairs button events whoever sent
@@ -235,7 +315,61 @@ them, so two more rules keep it from changing the agent's click:
   on the element that had it after the click, not on another field inside the target. A page
   that moved the focus in between (on a timer, after a re-render, in a select handler) gets nothing typed:
   `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
-  cleared. Later steps follow the focus, as a code field that moves to the next box expects.
+  cleared.
+* The page can still move the focus between that check and the input, or between two characters. So
+  the document that gets a typing step (`InputStep.typing`) has the last word
+  (`content/typing-guard.ts`): in the shield's capture listeners, before any listener of the page,
+  a `keydown` or `beforeinput` is turned away when the focus is not on the field the text belongs
+  in, and the burst stops. The text goes on in another field only where the page reacts to the
+  typing: the field is full (`maxlength`, or a box for one character), the page moved the focus
+  while it handled the character (its key's release included), the last key was Enter, or the page
+  replaced the field by a copy of itself. A copy is a new element that looks the same and holds the
+  old one's text, or stands exactly where that stood with some text of its own if the old one had
+  any; an existing field that only looks the same is another field. Text never goes on between a
+  password field and another kind of field, in either direction. "While it handled the character"
+  ends with a task that Chrome runs before the page's timers, so a timer that was already due on a
+  busy page takes no text; a user-blocking task or a frame callback of the page that runs even
+  before it cannot be told from the handling. Enter after the text (`submit`) goes to the field
+  that has the text, or to the submit button of its form. Once the page got that key, the rest of
+  it is not turned away, wherever the page's handler put the focus: it submits the form as it does
+  for a person. Text that began where no text field had the focus (a canvas, a grid) follows the
+  focus as the page moves it, but not into a password field, and not into another document: when
+  the focus goes into or out of a frame, the rest is not typed. Chrome puts a text that comes at once
+  where the caret is, which stays in its field when a canvas, a dialog around the field or nothing
+  takes the focus: such a caret is taken away before the text goes out, so the text lands nowhere, as
+  keys would. When the page moves the focus in its own `beforeinput` handler, Chrome puts a text that
+  comes at once in the newly focused field, and nothing can stop it there: an `input` event of another field than the text belongs in ends the
+  burst with `INPUT_INTERRUPTED`, and the value is not returned.
+* With the revocation of its permit, each typing step says what it led to: an `input` event
+  (landed), a key or text the page cancelled (handled), a `beforeinput` with no `input` (refused:
+  read-only, full, a letter in a number field), a key with no text field to take it, nothing, or
+  not known (a document that did not answer, or one where a listener of the page hid the event). An
+  element with an `EditContext`, which newer code editors use, counts as a text field: its text
+  comes as `textupdate` events, with no `input` event, and a text that comes at once has no
+  `beforeinput` there either, so the guard cannot turn it away. The guard listens to the
+  `textupdate`, and when it sees none it says not known, or that the text may be in another field
+  when the page moved the focus to such an editor as the text came. The
+  burst stops when a whole text was refused or reached no text field, and before Enter when none of
+  the text was taken. The error or the result of `browser_type` says how much went in.
+* `clear` selects the field's text, then presses Backspace. Chrome runs the page's `select`
+  handlers with the next frame it draws, not at once, so before the Backspace the worker waits for
+  a frame, at most a second, with the control check between its questions. The wait is not in the
+  page: a take-over ends it. If a handler dropped the selection, the destination document selects the
+  text again inside the agent's own admitted `keydown`, and once more at the `beforeinput` of the
+  delete, where no input of a person can come between. The text and Enter are sent only once the
+  field was seen empty (at the `input` event, before the page's handlers can put something back), or
+  the page handled the key itself and left something else there, or no more than a mask (`__/__`,
+  `$`). One character less is no clear otherwise.
+* A page may put something in the cleared field: a "0" or a mask that gives way to the new text, or
+  the old text. The text is typed either way, but Enter (as `submit`, or in the text) is turned away
+  while the field holds letters or digits from before the text beside it: it would send both. The
+  error says so. Without Enter the result has a note. The document compares and answers yes or no,
+  so this works for a password field too. A fixed prefix ("+1") that the page puts back cannot be
+  told from old text: the text is in, and Enter is left to a separate step.
+* Opening Chrome's gate can stall for longer than a permit lives. The step is then made ready
+  again, at most three times, with the gate closed in between: nothing had been dispatched. The
+  first typing step takes the focus as it is only once: made ready again, it needs the focus to be
+  where it was the first time.
 
 Chrome drops all input to a tab while one of its tab-modal dialogs covers it (the HTTP sign-in
 prompt, the warning that a submitted password appeared in a data breach), and still answers
@@ -263,8 +397,15 @@ passes the extension's message on unchanged, and it stays safe. This relies on t
 capture listeners on `window` running before the page's, which holds for an overlay injected at
 `document_start`. One injected into a loaded page after an extension reload or update
 (`reinjectOverlay`, which marks the document first) may come after the page's own listeners, which
-can stop an event before it sees it: such a document never answers `blocked`, and answers that it
-saw input, until a new document replaces it. Some points and focuses are not judged by the
+can stop an event before it sees it. Such a document also compares Chrome's own count of the input
+events it got (`performance.eventCounts`, which no listener can hide an event from) with the count
+when the permit came: it answers `blocked` only when that did not change either. Asked whether it saw
+any input since the step was armed, it says yes until a new document replaces it.
+`document.open()` keeps the document and the script in it but erases every listener, the shield's and the dock's included. A mutation observer on the
+document, which stays, puts them back in every frame as soon as the script that rewrote the
+document is done, before any input. That script may have added listeners of its own first, so the
+document checks the count too from then on; what it says about input it saw is still used, since
+many pages hold such a frame. Some points and focuses are not judged by the
 destination: an `<iframe>`, `<frame>`, `<embed>`, `<object>`, `<fencedframe>` or `<portal>` (its
 input goes past the document, into the embedded one), a scrollbar or border (a press there need not
 cause a `pointerdown`; that includes the body's own scrollbars when it scrolls on its own; on an element that it or an ancestor scales, rotates or zooms, the scrollbars
@@ -381,6 +522,8 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   Spaces become dormant: no window opens on launch. A dormant Space is listed under Saved
   Spaces in the overview (name and tab count only) and reopens in a new dedicated window when
   its original session reconnects with a matching proof, or when the human restores it.
+  `spaces.list` names the ids still kept for the calling session, open, saved or just
+  being reopened (`reclaimable`), to that session only.
   Reopening keeps tab order, active tab, name, `openedBy` and `managed`; a page Chrome refuses
   to open becomes a blank tab. Dormant Spaces expire after 7 days or when forgotten. No URL
   matching or adoption of existing human tabs occurs, so Chrome's own session restore can
@@ -427,6 +570,8 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   after 5 s.
 * Origin restriction: Chrome launches the broker only for `chrome-extension://<fixed id>/`
   (the manifest `key` pins the id).
+* A request is measured as it goes to the extension: over 1 MB in bytes it is refused with
+  `BAD_REQUEST`, since Chrome would end the broker, and with it every agent's connection.
 * Per-session authorization: the broker stamps each request with the connection's agentKey
   (clients cannot spoof one; tested), and the extension enforces ownership per Space and tab.
 * GNOME focus guard (`bridge/focus-guard.ts`): on GNOME Wayland the extension sends the broker
@@ -457,7 +602,7 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 * Local documents: no Space tab shows the agent a page from the computer's disk (`file:`, `view-source:`
   of one, `filesystem:file:`, `blob:file:`; `shared/local-url.ts`). The navigation tools and raw
   `Page.navigate`, `tabs.create` and `spaces.create` refuse such URLs, in the MCP server and again in the
-  extension. Other ways there (page script such as `history.back()` into an entry the human opened, a
+  extension (and `javascript:` URLs, which open no page: script goes through `browser_evaluate`). Other ways there (page script such as `history.back()` into an entry the human opened, a
   link, a tab the human opened and the agent adopted) are caught in the extension (`debugger.ts`,
   `onLocalPage` in `main.ts`): every debugger session pauses requests for `file:` URLs (`Fetch.enable`;
   the agent's own interception patterns are added to that one, and its `Fetch.disable` puts it back
@@ -480,7 +625,15 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   keep what those add small, but on such versions they can still carry browser-side events.
 * Network results: `browser_network`, `browser_events` and `browser_cdp` mask credentials before returning them to the agent:
   `Authorization`, `Cookie`, `Set-Cookie` and other auth headers, plus token, password,
-  session and API-key fields in query strings and JSON or form bodies (`mcp/redact.ts`).
+  session and API-key fields in query strings and in JSON, form, multipart or XML bodies
+  (`mcp/redact.ts`). A body is masked whole and cut after that. One that does not parse as JSON (cut
+  by Chrome, several values, JSON inside a script) is masked by the quoted names in it, XML by its
+  element and attribute names, plain text by its `name=value` pairs. Fields are known by name only;
+  other formats, the values in an HTML form among them, are not masked.
+  Requests and console lines from while the human had control are in the results by design (requests
+  with `whileUserHadControl`): the agent needs them to go on after a sign-in. Reports and recordings
+  leave those requests out.
+  Text of the page is escaped in `report.md`; what the agent writes there is its own Markdown.
   Tool results land in the model's context and transcripts, so they are treated as logs.
   `browser_evaluate` is deliberately not filtered: page JavaScript can read whatever the page
   can, and an output filter would only give a false sense of safety.

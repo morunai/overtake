@@ -24,11 +24,12 @@ import type { Reports } from './report.ts';
 import { describeAction } from './report.ts';
 import { redactUrl } from './redact.ts';
 import { overtakeHome } from '../bridge/paths.ts';
-import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
+import { OvertakeError, ErrorCode, type ControlState } from '../shared/protocol.ts';
 import { agentIdentity } from '../extension/src/ui/identity.ts';
 
 const MARK_MS = 4000; // a note's box on the page, at most
 const KEEP_MOVED_MS = 3000; // long enough for the frame with the overlay back
+const SHOWN_MS = 3000; // for the browser to show the page without the effects, at most
 const REDUCE_RETRY_MS = 2000;
 const MISFIT_MS = 3000;
 const MAX_FPS = 10;
@@ -105,6 +106,8 @@ interface Rec {
    *  frames are kept: the page moved meanwhile, and a still page sends no other frame of that. */
   skipped: ScreencastFrame | null;
   keepUntil: number;
+  /** Who has the page: a pause leaves it to the agent, but its commands wait. */
+  control: ControlState;
   stopping: Promise<Timeline> | null;
 }
 
@@ -319,6 +322,15 @@ export class Recorder {
         const r = this.#active.get(e.tabId);
         if (r) (engine.isPageNavigation(e) ? r.moved : r.frameNavs).push(Date.now() - r.startedAt);
       }
+      if (e.type === 'control') for (const t of e.space.tabs) {
+        const r = this.#active.get(t.tabId);
+        if (!r) continue;
+        r.control = e.space.control;
+        // Over for good, whoever gets the Space next: a recording is never resumed by itself.
+        if (e.space.owner !== engine.client.agentKey) void this.#finish(t.tabId, e.space.control === 'STOPPED' ? 'the user' : 'the release of the Space', true).catch(() => {});
+        // Nothing of the person's own use of the page: the last frame of the agent stands for it.
+        else if (r.control === 'USER_CONTROL') r.pending = r.skipped = null;
+      }
       if (e.type === 'tab-closed') void this.#finish(e.tabId, 'the tab was closed').catch(() => {});
       if (e.type === 'space-closed') for (const r of this.#active.values()) void this.#engine.spaceOf(r.tabId).catch(() => this.#finish(r.tabId, 'the Space was closed')).catch(() => {});
     });
@@ -326,6 +338,11 @@ export class Recorder {
 
   active(tabId: number): boolean {
     return this.#active.has(tabId);
+  }
+
+  /** A recording runs or is being written. */
+  get running(): boolean {
+    return this.#active.size > 0;
   }
 
   async start(tabId: number, o: { live?: boolean; maxMinutes?: number; smoothScroll?: boolean } = {}) {
@@ -336,7 +353,7 @@ export class Recorder {
       if (generation !== this.#disconnectGeneration) throw new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'The browser disconnected while the recording was starting.');
       if (r && (r.stopping || this.#active.get(tabId) !== r)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The recording was stopped while it was starting.');
     };
-    await this.#cleanup();
+    await this.cleanup();
     checkStarting();
     const env = await this.#engine.evaluate(tabId, '({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, url: location.href, title: document.title, zoom: visualViewport?.scale })').catch(() => null);
     checkStarting();
@@ -355,10 +372,14 @@ export class Recorder {
       r = {
         id, tabId, dir, live, startedAt: Date.now(), frames: [], actions: [], bytes: 0, lastWritten: 0, pending: null, flushTimer: null, writing: Promise.resolve(),
         limitTimer: setTimeout(() => void this.#finish(tabId, `the ${minutes}-minute limit`).catch(() => {}), minutes * 60_000),
-        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, zoom: v?.zoom ?? 1, reduced: false, smooth: o.smoothScroll ?? true, motionUntil: 0, view: [], moved: [], frameNavs: [], skipped: null, keepUntil: 0, stopping: null,
+        url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, title: v?.title || undefined, viewport, scale, zoom: v?.zoom ?? 1, reduced: false, smooth: o.smoothScroll ?? true, motionUntil: 0, view: [], moved: [], frameNavs: [], skipped: null, keepUntil: 0, control: 'AGENT_CONTROL', stopping: null,
       };
       this.#active.set(tabId, r);
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
+      checkStarting();
+      // The page has painted without the effects, but the screencast starts with what the browser
+      // shows, and that can still be the picture from before. Without an answer, start anyway.
+      await this.#engine.pictureNow(tabId, SHOWN_MS).catch(() => {});
       checkStarting();
       await this.#screencast(r, scale);
       checkStarting();
@@ -418,7 +439,7 @@ export class Recorder {
 
   #frame(f: ScreencastFrame) {
     const r = this.#active.get(f.tabId);
-    if (!r || r.stopping) return;
+    if (!r || r.stopping || r.control === 'USER_CONTROL') return;
     // Prefer the browser's timestamp (same wall clock, no transport delay) when it is sane.
     const ts = f.metadata.timestamp ? f.metadata.timestamp * 1000 : 0;
     const at = ts && Math.abs(ts - f.receivedAt) < 2000 ? ts : f.receivedAt;
@@ -459,7 +480,9 @@ export class Recorder {
   }
 
   async #capture(r: Rec, zoom: number): Promise<ScreencastFrame | null> {
-    const shot = await this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }).catch(() => null);
+    const take = () => this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 });
+    // Once more when the page was replaced meanwhile.
+    const shot = await take().catch((e) => (e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED ? take() : null)).catch(() => null);
     const view = this.#engine.emulatedView(r.tabId) ?? r.viewport;
     return shot?.data ? { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: zoom, deviceWidth: view.w, deviceHeight: view.h, scrollOffsetX: 0, scrollOffsetY: 0 } } : null;
   }
@@ -487,20 +510,25 @@ export class Recorder {
     this.#screencast(r, 1).catch(() => { setTimeout(() => this.#reduce(r), REDUCE_RETRY_MS).unref(); });
   }
 
-  #finish(tabId: number, by: string, disconnected = false): Promise<Timeline> {
+  /** `lost`: the agent no longer has the tab, so nothing is asked of the browser. */
+  #finish(tabId: number, by: string, lost = false): Promise<Timeline> {
     const r = this.#active.get(tabId);
     if (!r) return Promise.reject(new OvertakeError(ErrorCode.BAD_REQUEST, `Tab ${tabId} is not being recorded.`));
     if (r.stopping) return r.stopping;
     r.stopping = (async () => {
       clearTimeout(r.limitTimer);
       let last: ScreencastFrame | null = null;
-      if (!disconnected) {
-        // The end of the recording is in a frame of the wrong size: take one of the right size.
+      if (!lost) {
+        // The end of the recording is in a frame of the wrong size: take one of the right size. Not
+        // during a pause: the capture would wait for its end, and the recording with it.
         const misfit = this.#engine.takeMisfit(tabId);
-        if (misfit) last = (await this.#capture(r, misfit.metadata.pageScaleFactor)) ?? misfit;
-        else if (!r.frames.length && !r.pending) await this.#firstFrame(r, true);
-        await this.#engine.stopScreencast(tabId);
+        const paused = r.control === 'AGENT_PAUSED';
+        if (misfit) last = (paused ? null : await this.#capture(r, misfit.metadata.pageScaleFactor)) ?? misfit;
+        else if (!paused && !r.frames.length && !r.pending) await this.#firstFrame(r, true);
+        // The extension stops the screencast with this, also while the agent's commands wait or are
+        // refused. The engine's own stop is for an older extension.
         await this.#engine.recordState(tabId, null).catch(() => {});
+        void this.#engine.stopScreencast(tabId).catch(() => {});
       }
       if (r.flushTimer) clearTimeout(r.flushTimer);
       if (r.pending) {
@@ -527,14 +555,14 @@ export class Recorder {
       await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
       this.#active.delete(tabId);
       this.#stopped.set(tabId, tl);
-      if (!disconnected) void this.#engine.panelData(tabId, { recording: { id: tl.id, dir: r.dir, seconds: Math.round(tl.durationMs / 1000), stoppedBy: by } }).catch(() => {});
+      if (!lost) void this.#engine.panelData(tabId, { recording: { id: tl.id, dir: r.dir, seconds: Math.round(tl.durationMs / 1000), stoppedBy: by } }).catch(() => {});
       return tl;
     })();
     return r.stopping;
   }
 
   /** Remove recordings older than KEEP_DAYS. */
-  async #cleanup() {
+  async cleanup() {
     const names = await readdir(this.root).catch(() => [] as string[]);
     const cutoff = Date.now() - KEEP_DAYS * 86_400_000;
     for (const n of names) {
