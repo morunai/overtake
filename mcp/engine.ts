@@ -46,6 +46,8 @@ export interface NetEntry {
 /** An input or navigation action, as a person would describe it. For repro reports (and later
  *  recordings): the steps a human would take to do the same. */
 export interface ScreencastFrame {
+  /** Not the emulated device's view, but the best there was at the time (see #holdMisfit). */
+  misfit?: boolean;
   tabId: number;
   data: string; // base64 image
   /** CDP ScreencastFrameMetadata: deviceWidth/Height are the viewport in CSS pixels. */
@@ -883,6 +885,7 @@ export class Engine {
   }
 
   #deliverFrame(f: ScreencastFrame) {
+    if (!this.#fits(f)) f.misfit = true;
     for (const fn of this.#frameListeners) {
       try {
         fn(f);
@@ -912,7 +915,7 @@ export class Engine {
     const img = jpegSize(f.data);
     if (!img) return true;
     const cast = this.#screencasts.get(f.tabId) as { maxWidth?: number; maxHeight?: number } | undefined;
-    const full = v.h * Math.min(1, v.screenDpr ?? 1, (cast?.maxWidth ?? v.w) / v.w, (cast?.maxHeight ?? v.h) / v.h);
+    const full = v.h * Math.min(v.screenDpr ?? 1, (cast?.maxWidth ?? v.w) / v.w, (cast?.maxHeight ?? v.h) / v.h);
     return Math.abs((img.w * v.h) / (img.h * v.w) - 1) < 0.05 && img.h > full * 0.95;
   }
 

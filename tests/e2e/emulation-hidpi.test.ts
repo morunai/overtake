@@ -122,6 +122,6 @@ test('a recording of an emulated phone on a HiDPI screen is sharp', async () => 
     const { dir } = await A.call('browser_record', { tabId: still.tabId, action: 'stop' });
     const { frames } = JSON.parse(readFileSync(join(dir, 'timeline.json'), 'utf8'));
     const sizes = frames.map((f: { w: number; h: number; file: string }) => `${f.w}x${f.h} ${Object.values(jpegSize(readFileSync(join(dir, f.file)).toString('base64'))!).join('x')}`);
-    assert.ok(sizes.length > 0 && sizes.every((x: string) => x === '390x844 780x1688'), JSON.stringify(sizes));
+    assert.ok(sizes.length > 0 && sizes.every((x: string) => x === '390x844 780x1688'), JSON.stringify([sizes, frames.map((f: { t: number }) => Math.round(f.t))]));
   }
 });
