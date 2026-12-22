@@ -3,7 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, writeFileSync, statSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -197,4 +197,60 @@ test('an extension that is not an installed release gets the update state, devel
   const state = m.state as { mode: string; version: string; status: string };
   assert.equal(state.mode, 'dev', 'the broker runs from the checkout, not from versions/');
   assert.equal(state.version, OVERTAKE_VERSION);
+});
+
+test('a request over 1 MB in bytes is refused, however it is made, and every agent stays connected', async () => {
+  const a = new BrokerClient({ socketPath: sock, token: TOKEN, agentKey: 'bigagent_1' });
+  const other = new BrokerClient({ socketPath: sock, token: TOKEN, agentKey: 'smallagent_1' });
+  await other.connect();
+  // Fewer than a million characters but more bytes; a little over; far over what is kept of a line.
+  for (const expression of ['\u6f22'.repeat(400_000), 'x'.repeat(1_100_000), 'x'.repeat(9_000_000)]) {
+    await assert.rejects(a.request('cdp', { expression }), (e: Error & { code: string }) => e.code === 'BAD_REQUEST' && /exceeds 1 MB/.test(e.message));
+  }
+  // Small on the wire, but larger once encoded for Chrome.
+  const raw = net.connect(sock);
+  let got = '';
+  raw.on('data', (d) => { got += d; });
+  raw.write(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: TOKEN, agentKey: 'rawagent_1' }) + '\n');
+  raw.write(`{"t":"req","id":1,"op":"cdp","args":{"a":[${'1e20,'.repeat(150_000)}1]}}\n`);
+  for (let i = 0; i < 100 && !got.includes('BAD_REQUEST'); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.match(got, /"id":1,.*BAD_REQUEST/);
+  // The same connections still work, and nothing of the refused requests was passed on.
+  for (const c of [a, other]) {
+    const p = c.request('spaces.list', {});
+    const req = await nextMsg((m) => m.t === 'req');
+    assert.equal(req.op, 'spaces.list');
+    assert.equal(req.agentKey, c.agentKey);
+    toBroker({ t: 'res', id: req.id, ok: true, result: { spaces: [] } });
+    await p;
+  }
+  assert.ok(!fromBroker.some((m) => m.t === 'agent' && m.agentKey === 'bigagent_1' && m.connected === false));
+  raw.destroy();
+  a.close();
+  other.close();
+});
+
+test('when Chrome is gone with an agent connected, the broker still shuts down in order', async () => {
+  const own = mkdtempSync(join(tmpdir(), 'overtake-broker-'));
+  writeFileSync(join(own, 'token'), TOKEN + '\n', { mode: 0o600 });
+  writeFileSync(join(own, 'settings.json'), '{"gnomeFocusGuard": false}');
+  const b = spawn(process.execPath, [join(import.meta.dirname, '../../bridge/broker.ts')], { env: { ...process.env, OVERTAKE_HOME: own }, stdio: ['pipe', 'pipe', 'pipe'] });
+  try {
+    let err = '';
+    b.stderr.on('data', (d) => { err += d; });
+    const exited = new Promise<number | null>((r) => b.once('exit', r));
+    const s = join(own, 'run', 'broker.sock');
+    for (let i = 0; i < 100 && !existsSync(s); i++) await new Promise((r) => setTimeout(r, 50));
+    const c = new BrokerClient({ socketPath: s, token: TOKEN, agentKey: 'lastagent_1' });
+    await c.connect();
+    b.stdout.destroy();
+    await new Promise((r) => setTimeout(r, 100));
+    b.stdin.end();
+    assert.equal(await exited, 0, err);
+    assert.ok(!existsSync(s), 'its socket is removed');
+    c.close();
+  } finally {
+    b.kill('SIGKILL');
+    rmSync(own, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
