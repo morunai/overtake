@@ -606,3 +606,30 @@ test('keys for a canvas do not follow the focus into a frame, but do within thei
   const page = await open(`<canvas id="grid" tabindex="0"></canvas>${FORM}`, `document.getElementById('grid').addEventListener('keydown', () => document.getElementById('other').focus());`);
   await expect(page, await type('#grid', 'abc', { slowly: true }), { code: undefined, values: { other: 'abc', pass: '' } });
 });
+
+test('text for a canvas does not go into the field that had the caret before', async () => {
+  const grid = `<canvas id="grid" tabindex="0"></canvas>${FORM}<div id="ed" contenteditable>old</div><div id="host"></div>`;
+  const values = { user: 'old', pass: 'old', ed: 'old' };
+  const fields = {
+    user: `user.focus()`, pass: `pass.focus()`, 'pass, selected': `pass.select()`, ed: `ed.focus()`, 'ed, selected': `ed.focus(); getSelection().selectAllChildren(ed)`,
+    'a closed shadow root': `inner.focus()`, 'a closed shadow root, selected': `inner.select()`,
+  };
+  for (const [name, focus] of Object.entries(fields)) {
+    // With the canvas as the target, and with no target after the page dropped the focus.
+    for (const [target, then] of [['#grid', ''], [undefined, 'document.activeElement.blur()']]) {
+      const page = await open(grid, `user.value = pass.value = 'old';
+        const root = host.attachShadow({ mode: 'closed' }); root.innerHTML = '<input type="password" value="old">'; window.inner = root.firstChild; ${focus}; ${then}`);
+      const r = await type(target, 'secret');
+      await expect(page, r, { code: 'ELEMENT_NOT_ACTIONABLE', message: /Nothing was typed/, values });
+      assert.equal(await h.eval(page, 'inner.value'), 'old', `${name}: ${r.message}`);
+    }
+  }
+  // A page that leads the text into a password field as it comes: no success.
+  const page = await open(`<div id="cells" tabindex="0">cells</div>${FORM}`, `cells.addEventListener('beforeinput', () => pass.focus())`);
+  const r = await type('#cells', 'secret');
+  await expect(page, r, { code: 'INPUT_INTERRUPTED', message: /may be in another field/, values: { user: '' } });
+  // An element that is editable by its style alone holds the caret itself.
+  const styled = await open('<p id="p" tabindex="0" style="-webkit-user-modify: read-write">a</p>');
+  assert.equal((await type('#p', 'bc')).code, undefined);
+  assert.match(await h.eval(styled, 'p.innerText'), /bc/);
+});

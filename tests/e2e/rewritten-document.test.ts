@@ -3,7 +3,7 @@
 // over, and the agent must be told the truth about its input.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { Harness, SITE, type Agent } from './harness.ts';
+import { Harness, SITE, sleep, type Agent } from './harness.ts';
 
 const h = new Harness();
 let A: Agent;
@@ -95,4 +95,23 @@ test('a rewritten page whose own listeners come first and hide the input: never 
   assert.equal((await A.call('browser_type', { tabId, target: '#q', text: 'one' })).value, 'one');
   await A.call('browser_press', { tabId, keys: '2' });
   assert.deepEqual(await h.eval(page, `[document.getElementById('q').value, hidden > 0]`), ['one2', true]);
+});
+
+test('a rewritten page still tells what Chrome held back, and a text that went nowhere', async () => {
+  const page = await open();
+  const tabId = space.tabId;
+  await CASES[0].write(page);
+  await h.eval(page, `document.body.insertAdjacentHTML('beforeend', '<canvas id="grid" tabindex="0" style="position:absolute;left:300px;top:300px"></canvas>')`);
+  await assert.rejects(A.call('browser_type', { tabId, target: '#grid', text: 'one' }), /Nothing was typed/);
+  // Chrome's sign-in dialog comes over the tab and drops all input to it.
+  await h.eval(page, `(fetch('/api/auth-required').catch(() => {}), 1)`);
+  let error: Error & { code?: string } | undefined;
+  for (let i = 0; i < 50 && !error; i++) {
+    await A.call('browser_click', { tabId, target: '#b' }).catch((e) => { error = e; });
+    await sleep(100);
+  }
+  assert.equal(error?.code, 'INPUT_BLOCKED', String(error));
+  const before = await seen(page, 'document');
+  await assert.rejects(A.call('browser_press', { tabId, keys: 'x' }), (e: Error & { code?: string }) => e.code === 'INPUT_BLOCKED');
+  assert.deepEqual(await seen(page, 'document'), before, 'the page got nothing');
 });

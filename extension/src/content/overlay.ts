@@ -42,7 +42,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   // reinjectOverlay in the worker, which marks it first), not at document_start before any page
   // script. The page's own capture listeners on window may then come first and stop an event
   // (stopImmediatePropagation), so input can reach the page without this document seeing it:
-  // it never tells that no input arrived (see 'overtake:permit'), until a new document replaces it.
+  // what it saw is then checked against Chrome's own count (see 'missed').
   const injected = !!w.__overtakeLate;
   // A document that the page rewrote is late too (see restore).
   let late = injected;
@@ -232,7 +232,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     return !p.disturbed || p.clicked ? undefined : p.down === p.up && p.downIn === p.upIn ? 'lost' : 'unclear';
   }
 
-  const typing = new TypingGuard(() => targetAt(), () => late);
+  // How many presses, keys and texts came to this document. Chrome counts them whatever a listener
+  // stops, so a late document knows too whether the step's input came.
+  const COUNTED = ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'beforeinput', 'input'];
+  const counted = () => COUNTED.reduce((n, t) => n + (performance.eventCounts.get(t) ?? 0), 0);
+  let countedBefore = 0; // when the current permit came
+  const missed = () => late && counted() !== countedBefore;
+  const typing = new TypingGuard(() => targetAt(), missed);
 
   const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
   // When this document last let a permitted event through, for steps that must see it arrive.
@@ -1064,7 +1070,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         const child = childAt(location, msg.captured);
         // The text belongs in a field of this document, and the focus is in a frame now; or it is
         // on another element here, or came here from another document.
-        if (msg.typing && (child ? child !== 'unavailable' && typing.holds(msg.burstId) : !typing.arm(msg.burstId, msg.typing))) {
+        if (msg.typing && (child ? child !== 'unavailable' && typing.holds(msg.burstId) : !typing.arm(msg.burstId, msg.typing, msg.permit.key === undefined))) {
           sendResponse('focus-moved');
           return false;
         }
@@ -1075,20 +1081,23 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         if (!msg.typing) typing.rest(msg.burstId);
         // A cleanup release is dispatched right after it is armed: keep its window short.
         const until = msg.permit.cleanup ? Math.min(msg.until, Date.now() + 500) : msg.until;
+        countedBefore = counted();
         permit = { ...msg.permit, ...('points' in location ? { ...location, aimed: targetAt(location.points[0]) } : {}), until, burstId: msg.burstId };
         sendResponse('ack');
         return false;
       }
       case 'overtake:permit': {
         let blocked = false;
-        if (msg.permit) permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
-        else if (permit?.burstId === msg.burstId) {
+        if (msg.permit) {
+          countedBefore = counted();
+          permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
+        } else if (permit?.burstId === msg.burstId) {
           // Chrome answers a dispatched press or key only once the page has handled it, so by now
           // this document has seen its events, unless Chrome held them back (a browser dialog
           // over the tab drops all input for it, and still answers). Any input that arrived
           // counts, let through or not (late, after a long task, say): it shows the tab takes
           // input. The worker then asks every document of the tab (see 'overtake:input-seen').
-          blocked = !!msg.expect && !late && !!state?.shield && reachedDuring !== permit && judgeable(permit);
+          blocked = !!msg.expect && !!state?.shield && reachedDuring !== permit && !missed() && judgeable(permit);
           permit = null;
         }
         const outcome = msg.permit ? undefined : clickOutcome(msg.burstId);

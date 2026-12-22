@@ -65,6 +65,7 @@ export function mayFollow(from: FieldFacts, to: FieldFacts, move: Move): boolean
 const NO_TEXT = /^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/;
 const isInput = (e: Element): e is HTMLInputElement => e.localName === 'input';
 const isField = (e: Element): e is HTMLInputElement | HTMLTextAreaElement => isInput(e) || e.localName === 'textarea';
+const isPassword = (e: Element) => isInput(e) && e.type === 'password';
 const editable = (e: Element) => (e as Partial<HTMLElement>).isContentEditable === true;
 /** The EditContext that takes the text typed into an element, which newer code editors use instead of
  *  an editable element. The page gets the text in its `textupdate` events alone: no `input` event
@@ -101,7 +102,7 @@ function factsOf(e: Element): FieldFacts {
   return {
     typable: isText(e) && !(field && (e.disabled || e.readOnly)),
     kind: `${e.localName} ${field ? e.type : ''}`,
-    password: isInput(e) && e.type === 'password',
+    password: isPassword(e),
     length: field ? e.value.length : editableText(e).length,
     // As an attribute: the property ignores it for a number field.
     max: field ? Math.max(0, Number(e.getAttribute('maxlength')) || 0) : 0,
@@ -141,6 +142,16 @@ function selectAll(e: Element) {
   if (s && s.toString().replace(BLANK, '') !== editableText(e)) s.selectAllChildren(e);
 }
 
+/** Chrome puts a text that comes at once where the caret is, and a click on a canvas moves the focus
+ *  but leaves the caret in the field that had it, a password field too. Takes such a caret away. */
+function dropCaretOutside(e: Element) {
+  const s = getSelection();
+  const at = s?.anchorNode;
+  if (!s || !at || (e !== document.body && e.contains(at))) return;
+  const holder = at instanceof Element ? at : at.parentElement;
+  if (s.isCollapsed || (holder && editable(holder))) s.removeAllRanges();
+}
+
 /** What one dispatched step led to in this document. */
 interface Seen {
   step: TypingStep;
@@ -167,7 +178,7 @@ interface Seen {
 
 export class TypingGuard {
   #focused: () => Element | null;
-  #late: () => boolean;
+  #missed: () => boolean;
   #burst: string | undefined;
   /** The element the text belongs in now, and whether the text is bound to it: not when it began
    *  outside a text field (a spreadsheet's grid, a canvas), where the page places the keys. */
@@ -191,10 +202,11 @@ export class TypingGuard {
   #seen: Seen | undefined;
 
   /** `focused`: the element of this document that has the focus, inside shadow roots too.
-   *  `late`: the page's own listeners may run before this guard, and hide events from it. */
-  constructor(focused: () => Element | null, late: () => boolean) {
+   *  `missed`: input of the step came to this document, and a listener of the page may have hidden it
+   *  from this guard. */
+  constructor(focused: () => Element | null, missed: () => boolean) {
     this.#focused = () => focused() ?? document.body ?? document.documentElement;
-    this.#late = late;
+    this.#missed = missed;
   }
 
   /** Whether this document holds the field that the burst's text is bound to. */
@@ -284,8 +296,9 @@ export class TypingGuard {
    *  own check of the focused element follows it. Asked again for that first step (Chrome or this
    *  document was slow, and nothing went out), the focus must be where it was then. False: the
    *  focus is not where the text belongs, and the step must not go out. Text that is bound to no
-   *  field follows the focus inside the document it began in only, never into a frame's. */
-  arm(burst: string, step: TypingStep): boolean {
+   *  field follows the focus inside the document it began in only, never into a frame's.
+   *  `whole`: the text comes at once, not as keys. */
+  arm(burst: string, step: TypingStep, whole: boolean): boolean {
     this.#close();
     this.#typing = false;
     if (step.bound === undefined && (step.again || this.#burst === burst)) {
@@ -300,6 +313,7 @@ export class TypingGuard {
       this.#bind(now);
       this.#bound = !!now && isText(now);
     } else if (this.#burst !== burst || !this.#admits(step)) return false;
+    if (whole && !this.#bound && this.#receiver) dropCaretOutside(this.#receiver);
     this.#survey();
     if (this.#old) this.#old.back ??= contentOf(this.#old.field);
     this.#seen = { step, strayed: false, refilled: false, elsewhere: false, landed: false, text: '' };
@@ -381,7 +395,7 @@ export class TypingGuard {
     const seen = this.#seen;
     if (!seen) return;
     // Chrome puts a text that came at once where the focus is after the page's beforeinput handlers.
-    if (this.#bound && !this.#isHere(e, seen)) {
+    if (this.#bound ? !this.#isHere(e, seen) : isPassword(e.composedPath()[0] as Element)) {
       seen.elsewhere = true;
       return;
     }
@@ -437,7 +451,7 @@ export class TypingGuard {
     const silent = text && !!now && !!contextOf(now);
     const outcome = s.strayed ? 'strayed' : s.landed ? 'landed' : cancelled ? 'handled' : s.elsewhere || (silent && away && !s.key) ? 'elsewhere'
       : s.before ? (silent ? 'unknown' : 'refused') : s.key ? 'keyed'
-      : silent || this.#late() || (now && EMBEDDED.includes(now.localName)) ? 'unknown' : 'none';
+      : silent || this.#missed() || (now && EMBEDDED.includes(now.localName)) ? 'unknown' : 'none';
     return {
       outcome, bound: this.#bound, away, reached: !!(s.key || s.before), fields: this.#fields,
       ...(s.step.kind === 'clear' ? { cleared: this.cleared() } : {}),
