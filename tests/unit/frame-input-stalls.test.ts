@@ -1,8 +1,10 @@
-// Chrome can stall for over a second: what the routing of agent input does then.
+// Chrome can stall for over a second, and can lose its reply to a pointer move: what the routing
+// of agent input does then.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { FrameInput } from '../../extension/src/background/frame-input.ts';
+import { FrameInput, type FrameRoute } from '../../extension/src/background/frame-input.ts';
 
+const never = () => new Promise<never>(() => {});
 const POINT = { points: [{ x: 5, y: 8 }] };
 const PRESS = { types: ['mousedown'] };
 
@@ -98,4 +100,36 @@ test('a person who takes over while a lookup stalls: no permit is asked for in t
   for (let i = 0; i < 4; i++) await advance(t, 400);
   assert.match(String(error), /USER_IN_CONTROL/);
   assert.deepEqual(messages.filter((m) => m.documentId), []);
+});
+
+const ROUTE: FrameRoute = { target: { documentId: 'child-document' }, owners: ['owner'] };
+
+/** How the wait for a move's reply ends within 20 s, and after how long. */
+async function moveOutcome(t: TestContext, frame: () => Promise<unknown>, replyAfter?: number) {
+  const { input, messages } = routing(t, undefined, frame);
+  const started = Date.now();
+  let outcome: string | undefined;
+  const reply = replyAfter === undefined ? never() : new Promise((r) => setTimeout(r, replyAfter));
+  void input.moveAnswered(ROUTE, reply, started + 45_000).then(() => { outcome = 'goes on'; }, (e) => { outcome = String(e); });
+  for (let i = 0; i < 200 && !outcome; i++) await advance(t, 100);
+  return { outcome, ms: Date.now() - started, asked: messages.map((m) => m.type) };
+}
+
+test('a move Chrome never replies to: the burst goes on once its document shows it is not busy', async (t) => {
+  const r = await moveOutcome(t, async () => false);
+  assert.equal(r.outcome, 'goes on');
+  assert.ok(r.ms >= 3000 && r.ms <= 3200, `after ${r.ms} ms`);
+  assert.deepEqual(r.asked, ['overtake:input-seen']);
+});
+
+test('a move whose document is busy is waited for, and its late reply counts', async (t) => {
+  const r = await moveOutcome(t, never, 8000);
+  assert.equal(r.outcome, 'goes on');
+  assert.ok(r.ms >= 8000 && r.ms <= 8200, `after ${r.ms} ms`);
+});
+
+test('a move whose document was replaced before Chrome replied fails the burst', async (t) => {
+  const r = await moveOutcome(t, async () => { throw new Error('No document with that id'); });
+  assert.match(r.outcome!, /Could not acknowledge input.*replaced while the pointer moved over it/);
+  assert.ok(r.ms <= 3200, `after ${r.ms} ms`);
 });

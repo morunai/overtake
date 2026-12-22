@@ -1161,8 +1161,11 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         const sentType = (step.params as { type?: unknown }).type;
         ledger.stage = `Chrome's reply to ${step.method}${typeof sentType === 'string' ? ` (${sentType})` : ''}`;
         try {
-          await dbg.send(tabId, step.method, mouseDispatch ? { ...step.params, ...mouseDispatch.point } : step.params,
+          const reply = dbg.send(tabId, step.method, mouseDispatch ? { ...step.params, ...mouseDispatch.point } : step.params,
             mouseDispatch?.sessionId ?? step.sessionId);
+          // Chrome can lose its reply to a move: a press that follows does not wait for it for ever.
+          if (routing && route && !mayHaveActed(step) && index < steps.length - 1) await routing.moveAnswered(route, reply, deadline.at);
+          else await reply;
         } catch (e) {
           // Chrome refused the command itself, so it dispatched nothing.
           if (e instanceof OvertakeError && e.code === ErrorCode.CDP_ERROR) ledger.refused();

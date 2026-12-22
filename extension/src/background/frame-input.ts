@@ -30,6 +30,8 @@ const WHEEL_WAIT_MS = 500;
 const CLEANUP_PERMIT_MS = 500;
 /** How long the lookups for a cleanup release may take: a held button is let go soon or not at all. */
 const CLEANUP_LOOKUP_MS = 400;
+/** How long a pointer move may go without Chrome's reply before the page is asked (see moveAnswered). */
+const MOVE_REPLY_MS = 3000;
 
 /** `why`: what exactly failed, so that a report of it can be told from the other ways to get here. */
 function unavailable(why?: string): OvertakeError {
@@ -211,6 +213,28 @@ export class FrameInput {
 
   async mouseCapture(route: FrameRoute, pointerType: PointerKind): Promise<FrameRoute | undefined> {
     return await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:mouse-capture', pointerType }) === true ? route : undefined;
+  }
+
+  /**
+   * Waits for Chrome's `reply` to a pointer move with no button held, when more of the burst
+   * follows. Chrome never replies when the frame it sent the move to went away, or moved to another
+   * process, before that frame answered; later input works. So when the reply takes long, ask the
+   * destination document. While it does not answer, it is busy and the reply may still come. When
+   * it does, the reply is taken for lost, and the burst goes on: the move is not sent again, and
+   * nothing depends on it. When the document is gone, what is under the pointer now is not what the
+   * step was aimed at: the burst fails.
+   */
+  async moveAnswered(route: FrameRoute, reply: Promise<unknown>, deadline: number): Promise<void> {
+    let answered = false;
+    const settled = reply.then(() => (answered = true));
+    settled.catch(() => {}); // when it fails after nobody waits for it any more
+    // Once the time is up or another burst has the gate, the caller's own check ends the burst.
+    while (this.#owns() && Date.now() < deadline) {
+      if (await withFrameTimeout(settled, Math.min(MOVE_REPLY_MS, deadline - Date.now()))) return;
+      const page = await askFrameOnce<boolean>(this.#tabId, route.target, { type: 'overtake:input-seen', since: Date.now() });
+      if (answered || typeof page === 'boolean') return;
+      if (page === undefined) throw unavailable('it was replaced while the pointer moved over it');
+    }
   }
 
   /** Wait until the destination saw input that its permit admitted since `since`, or painted
