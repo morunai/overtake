@@ -26,6 +26,7 @@ import { overtakeHome } from '../bridge/paths.ts';
 import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
 import { agentIdentity } from '../extension/src/ui/identity.ts';
 
+const REDUCE_RETRY_MS = 2000;
 const MAX_FPS = 10;
 const MAX_BYTES = 400 * 1024 * 1024;
 const MAX_FRAME_PIXELS = 2560 * 1600;
@@ -383,9 +384,16 @@ export class Recorder {
     // A page that never stops moving: go on with smaller frames rather than stop early.
     if (r.scale > 1 && !r.reduced && !r.stopping && r.bytes > MAX_BYTES / 2) {
       r.reduced = true;
-      void this.#screencast(r, 1).catch(() => {});
+      this.#reduce(r);
     }
     if (r.bytes > MAX_BYTES) void this.#finish(r.tabId, `the ${MAX_BYTES / 1048576} MB limit`).catch(() => {});
+  }
+
+  /** Smaller frames from now on. While that is refused (the person has control, a dialog is open)
+   *  it is tried again. */
+  #reduce(r: Rec) {
+    if (r.stopping || this.#active.get(r.tabId) !== r) return;
+    this.#screencast(r, 1).catch(() => { setTimeout(() => this.#reduce(r), REDUCE_RETRY_MS).unref(); });
   }
 
   #finish(tabId: number, by: string, disconnected = false): Promise<Timeline> {
