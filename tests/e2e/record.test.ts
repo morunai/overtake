@@ -115,6 +115,46 @@ test('the first frame of a recording does not show the dock and effects', async 
   assert.ok(tints.every((x) => x < 3), `red tint at the top edge per recording: ${tints.join(', ')}`);
 });
 
+test('while recording, the page scrolls to an element in a motion, and the click still lands', async () => {
+  // A list with its own scroll box, below the fold: the page and the box both have to scroll.
+  const setup = `(() => {
+    document.body.innerHTML = '<div style="height:2500px">top</div><div id="box" style="height:300px;overflow:auto"><div style="height:1500px">list</div><button id="far">Far</button></div><div style="height:1500px"></div>';
+    window.trail = []; window.clicks = 0;
+    addEventListener('scroll', () => trail.push(Math.round(scrollY) + ':' + Math.round(box.scrollTop)), { capture: true });
+    far.onclick = () => { clicks++; };
+    scrollTo(0, 0);
+    return true;
+  })()`;
+  const click = async () => {
+    await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+    await A.call('browser_evaluate', { tabId, expression: setup });
+    await sleep(100);
+    await A.call('browser_evaluate', { tabId, expression: 'trail.length = 0' });
+    await A.call('browser_click', { tabId, target: '#far' });
+    return (await A.call('browser_evaluate', { tabId, expression: '({ clicks, positions: new Set(trail).size, y: scrollY, box: box.scrollTop })' })).value;
+  };
+  const plain = await click();
+  assert.equal(plain.clicks, 1);
+  assert.ok(plain.positions <= 2, `no motion without a recording: ${JSON.stringify(plain)}`);
+
+  await A.call('browser_record', { tabId, action: 'start' });
+  const smooth = await click();
+  const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
+  assert.equal(smooth.clicks, 1, 'the click lands after the motion');
+  assert.ok(smooth.positions >= 8, `a visible motion: ${JSON.stringify(smooth)}`);
+  assert.ok(Math.abs(smooth.y - plain.y) <= 10 && Math.abs(smooth.box - plain.box) <= 10, `it ends where the jump ends: ${JSON.stringify([smooth, plain])}`);
+  const tl = JSON.parse(readFileSync(join(dir, 'timeline.json'), 'utf8'));
+  const at = tl.actions.find((a: { kind: string }) => a.kind === 'click').t;
+  const near = tl.frames.filter((f: { t: number }) => f.t > at - 700 && f.t < at + 100).length;
+  assert.ok(near >= 5, `frames of the motion: ${near}`);
+
+  await A.call('browser_record', { tabId, action: 'start', smoothScroll: false });
+  const off = await click();
+  await A.call('browser_record', { tabId, action: 'stop' });
+  assert.equal(off.clicks, 1);
+  assert.ok(off.positions <= 2, `smoothScroll false: ${JSON.stringify(off)}`);
+});
+
 test('a removed password field keeps the secret out of the report and recording timeline', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
   await A.call('browser_evaluate', { tabId, expression: `(() => {

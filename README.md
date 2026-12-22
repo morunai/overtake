@@ -76,7 +76,7 @@ remote debugging port.
   steps a person can follow, the requests each step caused, a screenshot after each step, what
   each key API does with expected vs actual values, and a cURL to replay it.
 - **Recordings.** The agent records the page while it reproduces the bug: a player page with the
-  steps and requests as captions, or MP4 and GIF when ffmpeg is installed.
+  steps and requests beside the page, or MP4 and GIF when ffmpeg is installed.
 - **Side panel.** Beside the agent's tab: the repro steps as they happen, what each API does, the
   tab's network and console, and controls that stay out of recordings.
 - **Multiple agents.** Several agents can work at once, each in its own Space.
@@ -293,6 +293,9 @@ To show the bug instead of describing it, the agent records the page with `brows
 - **Two modes.** `live: true` (the default) keeps the agent's real cursor in the recording, without
   its label. `live: false` hides the cursor too and draws one, with click rings, from the
   recorded actions at export.
+- **Scrolling you can follow.** While recording, an action on an element out of view scrolls there
+  in a short motion instead of a jump. `smoothScroll: false` turns it off, for bugs that depend
+  on timing. Without a recording nothing changes.
 - **Steps beside the page.** With a `browser_report` on the same tab, a column to the right shows
   the bug, the numbered steps with the current one marked, and that step's requests with their
   status and what each API does. Nothing is drawn over the page. Without a report, the column

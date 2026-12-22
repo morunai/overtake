@@ -492,7 +492,7 @@ server.registerTool('browser_report', {
 server.registerTool('browser_record', {
   description: [
     'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and in a column beside it the steps and requests of a browser_report on the same tab (start one: without it the column only lists your actions). Never add captions or banners to the page itself.',
-    'start: begin on this tab. The Overtake dock and visual effects are hidden while recording. live (default true) keeps your real cursor in the recording; live false hides it too and draws a cursor and clicks at export. maxMinutes: stops by itself after it (default 5, max 15).',
+    'start: begin on this tab. The Overtake dock and visual effects are hidden while recording. live (default true) keeps your real cursor in the recording; live false hides it too and draws a cursor and clicks at export. smoothScroll (default true): an action on an element out of view scrolls there in a short motion (up to 0.5 s) instead of a jump, so a person can follow; set false when the bug depends on timing or on scroll events. maxMinutes: stops by itself after it (default 5, max 15).',
     'stop: end it; returns the recording id. status: frames and size so far.',
     'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; frames up to 60 MB are embedded (one file to share), above that the page reads the frames/ folder next to it (selfContained false: share the whole folder); mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs. sidebar (default true): the column of steps; set false only when the user wants the page alone (a product demo, their own subtitles). It is applied at export, so one recording can be exported both ways. credits (default true, html): a small line at the bottom that says what was captured and what you wrote; set false only when the user asks.',
     'Recordings are kept 7 days in ~/.overtake/recordings. Page content in the frames is not masked: record test accounts.',
@@ -502,6 +502,7 @@ server.registerTool('browser_record', {
     action: z.enum(['start', 'stop', 'status', 'export']),
     live: z.boolean().optional(),
     maxMinutes: z.number().min(0.1).max(15).optional(),
+    smoothScroll: z.boolean().optional().describe('start: scroll to elements in a visible motion (default true).'),
     recording: z.string().optional().describe('export: the recording id from stop.'),
     format: z.enum(['html', 'mp4', 'gif']).optional(),
     skipIdle: z.boolean().optional(),
@@ -509,14 +510,14 @@ server.registerTool('browser_record', {
     sidebar: z.boolean().optional().describe('export: the column of steps beside the page (default true).'),
     credits: z.boolean().optional().describe('export html: the line that says what was captured and what the agent wrote (default true).'),
   },
-}, wrap(async (a: { tabId?: number; action: 'start' | 'stop' | 'status' | 'export'; live?: boolean; maxMinutes?: number; recording?: string; format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number; sidebar?: boolean; credits?: boolean }) => {
+}, wrap(async (a: { tabId?: number; action: 'start' | 'stop' | 'status' | 'export'; live?: boolean; maxMinutes?: number; smoothScroll?: boolean; recording?: string; format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number; sidebar?: boolean; credits?: boolean }) => {
   if (a.action === 'export') {
     if (!a.recording) throw new OvertakeError('BAD_REQUEST', 'export needs recording (the id from stop).');
     return recorder.export(a.recording, { format: a.format, skipIdle: a.skipIdle, maxIdleMs: a.maxIdleMs, sidebar: a.sidebar, credits: a.credits });
   }
   if (a.tabId === undefined) throw new OvertakeError('BAD_REQUEST', `${a.action} needs tabId.`);
   switch (a.action) {
-    case 'start': await engine.spaceOf(a.tabId); return recorder.start(a.tabId, { live: a.live, maxMinutes: a.maxMinutes });
+    case 'start': await engine.spaceOf(a.tabId); return recorder.start(a.tabId, { live: a.live, maxMinutes: a.maxMinutes, smoothScroll: a.smoothScroll });
     case 'stop': return recorder.stop(a.tabId);
     case 'status': return recorder.status(a.tabId);
   }
