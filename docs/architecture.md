@@ -334,7 +334,12 @@ capture listeners on `window` running before the page's, which holds for an over
 `document_start`. One injected into a loaded page after an extension reload or update
 (`reinjectOverlay`, which marks the document first) may come after the page's own listeners, which
 can stop an event before it sees it: such a document never answers `blocked`, and answers that it
-saw input, until a new document replaces it. Some points and focuses are not judged by the
+saw input, until a new document replaces it. `document.open()` keeps the document and the script in
+it but erases every listener, the shield's and the dock's included. A mutation observer on the
+document, which stays, puts them back in every frame as soon as the script that rewrote the
+document is done, before any input. That script may have added listeners of its own first, so the
+document never answers `blocked` from then on; what it says about input it saw is still used, since
+many pages hold such a frame. Some points and focuses are not judged by the
 destination: an `<iframe>`, `<frame>`, `<embed>`, `<object>`, `<fencedframe>` or `<portal>` (its
 input goes past the document, into the embedded one), a scrollbar or border (a press there need not
 cause a `pointerdown`; that includes the body's own scrollbars when it scrolls on its own; on an element that it or an ancestor scales, rotates or zooms, the scrollbars

@@ -43,7 +43,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   // script. The page's own capture listeners on window may then come first and stop an event
   // (stopImmediatePropagation), so input can reach the page without this document seeing it:
   // it never tells that no input arrived (see 'overtake:permit'), until a new document replaces it.
-  const late = !!w.__overtakeLate;
+  const injected = !!w.__overtakeLate;
+  // A document that the page rewrote is late too (see restore).
+  let late = injected;
   installFrameOwnerLookup();
 
   const isTop = window === window.top;
@@ -83,8 +85,6 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (event.type === 'gotpointercapture') capturedPointers.add(event.pointerType);
     else capturedPointers.delete(event.pointerType);
   };
-  window.addEventListener('gotpointercapture', onMouseCapture, true);
-  window.addEventListener('lostpointercapture', onMouseCapture, true);
 
   function matchesPoint(e: Event, scope: Permit): boolean {
     // Native drops still carry top-level coordinates. Every ordinary permit uses local points.
@@ -232,7 +232,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     return !p.disturbed || p.clicked ? undefined : p.down === p.up && p.downIn === p.upIn ? 'lost' : 'unclear';
   }
 
-  const typing = new TypingGuard(() => targetAt(), late);
+  const typing = new TypingGuard(() => targetAt(), () => late);
 
   const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
   // When this document last let a permitted event through, for steps that must see it arrive.
@@ -281,14 +281,46 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     cancel(e);
     e.stopImmediatePropagation();
   }
-  for (const t of BLOCKED) window.addEventListener(t, onInput, { capture: true, passive: false });
   // What the text of the agent's step led to: evidence only, nothing is blocked here.
   const onTextResult = (e: Event) => {
     if (!alive || !e.isTrusted || !permit) return;
     if (e.type === 'input') typing.landed(e);
     else typing.admit(e);
   };
-  for (const t of ['input', 'textInput']) window.addEventListener(t, onTextResult, true);
+
+  // document.open() keeps the document and this script, but erases every listener on the window and
+  // on all nodes, this script's and the dock's included. A handler property set here goes with them,
+  // and the page cannot see it: each script world has its own.
+  const mark = () => {};
+  function listen() {
+    window.oninvalid = mark;
+    for (const t of BLOCKED) window.addEventListener(t, onInput, { capture: true, passive: false });
+    for (const t of ['input', 'textInput']) window.addEventListener(t, onTextResult, true);
+    window.addEventListener('gotpointercapture', onMouseCapture, true);
+    window.addEventListener('lostpointercapture', onMouseCapture, true);
+    if (!isTop) return;
+    document.addEventListener('DOMContentLoaded', redraw);
+    // New top-layer content (modal dialogs, fullscreen) would cover the dock: raise again.
+    document.addEventListener('fullscreenchange', raise, true);
+    document.addEventListener('toggle', onToggle, true);
+    window.addEventListener('resize', onResize);
+  }
+  listen();
+
+  /** Puts the listeners back once the page rewrote the document. The script that did so may have
+   *  added its own first, so the document counts as late from then on. */
+  function restore() {
+    if (!alive || window.oninvalid === mark) return;
+    late = true;
+    listen();
+    bindUi();
+  }
+  // Runs as soon as the script that rewrote the document is done, before any input or timer. An
+  // observer is no listener: it stays.
+  new MutationObserver(() => {
+    restore();
+    if (isTop) redraw();
+  }).observe(document, { childList: true });
 
   // ---------------------------------------------------------------------------
   // Top-frame UI
@@ -478,6 +510,15 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     field = new AgentField(el.wrap);
     el.wrap.insertBefore(field.canvas, el.cursor);
     field.bindCursor(el.cursor);
+    bindUi();
+    attachHost();
+  }
+
+  /** The dock's own listeners, put back like the others when the page rewrote the document with the
+   *  dock in it. */
+  function bindUi() {
+    if (!root || el.wrap.oninvalid === mark) return;
+    el.wrap.oninvalid = mark;
     root.querySelector('.btns')!.addEventListener('click', (e) => {
       if (!e.isTrusted) return; // page script cannot press the dock
       const b = (e.target as HTMLElement).closest('button');
@@ -524,7 +565,6 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         e.stopPropagation();
       }, { passive: false });
     }
-    attachHost();
   }
 
   // ---------------------------------------------------------------------------
@@ -622,14 +662,17 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       grip.addEventListener('pointerup', end);
       grip.addEventListener('pointercancel', end);
     });
-    // Keep the dock reachable when the window shrinks or the dock grows with longer text.
-    addEventListener('resize', () => {
-      if (stashSide) stash(stashSide);
-      else if (dockPos) placeDock(dockPos.x, dockPos.y);
-    });
     el.dock.addEventListener('transitionend', (e) => {
       if (e.propertyName === 'width' && dockPos) placeDock(dockPos.x, dockPos.y);
     });
+  }
+
+  // Keep the dock reachable when the window shrinks or the dock grows with longer text.
+  function onResize() {
+    if (!host) return;
+    if (stashSide) stash(stashSide);
+    else if (dockPos) placeDock(dockPos.x, dockPos.y);
+    field?.resize();
   }
 
   function attachHost() {
@@ -958,6 +1001,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   chrome.runtime.onMessage.addListener((msg: OverlayMessage, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id || sender.tab) return false;
     if (!msg || typeof msg.type !== 'string') return false;
+    // A document rewritten while it was empty tells the observer nothing.
+    restore();
     switch (msg.type) {
       case 'overtake:state':
         apply(msg.state);
@@ -1066,8 +1111,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         sendResponse(typing.cleared());
         return false;
       case 'overtake:input-seen':
-        // A late document cannot tell that nothing reached it.
-        sendResponse(late || reachedAt >= msg.since);
+        // A document this script came late to cannot tell that nothing reached it. A rewritten one is
+        // not left out: many pages have such a frame (an ad, an editor), and none could then say
+        // that Chrome held the input back.
+        sendResponse(injected || reachedAt >= msg.since);
         return false;
       case 'overtake:hidden':
         hidden = !!msg.hidden;
@@ -1117,6 +1164,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   }
 
   function hello() {
+    restore();
     try {
       if (!chrome.runtime?.id) return teardown();
       chrome.runtime.sendMessage({ type: 'overtake:hello' }).then(
@@ -1138,21 +1186,16 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (alive && state?.inSpace) hello();
   }, 2000);
 
-  if (isTop) {
-    // Pages that rewrite the document (document.open, framework hydration) can drop the host.
-    const mo = new MutationObserver(() => {
-      if (host && state?.inSpace && host.parentNode !== document.documentElement) attachHost();
-    });
-    const watch = () => document.documentElement && mo.observe(document.documentElement, { childList: true });
-    watch();
-    document.addEventListener('DOMContentLoaded', () => {
-      watch();
-      if (state?.inSpace) render();
-    });
-    // New top-layer content (modal dialogs, fullscreen) would cover the dock: raise again.
-    document.addEventListener('fullscreenchange', raise, true);
-    document.addEventListener('toggle', (e) => {
-      if (e.target !== host && (e as ToggleEvent).newState === 'open') setTimeout(raise, 0);
-    }, true);
+  // Pages that rewrite the document (document.open, framework hydration) can drop the host.
+  const mo = new MutationObserver(() => {
+    if (host && state?.inSpace && host.parentNode !== document.documentElement) attachHost();
+  });
+  function redraw() {
+    if (document.documentElement) mo.observe(document.documentElement, { childList: true });
+    if (state?.inSpace) render();
+  }
+  if (isTop) redraw();
+  function onToggle(e: Event) {
+    if (e.target !== host && (e as ToggleEvent).newState === 'open') setTimeout(raise, 0);
   }
 })();

@@ -26,6 +26,8 @@ test('input Chrome holds back behind its sign-in dialog fails with INPUT_BLOCKED
   await A.call('browser_navigate', { tabId, url: `${SITE}/results.html` });
   await A.call('browser_click', { tabId, target: '#new' });
   assert.equal(await choice(), 'new', 'clicks reach the page before the dialog');
+  // A frame filled with document.open, as ads and editors are, takes nothing from what the page can tell.
+  await evaluate(`(() => { const d = document.body.appendChild(document.createElement('iframe')).contentDocument; setTimeout(() => { d.open(); d.write('<p>ad'); d.close(); }, 200); return new Promise((r) => setTimeout(r, 400, 1)); })()`);
   // A request that needs HTTP authentication: Chrome shows its sign-in dialog over the tab.
   await evaluate(`(fetch('/api/auth-required').catch(() => {}), 1)`);
   let blocked: unknown;

@@ -167,7 +167,7 @@ interface Seen {
 
 export class TypingGuard {
   #focused: () => Element | null;
-  #late: boolean;
+  #late: () => boolean;
   #burst: string | undefined;
   /** The element the text belongs in now, and whether the text is bound to it: not when it began
    *  outside a text field (a spreadsheet's grid, a canvas), where the page places the keys. */
@@ -192,7 +192,7 @@ export class TypingGuard {
 
   /** `focused`: the element of this document that has the focus, inside shadow roots too.
    *  `late`: the page's own listeners may run before this guard, and hide events from it. */
-  constructor(focused: () => Element | null, late: boolean) {
+  constructor(focused: () => Element | null, late: () => boolean) {
     this.#focused = () => focused() ?? document.body ?? document.documentElement;
     this.#late = late;
   }
@@ -437,7 +437,7 @@ export class TypingGuard {
     const silent = text && !!now && !!contextOf(now);
     const outcome = s.strayed ? 'strayed' : s.landed ? 'landed' : cancelled ? 'handled' : s.elsewhere || (silent && away && !s.key) ? 'elsewhere'
       : s.before ? (silent ? 'unknown' : 'refused') : s.key ? 'keyed'
-      : silent || this.#late || (now && EMBEDDED.includes(now.localName)) ? 'unknown' : 'none';
+      : silent || this.#late() || (now && EMBEDDED.includes(now.localName)) ? 'unknown' : 'none';
     return {
       outcome, bound: this.#bound, away, reached: !!(s.key || s.before), fields: this.#fields,
       ...(s.step.kind === 'clear' ? { cleared: this.cleared() } : {}),
