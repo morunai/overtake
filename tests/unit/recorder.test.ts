@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, markTimes, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
+import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, markTimes, moments, playerHtml, timeMap, withoutMisfits } from '../../mcp/recorder.ts';
 
 test('idle gaps are shortened, and times map both ways', () => {
   const m = timeMap([100, 5100, 5200], 6000, 1000);
@@ -53,6 +53,8 @@ test('idle time is judged by actions, steps and requests, not by repaints', () =
   assert.deepEqual(moments({ frames, steps: [], actions: [] }), [0, 500, 1000, 1500], 'nothing else known: frames');
   const marks = [{ note: 'n', box: { x: 0, y: 0, w: 1, h: 1 }, t: 600, tEnd: 4600 }];
   assert.ok(moments({ frames, actions, steps: [{ ...steps[0], marks }] }).includes(600), 'a note that points at something is one, or its box could fall into a wait that is cut');
+  const shown = timeMap(moments({ frames: [], actions: [], steps: [{ ...steps[0], marks }] }), 60_000, 1500);
+  assert.ok(shown.toOut(4600) - shown.toOut(600) >= 4000, 'the box is shown in full although nothing else happens');
   assert.deepEqual(frameSize([{ file: '', t: 0, w: 1280, h: 747 }, ...frames], { w: 1, h: 1 }), { w: 1280, h: 717 }, 'the size most frames have');
   assert.deepEqual(frameSize([], { w: 1280, h: 800 }), { w: 1280, h: 800 });
 });
@@ -327,6 +329,40 @@ test('a running screencast gets new settings: Chrome refuses a second start with
   assert.equal(active, false, 'and it is stopped at the end');
 });
 
+test('a screencast restart that is refused keeps the old screencast known, so it is stopped at the end', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { Engine } = await import('../../mcp/engine.ts');
+  for (const refused of ['Page.stopScreencast', 'Page.startScreencast']) {
+    const client = new EventEmitter();
+    let active = false;
+    let refuse = false;
+    const sizes: number[] = [];
+    Object.assign(client, { request: async (_op: string, args: any) => {
+      if (refuse && args.method === refused) throw new Error('USER_IN_CONTROL');
+      if (args.method === 'Page.stopScreencast') active = false;
+      if (args.method === 'Page.startScreencast') {
+        if (active) throw new Error('Screencast is already active');
+        active = true;
+        sizes.push(args.params.maxWidth);
+      }
+      return {};
+    } });
+    const engine = new Engine(client as any);
+    engine.ensureTab = async () => ({}) as any;
+    await engine.startScreencast(1, { format: 'jpeg', maxWidth: 2880 });
+    refuse = true;
+    await assert.rejects(engine.startScreencast(1, { format: 'jpeg', maxWidth: 1440 }), /USER_IN_CONTROL/);
+    refuse = false;
+    await engine.startScreencast(1, { format: 'jpeg', maxWidth: 1440 });
+    assert.deepEqual(sizes, [2880, 1440], `${refused}: a later try works`);
+    refuse = true;
+    await assert.rejects(engine.startScreencast(1, { format: 'jpeg', maxWidth: 720 }), /USER_IN_CONTROL/);
+    refuse = false;
+    await engine.stopScreencast(1);
+    assert.equal(active, false, `${refused}: stopped at the end`);
+  }
+});
+
 test('screencast setup cannot continue after ensureTab spans a browser disconnect', async () => {
   const { EventEmitter } = await import('node:events');
   const { Engine } = await import('../../mcp/engine.ts');
@@ -525,6 +561,36 @@ test('frames are held back for 1.5 s at most while the commands wait behind a lo
   await wait(300);
   assert.equal(p.sent.length, sent, 'nothing is sent once it fits');
   assert.equal(p.frames.length, 3, 'no frame twice');
+});
+
+test('a frame of the wrong size is left out when the right one follows soon', () => {
+  const f = (t: number, misfit?: boolean) => ({ t, ...(misfit ? { misfit } : {}) });
+  assert.deepEqual(withoutMisfits([f(0, true), f(100, true), f(1600), f(5000, true), f(9000), f(9100, true)]), [f(1600), f(5000), f(9000), f(9100)]);
+  assert.deepEqual(withoutMisfits([f(0, true)]), [f(0)], 'better than nothing');
+});
+
+test('frames handed on although they do not fit are marked, also a phone shrunk on a HiDPI screen', async () => {
+  const p = await phone();
+  const seen: (boolean | undefined)[] = [];
+  p.engine.onFrame((f) => seen.push(f.misfit));
+  p.answer.on = () => new Promise(() => {}); // nothing is put right
+  p.frame(1280, 717);
+  await wait(1700);
+  p.frame(390, 844);
+  assert.deepEqual(seen, [true, undefined]);
+  p.answer.on = undefined;
+  await p.engine.stopScreencast(1);
+
+  p.answer.on = (m) => (m === 'Runtime.evaluate' ? { result: { value: 2 } } : undefined); // the screen's pixel ratio
+  await p.engine.emulate(1, { reset: true });
+  await p.engine.emulate(1, { width: 390, height: 844, mobile: true });
+  await p.engine.startScreencast(1, { format: 'jpeg', maxWidth: 2560, maxHeight: 2560 });
+  seen.length = 0;
+  p.frame(390, 844, { w: 663, h: 1434 });
+  assert.equal(p.engine.holdsFrame(1), true, 'as high as the window only');
+  p.frame(390, 844, { w: 780, h: 1688 });
+  assert.deepEqual(seen, [undefined]);
+  await p.engine.stopScreencast(1);
 });
 
 test('a screencast that could not be started again is started when the agent has control again', async () => {

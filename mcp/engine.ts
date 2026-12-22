@@ -46,6 +46,8 @@ export interface NetEntry {
 /** An input or navigation action, as a person would describe it. For repro reports (and later
  *  recordings): the steps a human would take to do the same. */
 export interface ScreencastFrame {
+  /** Not the emulated device's view, but the best there was at the time (see #holdMisfit). */
+  misfit?: boolean;
   tabId: number;
   data: string; // base64 image
   /** CDP ScreencastFrameMetadata: deviceWidth/Height are the viewport in CSS pixels. */
@@ -860,13 +862,21 @@ export class Engine {
     await this.ensureTab(tabId);
     if (generation !== this.#disconnectGeneration) throw new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'The browser disconnected while the screencast was starting.');
     // Chrome refuses a second start ("Screencast is already active"): other settings need a stop.
-    const running = this.#screencasts.has(tabId);
-    this.#screencasts.set(tabId, { ...params, everyNthFrame: 1 });
+    const running = this.#screencasts.get(tabId);
+    const next: Json = { ...params, everyNthFrame: 1 };
+    this.#screencasts.set(tabId, next);
     try {
       if (running) await this.cdp(tabId, 'Page.stopScreencast');
-      await this.cdp(tabId, 'Page.startScreencast', this.#screencasts.get(tabId));
+      // Ended while the stop was on its way: do not start another one.
+      if (this.#screencasts.get(tabId) !== next) return;
+      await this.cdp(tabId, 'Page.startScreencast', next);
     } catch (e) {
-      if (generation === this.#disconnectGeneration) this.#screencasts.delete(tabId);
+      // A refused restart (the person has control) can leave the old one running: keep it known,
+      // so that it is stopped at the end and before the next start.
+      if (generation === this.#disconnectGeneration && this.#screencasts.get(tabId) === next) {
+        if (running) this.#screencasts.set(tabId, running);
+        else this.#screencasts.delete(tabId);
+      }
       throw e;
     }
   }
@@ -878,6 +888,7 @@ export class Engine {
   }
 
   #deliverFrame(f: ScreencastFrame) {
+    if (!this.#fits(f)) f.misfit = true;
     for (const fn of this.#frameListeners) {
       try {
         fn(f);
@@ -907,7 +918,7 @@ export class Engine {
     const img = jpegSize(f.data);
     if (!img) return true;
     const cast = this.#screencasts.get(f.tabId) as { maxWidth?: number; maxHeight?: number } | undefined;
-    const full = v.h * Math.min(1, v.screenDpr ?? 1, (cast?.maxWidth ?? v.w) / v.w, (cast?.maxHeight ?? v.h) / v.h);
+    const full = v.h * Math.min(v.screenDpr ?? 1, (cast?.maxWidth ?? v.w) / v.w, (cast?.maxHeight ?? v.h) / v.h);
     return Math.abs((img.w * v.h) / (img.h * v.w) - 1) < 0.05 && img.h > full * 0.95;
   }
 
@@ -2503,10 +2514,11 @@ export class Engine {
     const sid = node.sessionId;
     // Only a prelude: the scroll and the checks below run as always, on the page as it is then.
     if (this.wantsSmoothScroll(tabId)) await this.#glideTo(tabId, node);
-    await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, sid).catch(() => {});
+    // The first commands for a @ref: a take-over or an open dialog is reported as that, not as a stale ref.
+    await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, sid).catch(softFail(null));
     let objectId = node.objectId;
     if (!objectId || sid) {
-      const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
+      const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(softFail(null));
       if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
       objectId = res.object.objectId;
     }
@@ -3089,7 +3101,7 @@ export class Engine {
       const sid = r.node.sessionId;
       let objectId = sid ? undefined : r.node.objectId;
       if (!objectId) {
-        const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: r.node.backendNodeId }, sid).catch(() => null);
+        const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: r.node.backendNodeId }, sid).catch(softFail(null));
         if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
         objectId = res.object.objectId;
       }
