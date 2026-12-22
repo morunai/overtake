@@ -83,3 +83,38 @@ test('a screenshot whose page is replaced while it is taken shows the new page, 
     await h.eval(sw, 'lostTest.restore()').catch(() => {});
   }
 });
+
+test('a screenshot that is only slow after a new page came up is answered once the second capture is over', async () => {
+  const { targetInfos } = await h.browser.send('Target.getTargets');
+  const worker = targetInfos.find((t: { url: string; type: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
+  const { sessionId: sw } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
+  try {
+    // The first capture is taken on the new page and answered once a second one was asked for,
+    // which takes a second longer.
+    await h.eval(sw, `(() => {
+      const send = chrome.debugger.sendCommand;
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      globalThis.slowTest = { captures: 0, running: 0, restore: () => { chrome.debugger.sendCommand = send; } };
+      chrome.debugger.sendCommand = async (...args) => {
+        if (args[1] !== 'Page.captureScreenshot') return send.apply(chrome.debugger, args);
+        const first = !slowTest.captures++;
+        slowTest.running++;
+        try {
+          if (!first) await pause(1000);
+          else {
+            await send.call(chrome.debugger, args[0], 'Page.navigate', { url: '${SITE}/shop?slow=1' });
+            for (let i = 0; i < 500 && slowTest.captures < 2; i++) await pause(10);
+          }
+          return await send.apply(chrome.debugger, args);
+        } finally { slowTest.running--; }
+      };
+    })()`);
+    const r = await A.callRaw('browser_screenshot', { tabId: space.tabId });
+    const { captures, running } = await h.eval<{ captures: number; running: number }>(sw, '({ captures: slowTest.captures, running: slowTest.running })');
+    assert.ok(!r.isError, JSON.stringify(r.content));
+    assert.equal(captures, 2, 'the slow one and the second one, whose picture is not used');
+    assert.equal(running, 0, 'no capture runs beside the next command');
+  } finally {
+    await h.eval(sw, 'slowTest.restore()').catch(() => {});
+  }
+});

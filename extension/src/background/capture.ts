@@ -1,6 +1,6 @@
 // When the page is replaced by another document while a Page.captureScreenshot runs, Chrome fails it
-// ("Not attached to an active page") or never answers it: the command would hold the Space's queue
-// until its deadline (45 s).
+// ("Not attached to an active page", or "Unable to capture screenshot" for a slow one) or never
+// answers it: the command would hold the Space's queue until its deadline (45 s).
 import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
 
 export interface CaptureOpts {
@@ -9,7 +9,18 @@ export interface CaptureOpts {
   /** Whether nothing more may be asked of the page (the command is over, the human has it). */
   over: () => boolean;
   /** How long the capture may still answer after a commit before another one is asked for. */
-  graceMs?: number;
+  graceMs: number;
+  /** How long the answer may still be held for another capture that was already asked for. */
+  holdMs: () => number;
+}
+
+/** The grace for a capture. For a clip, a picture beyond the view or an emulated device Chrome
+ *  resizes the page's view and puts back what it found at the start. If the first capture was only
+ *  slow, the second one finds the first one's size, and the page can stay at it. Nothing cheap
+ *  undoes that, so a second one waits longer there: the new page's first paint is then rarely
+ *  still to come. */
+export function captureGrace(params: Record<string, unknown>, emulated: boolean): number {
+  return emulated || params.clip || params.captureBeyondViewport ? 2000 : 300;
 }
 
 /** The answer of `capture`. After a commit another capture is asked for: if that one is answered
@@ -19,31 +30,41 @@ export interface CaptureOpts {
 export function captureUnlessReplaced<T>(capture: () => Promise<T>, o: CaptureOpts): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const end = () => {
+    let committed = false;
+    let decided = false;
+    const others: Promise<unknown>[] = [];
+    const end = (answer: () => void, hold = false) => {
+      if (decided) return;
+      decided = true;
       stop();
       clearTimeout(timer);
+      if (!hold || !others.length) return answer();
+      // At its end another capture puts back the view and the emulation it started with: the next
+      // command must not run beside it, or that would undo what it sets.
+      const t = setTimeout(answer, o.holdMs());
+      void Promise.allSettled(others).then(() => {
+        clearTimeout(t);
+        answer();
+      });
     };
-    const replaced = () => {
-      end();
-      reject(new OvertakeError(ErrorCode.PAGE_NAVIGATED, 'The page was replaced by another document while the picture was taken, so there is none. Take it again.'));
-    };
-    const failed = (e: unknown) => {
-      if (/Not attached to an active page/i.test(e instanceof Error ? e.message : String(e))) return replaced();
-      end();
-      reject(e);
+    const replaced = () => reject(new OvertakeError(ErrorCode.PAGE_NAVIGATED, 'The page was replaced by another document while the picture was taken, so there is none. Take it again.'));
+    const failure = (e: unknown) => {
+      const msg = e instanceof Error ? e.message : String(e);
+      const gone = /Not attached to an active page/i.test(msg) || (committed && /Unable to capture screenshot/i.test(msg));
+      return gone ? replaced : () => reject(e);
     };
     const stop = o.onCommit(() => {
+      committed = true;
       // Several commits in a row: the last one counts, as it can take the second capture too.
       clearTimeout(timer);
-      if (o.over()) return replaced();
+      if (o.over()) return end(replaced);
       timer = setTimeout(() => {
-        if (o.over()) replaced();
-        else capture().then(replaced, failed);
-      }, o.graceMs ?? 300);
+        if (o.over()) return end(replaced);
+        const other = capture();
+        others.push(other);
+        other.then(() => end(replaced), (e) => end(failure(e)));
+      }, o.graceMs);
     });
-    capture().then((v) => {
-      end();
-      resolve(v);
-    }, failed);
+    capture().then((v) => end(() => resolve(v), true), (e) => end(failure(e), true));
   });
 }

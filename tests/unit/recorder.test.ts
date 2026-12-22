@@ -643,6 +643,38 @@ for (const captured of [true, false]) {
   });
 }
 
+for (const [code, tries] of [['PAGE_NAVIGATED', 2], ['CDP_ERROR', 1]] as const) {
+  test(`a recording's own picture that fails with ${code} is ${tries > 1 ? 'taken once more' : 'not taken again'}`, async () => {
+    const { Recorder } = await import('../../mcp/recorder.ts');
+    const { OvertakeError, ErrorCode } = await import('../../shared/protocol.ts');
+    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    let shots = 0;
+    const engine = {
+      wantsActionNames: () => false, onAction: () => {}, subscribe: () => {}, onFrame: () => {},
+      evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }),
+      recordState: async () => {}, pictureNow: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
+      overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
+      cdp: async (_tabId: number, method: string) => {
+        assert.equal(method, 'Page.captureScreenshot');
+        if (!shots++) throw new OvertakeError(ErrorCode[code], 'no picture');
+        return { data: Buffer.from('the new page').toString('base64') };
+      },
+    };
+    const dir = await mkdtemp(join(tmpdir(), 'record-replaced-'));
+    try {
+      const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
+      const { recording } = await recorder.start(1);
+      await recorder.stop(1);
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      assert.equal(shots, tries);
+      assert.equal(tl.frames.length, tries - 1);
+      if (tries > 1) assert.equal(await readFile(join(dir, recording, tl.frames[0].file), 'utf8'), 'the new page');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}
+
 test('a scroll, a change of the view and a navigation while recording end the box of a note; without the column there is none', async () => {
   const { Recorder } = await import('../../mcp/recorder.ts');
   const { mkdtemp, readFile, rm } = await import('node:fs/promises');

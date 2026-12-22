@@ -2,15 +2,15 @@
 // three when a page navigates at that moment): it must not hold the Space's queue for 45 seconds.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { captureUnlessReplaced } from '../../extension/src/background/capture.ts';
+import { captureGrace, captureUnlessReplaced } from '../../extension/src/background/capture.ts';
 import { ErrorCode, OvertakeError } from '../../shared/protocol.ts';
 
 /** Captures answered by hand, and commits. */
-function setup(over = () => false) {
+function setup(over = () => false, holdMs = 5000) {
   const answers: { resolve: (v: string) => void; reject: (e: Error) => void }[] = [];
   const waiting = new Set<() => void>();
   const result = captureUnlessReplaced(() => new Promise<string>((resolve, reject) => { answers.push({ resolve, reject }); }), {
-    onCommit: (fn) => { waiting.add(fn); return () => { waiting.delete(fn); }; }, over, graceMs: 20,
+    onCommit: (fn) => { waiting.add(fn); return () => { waiting.delete(fn); }; }, over, graceMs: 20, holdMs: () => holdMs,
   });
   result.catch(() => {});
   return { answers, waiting, result, commit: () => { for (const fn of [...waiting]) fn(); } };
@@ -49,7 +49,41 @@ test('a capture that is only slow after a commit still counts', async () => {
   late.commit();
   await wait(40);
   late.answers[0].resolve('picture');
+  late.answers[1].resolve('the same page');
   assert.equal(await late.result, 'picture');
+});
+
+for (const [what, answer] of [['picture', 'picture'], ['failure', new Error('Not attached to an active page')]] as const) {
+  test(`a ${what} is handed on only once the second capture is over, so no command runs beside it`, async () => {
+    const c = setup();
+    let answered = false;
+    c.result.then(() => { answered = true; }, () => { answered = true; });
+    c.commit();
+    await wait(40);
+    assert.equal(c.answers.length, 2);
+    if (typeof answer === 'string') c.answers[0].resolve(answer);
+    else c.answers[0].reject(answer);
+    await wait(40);
+    assert.equal(answered, false, 'the second one still runs');
+    c.answers[1].reject(new Error('whatever it says'));
+    if (typeof answer === 'string') assert.equal(await c.result, answer);
+    else await assert.rejects(c.result, replaced);
+  });
+}
+
+test('a second capture that never ends holds the picture only for so long', async () => {
+  const c = setup(undefined, 30);
+  c.commit();
+  await wait(40);
+  c.answers[0].resolve('picture');
+  assert.equal(await c.result, 'picture');
+});
+
+test('a second capture waits longer where two at once can leave the page at the wrong size', () => {
+  assert.equal(captureGrace({ format: 'png' }, false), 300);
+  assert.equal(captureGrace({ format: 'png' }, true), 2000);
+  assert.equal(captureGrace({ clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 } }, false), 2000);
+  assert.equal(captureGrace({ captureBeyondViewport: true }, false), 2000);
 });
 
 test('another commit can take the second capture too: a third is asked for', async () => {
@@ -77,6 +111,18 @@ test('the error Chrome gives for a page that was just replaced says so', async (
   const c = setup();
   c.answers[0].reject(new Error('Page.captureScreenshot: {"code":-32000,"message":"Not attached to an active page"}'));
   await assert.rejects(c.result, replaced);
+});
+
+test('a capture Chrome gives up on is a replaced page only when one was replaced', async () => {
+  const unable = () => new Error('Page.captureScreenshot: {"code":-32000,"message":"Unable to capture screenshot"}');
+  const c = setup();
+  c.commit();
+  c.answers[0].reject(unable());
+  await assert.rejects(c.result, replaced);
+
+  const still = setup();
+  still.answers[0].reject(unable());
+  await assert.rejects(still.result, /Unable to capture/);
 });
 
 test('any other failure of the capture is handed on', async () => {

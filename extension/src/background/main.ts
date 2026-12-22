@@ -9,7 +9,7 @@ import { downloadCloseMessage, matchesDownload, type RecentDownload } from './do
 import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { waitForFirstCommit } from './tab-commit.ts';
-import { captureUnlessReplaced } from './capture.ts';
+import { captureGrace, captureUnlessReplaced } from './capture.ts';
 import { PanelHub } from './panel-hub.ts';
 import { HandoffNotices, attachNoticeListeners, chromeHost } from './handoff-notice.ts';
 import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
@@ -1852,6 +1852,9 @@ async function captureTab<T>(s: Space, tabId: number, params: Record<string, unk
     return await captureUnlessReplaced(() => dbg.send<T>(tabId, 'Page.captureScreenshot', params), {
       onCommit: (fn) => onCommit(tabId, fn),
       over: () => deadline.passed() || humanHasPage(s),
+      graceMs: captureGrace(params, emulatedTabs.has(tabId)),
+      // Not up to the deadline: the picture is there, so the command must not time out.
+      holdMs: () => Math.max(0, Math.min(5000, deadline.at - Date.now() - 500)),
     });
   } finally {
     if (humanHasPage(s)) await liftTabEmulation(s, tabId);
