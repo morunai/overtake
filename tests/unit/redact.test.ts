@@ -279,7 +279,7 @@ test('redact: name=value pairs in plain text', () => {
 test('redact: a long body takes no long time, whatever is in it', () => {
   const at = Date.now();
   for (const s of [`${'a=x&'.repeat(5000)} `, '"'.repeat(500_000), '"a":'.repeat(100_000), '{"token":['.repeat(50_000), `{"token":"${'\\n'.repeat(2_000_000)}`, `--x\n${'name="a"\n'.repeat(50_000)}`,
-    `<${'a'.repeat(500_000)}`, '<token>'.repeat(100_000), '<a '.repeat(200_000), `<a ${' '.repeat(500_000)}`, `<a ${'b="'.repeat(200_000)}`, `<a ${"b='".repeat(200_001)}`, `a=${' b'.repeat(200_000)}${'&a'.repeat(200_000)}`]) redactBody(s);
+    `<${'a'.repeat(500_000)}`, `<doc><file>${'0a1b2c3d'.repeat(3_000_000)}</file></doc>`, '<token>'.repeat(100_000), '<a '.repeat(200_000), `<a ${' '.repeat(500_000)}`, `<a ${'b="'.repeat(200_000)}`, `<a ${"b='".repeat(200_001)}`, `a=${' b'.repeat(200_000)}${'&a'.repeat(200_000)}`]) redactBody(s);
   assert.ok(Date.now() - at < 5000, `${Date.now() - at} ms`);
 });
 

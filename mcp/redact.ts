@@ -210,7 +210,7 @@ function redactMultipart(body: string): string {
  *  to the end of the text when it is cut. A namespace prefix is not part of the name. */
 function redactXml(text: string): string {
   const sensitive = (name: string) => isSensitiveName(name.slice(name.indexOf(':') + 1));
-  const xml = text.replace(/([\w:.-]{1,200})(\s{0,20}=\s{0,20})("[^"]*(?:"|$)|'[^']*(?:'|$))/g, (all, name: string, eq: string, value: string) =>
+  const xml = text.replace(/(?<![\w:.-])([\w:.-]{1,200})(\s{0,20}=\s{0,20})("[^"]*(?:"|$)|'[^']*(?:'|$))/g, (all, name: string, eq: string, value: string) =>
     (sensitive(name) ? `${name}${eq}"${mask(value.replace(/^["']|["']$/g, ''))}"` : all));
   let out = '', from = 0, inside = '', depth = 0;
   for (const m of xml.matchAll(/<(\/?)([\w:.-]{1,200})(?:\s[^<>]*|\/)?>/g)) {
