@@ -45,10 +45,6 @@ interface Space {
   createdAt: number;
   /** Last status or control change, for the overview's "2s ago". Missing in older saved state. */
   activityAt?: number;
-  /** An agent is recording the Space's page: the overlay hides its dock and effects (clean also
-   *  the agent cursor; the input shield stays). Cleared when the agent goes away. */
-  recording?: 'live' | 'clean' | null;
-  recordingAt?: number;
   ownerProof?: string;
   /** Every recovered Space requires its original private proof or a human assignment. */
   reclaim?: Reclaim;
@@ -74,6 +70,17 @@ const busyTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const pendingAgentTabs = new Set<number>(); // tabs being created by tabs.create
 const lastAgentAt = new Map<number, number>(); // spaceId -> last gated agent command
 const spaceDownloads = new Map<number, number[]>(); // spaceId -> chrome.downloads ids
+/** The tabs an agent records: the overlay hides its dock and effects there (clean also the agent
+ *  cursor; the input shield stays) and REC shows. Screencast frames go out for these tabs only, so
+ *  nothing is recorded without that mark. */
+const recordings = new Map<number, { mode: 'live' | 'clean'; startedAt?: number }>();
+
+/** The recording is over for good: nothing starts it again. The agent's own stop may be refused
+ *  (the person has the page) or never come, so the extension stops the screencast itself. */
+function endRecording(tabId: number) {
+  recordings.delete(tabId);
+  if (dbg.isAttached(tabId)) void dbg.sendOwn(tabId, 'Page.stopScreencast').catch(() => {});
+}
 
 const dbg = new DebuggerManager(onCdpEvent, onDebuggerDetach, (tabId) => {
   // A new attachment intercepts nothing yet.
@@ -359,8 +366,8 @@ function summary(s: Space, human = false): SpaceSummary {
 
 const tabInfo = new Map<number, { url?: string; title?: string; active?: boolean; index?: number }>();
 
-function overlayStateFor(s: Space | undefined): OverlayState {
-  if (!s) {
+function overlayStateFor(s: Space | undefined, tabId?: number): OverlayState {
+  if (!s || tabId === undefined) {
     return { shield: false, control: 'NONE', spaceId: null, spaceName: '', ownerName: null, ownerConnected: false, statusText: '', actionRequired: null, userReason: null, inSpace: false, error: null, suppressForeignFrames: false, recording: null };
   }
   const sum = summary(s, true);
@@ -377,13 +384,12 @@ function overlayStateFor(s: Space | undefined): OverlayState {
     inSpace: true,
     error: s.error,
     suppressForeignFrames: s.ctl.owner !== null,
-    recording: s.recording ?? null,
+    recording: recordings.get(tabId)?.mode ?? null,
   };
 }
 
 function pushOverlay(s: Space) {
-  const st = overlayStateFor(s);
-  for (const tabId of s.tabs.keys()) broadcastState(tabId, st);
+  for (const tabId of s.tabs.keys()) broadcastState(tabId, overlayStateFor(s, tabId));
 }
 
 function emit(agentKey: string | null, event: AgentEvent) {
@@ -394,7 +400,8 @@ function emit(agentKey: string | null, event: AgentEvent) {
 const panelHub = new PanelHub({
   space(tabId) {
     const s = spaceOfTab(tabId);
-    return s ? { ...summary(s, true), recording: s.recording ?? null, recordingAt: s.recordingAt } : null;
+    const rec = recordings.get(tabId);
+    return s ? { ...summary(s, true), recording: rec?.mode ?? null, recordingAt: rec?.startedAt } : null;
   },
   toAgent(tabId, action) {
     const s = spaceOfTab(tabId);
@@ -471,7 +478,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
   else if (s.reclaim && ev.type === 'HUMAN_GIVE_BACK') s.reclaim = s.ctl.ownerConnected ? reclaimFor(s.ctl, agents.get(s.ctl.owner!)?.reconnectProof) : undefined;
   else if (s.reclaim && (ev.type === 'HUMAN_STOP' || ev.type === 'HUMAN_TAKEOVER' || ev.type === 'AGENT_RELEASE')) s.reclaim = { agentKey: null, proof: null };
   if (s.ctl.owner) s.ownerProof = agents.get(s.ctl.owner)?.reconnectProof;
-  if (prevOwner !== s.ctl.owner || !s.ctl.ownerConnected) s.recording = null;
+  if (prevOwner !== s.ctl.owner || !s.ctl.ownerConnected) for (const tabId of s.tabs.keys()) if (recordings.has(tabId)) endRecording(tabId);
   if (s.ctl.owner) s.ownerName = agents.get(s.ctl.owner)?.name || s.ownerName;
   if (humanHasPage(s)) freeTabs(s);
   if (r.changed || s.reclaim && ev.type === 'HUMAN_TAKEOVER') {
@@ -496,7 +503,7 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
 function updateBadge() {
   const running = [...spaces.values()].filter((s) => s.ctl.control === 'AGENT_CONTROL').length;
   const needs = [...spaces.values()].some((s) => s.ctl.userReason === 'handoff');
-  const recording = [...spaces.values()].some((s) => s.recording);
+  const recording = recordings.size > 0;
   void chrome.action.setBadgeText({ text: needs ? '!' : recording ? 'REC' : running ? String(running) : '' });
   void chrome.action.setBadgeBackgroundColor({ color: needs ? '#f59f00' : recording ? '#e5484d' : '#1c1c1e' });
 }
@@ -1542,6 +1549,7 @@ function endSpace(s: Space, code: string, message: string) {
   executors.get(s.id)?.cancelQueued(code, message);
   executors.delete(s.id);
   for (const tabId of s.tabs.keys()) {
+    recordings.delete(tabId);
     void detachDebugger(tabId);
     broadcastState(tabId, overlayStateFor(undefined));
   }
@@ -1630,7 +1638,7 @@ chrome.tabs.onAttached.addListener(lifecycle((tabId, info) => {
   void ensureGroup(s, [tabId]);
   refreshTabs(s);
   persist();
-  broadcastState(tabId, overlayStateFor(s));
+  broadcastState(tabId, overlayStateFor(s, tabId));
   pushUi();
 }));
 
@@ -1638,6 +1646,7 @@ chrome.tabs.onDetached.addListener(lifecycle((tabId, info) => {
   const s = spaceOfWindow(info.oldWindowId);
   if (!s || !s.tabs.has(tabId)) return;
   s.tabs.delete(tabId);
+  if (recordings.delete(tabId)) updateBadge();
   void detachDebugger(tabId);
   broadcastState(tabId, overlayStateFor(undefined));
   refreshTabs(s);
@@ -1728,6 +1737,7 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   const fresh = freshTabs.delete(tabId);
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
+  if (recordings.delete(tabId)) updateBadge();
   const s = spaceOfTab(tabId);
   if (!s) return;
   const wasManaged = s.tabs.get(tabId)?.managed;
@@ -1863,10 +1873,16 @@ function takeLocalNotice(tabId: number) {
 
 function onCdpEvent(tabId: number, sessionId: string | undefined, method: string, params: unknown) {
   if (method === 'Input.dragIntercepted' && !sessionId) dragWatch.get(tabId)?.((params as { data?: unknown })?.data);
-  // Chrome sends the next screencast frame only after the last one is acknowledged: ack here,
-  // at once, so a recording never waits on the agent's queue or the broker round trip.
-  if (method !== 'Page.screencastFrame' && spaceOfTab(tabId)) panelHub.onCdp(tabId, sessionId, method, params as Record<string, any>);
-  if (method === 'Page.screencastFrame') void dbg.send(tabId, 'Page.screencastFrameAck', { sessionId: (params as { sessionId?: number })?.sessionId }, sessionId).catch(() => {});
+  if (method === 'Page.screencastFrame') {
+    // No REC mark on this tab: the recording ended, or none was announced.
+    if (!recordings.has(tabId)) return void dbg.sendOwn(tabId, 'Page.stopScreencast', {}, sessionId).catch(() => {});
+    // Chrome sends the next screencast frame only after the last one is acknowledged: ack here,
+    // at once, so a recording never waits on the agent's queue or the broker round trip.
+    void dbg.send(tabId, 'Page.screencastFrameAck', { sessionId: (params as { sessionId?: number })?.sessionId }, sessionId).catch(() => {});
+    // The person's own use of the page is not recorded. Frames go on when the agent has it again.
+    const s = spaceOfTab(tabId);
+    if (!s || humanHasPage(s)) return;
+  } else if (spaceOfTab(tabId)) panelHub.onCdp(tabId, sessionId, method, params as Record<string, any>);
   if (method === 'Page.javascriptDialogOpening') {
     const p = params as Partial<PageDialog>;
     const dialog = { type: String(p.type), message: String(p.message ?? '').slice(0, 1000) };
@@ -2065,10 +2081,12 @@ function humanHasPage(s: Space) {
 }
 
 /** Page.captureScreenshot on the tab's own session. At the end of a capture Chrome puts back the
- *  emulation it started with: lift it again when the human got the page meanwhile. */
-async function captureTab<T>(s: Space, tabId: number, params: Record<string, unknown>, deadline: CommandDeadline): Promise<T> {
+ *  emulation it started with: lift it again when the human got the page meanwhile. The picture is
+ *  then not handed out either: it can show what the human did. */
+async function captureTab<T>(s: Space, agentKey: string, tabId: number, params: Record<string, unknown>, deadline: CommandDeadline): Promise<T> {
+  let shot: T;
   try {
-    return await captureUnlessReplaced(() => dbg.send<T>(tabId, 'Page.captureScreenshot', params), {
+    shot = await captureUnlessReplaced(() => dbg.send<T>(tabId, 'Page.captureScreenshot', params), {
       onCommit: (fn) => onCommit(tabId, fn),
       over: () => deadline.passed() || humanHasPage(s),
       graceMs: captureGrace(params, emulatedTabs.has(tabId)),
@@ -2078,6 +2096,9 @@ async function captureTab<T>(s: Space, tabId: number, params: Record<string, unk
   } finally {
     if (humanHasPage(s)) await liftTabEmulation(s, tabId);
   }
+  const d = gate(s.ctl, agentKey);
+  if (!d.run && !d.wait) throw new OvertakeError(d.code, d.message);
+  return shot;
 }
 
 /** Give the human the real page: no device size, touch, user agent, media or network
@@ -2305,7 +2326,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         tabInfo.set(tab.id!, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
         await ensureGroup(s, [tab.id!]);
         persist();
-        broadcastState(tab.id!, overlayStateFor(s));
+        broadcastState(tab.id!, overlayStateFor(s, tab.id!));
         pushUi();
         return { tabId: tab.id! };
       });
@@ -2404,7 +2425,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         // liftEmulation) would not cover this command.
         ifHumanHasPage();
         if (!sessionId && emulates(method)) emulatedTabs.add(tabId);
-        if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent, deadline);
+        if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, agentKey, tabId, sent, deadline);
         // Before the tab's own: a frame that starts meanwhile gets no patterns.
         if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
         const leaves = !sessionId && LEAVE_PAGE.has(method);
@@ -2464,17 +2485,15 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'record.state': {
       const { space, tabId } = managedTab(agentKey, args.tabId);
       const mode = args.mode === 'live' || args.mode === 'clean' ? args.mode : null;
-      // The agent's own stop is refused while the person has control: no more frames of their page.
-      if (!mode && space.recording) void dbg.sendOwn(tabId, 'Page.stopScreencast').catch(() => {});
-      space.recording = mode;
-      space.recordingAt = mode && typeof args.startedAt === 'number' ? args.startedAt : undefined;
+      if (mode) recordings.set(tabId, { mode, startedAt: typeof args.startedAt === 'number' ? args.startedAt : undefined });
+      else endRecording(tabId);
       pushOverlay(space);
       updateBadge();
       pushUi();
       // The recording's first frame is the page as last painted: answer once the page has painted
       // without the dock and effects, or they are in that frame. Sent like the broadcast above
       // (frames looked up first), so an older state still on its way does not arrive after it.
-      if (mode) await sendAllFramesAcked(tabId, { type: 'overtake:state', state: overlayStateFor(space), paint: true });
+      if (mode) await sendAllFramesAcked(tabId, { type: 'overtake:state', state: overlayStateFor(space, tabId), paint: true });
       return { recording: mode };
     }
 
@@ -2501,7 +2520,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         if (hide) await sendTopAcked(tabId, { type: 'overtake:hidden', hidden: true });
         let shot: { data: string };
         try {
-          shot = await captureTab<{ data: string }>(space, tabId, params, deadline);
+          shot = await captureTab<{ data: string }>(space, agentKey, tabId, params, deadline);
         } finally {
           if (hide) sendTop(tabId, { type: 'overtake:hidden', hidden: false });
         }
@@ -2649,7 +2668,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.type === 'overtake:hello') {
-    sendResponse(overlayStateFor(tabId !== undefined && !fromExtensionPage ? spaceOfTab(tabId) : undefined));
+    sendResponse(overlayStateFor(tabId !== undefined && !fromExtensionPage ? spaceOfTab(tabId) : undefined, tabId));
     return false;
   }
   if (msg.type === 'overtake:panel:open') {

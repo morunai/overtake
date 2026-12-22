@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -20,6 +20,27 @@ test('the MCP server loads and exits cleanly when its client goes away', () => {
     assert.doesNotMatch(r.stderr, /SyntaxError|ERR_INVALID_TYPESCRIPT_SYNTAX/);
     assert.equal(r.status, 0, r.stderr);
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a server that starts deletes recordings older than 7 days', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'overtake-load-'));
+  const client = new Client({ name: 'cleanup-test', version: '0' });
+  const [old, recent] = ['20260101-000000-old0', '20260101-000000-new0'].map((id) => join(home, 'recordings', id));
+  try {
+    for (const [dir, days] of [[old, 8], [recent, 6]] as const) {
+      mkdirSync(dir, { recursive: true });
+      const at = Date.now() / 1000 - days * 86_400;
+      utimesSync(dir, at, at);
+    }
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [join(ROOT, 'mcp', 'server.ts')], env: { ...process.env, OVERTAKE_HOME: home } as Record<string, string>,
+    }));
+    for (let i = 0; i < 50 && existsSync(old); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual([existsSync(old), existsSync(recent)], [false, true]);
+  } finally {
+    await client.close();
     rmSync(home, { recursive: true, force: true });
   }
 });

@@ -220,3 +220,84 @@ test('redactCdp: navigation history, frames and targets mask fragment tokens', (
   assert.ok(r.entries[1].url.startsWith('https://a.test/checkout#access_token='));
   assert.ok(r.frameTree.frame.urlFragment.startsWith('#access_token='));
 });
+
+test('redact: JSON that does not parse is masked by its names: cut, several values, or inside other text', () => {
+  const secret = 'dummy-secret-1';
+  const masked = `"[redacted ${secret.length} chars]"`;
+  for (const [body, out] of [
+    [`{"access_token":"${secret}","items":["a","b`, `{"access_token":${masked},"items":["a","b`],
+    [`{"id":1,"password" : "${secret}`, `{"id":1,"password" : ${masked}`],
+    [`)]}',\n{"csrf_token":"${secret}","ok":true}`, `)]}',\n{"csrf_token":${masked},"ok":true}`],
+    [`data: {"token":"${secret}"}\n\ndata: {"token":"${secret}","n":1}`, `data: {"token":${masked}}\n\ndata: {"token":${masked},"n":1}`],
+    [`<p>5" wide</p><script>var S={"session":"${secret}","author":"Ann"}</script>`, `<p>5" wide</p><script>var S={"session":${masked},"author":"Ann"}</script>`],
+    [`{"to\\u006ben":"${secret}","x`, `{"to\\u006ben":${masked},"x`],
+    ['{"secret":12345,"n":1', '{"secret":"[redacted 5 chars]","n":1'],
+    ['{"token":null,"secret":true,"a', '{"token":null,"secret":true,"a'],
+  ]) assert.equal(redactBody(body), out);
+  // An object or an array under such a name goes as a whole, also with brackets in its strings.
+  for (const value of [`{"a":"}","b":"${secret}"}`, `["]\\"",{"b":["${secret}"]}]`]) {
+    const out = redactBody(`{"auth":${value},"keep":"me","cut":"`)!;
+    assert.ok(!out.includes(secret) && out.includes(',"keep":"me","cut":"'), out);
+  }
+  assert.ok(!redactBody(`{"auth":{"a":[1,"${secret}`)!.includes(secret));
+});
+
+test('redact: multipart form fields', () => {
+  const part = (name: string, value: string) => `------x\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+  const out = redactBody(`${part('user', 'moru')}${part('password', 'line\r\n--two')}${part('note', 'hi')}------x--\r\n`, 'multipart/form-data; boundary=----x');
+  assert.equal(out, `${part('user', 'moru')}${part('password', '[redacted 11 chars]')}${part('note', 'hi')}------x--\r\n`);
+});
+
+test('redact: XML, whole or cut', () => {
+  const xml = 'text/xml; charset=utf-8';
+  for (const [body, out] of [
+    ['<login><username>bob</username><password>dummy-1</password></login>', '<login><username>bob</username><password>[redacted 7 chars]</password></login>'],
+    ['<?xml version="1.0"?>\n<s:Body><w:Password Type="text">dummy-1</w:Password><w:Nonce/></s:Body>', '<?xml version="1.0"?>\n<s:Body><w:Password Type="text">[redacted 7 chars]</w:Password><w:Nonce/></s:Body>'],
+    ['<a><auth><token>x</token><auth>y</auth>z</auth><b>keep</b></a>', '<a><auth>[redacted 31 chars]</auth><b>keep</b></a>'],
+    ['<a><token/><password></password><b>keep</b><secret>dum', '<a><token/><password></password><b>keep</b><secret>[redacted 3 chars]'],
+    [`<user name="bob" password="dummy-1" api-key = 'k' id="1"/>`, '<user name="bob" password="[redacted 7 chars]" api-key = "[redacted 1 chars]" id="1"/>'],
+    ['<user id="1" password="dum', '<user id="1" password="[redacted 3 chars]"'],
+  ]) {
+    assert.equal(redactBody(body, xml), out);
+    assert.equal(redactBody(body), out, 'also without a content type');
+  }
+  const page = '<!DOCTYPE html><auth-panel>Sign in</auth-panel>';
+  assert.equal(redactBody(page, 'text/html'), page);
+  assert.equal(redactBody(page), page);
+});
+
+test('redact: name=value pairs in plain text', () => {
+  const plain = 'text/plain;charset=UTF-8';
+  assert.equal(redactBody('user=bob&password=dummy one&page=2', plain), 'user=bob&password=[redacted 9 chars]&page=2');
+  assert.equal(redactBody('user=bob&password=dummy one'), 'user=bob&password=[redacted 9 chars]');
+  assert.equal(redactBody('# settings\r\nAPI_KEY=dummy one\r\nMODE=a b\r\n', plain), '# settings\r\nAPI_KEY=[redacted 9 chars]\r\nMODE=a b\r\n');
+  assert.equal(redactBody('The token = sign is here, a=b too', plain), 'The token = sign is here, a=b too');
+  const script = '\ntoken=read()\n';
+  assert.equal(redactBody(script, 'text/javascript'), script);
+});
+
+test('redact: a long body takes no long time, whatever is in it', () => {
+  const at = Date.now();
+  for (const s of [`${'a=x&'.repeat(5000)} `, '"'.repeat(500_000), '"a":'.repeat(100_000), '{"token":['.repeat(50_000), `{"token":"${'\\n'.repeat(2_000_000)}`, `--x\n${'name="a"\n'.repeat(50_000)}`,
+    `<${'a'.repeat(500_000)}`, `<doc><file>${'0a1b2c3d'.repeat(3_000_000)}</file></doc>`, '<token>'.repeat(100_000), '<a '.repeat(200_000), `<a ${' '.repeat(500_000)}`, `<a ${'b="'.repeat(200_000)}`, `<a ${"b='".repeat(200_001)}`, `a=${' b'.repeat(200_000)}${'&a'.repeat(200_000)}`]) redactBody(s);
+  assert.ok(Date.now() - at < 5000, `${Date.now() - at} ms`);
+});
+
+test('a request detail is masked before its bodies are cut', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { Engine } = await import('../../mcp/engine.ts');
+  const body = JSON.stringify({ access_token: SECRET, user: { password: SECRET }, rows: 'r'.repeat(120_000) });
+  const client: any = Object.assign(new EventEmitter(), {
+    agentKey: 'me',
+    request: async (_op: string, args: any) => (args.method === 'Network.getResponseBody' ? { body, base64Encoded: false } : args.method === 'Network.getRequestPostData' ? { postData: body } : { frameTree: { frame: { id: 'F' } }, result: {} }),
+  });
+  const engine = new Engine(client);
+  const event = (method: string, params: unknown) => client.emit('event', { type: 'cdp', tabId: 1, method, params });
+  client.emit('event', { type: 'control', space: { spaceId: 7, control: 'AGENT_CONTROL', owner: 'me', tabs: [{ tabId: 1 }] } });
+  event('Network.requestWillBeSent', { requestId: 'r', type: 'Fetch', request: { url: 'https://a.test/api', method: 'POST', headers: {}, hasPostData: true } });
+  event('Network.loadingFinished', { requestId: 'r' });
+  const d = await engine.networkDetail(1, 'r');
+  assert.ok(!JSON.stringify(d).includes(SECRET), JSON.stringify(d).slice(0, 300));
+  assert.match(d.responseBody!, /^\{"access_token":"\[redacted/);
+  assert.deepEqual([d.postData!.length, d.responseBody!.length, d.responseBodyTruncated], [20_000, 100_000, true]);
+});

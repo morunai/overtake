@@ -340,3 +340,25 @@ test('a report counts as unsaved until an export has written it, and again after
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('text from the page adds no Markdown to the report', () => {
+  const image = '![x](https://other.test/p.png)';
+  const step = { n: 1, title: 'Buy', notes: [], startedAt: 0, endedAt: 1, others: {} };
+  const r = {
+    tabId: 1, title: 'T', auto: { url: `https://shop.test/${image}`, date: 'now', agent: 'A' }, preconditions: [], startedAt: 0, notes: new Map(), rows: new Map(), details: new Map(),
+    steps: [{
+      ...step,
+      actions: [act({ kind: 'click', desc: `button "Buy ${image} @someone #12 <img src=x> _now_ __all__"` }), act({ kind: 'navigate', url: `https://shop.test/${image}` })],
+      requests: [{ requestId: 'a', method: 'POST', url: `https://shop.test/a|${image}|`, status: 500, startedAt: 0 }, { requestId: 'b', method: 'POST', url: 'https://shop.test/b', status: 302, redirectedTo: `https://shop.test/${image}`, startedAt: 0 }],
+    }],
+  } as unknown as Report;
+  r.details.set('a', { requestHeaders: {}, statusText: image, location: `https://shop.test/${image}`, responseBody: `one\n\`\`\`\`\`\n${image}`, curl: 'curl' });
+  const md = renderMarkdown(r, new Map());
+  assert.match(md, /``````\none\n`````\n!\[x\]\(https:\/\/other\.test\/p\.png\)\n``````\n/, 'the block ends after the body');
+  const text = md.replace(/^(`{3,})[^]*?^\1$/gm, '').replace(/`[^`\n]*`/g, '');
+  assert.doesNotMatch(text, /(?<!\\)[[<]|(?<![\\\w])[@#](?=\w)/, text);
+  assert.match(text, /- Click the "Buy \\!\\\[x\\\]\(https:\/\/other\.test\/p\.png\) @\u200bsomeone #\u200b12 \\<img src=x\\> \\_now\\_ \\_\\_all\\_\\_" button/);
+  assert.match(text, /- Open https:\/\/shop\.test\/%21%5Bx%5D%28https:\/\/other\.test\/p\.png%29\n/);
+  // A cell of a table ends at a bar, also inside a code span.
+  assert.match(md, /\| `POST \/a\\\|!\[x\]\(https:\/\/other\.test\/p\.png\)\\\|` \| 500 \|/);
+});

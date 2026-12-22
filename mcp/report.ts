@@ -113,9 +113,10 @@ const NOISE_TYPES = new Set(['Ping', 'CSPViolationReport', 'Preflight']);
 const PAGE_TYPES = new Set(['Document', 'XHR', 'Fetch']);
 
 /** Requests worth a row: pages, XHR and fetch, anything that writes, and anything that failed.
- *  Images, scripts, styles, fonts and beacons are only counted. */
-export function isRelevant(e: { type?: string; method: string; status?: number; failed?: string; url: string }): boolean {
-  if (/^(data|blob):/.test(e.url)) return false;
+ *  Images, scripts, styles, fonts and beacons are only counted. What the page did while the person
+ *  had it is not part of the agent's steps. */
+export function isRelevant(e: { type?: string; method: string; status?: number; failed?: string; url: string; byPerson?: boolean }): boolean {
+  if (e.byPerson || /^(data|blob):/.test(e.url)) return false;
   if (e.failed || (e.status ?? 0) >= 400) return true;
   if (NOISE_TYPES.has(e.type || '') || e.method === 'OPTIONS') return false;
   return PAGE_TYPES.has(e.type || '') || e.method !== 'GET';
@@ -179,7 +180,7 @@ export function describeAction(e: ActionEvent): string {
       return e.submit ? `${what} and press Enter` : what;
     }
     case 'select': return `Choose ${(e.values ?? []).map((v) => `"${v}"`).join(', ')} in ${target(e.desc)}`;
-    case 'press': return `Press ${e.keys}${e.count && e.count > 1 ? ` ${e.count} times` : ''}`;
+    case 'press': return e.secret ? 'Press a key (value hidden)' : `Press ${e.keys}${e.count && e.count > 1 ? ` ${e.count} times` : ''}`;
     case 'hover': return `Hover over ${target(e.desc)}`;
     case 'scroll': return `Scroll ${e.desc || 'down'}`;
     case 'drag': return `Drag ${target(e.desc)} onto ${target(e.to)}`;
@@ -191,15 +192,30 @@ export function describeAction(e: ActionEvent): string {
 
 /** The actions of a step as instructions: a hover right before a click on the same element
  *  is part of the click, and a run of scrolls is one scroll. */
-export function instructions(actions: ActionEvent[]): string[] {
+export function instructions(actions: ActionEvent[], say = describeAction): string[] {
   const out: string[] = [];
   actions.forEach((a, i) => {
     const next = actions[i + 1];
     if (a.kind === 'hover' && next && next.kind !== 'hover' && next.desc === a.desc) return;
     if (a.kind === 'scroll' && next?.kind === 'scroll' && next.desc === a.desc) return;
-    out.push(describeAction(a));
+    out.push(say(a));
   });
   return out;
+}
+
+/** Text from the page or its server as plain text in Markdown: no formatting, links with another
+ *  text, images or HTML, and no mention of a person or an issue (a zero-width space breaks those). */
+function plain(s: string): string {
+  return s.replace(/\s+/g, ' ').replace(/[\\`*[\]<>!~]|(?<![^\W_])_|_(?![^\W_])/g, '\\$&').replace(/(?<!\w)(?:@(?=\w)|#(?=\d))/g, '$&\u200b');
+}
+
+/** A URL in Markdown text: it still works, but holds nothing that formats. */
+function plainUrl(url: string): string {
+  return url.replace(/[ \t\r\n\\`*[\]<>()!|]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+}
+
+function plainAction(e: ActionEvent): string {
+  return e.kind === 'navigate' && !e.reload ? `Open ${plainUrl(redactUrl(e.url ?? ''))}` : plain(describeAction(e));
 }
 
 const CURL_HEADERS = /^(content-type|accept|accept-language|x-requested-with|origin|referer|x-[\w-]+)$/i;
@@ -257,7 +273,8 @@ function code(s: string): string {
 }
 
 function fence(text: string, lang = ''): string {
-  const ticks = text.includes('```') ? '````' : '```';
+  // Longer than any run of backticks in the text, which could end the block.
+  const ticks = '`'.repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
   return `${ticks}${lang}\n${text}\n${ticks}`;
 }
 
@@ -323,7 +340,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>, markFiles 
     r.environment || '', r.auto.browser || '', r.auto.viewport || '', r.auto.date,
   ].filter(Boolean);
   L.push(meta.join(' · '));
-  if (base) L.push('', `Start page: ${redactUrl(base)}`);
+  if (base) L.push('', `Start page: ${plainUrl(redactUrl(base))}`);
   if (r.preconditions.length) L.push('', '## Before you start', '', ...r.preconditions.map((p) => `- ${p}`));
   if (r.expected) L.push('', '## Expected', '', r.expected);
   if (r.actual) L.push('', '## Actual', '', r.actual);
@@ -332,7 +349,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>, markFiles 
   for (const s of r.steps) {
     L.push('', `### ${s.n}. ${s.title}`);
     const blocks: string[] = [];
-    const how = s.how ? [s.how] : instructions(s.actions).map((h) => `- ${h}`);
+    const how = s.how ? [s.how] : instructions(s.actions, plainAction).map((h) => `- ${h}`);
     if (how.length) blocks.push(how.join('\n'));
     if (s.expect) blocks.push(`Expect: ${s.expect}`);
     const marks = [...(s.marks ?? [])];
@@ -347,7 +364,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>, markFiles 
     if (s.requests.length) {
       blocks.push(['| Request | Status | Time | What it does |', '|---|---|---|---|', ...foldRepeats(s.requests, (q) => r.notes.has(q.requestId)).map(({ row: q, repeats }) => {
         const purpose = purposeOf(q) ?? '';
-        return `| ${code(`${q.method} ${shortUrl(q.url, base)}`)}${repeats > 1 ? ` ×${repeats}` : ''} | ${cell(statusText(q, base))} | ${duration(q.ms)} | ${cell(purpose)} |`;
+        return `| ${cell(code(`${q.method} ${shortUrl(q.url, base)}`))}${repeats > 1 ? ` ×${repeats}` : ''} | ${cell(plain(statusText(q, base)))} | ${duration(q.ms)} | ${cell(purpose)} |`;
       })].join('\n'));
     }
     const others = othersLine(s.others);
@@ -363,7 +380,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>, markFiles 
     const n = r.notes.get(id);
     const d = r.details.get(id);
     const at = stepOf(r, id);
-    L.push('', `### ${code(`${q.method} ${shortUrl(q.url, base)}`)} → ${statusText(q, base)}${at ? ` (step ${at})` : ''}`);
+    L.push('', `### ${code(`${q.method} ${shortUrl(q.url, base)}`)} → ${plain(statusText(q, base))}${at ? ` (step ${at})` : ''}`);
     if (n?.purpose) L.push('', `What it does: ${n.purpose}`);
     if (n?.note) L.push('', n.note);
     if (n?.fields?.length) {
@@ -372,7 +389,7 @@ export function renderMarkdown(r: Report, shots: Map<number, string>, markFiles 
     }
     if (d) {
       if (d.postData) L.push('', 'Request body:', '', fence(d.postData));
-      const resp = [q.status !== undefined ? `${q.status}${d.statusText ? ` ${d.statusText}` : ''}` : statusText(q, base), d.location ? `Location: ${d.location}` : ''].filter(Boolean).join(' · ');
+      const resp = [q.status !== undefined ? `${q.status}${d.statusText ? ` ${plain(d.statusText)}` : ''}` : plain(statusText(q, base)), d.location ? `Location: ${plainUrl(d.location)}` : ''].filter(Boolean).join(' · ');
       L.push('', `Response: ${resp}`);
       if (d.responseBody) L.push('', fence(d.responseBody, /^\s*[[{]/.test(d.responseBody) ? 'json' : ''));
       else if (d.bodyNote) L.push('', `_${d.bodyNote}_`);
@@ -582,7 +599,7 @@ export class Reports {
     s.others = {};
     for (const e of entries.filter((e) => e.startedAt >= s.startedAt && e.startedAt <= (s.endedAt ?? Date.now()))) {
       if (isRelevant(e) || r.notes.has(e.requestId)) s.requests.push(rowOf(e));
-      else if (!/^(data|blob):/.test(e.url)) s.others[e.type || 'Other'] = (s.others[e.type || 'Other'] ?? 0) + 1;
+      else if (!e.byPerson && !/^(data|blob):/.test(e.url)) s.others[e.type || 'Other'] = (s.others[e.type || 'Other'] ?? 0) + 1;
     }
   }
 

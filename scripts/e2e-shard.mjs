@@ -40,6 +40,7 @@ export const WEIGHTS = {
   'overview.test.ts': 15,
   'panel.test.ts': 12,
   'preview-capture.test.ts': 38,
+  'record-control.test.ts': 20,
   'record-start-restart.test.ts': 9,
   'record.test.ts': 25,
   'release-smoke.test.ts': 53,

@@ -302,7 +302,8 @@ The report keeps facts and claims apart. Requests, statuses, timings and screens
 Overtake's capture; the agent refers to requests by id and never types them. The step text, API
 notes, expected values and the likely cause are labelled as the agent's, and the cause is shown
 as a hypothesis for a developer to confirm. Each key request comes with its body and a cURL
-command, with a placeholder for the developer's own session cookies. Credentials are masked as
+command, with a placeholder for the developer's own session cookies. Requests made while you had
+control are left out, unless the agent notes one by its id. Credentials are masked as
 in `browser_network`, and long token-like values in compared fields are shortened. Page content
 in screenshots is not masked, so use a test account when the report will be shared.
 
@@ -315,6 +316,10 @@ To show the bug instead of describing it, the agent records the page with `brows
   (the input shield still works). Move your mouse over the page to show the dock for a moment,
   with a REC mark; the toolbar icon shows REC too. When the agent hands off to you, the dock
   shows as usual.
+- **Not while you have the page.** After a hand-off or when you take over, no frames are kept
+  until the agent gets control back; the recording then goes on. Stop, a release, another agent or
+  a lost connection ends it for good, with what it had so far. Each recorded tab has its own REC
+  mark, and a tab without one is not recorded.
 - **Two modes.** `live: true` (the default) keeps the agent's real cursor in the recording, without
   its label. `live: false` hides the cursor too and draws one, with click rings, from the
   recorded actions at export.
@@ -339,9 +344,10 @@ To show the bug instead of describing it, the agent records the page with `brows
   `FFMPEG_MISSING` and asks you first. Video frames are rendered by the same player in a headless
   Chrome with a temporary profile.
 
-Recordings are kept for 7 days in `~/.overtake/recordings/` (owner-only files) and stop by
-themselves after 5 minutes (up to 15) or 400 MB. As with screenshots, page content in the frames
-is not masked.
+Recordings are kept for 7 days in `~/.overtake/recordings/` (owner-only files; older ones are
+deleted when the agent's server starts and with each new recording) and stop by themselves after
+5 minutes (up to 15) or 400 MB. As with screenshots, page content in the frames is not masked.
+What the agent types or presses into a password or code field is listed without its value.
 
 ### Side panel
 
@@ -453,7 +459,12 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   when a tab starts a trace, so a wider trace could hold other tabs' addresses.
 - **Secrets masked in network results.** `browser_network`, `browser_events` and raw
   `browser_cdp` results mask auth headers, cookie values, and token, password and API-key
-  fields in URLs and bodies before they reach the agent.
+  fields in URLs and bodies before they reach the agent. In bodies it knows JSON (also cut, or
+  inside other text), form data, XML, and `name=value` lines of plain text. This goes by the names
+  of the fields: a secret under another name or in another format is not recognized.
+- **Network and console go on while you have control.** `browser_network` and `browser_console`
+  also hold what the page did in that time, so the agent can see how a sign-in ended. Those
+  requests are masked like all others and marked `whileUserHadControl`.
 - **`browser_evaluate` is not filtered.** It runs JavaScript with the page's own access, so it
   can read anything the page can (including non-HttpOnly cookies and local storage). Output
   filtering cannot make that safe; use the isolated profile for sites you do not trust.

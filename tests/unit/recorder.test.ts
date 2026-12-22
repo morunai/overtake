@@ -823,3 +823,113 @@ for (const [name, scroll, later, recorded] of [
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 }
+
+/** A recorder on a fake engine: tab 1 in a Space of this agent, whose control the test sets. */
+async function recorderFor() {
+  const { Recorder } = await import('../../mcp/recorder.ts');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  let listener: (e: any) => void = () => {};
+  let onFrame: (f: any) => void = () => {};
+  const calls: string[] = [];
+  const engine: any = {
+    client: { agentKey: 'me' }, wantsActionNames: () => false, onAction: () => {}, onFrame: (fn: typeof onFrame) => { onFrame = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600 } }), pictureNow: async () => {}, startScreencast: async () => {}, stopScreencast: async () => { calls.push('stop'); },
+    recordState: async (_tabId: number, mode: unknown) => { calls.push(`state ${mode}`); }, panelData: async () => { calls.push('panel'); }, cdp: async () => { calls.push('cdp'); return null; },
+    overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'record-control-'));
+  const recorder = new Recorder(engine, { timeline: () => null } as any, () => 'test', dir);
+  const { recording } = await recorder.start(1);
+  calls.length = 0;
+  return {
+    recorder, engine, dir, calls,
+    control: (state: string, owner: string | null = 'me') => listener({ type: 'control', space: { spaceId: 7, control: state, owner, tabs: [{ tabId: 1 }] } }),
+    frame: (word: string) => onFrame({ tabId: 1, data: Buffer.from(word).toString('base64'), receivedAt: Date.now(), metadata: { deviceWidth: 800, deviceHeight: 600 } }),
+    async shown() {
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      return { by: tl.stoppedBy, frames: await Promise.all(tl.frames.map((f: any) => readFile(join(dir, recording, f.file), 'utf8'))) };
+    },
+    end: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+test('frames of the time the person has the page are dropped, the ones still held too', async () => {
+  const p = await recorderFor();
+  try {
+    p.frame('agent 1');
+    p.frame('held'); // too soon after the first: waits for its turn
+    p.control('USER_CONTROL');
+    p.frame('person');
+    await wait(150);
+    p.control('AGENT_CONTROL');
+    p.frame('agent 2');
+    await p.recorder.stop(1);
+    assert.deepEqual(await p.shown(), { by: 'the agent', frames: ['agent 1', 'agent 2'] });
+  } finally { await p.end(); }
+});
+
+for (const [name, state, owner, by] of [['a stop', 'STOPPED', null, 'the user'], ['a release', 'USER_CONTROL', null, 'the release of the Space'], ['another agent', 'AGENT_CONTROL', 'other', 'the release of the Space']] as const) {
+  test(`${name} ends the recording with the frames so far, and asks nothing of the page`, async () => {
+    const p = await recorderFor();
+    try {
+      p.frame('agent');
+      p.control(state, owner);
+      p.control('AGENT_CONTROL');
+      p.frame('later');
+      assert.equal((await p.recorder.stop(1)).stoppedBy, by);
+      assert.equal(p.recorder.active(1), false);
+      assert.deepEqual(await p.shown(), { by, frames: ['agent'] });
+      assert.deepEqual(p.calls, []);
+    } finally { await p.end(); }
+  });
+}
+
+test('a stop during a pause does not wait for a command that waits for its end', async () => {
+  const p = await recorderFor();
+  try {
+    p.control('AGENT_PAUSED');
+    p.engine.cdp = p.engine.stopScreencast = () => new Promise(() => {});
+    const done = await Promise.race([p.recorder.stop(1), wait(1000)]);
+    assert.ok(done, 'stopped');
+    assert.equal(p.calls[0], 'state null');
+  } finally { await p.end(); }
+});
+
+test('recordings older than 7 days go, whether or not another one starts', async () => {
+  const { existsSync } = await import('node:fs');
+  const { mkdir, utimes } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const p = await recorderFor();
+  try {
+    await p.recorder.stop(1);
+    for (const [id, days] of [['20260101-000000-old0', 8], ['20260101-000000-new0', 6]] as const) {
+      await mkdir(join(p.dir, id));
+      const at = Date.now() / 1000 - days * 86_400;
+      await utimes(join(p.dir, id), at, at);
+    }
+    await p.recorder.cleanup();
+    assert.deepEqual([existsSync(join(p.dir, '20260101-000000-old0')), existsSync(join(p.dir, '20260101-000000-new0'))], [false, true]);
+  } finally { await p.end(); }
+});
+
+test('a new debugger session starts the screencast again once the agent has the page, and never after the Space was lost', async () => {
+  const p = await phone();
+  const starts = () => p.sent.filter((m) => m === 'Page.startScreencast').length;
+  p.control('USER_CONTROL');
+  p.answer.on = (m) => { if (m === 'Page.startScreencast') throw new Error('USER_IN_CONTROL'); };
+  p.event({ type: 'debugger-attached', tabId: 1 });
+  await wait(20);
+  p.answer.on = undefined;
+  p.sent.length = 0;
+  p.control('AGENT_CONTROL');
+  await wait(20);
+  assert.equal(starts(), 1);
+  p.control('STOPPED', null as any);
+  p.control('AGENT_CONTROL');
+  p.sent.length = 0;
+  p.event({ type: 'debugger-attached', tabId: 1 });
+  await wait(20);
+  assert.equal(starts(), 0);
+});
