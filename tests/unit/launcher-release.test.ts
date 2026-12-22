@@ -49,7 +49,7 @@ function newRelease(protocol: number) {
   return files;
 }
 
-interface Space { spaceId: number; owner: string | null; control: string; tabs: { tabId: number }[] }
+interface Space { spaceId: number; owner: string | null; control: string; userReason?: string; tabs: { tabId: number }[] }
 
 /** The broker of the active version, with this test as its extension. */
 class Browser {
@@ -164,14 +164,17 @@ test('a held Space keeps the session where it is, whoever controls it, until the
   const me = await s.me();
   await s.update(PROTOCOL_VERSION);
   s.confirm();
-  for (const control of ['AGENT_PAUSED', 'USER_CONTROL', 'AGENT_CONTROL']) {
-    s.browser.spaces = [{ spaceId: 1, owner: me, control, tabs: [] }];
+  // The last: the agent is back after a lost connection and has to claim it; the person took nothing.
+  for (const [control, userReason] of [['AGENT_PAUSED'], ['USER_CONTROL', 'takeover'], ['USER_CONTROL', 'handoff'], ['USER_CONTROL', 'agent-disconnected']]) {
+    s.browser.spaces = [{ spaceId: 1, owner: me, control, userReason, tabs: [] }];
     const r = await s.call('spaces_list');
     assert.equal(JSON.parse(r.text).you, me, control);
     // No advice to end the hold or to reconnect while the person has control.
-    if (control === 'AGENT_CONTROL') assert.match(r.note ?? '', /this agent holds a Space \(spaces_close or space_release ends that\)/);
-    else assert.equal(r.note, undefined, control);
+    if (userReason === 'agent-disconnected') assert.match(r.note ?? '', /this agent holds a Space \(spaces_close or space_release ends that\)/);
+    else assert.equal(r.note, undefined, `${control} ${userReason}`);
   }
+  s.browser.spaces = [{ spaceId: 1, owner: me, control: 'AGENT_CONTROL', tabs: [] }];
+  assert.equal(await s.me(), me);
   s.browser.spaces = [{ spaceId: 1, owner: 'someone_else', control: 'AGENT_CONTROL', tabs: [] }];
   assert.notEqual(await s.me(), me, 'another agent\'s Space is no reason');
 });

@@ -1481,12 +1481,12 @@ export class Engine {
 
   /** Whether this agent holds a Space ('held', or 'human' when the person has one of them now: a
    *  hand-off, a take-over, a pause), or held one before the connection was lost and may still get
-   *  it back ('kept'). Asks the extension; rejects if it
-   *  does not answer. */
+   *  it back ('kept'). One it only has to claim again after a lost connection is 'held'. Asks the
+   *  extension; rejects if it does not answer. */
   async holdsSpace(timeoutMs: number): Promise<'held' | 'human' | 'kept' | null> {
     const { spaces, reclaimable } = await this.client.request<{ spaces: SpaceSummary[]; reclaimable?: number[] }>('spaces.list', {}, timeoutMs);
     const mine = spaces.filter((s) => s.owner === this.client.agentKey);
-    if (mine.length) return mine.some((s) => s.control !== 'AGENT_CONTROL') ? 'human' : 'held';
+    if (mine.length) return mine.some((s) => s.control === 'AGENT_PAUSED' || s.userReason === 'takeover' || s.userReason === 'handoff') ? 'human' : 'held';
     // The extension knows what became of them, also while this process was not connected. An
     // older one does not say: then only an owner or a close that was seen settles it.
     if (Array.isArray(reclaimable)) this.#heldBefore = new Set(reclaimable);
@@ -4272,12 +4272,20 @@ export class Engine {
     if (!p) return { paused: false };
     const frames = p.callFrames.slice(0, 6).map((f) => ({ function: f.functionName || '<anonymous>', url: f.url, line: f.location.lineNumber + 1, column: f.location.columnNumber + 1 }));
     let locals: Record<string, unknown> = {};
+    const state = { paused: true, reason: p.reason, hitBreakpoints: p.hitBreakpoints, callFrames: frames };
     const local = p.callFrames[0]?.scopeChain.find((s) => s.type === 'local');
     if (local?.object.objectId) {
-      const props = await this.cdp<{ result: { name: string; value?: { value?: unknown; description?: string; type: string } }[] }>(t.tabId, 'Runtime.getProperties', { objectId: local.object.objectId, ownProperties: true }).catch(() => ({ result: [] }));
+      // The read would wait for Resume. What is known is answered now, and that the locals are not in it.
+      if (this.isPaused(this.#tabSpace.get(t.tabId) ?? -1)) return { ...state, note: 'The human paused the agent, so the locals were not read. Ask for the state again after Resume.' };
+      let held: string | undefined;
+      const props = await this.cdp<{ result: { name: string; value?: { value?: unknown; description?: string; type: string } }[] }>(t.tabId, 'Runtime.getProperties', { objectId: local.object.objectId, ownProperties: true }).catch((e) => {
+        if (e instanceof OvertakeError && HARD_STOP.has(e.code)) held = e.message;
+        return { result: [] };
+      });
+      if (held) return { ...state, note: `The locals were not read: ${held}` };
       locals = Object.fromEntries(props.result.slice(0, 30).map((pr) => [pr.name, pr.value ? pr.value.value ?? pr.value.description ?? pr.value.type : undefined]));
     }
-    return { paused: true, reason: p.reason, hitBreakpoints: p.hitBreakpoints, callFrames: frames, locals };
+    return { ...state, locals };
   }
 
   // -------------------------------------------------------------------------
