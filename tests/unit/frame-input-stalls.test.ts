@@ -67,13 +67,13 @@ for (const what of ['Page.getFrameTree', '__overtakeInputFrameOwner', 'DOM.descr
   });
 }
 
-test('a lookup that is never answered fails the step after about 3 s, says which, and asks for no permit in the frame', async (t) => {
-  const { input, messages } = routing(t, { what: 'document-id', ms: 1e9 });
+for (const [what, name] of [['Page.getFrameTree', 'top frame'], ['__overtakeInputFrameOwner', 'frame owner'], ['DOM.describeNode', 'frame ID'], ['document-id', 'document ID']]) test(`a lookup that is never answered fails the step after about 3 s, says which, and asks for no permit in the frame (${name})`, async (t) => {
+  const { input, messages } = routing(t, { what, ms: 1e9 });
   const started = Date.now();
   let error: unknown;
   void input.arm(POINT, PRESS, { deadline: Date.now() + 45_000 }).catch((e) => { error = e; });
   for (let i = 0; i < 12 && !error; i++) await advance(t, 400);
-  assert.match(String(error), /Could not acknowledge input.*no answer to Runtime\.evaluate in time/);
+  assert.match(String(error), new RegExp(`Could not acknowledge input.*Chrome did not tell the ${name} in time`));
   assert.ok(Date.now() - started >= 3000 && Date.now() - started <= 3400, `gave up after ${Date.now() - started} ms`);
   assert.deepEqual(messages.filter((m) => m.documentId), []);
 });

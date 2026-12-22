@@ -68,7 +68,7 @@ export class FrameInput {
    *  that would no longer admit it. */
   assertLive(): void {
     for (const p of [this.#pending, this.#dragStart]) {
-      if (p && p.until - Date.now() < DISPATCH_MARGIN_MS) throw unavailable();
+      if (p && p.until - Date.now() < DISPATCH_MARGIN_MS) throw unavailable('its permit ran out before Chrome opened the input gate');
     }
   }
 
@@ -78,7 +78,7 @@ export class FrameInput {
   async #revokeNow(armed: Armed): Promise<void> {
     const reply = await askFrame<string>(this.#tabId, armed.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId });
     // A click report also confirms the revocation.
-    if (reply !== 'ack' && reply !== 'click-lost' && reply !== 'click-unclear') throw unavailable();
+    if (reply !== 'ack' && reply !== 'click-lost' && reply !== 'click-unclear') throw unavailable('a parent document did not take back its permit');
     this.#armed.delete(targetKey(armed.target));
   }
 
@@ -147,10 +147,10 @@ export class FrameInput {
 
   /** One of the reads that find the way into a child frame. They change nothing in the page, and
    *  Chrome can stall for over a second here as anywhere (see ACK_WAIT_MS), so each may take until
-   *  `end`, which all lookups for one frame share. */
-  async #lookup<T = unknown>(end: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+   *  `end`, which all lookups for one frame share. `what` names the read in the error. */
+  async #lookup<T = unknown>(end: number, what: string, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
     const result = await withFrameTimeout(this.#debugger.send<T>(this.#tabId, method, params, sessionId), Math.max(0, end - Date.now()));
-    if (result === undefined) throw unavailable(`no answer to ${method} in time`);
+    if (result === undefined) throw unavailable(`Chrome did not tell the ${what} in time`);
     return result;
   }
 
@@ -162,16 +162,16 @@ export class FrameInput {
     };
     const known = find();
     if (known) return known;
-    await withFrameTimeout(this.#debugger.send(this.#tabId, 'Runtime.enable', {}, session()), Math.max(0, end - Date.now()));
+    const enabled = await withFrameTimeout(this.#debugger.send(this.#tabId, 'Runtime.enable', {}, session()).then(() => true), Math.max(0, end - Date.now()));
     const discovered = find();
-    if (!discovered) throw unavailable('its extension context was not found');
+    if (!discovered) throw unavailable(enabled ? 'its extension context was not found' : 'Chrome did not tell the extension contexts in time');
     return discovered;
   }
 
   async #child(end: number, ownerKey: string, parent?: OverlayContext): Promise<OverlayContext> {
     if (!parent) {
       if (!this.#topFrameId) {
-        const { frameTree } = await this.#lookup<{ frameTree: { frame: { id: string } } }>(end, 'Page.getFrameTree');
+        const { frameTree } = await this.#lookup<{ frameTree: { frame: { id: string } } }>(end, 'top frame', 'Page.getFrameTree');
         this.#topFrameId = frameTree.frame.id;
       }
       parent = await this.#context(end, this.#topFrameId);
@@ -179,14 +179,14 @@ export class FrameInput {
     const cacheKey = `${parent.uniqueId}:${ownerKey}`;
     let frameId = this.#owners.get(cacheKey);
     if (!frameId) {
-      const { result } = await this.#lookup<{ result: { objectId?: string } }>(end, 'Runtime.evaluate', {
+      const { result } = await this.#lookup<{ result: { objectId?: string } }>(end, 'frame owner', 'Runtime.evaluate', {
         uniqueContextId: parent.uniqueId, expression: `globalThis.__overtakeInputFrameOwner(${JSON.stringify(ownerKey)})`,
       }, parent.sessionId);
-      if (!result.objectId) throw unavailable();
+      if (!result.objectId) throw unavailable('its frame element is gone');
       try {
-        const { node } = await this.#lookup<{ node: { frameId?: string } }>(end, 'DOM.describeNode', { objectId: result.objectId }, parent.sessionId);
+        const { node } = await this.#lookup<{ node: { frameId?: string } }>(end, 'frame ID', 'DOM.describeNode', { objectId: result.objectId }, parent.sessionId);
         frameId = node.frameId;
-        if (!frameId) throw unavailable();
+        if (!frameId) throw unavailable('its frame element holds no frame');
         this.#owners.set(cacheKey, frameId);
       } finally {
         void this.#debugger.send(this.#tabId, 'Runtime.releaseObject', { objectId: result.objectId }, parent.sessionId).catch(() => {});
@@ -200,12 +200,12 @@ export class FrameInput {
     // for this execution context, so a navigation gets a fresh document target.
     let documentId = this.#documents.get(context.uniqueId);
     if (!documentId) {
-      const { result } = await this.#lookup<{ result: { value?: string } }>(end, 'Runtime.evaluate', {
+      const { result } = await this.#lookup<{ result: { value?: string } }>(end, 'document ID', 'Runtime.evaluate', {
         uniqueContextId: context.uniqueId, expression: "chrome.runtime.sendMessage({ type: 'overtake:document-id' })",
         awaitPromise: true, returnByValue: true,
       }, context.sessionId);
       documentId = result.value;
-      if (!documentId) throw unavailable();
+      if (!documentId) throw unavailable('it has no document ID');
       this.#documents.set(context.uniqueId, documentId);
     }
     return { documentId };
@@ -272,7 +272,7 @@ export class FrameInput {
     const { reply, armed } = await this.#askRoute(source.target, (until) => ({
       type: 'overtake:route-input', location: { focus: true }, captured: true, permit: { types: ['dragstart'] }, burstId: this.#burstId, until,
     }), deadline, check, destinationUntil - DISPATCH_MARGIN_MS);
-    if (reply !== 'ack') throw unavailable();
+    if (reply !== 'ack') throw unavailable('the document of the press did not answer for the drag');
     this.#dragStart = armed;
   }
 
@@ -286,7 +286,7 @@ export class FrameInput {
     let end = lookupEnd();
     if (sessionId) {
       const child = this.#debugger.childSessions(this.#tabId).find((c) => c.sessionId === sessionId && c.type === 'iframe');
-      if (!child) throw unavailable();
+      if (!child) throw unavailable('its frame session is gone');
       context = await this.#context(end, child.targetId, sessionId);
     }
     let rearmed = false;
@@ -301,7 +301,7 @@ export class FrameInput {
         dispatch = { sessionId: context.sessionId, point: location.points[0] };
       }
       if (captured && depth === captured.owners.length && 'documentId' in captured.target &&
-          (!('documentId' in target) || target.documentId !== captured.target.documentId)) throw unavailable();
+          (!('documentId' in target) || target.documentId !== captured.target.documentId)) throw unavailable('the document of the press was replaced');
       const { reply, armed } = await this.#askRoute<RouteReply>(target, (until) => ({
         type: 'overtake:route-input', location, root: depth === 0, permit, burstId: this.#burstId, until,
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
@@ -316,7 +316,7 @@ export class FrameInput {
           depth--;
           continue;
         }
-        throw unavailable();
+        throw unavailable(reply ? 'it refused the step' : armed.late ? 'no answer in time' : 'no answer');
       }
       // A late request may have installed a permit here before this one routed on: revoke it now,
       // while native input is still ignored, not only when the step ends.
@@ -326,7 +326,7 @@ export class FrameInput {
       context = await this.#child(end, reply.ownerKey, context);
       location = reply.location;
     }
-    throw unavailable();
+    throw unavailable('too many nested frames');
   }
 
   /** A long CDP gesture retains its original scope, renewing only while it is still live. */
