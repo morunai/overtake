@@ -206,12 +206,40 @@ function redactMultipart(body: string): string {
   }).join(separator);
 }
 
+/** Masks XML text: the attributes with a sensitive name, and all that is in an element with one, up
+ *  to the end of the text when it is cut. A namespace prefix is not part of the name. */
+function redactXml(text: string): string {
+  const sensitive = (name: string) => isSensitiveName(name.slice(name.indexOf(':') + 1));
+  const xml = text.replace(/([\w:.-]{1,200})(\s{0,20}=\s{0,20})("[^"]*(?:"|$)|'[^']*(?:'|$))/g, (all, name: string, eq: string, value: string) =>
+    (sensitive(name) ? `${name}${eq}"${mask(value.replace(/^["']|["']$/g, ''))}"` : all));
+  let out = '', from = 0, inside = '', depth = 0;
+  for (const m of xml.matchAll(/<(\/?)([\w:.-]{1,200})(?:\s[^<>]*|\/)?>/g)) {
+    const [tag, close, name] = m;
+    if (inside ? name !== inside : close || !sensitive(name)) continue;
+    if (!close && tag.endsWith('/>')) continue;
+    if (!inside) {
+      out += xml.slice(from, from = m.index + tag.length);
+      inside = name;
+    }
+    depth += close ? -1 : 1;
+    if (depth) continue;
+    out += m.index > from ? mask(xml.slice(from, m.index)) : '';
+    from = m.index;
+    inside = '';
+  }
+  return out + (inside && from < xml.length ? mask(xml.slice(from)) : xml.slice(from));
+}
+
+/** Masks "name=value" pairs in plain text, each up to the next "&" or the end of the line. */
+const redactPairs = (text: string) => text.replace(/(^|[&\r\n])([\w.%[\]-]{1,200})=([^&\r\n]+)/g, (all, before: string, name: string, value: string) =>
+  (isSensitiveName(name) ? `${before}${name}=${mask(value)}` : all));
+
 /**
- * Masks sensitive fields in a request or response body: JSON (whole, cut, or inside other text)
- * and form data (URL-encoded or multipart); the rest is returned unchanged. Mask a body before
- * cutting it.
+ * Masks sensitive fields in a request or response body: JSON (whole, cut, or inside other text),
+ * form data (URL-encoded, multipart or plain name=value text) and XML; the rest is returned
+ * unchanged. Mask a body before cutting it.
  */
-export function redactBody(body: string | undefined, contentType?: string): string | undefined {
+export function redactBody(body: string | undefined, contentType = ''): string | undefined {
   if (!body) return body;
   const t = body.trimStart();
   if (t.startsWith('{') || t.startsWith('[')) {
@@ -221,9 +249,13 @@ export function redactBody(body: string | undefined, contentType?: string): stri
       return redactJsonText(body);
     }
   }
-  const looksForm = /x-www-form-urlencoded/i.test(contentType ?? '') || /^[\w.%[\]-]+=\S*$/.test(body);
+  const looksForm = /x-www-form-urlencoded/i.test(contentType) || /^[\w.%[\]-]+=\S*$/.test(body);
   if (looksForm) return redactUrl(`?${body}`).slice(1);
-  return redactJsonText(t.startsWith('--') ? redactMultipart(body) : body);
+  let text = body;
+  if (t.startsWith('--')) text = redactMultipart(body);
+  else if (t.startsWith('<') && !/html/i.test(contentType) && !/^<(!doctype\s+)?html\b/i.test(t)) text = redactXml(body);
+  else if (/text\/plain/i.test(contentType) || !contentType && /^[\w.%[\]-]+=/.test(body)) text = redactPairs(body);
+  return redactJsonText(text);
 }
 
 const headerValue = (headers: unknown, name: string): string | undefined => {

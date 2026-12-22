@@ -4,6 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { BrokerClient } from '../../mcp/broker-client.ts';
 import { Harness, SITE, sleep, type Agent } from './harness.ts';
 
 const h = new Harness();
@@ -72,6 +73,42 @@ test('nothing the person does with the page is in a recording or a report, and b
     assert.ok(text.includes('by=agent') && !text.includes('by=person'), file);
   }
   await A.call('spaces_close', { spaceId });
+});
+
+// The test above holds for the recorder of this server too. An older one keeps what it is sent.
+test('no frame leaves the browser while the person has the page', async () => {
+  const client = new BrokerClient({ agentName: 'raw frames', socketPath: join(h.home, 'run', 'broker.sock'), token: readFileSync(join(h.home, 'token'), 'utf8').trim() });
+  let sent = 0;
+  client.on('event', (e) => { if (e.type === 'cdp' && e.method === 'Page.screencastFrame') sent++; });
+  try {
+    const mark = `control-${++n}`;
+    const { spaceId, tabs } = await client.request<any>('spaces.create', { name: mark, url: `${SITE}/shop?${mark}` });
+    const { tabId } = tabs[0];
+    await until('the page', () => h.humanSession(mark).then((s) => h.eval(s, '!!document.querySelector("#add")'), () => false));
+    const person = await h.humanSession(mark);
+    await client.request('cdp', { tabId, method: 'Page.enable' });
+    await client.request('record.state', { tabId, mode: 'live' });
+    await client.request('cdp', { tabId, method: 'Page.startScreencast', params: { format: 'jpeg' } });
+    await use(person, 'AGENT');
+    assert.ok(sent > 2, `${sent} frames while the agent has the page`);
+    for (const [take, give] of [
+      [() => client.request('space.handoff', { spaceId, reason: 'Sign in' }), () => client.request('space.resume', { spaceId })],
+      [() => h.humanAction(ext, 'takeover', spaceId), () => h.humanAction(ext, 'giveback', spaceId)],
+    ]) {
+      await take();
+      await client.request('spaces.list'); // behind the frames sent before
+      sent = 0;
+      await use(person, 'PERSON');
+      await client.request('spaces.list');
+      assert.equal(sent, 0);
+      await give();
+      await use(person, 'AGENT');
+      assert.ok(sent > 2, `${sent} frames after the agent got the page back`);
+    }
+    await client.request('spaces.close', { spaceId });
+  } finally {
+    client.close();
+  }
 });
 
 for (const [name, end, by] of [
@@ -162,11 +199,20 @@ test('a recording stopped during a pause ends at once', async () => {
 test('a screenshot that ends while the person has the page is not handed out', async () => {
   const { spaceId, tabId, person } = await open();
   await h.eval(person, `document.body.insertAdjacentHTML('beforeend', '<div style="height:15000px;background:repeating-linear-gradient(red,blue 9px)"></div>')`);
-  // Take over while Chrome takes the picture: from a page that is asked to paint for it.
-  await h.eval(person, `addEventListener('resize', () => { const until = performance.now() + 600; while (performance.now() < until); }, { once: true })`);
+  // Chrome resizes the page to take the picture, and the page then waits for a request that is
+  // answered only once the person has the page: the take-over is always inside the capture.
+  await h.browser.send('Fetch.enable', { patterns: [{ urlPattern: '*hold-the-capture*' }] }, person);
+  await h.eval(person, `addEventListener('resize', () => { const r = new XMLHttpRequest(); r.open('GET', '/hold-the-capture', false); r.send(); }, { once: true })`);
+  let held: string | undefined;
+  const listen = (m: any) => { if (m.method === 'Fetch.requestPaused' && m.sessionId === person) held = m.params.requestId; };
+  h.browser.listeners.add(listen);
   const shot = A.callRaw('browser_screenshot', { tabId, fullPage: true });
-  await sleep(250);
-  await h.humanAction(ext, 'takeover', spaceId);
+  await until('the capture reaches the page', async () => !!held);
+  h.browser.listeners.delete(listen);
+  const taken = h.humanAction(ext, 'takeover', spaceId); // may wait for the page
+  await until('the person has the page', async () => (await A.call('spaces_list')).spaces.find((s: any) => s.spaceId === spaceId).control === 'USER_CONTROL');
+  await h.browser.send('Fetch.fulfillRequest', { requestId: held, responseCode: 200 }, person);
+  await taken;
   const r = await shot;
   assert.ok(r.isError && /^USER_IN_CONTROL/.test(r.content[0].text), JSON.stringify(r).slice(0, 300));
   await h.humanAction(ext, 'giveback', spaceId);
@@ -176,19 +222,22 @@ test('a screenshot that ends while the person has the page is not handed out', a
 
 test('keys pressed into a password or code field are hidden in a recording and a report', async () => {
   const { spaceId, tabId, person } = await open();
-  await h.eval(person, `document.body.insertAdjacentHTML('afterbegin', '<input id="pw" type="password" aria-label="Access"><input id="digit" maxlength="1" aria-label="Digit 1"><input id="first" aria-label="Name">')`);
+  await h.eval(person, `document.body.insertAdjacentHTML('afterbegin', '<input id="pw" type="password" aria-label="Access"><fieldset><input id="digit" maxlength="1" aria-label="Digit 1"><input maxlength="1"><input maxlength="1"></fieldset><form><input id="grade" maxlength="1" aria-label="Grade"></form><input id="first" aria-label="Name">')`);
   await A.call('browser_report', { tabId, action: 'start', title: 'Codes' });
   await A.call('browser_report', { tabId, action: 'step', step: 'Enter the code' });
   await A.call('browser_record', { tabId, action: 'start' });
-  for (const [target, keys] of [['#pw', 'q'], ['#pw', 'Shift+z'], ['#digit', '7'], ['#first', 'k'], ['#first', 'Enter']]) {
+  for (const [target, keys] of [['#pw', 'q'], ['#pw', 'Shift+z'], ['#digit', '7'], ['#grade', 'B'], ['#first', 'k'], ['#first', 'Enter']]) {
     await A.call('browser_click', { tabId, target });
     await A.call('browser_press', { tabId, keys });
   }
-  assert.equal(await h.eval(person, 'pw.value + digit.value + first.value'), 'qZ7k', 'the keys went in');
+  assert.equal(await h.eval(person, 'pw.value + digit.value + grade.value + first.value'), 'qZ7Bk', 'the keys went in');
+  for (const [target, text] of [['#digit', '7'], ['#grade', 'C']]) await A.call('browser_type', { tabId, target, text, clear: true });
   const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
-  const presses = JSON.parse(readFileSync(join(dir, 'timeline.json'), 'utf8')).actions.filter((a: any) => a.kind === 'press');
+  const { actions } = JSON.parse(readFileSync(join(dir, 'timeline.json'), 'utf8'));
+  assert.deepEqual(actions.filter((a: any) => a.kind === 'type').map((a: any) => [!!a.secret, a.text]), [[true, undefined], [false, 'C']]);
+  const presses = actions.filter((a: any) => a.kind === 'press');
   const hidden = 'Press a key (value hidden)';
-  assert.deepEqual(presses.map((a: any) => a.says), [hidden, hidden, hidden, 'Press k', 'Press Enter']);
+  assert.deepEqual(presses.map((a: any) => a.says), [hidden, hidden, hidden, 'Press B', 'Press k', 'Press Enter']);
   assert.ok(presses.slice(0, 3).every((a: any) => a.keys === undefined), JSON.stringify(presses));
   const { dir: report } = await A.call('browser_report', { tabId, action: 'export' });
   assert.doesNotMatch(readFileSync(join(report, 'report.md'), 'utf8'), /Press (q|7|Shift)/);

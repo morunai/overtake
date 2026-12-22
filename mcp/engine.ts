@@ -556,8 +556,11 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
       if (op === 'secret') {
         const names = ['type', 'name', 'id', 'autocomplete', 'aria-label', 'placeholder'].map((a) => e!.getAttribute(a) || '');
         names.push(...Array.from((e as HTMLInputElement).labels || [], (l) => l.textContent || ''));
-        // One character long: a box of a code that is entered digit by digit.
-        return { result: field && (e as HTMLInputElement).maxLength === 1 || names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
+        // A box of a code that is entered digit by digit: it takes one character, and a digit or
+        // there are more such boxes beside it. One alone is a grade or an initial.
+        const box = field && (e as HTMLInputElement).maxLength === 1 && ((e as HTMLElement).inputMode === 'numeric'
+          || (e.closest('form, fieldset, [role=group]') ?? e.getRootNode() as Document).querySelectorAll('input[maxlength="1"]').length >= 3);
+        return { result: box || names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
       }
       if (op === 'clear') {
         if (field) (e as HTMLInputElement).select();

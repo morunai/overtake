@@ -248,9 +248,38 @@ test('redact: multipart form fields', () => {
   assert.equal(out, `${part('user', 'moru')}${part('password', '[redacted 11 chars]')}${part('note', 'hi')}------x--\r\n`);
 });
 
+test('redact: XML, whole or cut', () => {
+  const xml = 'text/xml; charset=utf-8';
+  for (const [body, out] of [
+    ['<login><username>bob</username><password>dummy-1</password></login>', '<login><username>bob</username><password>[redacted 7 chars]</password></login>'],
+    ['<?xml version="1.0"?>\n<s:Body><w:Password Type="text">dummy-1</w:Password><w:Nonce/></s:Body>', '<?xml version="1.0"?>\n<s:Body><w:Password Type="text">[redacted 7 chars]</w:Password><w:Nonce/></s:Body>'],
+    ['<a><auth><token>x</token><auth>y</auth>z</auth><b>keep</b></a>', '<a><auth>[redacted 31 chars]</auth><b>keep</b></a>'],
+    ['<a><token/><password></password><b>keep</b><secret>dum', '<a><token/><password></password><b>keep</b><secret>[redacted 3 chars]'],
+    [`<user name="bob" password="dummy-1" api-key = 'k' id="1"/>`, '<user name="bob" password="[redacted 7 chars]" api-key = "[redacted 1 chars]" id="1"/>'],
+    ['<user id="1" password="dum', '<user id="1" password="[redacted 3 chars]"'],
+  ]) {
+    assert.equal(redactBody(body, xml), out);
+    assert.equal(redactBody(body), out, 'also without a content type');
+  }
+  const page = '<!DOCTYPE html><auth-panel>Sign in</auth-panel>';
+  assert.equal(redactBody(page, 'text/html'), page);
+  assert.equal(redactBody(page), page);
+});
+
+test('redact: name=value pairs in plain text', () => {
+  const plain = 'text/plain;charset=UTF-8';
+  assert.equal(redactBody('user=bob&password=dummy one&page=2', plain), 'user=bob&password=[redacted 9 chars]&page=2');
+  assert.equal(redactBody('user=bob&password=dummy one'), 'user=bob&password=[redacted 9 chars]');
+  assert.equal(redactBody('# settings\r\nAPI_KEY=dummy one\r\nMODE=a b\r\n', plain), '# settings\r\nAPI_KEY=[redacted 9 chars]\r\nMODE=a b\r\n');
+  assert.equal(redactBody('The token = sign is here, a=b too', plain), 'The token = sign is here, a=b too');
+  const script = '\ntoken=read()\n';
+  assert.equal(redactBody(script, 'text/javascript'), script);
+});
+
 test('redact: a long body takes no long time, whatever is in it', () => {
   const at = Date.now();
-  for (const s of [`${'a=x&'.repeat(5000)} `, '"'.repeat(500_000), '"a":'.repeat(100_000), '{"token":['.repeat(50_000), `{"token":"${'\\n'.repeat(2_000_000)}`, `--x\n${'name="a"\n'.repeat(50_000)}`]) redactBody(s);
+  for (const s of [`${'a=x&'.repeat(5000)} `, '"'.repeat(500_000), '"a":'.repeat(100_000), '{"token":['.repeat(50_000), `{"token":"${'\\n'.repeat(2_000_000)}`, `--x\n${'name="a"\n'.repeat(50_000)}`,
+    `<${'a'.repeat(500_000)}`, '<token>'.repeat(100_000), '<a '.repeat(200_000), `<a ${' '.repeat(500_000)}`, `<a ${'b="'.repeat(200_000)}`, `<a ${"b='".repeat(200_001)}`, `a=${' b'.repeat(200_000)}${'&a'.repeat(200_000)}`]) redactBody(s);
   assert.ok(Date.now() - at < 5000, `${Date.now() - at} ms`);
 });
 

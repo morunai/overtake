@@ -458,8 +458,9 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   when a tab starts a trace, so a wider trace could hold other tabs' addresses.
 - **Secrets masked in network results.** `browser_network`, `browser_events` and raw
   `browser_cdp` results mask auth headers, cookie values, and token, password and API-key
-  fields in URLs and bodies before they reach the agent, also in a body that is cut or is not
-  plain JSON. This goes by the names of the fields: a secret under another name is not recognized.
+  fields in URLs and bodies before they reach the agent. In bodies it knows JSON (also cut, or
+  inside other text), form data, XML, and `name=value` lines of plain text. This goes by the names
+  of the fields: a secret under another name or in another format is not recognized.
 - **Network and console go on while you have control.** `browser_network` and `browser_console`
   also hold what the page did in that time, so the agent can see how a sign-in ended. Those
   requests are masked like all others and marked `whileUserHadControl`.

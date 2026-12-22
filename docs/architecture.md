@@ -554,9 +554,11 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   keep what those add small, but on such versions they can still carry browser-side events.
 * Network results: `browser_network`, `browser_events` and `browser_cdp` mask credentials before returning them to the agent:
   `Authorization`, `Cookie`, `Set-Cookie` and other auth headers, plus token, password,
-  session and API-key fields in query strings and JSON, form or multipart bodies (`mcp/redact.ts`).
-  A body is masked whole and cut after that. One that does not parse as JSON (cut by Chrome, several
-  values, JSON inside a script) is masked by the quoted names in it. Fields are known by name only.
+  session and API-key fields in query strings and in JSON, form, multipart or XML bodies
+  (`mcp/redact.ts`). A body is masked whole and cut after that. One that does not parse as JSON (cut
+  by Chrome, several values, JSON inside a script) is masked by the quoted names in it, XML by its
+  element and attribute names, plain text by its `name=value` pairs. Fields are known by name only;
+  other formats, the values in an HTML form among them, are not masked.
   Requests and console lines from while the human had control are in the results by design (requests
   with `whileUserHadControl`): the agent needs them to go on after a sign-in. Reports and recordings
   leave those requests out.
