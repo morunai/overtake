@@ -1553,6 +1553,8 @@ async function stopAgent(s: Space) {
   applyControl(s, { type: 'HUMAN_STOP' });
   executorFor(s).cancelQueued(ErrorCode.STOPPED, 'The human stopped the agent.');
   s.statusText = 'Stopped';
+  // The session is what stops a navigation that begins in the same moment.
+  await new Promise((r) => setTimeout(r, SAME_MOMENT_MS));
   await detachSpaceDebuggers(s);
   pushOverlay(s);
 }
@@ -1977,6 +1979,9 @@ function isSetting(method: string, sessionId: string | undefined) {
 /** Managed tabs where a navigation that began while the agent had control, by a command, a click or
  *  script, has not come up yet. Steps inside one document and refused URLs are none. */
 const agentNavigations = new Set<number>();
+/** Tabs with a command that leaves the page in flight: Chrome reports the navigation only once the
+ *  page's beforeunload handler has answered, which a busy page does late. */
+const leavingNow = new Set<number>();
 /** A navigation this soon after the hand-over is still of what the agent did right before it. */
 const SAME_MOMENT_MS = 100;
 
@@ -1995,7 +2000,8 @@ function stopNavigation(tabId: number) {
  *  may lead to the page the human is asked to act on. */
 function freeTabs(s: Space) {
   for (const tabId of s.tabs.keys()) {
-    if (agentNavigations.delete(tabId) && humanTookPage(s)) stopNavigation(tabId);
+    // Kept at a hand-off: the human may still take the page from the agent before it comes up.
+    if (humanTookPage(s) && (agentNavigations.delete(tabId) || leavingNow.has(tabId))) stopNavigation(tabId);
     if (!dbg.isAttached(tabId)) continue;
     const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) => void dbg.sendOwn(tabId, method, params, sessionId).catch(() => {});
     send('Input.setIgnoreInputEvents', { ignore: false });
@@ -2367,7 +2373,15 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent, deadline);
         // Before the tab's own: a frame that starts meanwhile gets no patterns.
         if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
-        const result = withoutLocalTitles(method, await dbg.send(tabId, method, sent, sessionId));
+        const leaves = !sessionId && LEAVE_PAGE.has(method);
+        if (leaves) leavingNow.add(tabId);
+        const result = withoutLocalTitles(method, await dbg.send(tabId, method, sent, sessionId).finally(() => {
+          if (!leaves) return;
+          // Chrome answers a reload or a step in the history at once, whatever the page still does:
+          // such a one counts as in flight until the page answers.
+          const begun = method === 'Page.navigate' ? Promise.resolve() : dbg.sendOwn(tabId, 'Runtime.evaluate', { expression: '0' });
+          void begun.catch(() => {}).then(() => leavingNow.delete(tabId));
+        }));
         if (LEAVE_PAGE.has(method) && humanTookPage(space)) ifHumanHasPage(); // that stopped it, if it had not come up yet
         if (!sessionId && method === 'Fetch.enable') framePatterns.set(tabId, (sent as { patterns?: unknown }).patterns ?? [{ urlPattern: '*' }]);
         return result;

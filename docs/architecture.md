@@ -79,9 +79,13 @@ waiting for a burst, a capture or a detach, what gives it to them on every attac
 input on, and file chooser interception off. When the human took it (take over, stop),
 `Page.stopLoading` also goes to a tab with a navigation that began while the agent had control, by a
 command, a click or script, and has not committed yet (`webNavigation.onBeforeNavigate`; a page that
-did commit goes on loading). After a hand-off or a disconnect such a navigation goes on: it may lead
-to the page the human is asked to act on. A tab without a debugger session is not stopped, and one
-the human started from the address bar while the agent had control cannot be told apart, so it is.
+did commit goes on loading). A CDP command that leaves the page counts from when it is sent, since
+that event waits for the page's `beforeunload` handler. A navigation that begins within 100 ms after
+the human took the page is stopped too: Stop detaches the debugger only after that time. After a
+hand-off or a disconnect such a navigation goes on: it may lead to the page the human is asked to act
+on. A tab without a debugger session is not stopped, nor is a `tabs.navigate` still waiting for that
+handler, and one the human started from the address bar while the agent had control cannot be told
+apart, so it is.
 The gate is never closed again while the human has the page, a burst from before the transition ends
 at its next check (a step's delay is cut into 50 ms parts for that) even if the agent gets control
 back meanwhile, and a command that was waiting for the debugger to attach is refused.

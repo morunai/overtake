@@ -254,6 +254,37 @@ for (const action of ['takeover', 'stop']) {
   });
 }
 
+for (const action of ['takeover', 'stop']) for (const method of ['Page.navigate', 'Page.reload', 'Page.navigateToHistoryEntry']) {
+  test(`a navigation of the agent that a busy page has not let begin yet ends with the agent (${method}, ${action})`, async () => {
+    const { spaceId, tabId, page, cdp } = await open();
+    if (method === 'Page.navigateToHistoryEntry') await cdp('Page.navigate', { url: `${SITE}/?second` });
+    const { currentIndex, entries } = await cdp('Page.getNavigationHistory');
+    const params = { 'Page.navigate': { url: `${SITE}/?replaced` }, 'Page.reload': {}, 'Page.navigateToHistoryEntry': { entryId: entries[currentIndex - 1]?.id } }[method]!;
+    await hook(tabId);
+    // Chrome asks the page's handler first, and the page answers only once it is free.
+    await h.eval(page, `window.same = true; addEventListener('beforeunload', () => {}); setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end); }, 50); void 0`);
+    await sleep(100);
+    const going = outcome(cdp(method, params));
+    await until('the navigation', () => h.eval(sw, `sent.includes('${method}')`));
+    await sleep(200);
+    await h.humanAction(ext, action, spaceId);
+    if (method === 'Page.navigate') assert.ok((await going).error, 'the agent is not told that it went there');
+    await sleep(2500);
+    assert.equal(await h.eval(page, 'window.same'), true, 'the page stays');
+  });
+}
+
+test('a navigation that went on after a hand-off still ends when the person takes the page from the agent', async () => {
+  const { raw, spaceId, page, cdp } = await open();
+  await cdp('Runtime.evaluate', { expression: `location.assign('/api/data?delay=2500')` });
+  await sleep(200);
+  await raw.request('space.handoff', { spaceId, reason: 'Sign in' });
+  await raw.request('space.resume', { spaceId });
+  await h.humanAction(ext, 'takeover', spaceId);
+  await sleep(3500);
+  assert.match(await h.eval(page, 'location.href'), /hand-over-/);
+});
+
 for (const action of ['takeover', 'stop', 'handoff']) {
   test(`a navigation that a click of the agent began ${action === 'handoff' ? 'goes on after a hand-off' : `ends with the agent (${action})`}`, async () => {
     const { raw, spaceId, tabId, page } = await open();
@@ -267,12 +298,12 @@ for (const action of ['takeover', 'stop', 'handoff']) {
   });
 }
 
-test('a navigation that begins in the same moment as the take-over is stopped too', async () => {
+for (const action of ['takeover', 'stop']) test(`a navigation that begins in the same moment is stopped too (${action})`, async () => {
   const { spaceId, tabId, page, cdp } = await open();
   await cdp('Runtime.evaluate', { expression: '1' });
   // Sent with what gives the page to the person, so the worker hears of it only afterwards.
   await hook(tabId, `if (method === 'Page.setInterceptFileChooserDialog') void send.call(chrome.debugger, target, 'Runtime.evaluate', { expression: "location.assign('/api/data?delay=1500')" }); return go();`);
-  await h.humanAction(ext, 'takeover', spaceId);
+  await h.humanAction(ext, action, spaceId);
   await sleep(2500);
   assert.match(await h.eval(page, 'location.href'), /hand-over-/);
 });
