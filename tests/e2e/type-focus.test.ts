@@ -202,6 +202,48 @@ test('one-time code boxes: the text follows the page from box to box', async () 
   }
 });
 
+test('fields that hand over in another handler of the key are followed, and all are counted', async () => {
+  // At the key's release, once the field is long enough: nothing about the field says so.
+  const phone = await open('<input id="a"><input id="b"><input id="c">', `
+    const all = [...document.querySelectorAll('input')];
+    all.forEach((e, i) => e.addEventListener('keyup', () => { if (e.value.length === 3 && all[i + 1]) all[i + 1].focus(); }));`);
+  let r = await type('#a', '5551234567', { slowly: true });
+  await expect(phone, r, { code: undefined, values: { a: '555', b: '123', c: '4567' } });
+  assert.equal(r.result!.acrossFields, 3, r.message);
+  // Not from a password field into one that shows the text.
+  const secret = await open(FORM, `document.getElementById('pass').addEventListener('keyup', (e) => { if (e.target.value.length === 3) document.getElementById('other').focus(); });`);
+  await expect(secret, await type('#pass', 'secret12', { slowly: true }), { code: 'INPUT_INTERRUPTED', message: /3 of 8 characters/, values: { pass: 'sec', other: '' } });
+  // A timer started there is no part of the handling.
+  const timer = await open(FORM, `document.getElementById('user').addEventListener('keyup', (e) => { if (e.target.value.length === 3) setTimeout(() => document.getElementById('other').focus()); });`);
+  await expect(timer, await type('#user', 'abcdef', { slowly: true }), { code: 'INPUT_INTERRUPTED', message: /3 of 6 characters/, values: { user: 'abc', other: '' } });
+  // At the next key, when the box is full: that key's character goes in the next box.
+  for (const boxes of [4, 2]) {
+    const code = await open(Array.from({ length: boxes }, (_, i) => `<input id="b${i}" maxlength="1">`).join(''), `
+      const all = [...document.querySelectorAll('input')];
+      all.forEach((e, i) => e.addEventListener('keydown', () => { if (e.value && all[i + 1]) all[i + 1].focus(); }));`);
+    r = await type('#b0', '1234'.slice(0, boxes), { slowly: true });
+    await expect(code, r, { code: undefined, values: Object.fromEntries([...'1234'].slice(0, boxes).map((c, i) => [`b${i}`, c])) });
+    assert.equal(r.result!.acrossFields, boxes, r.message);
+  }
+});
+
+test('text that the page led into another field as it came is no success, and its value is not shown', async () => {
+  for (const [from, to] of [['user', 'pass'], ['pass', 'other'], ['user', 'other']]) {
+    const page = await open(FORM, `document.getElementById('${from}').addEventListener('beforeinput', () => document.getElementById('${to}').focus());`);
+    const r = await type(`#${from}`, 'secret');
+    await expect(page, r, { code: 'INPUT_INTERRUPTED', message: /moved the focus as the text came.*may be in another field/, values: { [from]: '', [to]: 'secret' } });
+    assert.doesNotMatch(r.message, /secret/);
+  }
+  // The same inside a closed shadow root, where the event names only the host.
+  const page = await open('<div id="host"></div>', `
+    const root = document.getElementById('host').attachShadow({ mode: 'closed' });
+    root.innerHTML = '<input aria-label="Closed user"><input type="password" aria-label="Closed pass">';
+    window.inner = [...root.querySelectorAll('input')];
+    inner[0].addEventListener('beforeinput', () => inner[1].focus()); inner[0].focus();`);
+  const r = await type(undefined, 'secret');
+  assert.equal(r.code, 'INPUT_INTERRUPTED', JSON.stringify([r, await h.eval(page, 'inner.map((e) => e.value)')]));
+});
+
 test('a field the page replaces at every key, and a code whose last box hands on to the submit button', async () => {
   const page = await open('<div id="w"><input id="user" name="q"></div>', `
     const w = document.getElementById('w');
@@ -323,6 +365,57 @@ test('clear: a key handler that drops the selection does not leave the old text 
   assert.match(r.result!.note, /holds more than that now/, r.message);
 });
 
+test('clear: Enter does not send a field that holds the old text again beside the new', async () => {
+  const refill = (value: string) => `
+    window.sent = [];
+    const user = document.getElementById('user');
+    document.getElementById('form').addEventListener('submit', (e) => { e.preventDefault(); sent.push(user.value); });
+    user.addEventListener('input', () => { if (!user.value) user.value = '${value}'; });`;
+  const form = (attrs: string) => `<form id="form"><input id="user" ${attrs}><button>Go</button></form>`;
+  for (const [attrs, back, text, value] of [['value="1"', '1', '5', '15'], ['value="7"', '1', '5', '15'], ['value="old"', 'old', 'new', 'oldnew'], ['type="password" value="old"', 'old', 'new', 'oldnew']]) {
+    for (const more of [{ submit: true }, { submit: true, slowly: true }, { slowly: true, enter: true }]) {
+      const page = await open(form(attrs), refill(back));
+      const r = await type('#user', 'enter' in more ? `${text}\n` : text, { clear: true, submit: 'submit' in more, slowly: 'slowly' in more });
+      await expect(page, r, { code: 'INPUT_INTERRUPTED', message: /put text back.*Enter was not pressed/, values: { user: value } });
+      assert.deepEqual(await h.eval(page, 'sent'), [], r.message);
+      if (attrs.includes('password')) assert.doesNotMatch(r.message, /\bold/);
+    }
+  }
+  // Nothing to type: Enter would send the old text.
+  const none = await open(form('value="old"'), refill('old'));
+  await expect(none, await type('#user', '', { clear: true, submit: true }), { code: 'INPUT_INTERRUPTED', message: /Enter was not pressed/, values: { user: 'old' } });
+  assert.deepEqual(await h.eval(none, 'sent'), []);
+  // Without Enter the text is in, and the result says so of a password field too.
+  const pass = await open(form('type="password" value="old"'), refill('old'));
+  const r = await type('#user', 'new', { clear: true });
+  await expect(pass, r, { code: undefined, values: { user: 'oldnew' } });
+  assert.match(r.result!.note, /holds more than that now/, r.message);
+  // What the page put there may give way to the text: a zero, a mask, a format around it.
+  for (const [attrs, script, text, value] of [
+    ['value="0"', `user.addEventListener('input', () => { user.value = String(Number(user.value) || 0); });`, '5', '5'],
+    ['value="0.00"', `user.addEventListener('input', () => { const d = user.value.replace(/\\D/g, '').replace(/^0+/, ''); user.value = d ? d + '.00' : '0.00'; });`, '100', '100.00'],
+    ['value="same"', '', 'same', 'same'],
+  ]) {
+    const page = await open(form(attrs), `${refill('')} ${script}`);
+    await expect(page, await type('#user', text, { clear: true, submit: true }), { code: undefined, values: { user: value } });
+    assert.deepEqual(await h.eval(page, 'sent'), [value]);
+  }
+});
+
+test('clear: a field that shows only its mask is empty', async () => {
+  // The page handles Backspace itself, and what it leaves has no letter and no digit.
+  for (const [value, empty] of [['__/__', '__/__'], ['$5', '$'], ['$', '$'], ['12/05', '__/__']]) {
+    const page = await open(`<input id="user" value="${value}">`, `
+      const user = document.getElementById('user');
+      user.addEventListener('keydown', (e) => { if (e.key === 'Backspace') { e.preventDefault(); user.value = '${empty}'; } });
+      user.addEventListener('beforeinput', (e) => { if (e.data) { e.preventDefault(); user.value = '${empty}' === '$' ? '$' + e.data : e.data; } });`);
+    await expect(page, await type('#user', '12/05', { clear: true }), { code: undefined, values: { user: empty === '$' ? '$12/05' : '12/05' } });
+  }
+  // One that swallows the key and keeps a text is not, whatever the text is.
+  const page = await open('<div id="user" contenteditable>\u{1f389}</div>', `document.getElementById('user').addEventListener('keydown', (e) => { if (e.key === 'Backspace') e.preventDefault(); });`);
+  await expect(page, await type('#user', 'new', { clear: true }), { code: 'INPUT_INTERRUPTED', message: /could not confirm/, values: { user: '\u{1f389}' } });
+});
+
 test('clear: a take-over during it ends the input, and what the person types stays', async () => {
   const page = await open(FORM, `document.getElementById('user').value = 'old';`);
   const r = await heldAt(`method === 'Input.setIgnoreInputEvents' && params.ignore === false && globalThis.pressed`, 1, async () => {
@@ -363,5 +456,59 @@ test('Chrome stalls while it opens the gate for a typing step: it is made ready 
     } finally {
       await h.eval(sw, 'delete globalThis.gateLog');
     }
+  }
+});
+
+/** Log the gate and the input from the next release of the mouse on (globalThis.gateLog). */
+const LOG_GATE = `(() => { const send = chrome.debugger.sendCommand; globalThis.gateLog = []; chrome.debugger.sendCommand = (...a) => {
+  const what = a[1] === 'Input.setIgnoreInputEvents' ? (a[2].ignore ? 'close' : 'open') : a[2]?.type === 'mouseReleased' ? 'release' : '';
+  if (what && (gateLog.length || what === 'release')) gateLog.push(what);
+  return send.apply(chrome.debugger, a);
+}; })()`;
+const DELETES = `document.getElementById('del').addEventListener('click', () => { document.getElementById('other').value = 'deleted'; });`;
+
+test('Chrome stalls while it opens the gate and the page moves the focus meanwhile: nothing is typed', async () => {
+  const opening = `method === 'Input.setIgnoreInputEvents' && params.ignore === false`;
+  const stall = (page: string, move: string) => async () => { await h.eval(page, move); await sleep(1700); };
+  // No target: the first step takes the focus as it is, and the second try must not take it anew.
+  for (const [from, to] of [['user', 'pass'], ['pass', 'other']]) {
+    for (const more of [{}, { slowly: true }, { clear: true }]) {
+      const old = 'clear' in more ? 'old' : '';
+      const page = await open(FORM, `for (const id of ['user', 'pass', 'other']) document.getElementById(id).value = '${old}'; document.getElementById('${from}').focus();`);
+      const r = await heldAt(opening, 1, () => type(undefined, 'abc', more), stall(page, `document.getElementById('${to}').focus()`));
+      await expect(page, r, { code: 'ELEMENT_NOT_ACTIONABLE', message: /focus is now on .*so nothing was typed/, values: { user: old, pass: old, other: old } });
+    }
+  }
+  // From a field in a frame to one of the page around it.
+  const page = await open(`<iframe id="f" src="${SITE}/frame.html?inside=stall${n}"></iframe><input id="pass" type="password">`);
+  await A.call('browser_wait', { tabId: space.tabId, selector: '#inner', state: 'attached', timeoutMs: 15_000 });
+  await h.eval(page, `(() => { const d = document.getElementById('f').contentDocument; d.body.innerHTML = '<input id="in">'; d.getElementById('in').focus(); })()`);
+  let r = await heldAt(opening, 1, () => type(undefined, 'abc'), stall(page, `document.getElementById('pass').focus()`));
+  await expect(page, r, { code: 'ELEMENT_NOT_ACTIONABLE', message: /nothing was typed/, values: { pass: '' } });
+  assert.equal(await h.eval(page, `document.getElementById('f').contentDocument.getElementById('in').value`), '');
+  // Only Enter.
+  const form = await open(FORM, DELETES);
+  try {
+    r = await heldAt(`globalThis.gateLog?.length && ${opening}`, 2, async () => {
+      await h.eval(sw, LOG_GATE);
+      return type('#user', '', { submit: true });
+    }, stall(form, `document.getElementById('del').focus()`));
+  } finally {
+    await h.eval(sw, 'delete globalThis.gateLog');
+  }
+  await expect(form, r, { code: 'ELEMENT_NOT_ACTIONABLE', message: /button "Delete", so Enter was not pressed/, values: { other: '' } });
+});
+
+test('only Enter, and the focus moves after the last check of the engine: it is not pressed', async () => {
+  const page = await open(FORM, DELETES);
+  try {
+    // The gate closes after the release, and again when the burst with Enter begins.
+    const r = await heldAt(`globalThis.gateLog?.length && method === 'Input.setIgnoreInputEvents' && params.ignore === true`, 2, async () => {
+      await h.eval(sw, LOG_GATE);
+      return type('#user', '', { submit: true });
+    }, () => h.eval(page, `document.getElementById('del').focus()`));
+    await expect(page, r, { code: 'ELEMENT_NOT_ACTIONABLE', message: /button "Delete", so Enter was not pressed/, values: { other: '' } });
+  } finally {
+    await h.eval(sw, 'delete globalThis.gateLog');
   }
 });

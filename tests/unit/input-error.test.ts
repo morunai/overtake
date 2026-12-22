@@ -104,3 +104,24 @@ test('a finished browser_type says what it cannot vouch for, unless the field sh
   assert.equal(typingNote({ ...all, cleared: true }, '5', '$ 5', true), undefined);
   assert.equal(typingNote(all, 'new', 'oldnew', true), undefined, 'text added to what was there');
 });
+
+test('old text that came back, and a text led elsewhere, are never a plain success or "nothing was typed"', () => {
+  const none = { landed: 0, handled: 0, refused: 0, unknown: 0, fields: 0, cleared: false };
+  const c = { desc: '#user', clicked: true, now: 'the focus is now on textbox "Pass"', slowly: false, chars: 1 };
+  const back = typingFailure('refilled', { ...none, landed: 1, fields: 1, cleared: true }, c);
+  assert.equal(back.code, ErrorCode.INPUT_INTERRUPTED);
+  assert.match(back.message, /^The text was sent, but the page put text back .* Enter was not pressed\. /);
+  assert.match(typingFailure('refilled', { ...none, landed: 2, cleared: true }, { ...c, slowly: true, chars: 5 }).message, /^2 of 5 characters .* Enter was not pressed nor the rest typed\. /);
+  assert.match(typingFailure('refilled', { ...none, cleared: true }, { ...c, chars: 0 }).message, /^#user was clicked and cleared, but the page put text back .* so Enter was not pressed\. /);
+  for (const [clicked, start] of [[true, /^#user was clicked, but then the page moved the focus as the text came \(the focus is now on textbox "Pass"\): the text is not in #user/], [false, /^The page moved the focus as the text came .*not in the field it was meant for/]] as const) {
+    const e = typingFailure('elsewhere', { ...none, handled: 1 }, { ...c, clicked });
+    assert.equal(e.code, ErrorCode.INPUT_INTERRUPTED);
+    assert.match(e.message, start);
+  }
+  // Only Enter was asked for: nothing about a text.
+  const enter = typingFailure('moved', none, { ...c, chars: 0 });
+  assert.equal(enter.code, ErrorCode.ELEMENT_NOT_ACTIONABLE);
+  assert.match(enter.message, /so Enter was not pressed/);
+  // Said of a password field too, whose value is not shown.
+  assert.match(typingNote({ ...none, landed: 1, fields: 1, cleared: true, refilled: true }, 'new', '(password, 6 chars)')!, /holds more than that now: the page/);
+});

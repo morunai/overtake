@@ -1,6 +1,7 @@
 // Text that began in one field goes on in another only where the page reacted to the typing.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { putBack } from '../../shared/typed-text.ts';
 import { mayFollow, oneDeleted, type FieldFacts, type Move } from '../../extension/src/content/typing-guard.ts';
 
 const field = (more: Partial<FieldFacts> = {}): FieldFacts => ({ typable: true, kind: 'input text', password: false, length: 0, max: 0, box: false, ...more });
@@ -40,4 +41,16 @@ test('never between a password field and another kind, nor into what takes no te
 test('a Backspace that deleted one character is told from a clear', () => {
   for (const [was, now] of [['old', 'ol'], ['old', 'ld'], ['aab', 'ab'], ['7', ''], ['a\u{1f600}', 'a'], ['\u{1f601}\u{1f600}', '\u{1f600}'], ['e\u0301x', 'x']]) assert.equal(oneDeleted(was, now), true, `${was} > ${now}`);
   for (const [was, now] of [['old', 'old'], ['old', 'o'], ['+1 (555) 123', '+1 ('], ['5%', '0%'], ['12', '0'], ['7', '70']]) assert.equal(oneDeleted(was, now), false, `${was} > ${now}`);
+});
+
+test('old text that is back beside the new is told from a field that shows the new text its own way', () => {
+  // [what the field shows, the text typed, what it held before the clear, what the page put back]
+  for (const c of [
+    ['15', '5', '1', '1'], ['15', '5', '7', '1'], ['51', '5', '1', '1'], ['oldnew', 'new', 'old', ''], ['olnewd', 'new', 'old', 'old'],
+    ['oldne', 'new', 'old', 'old'], ['old', 'new', 'old', 'old'], ['old', '', 'old', 'old'], ['+1 202 555 0123', '2025550123', '+1 ', '+1 '],
+  ]) assert.equal(putBack(c[0], c[1], c[2], c[3]), true, JSON.stringify(c));
+  for (const c of [
+    ['5', '5', '0', '0'], ['50', '50', '0', '0'], ['100.00', '100', '0.00', '0.00'], ['5.00', '5', '0.00', '0.00'], ['12/05', '1205', '__/__', '__/__'], ['$ 5', '5', '$ 7', '$ '],
+    ['old', 'old', 'old', ''], ['old new', 'Old New', 'old', ''], ['2020', '20201', '2020', ''], ['', '', 'old', ''], ['', 'new', 'old', ''], ['0', '', '7', '0'], ['something', 'new', 'old', ''],
+  ]) assert.equal(putBack(c[0], c[1], c[2], c[3]), false, JSON.stringify(c));
 });
