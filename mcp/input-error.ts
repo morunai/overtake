@@ -1,7 +1,7 @@
 // What a tool reports when an input batch fails. TIMEOUT has to mean that no input of the
 // action reached the page, because an agent retries on it, and a retried click is a second click.
 
-import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
+import { OvertakeError, ErrorCode, type TypedSoFar, type TypingProblem } from '../shared/protocol.ts';
 import { checkAfter, HELD_BACK, RETRY_AFTER } from '../shared/input-blocked.ts';
 
 /** `earlier` describes input this action already dispatched in a previous batch; without it, the
@@ -33,4 +33,69 @@ export function inputFailure(e: unknown, earlier?: string): unknown {
   if (!earlier) return e;
   return new OvertakeError(ErrorCode.INPUT_INTERRUPTED,
     `${earlier}, but the rest of the input was not dispatched: ${e.message} Check the page before you retry.`, e.data);
+}
+
+const count = (n: number, one = 'character') => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+export interface TypingContext {
+  desc: string;
+  /** browser_type clicked the target first. */
+  clicked: boolean;
+  /** Where the focus is now, for a focus that moved ("the focus is now on ..."). */
+  now: string;
+  slowly: boolean;
+  /** Typing steps the text had: its characters, or one for a text that goes in at once. */
+  chars: number;
+  data?: unknown;
+}
+
+/** What browser_type reports when its text did not go in whole. ELEMENT_NOT_ACTIONABLE when the
+ *  field is as it was; INPUT_INTERRUPTED when some of the input may have changed it. */
+export function typingFailure(problem: TypingProblem, typed: TypedSoFar, c: TypingContext): OvertakeError {
+  const gone = typed.landed + typed.handled + typed.refused + typed.unknown;
+  const touched = typed.cleared || typed.landed + typed.handled + typed.unknown > 0;
+  const before = [c.clicked ? 'clicked' : '', typed.cleared ? 'cleared' : ''].filter(Boolean).join(' and ');
+  const start = before ? `${c.desc} was ${before}, but ` : '';
+  const fail = (code: 'ELEMENT_NOT_ACTIONABLE' | 'INPUT_INTERRUPTED', message: string) => new OvertakeError(ErrorCode[code], message[0].toUpperCase() + message.slice(1), c.data);
+  if (problem === 'clear') {
+    return fail('INPUT_INTERRUPTED', `${c.clicked ? `${c.desc} was clicked, but ` : ''}Overtake could not confirm that ${c.clicked ? 'it' : c.desc} was cleared, so the text was not typed. The page may have handled the Backspace itself. Check the page before you retry.`);
+  }
+  if (problem === 'refused' || problem === 'nowhere') {
+    const what = problem === 'refused' ? 'the field took none of the text (it is read-only or full, or does not accept these characters)'
+      : `the text did not reach a text field${c.slowly ? '' : ': slowly sends it as key presses, which a page without one can take'}`;
+    return touched ? fail('INPUT_INTERRUPTED', `${start}${what}${gone > 1 ? ` after ${progress(typed, c.chars)}` : ''}. Check the page before you retry.`)
+      : fail('ELEMENT_NOT_ACTIONABLE', `${start}${what}. Nothing was typed.`);
+  }
+  // The text is in, and only Enter is missing.
+  if (c.chars > 0 && gone >= c.chars) {
+    return fail('INPUT_INTERRUPTED', problem === 'enter'
+      ? `the text was typed, but the page did not get the Enter after it (${c.now}): Chrome may show a list of suggestions. Check the page before you go on.`
+      : `the text was typed, but then ${c.now}, so Enter was not pressed. Check the page before you go on.`);
+  }
+  if (problem === 'enter') return fail('INPUT_INTERRUPTED', `${start}the page did not get Enter (${c.now}): Chrome may show a list of suggestions. Check the page before you retry.`);
+  if (gone > 0) return fail('INPUT_INTERRUPTED', `${progress(typed, c.chars)}, then the page moved the focus (${c.now}), so the rest was not typed. Check the page before you retry.`);
+  if (typed.cleared) return fail('INPUT_INTERRUPTED', `${c.desc} was ${before}, but then the page moved the focus (${c.now}), so the text was not typed. Check the page before you retry.`);
+  return fail('ELEMENT_NOT_ACTIONABLE', `${start}${c.now}, so nothing was typed. The page moved the focus; check the page before you retry.`);
+}
+
+function progress(typed: TypedSoFar, chars: number): string {
+  return [
+    `${typed.landed} of ${count(chars)} went into the ${typed.fields > 1 ? `${typed.fields} fields` : 'field'}`,
+    typed.handled ? `${typed.handled} went to the page as key presses only` : '',
+    typed.refused ? `${typed.refused} ${typed.refused === 1 ? 'was' : 'were'} not taken` : '',
+    typed.unknown ? `for ${typed.unknown} it is not known` : '',
+  ].filter(Boolean).join(', ');
+}
+
+/** What a finished browser_type cannot vouch for. Nothing when the field shows the text. */
+export function typingNote(typed: TypedSoFar, text: string, value: unknown): string | undefined {
+  if (typeof value === 'string' && text && value.includes(text)) return undefined;
+  const total = typed.landed + typed.handled + typed.refused + typed.unknown;
+  const of = (n: number) => (total === 1 ? 'the text' : `${n} of ${count(total)}`);
+  const notes = [
+    typed.refused ? `The field did not take ${of(typed.refused)} (it is full, or does not accept them).` : '',
+    typed.handled ? `The page got ${of(typed.handled)}, but no text input followed (the page handled the input itself, or no text field had the focus): check the page.` : '',
+    typed.unknown ? `Whether ${of(typed.unknown)} went in is not known (the page did not answer, or cannot tell): check the page.` : '',
+  ].filter(Boolean);
+  return notes.length ? notes.join(' ') : undefined;
 }
