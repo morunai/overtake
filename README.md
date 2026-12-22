@@ -431,7 +431,8 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   for the same folder (such as `/System/Volumes/Data/Users/...` on macOS) is held to the same
   rule. `browser_navigate`, `browser_tabs` new, `spaces_create` and raw `Page.navigate` refuse
   `file:` URLs (and `view-source:` of them): a local file opened as a page can open any other
-  file, so serve a local folder over http instead. To allow a project that lives under a
+  file, so serve a local folder over http instead. They refuse `javascript:` URLs too; use
+  `browser_evaluate`. To allow a project that lives under a
   dot-folder, or writes into one, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
   separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state folder
   stays protected even then.
@@ -592,6 +593,8 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   drags there work.
 - A cross-site iframe inside another cross-site iframe is not searched by selectors or followed
   by snapshots.
+- Gestures sent with `browser_cdp` are kept short, so that none goes on after you take over: scrolls
+  and pinches run at least as fast as needed to end in about 0.3 s, and a tap holds for 500 ms at most.
 - Input permits are scoped to the destination document, including for cross-origin frames. If
   Chrome cannot identify or reach the document in time, the input step fails. Pointer input
   through iframes with 3D or perspective transforms is unsupported.
@@ -633,7 +636,8 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   you close the dialog.
 - While a page shows a JavaScript dialog (`alert`, `confirm`, `prompt`, "Leave site?"), it answers
   nothing else. The agent gets the dialog in the click's result, or `DIALOG_OPEN`, and answers it with
-  `browser_dialog`. Input the dialog cut short is not finished afterwards. A dialog that was open
+  `browser_dialog`. Input the dialog cut short is not finished afterwards. After Stop, or anything
+  else that ends the debugger session, only you can answer a dialog that is still open. A dialog that was open
   before the agent's first command on the tab is not seen.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.

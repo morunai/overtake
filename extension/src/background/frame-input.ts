@@ -49,6 +49,10 @@ export function focusMoved(): OvertakeError {
   return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page moved the focus off the target before the input went out.', { focusMoved: true });
 }
 
+export function pageReplaced(): OvertakeError {
+  return new OvertakeError(ErrorCode.PAGE_NAVIGATED, 'Another document replaced the page, so input meant for the one before was not sent to it. Check the page before you go on.');
+}
+
 export class FrameInput {
   #tabId: number;
   #burstId: string;
@@ -69,6 +73,8 @@ export class FrameInput {
   #owns: () => boolean;
   /** The top document that holds this burst's pass. */
   #topDocument: string | undefined;
+  /** The top document this burst began in. */
+  #firstDocument: string | undefined;
 
   constructor(tabId: number, dbg: FrameDebugger, burstId: string, owns: () => boolean = () => true) {
     this.#tabId = tabId;
@@ -165,10 +171,23 @@ export class FrameInput {
     return frame?.documentId;
   }
 
-  /** Lowers the top document's blocker for this burst and remembers which document that was. */
-  async begin(paint: boolean): Promise<void> {
+  /** Lowers the top document's blocker for this burst and remembers which document that was.
+   *  `loaderId`: the document the sender aimed at (its CDP loader), if it said; fails when that is
+   *  not the page any more. */
+  async begin(paint: boolean, loaderId?: string): Promise<void> {
     await sendTopAcked(this.#tabId, { type: 'overtake:pass', pass: true, burstId: this.#burstId, paint });
-    this.#topDocument = await this.#currentTop();
+    this.#firstDocument = this.#topDocument = await this.#currentTop();
+    if (loaderId === undefined) return;
+    const { frameTree } = await this.#lookup<{ frameTree: { frame: { id: string; loaderId: string } } }>(Date.now() + ACK_WAIT_MS, 'top document', 'Page.getFrameTree');
+    this.#topFrameId = frameTree.frame.id;
+    if (frameTree.frame.loaderId !== loaderId) throw pageReplaced();
+  }
+
+  /** Asked right before a step that may act goes out: fails when the page is not the document the
+   *  burst began in. */
+  async sameDocument(): Promise<void> {
+    const current = this.#firstDocument && await this.#currentTop();
+    if (current && current !== this.#firstDocument) throw pageReplaced();
   }
 
   /**

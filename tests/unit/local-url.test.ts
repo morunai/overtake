@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isLocalUrl } from '../../shared/local-url.ts';
+import { isLocalUrl, refusedPageUrl } from '../../shared/local-url.ts';
 
 test('local URLs: file: and the forms that wrap a local file are local', () => {
   for (const url of [
@@ -16,4 +16,10 @@ test('local URLs: web pages, about:blank, data: and site file systems are not', 
     'filesystem:https://example.com/temporary/a', 'blob:https://example.com/0b1c', 'chrome://newtab/', 'javascript:location="file:///tmp"', '',
     undefined, null, 42,
   ]) assert.equal(isLocalUrl(url), false, String(url));
+});
+
+test('navigation refuses local files and javascript: URLs, however they are written', () => {
+  for (const url of ['javascript:alert(1)', 'JavaScript:void 0', ' \tjavascript:1', 'java\nscript:1', 'view-source:javascript:1']) assert.match(refusedPageUrl(url) ?? '', /browser_evaluate/, url);
+  assert.ok(refusedPageUrl('file:///tmp/a'));
+  for (const url of ['https://example.com/javascript:1', 'https://example.com/?u=javascript:1', 'about:blank', 'data:text/html,javascript:1', undefined]) assert.equal(refusedPageUrl(url), null, String(url));
 });

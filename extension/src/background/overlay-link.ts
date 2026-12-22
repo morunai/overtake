@@ -100,7 +100,8 @@ export type OverlayMessage =
   // Whether the clearing key of this burst did its work by now.
   | { type: 'overtake:cleared'; burstId: string }
   // Whether trusted input reached the document since `since` (answered true or false).
-  | { type: 'overtake:input-seen'; since: number }
+  // `press`: only a mouse press the shield was not up for, which is the person's.
+  | { type: 'overtake:input-seen'; since: number; press?: boolean }
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
   // Whether the element that was at the step's point when its permit came is still there (answered
   // true or false; false also when the document does not hold a permit of this burst).
@@ -160,10 +161,16 @@ export async function sendAllFramesAcked(tabId: number, msg: OverlayMessage): Pr
 
 /** Whether any document of the tab says trusted input reached it since `since`. A frame that does
  *  not answer says nothing. */
-export async function anyFrameSawInput(tabId: number, since: number): Promise<boolean> {
+export async function anyFrameSawInput(tabId: number, since: number, press = false): Promise<boolean> {
   const ids = await frameIds(tabId);
-  const seen = await Promise.all(ids.map((frameId) => askFrame<boolean>(tabId, { frameId }, { type: 'overtake:input-seen', since })));
+  const seen = await Promise.all(ids.map((frameId) => askFrame<boolean>(tabId, { frameId }, { type: 'overtake:input-seen', since, press })));
   return seen.includes(true);
+}
+
+/** Whether any document of the tab gives no answer in time, such as one held by a dialog. */
+export async function anyFrameLate(tabId: number): Promise<boolean> {
+  const ids = await frameIds(tabId);
+  return (await Promise.all(ids.map((frameId) => askFrameOnce(tabId, { frameId }, { type: 'overtake:input-seen', since: 0 })))).includes('late');
 }
 
 export async function sendTopAcked(tabId: number, msg: OverlayMessage): Promise<boolean> {

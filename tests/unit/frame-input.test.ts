@@ -1,4 +1,4 @@
-import { locationFor, permitFor } from '../../extension/src/background/input-permit.ts';
+import { gestureSteps, locationFor, permitFor } from '../../extension/src/background/input-permit.ts';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { framePoint, nearPath } from '../../extension/src/content/frame-input.ts';
@@ -548,6 +548,34 @@ test('a wheel step admits one wheel event, in its direction; a synthetic scroll 
   assert.deepEqual(permitFor({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: 3, y: 4, deltaX: -50, deltaY: 0 } }, false).wheel, { x: -1, y: 0 });
   assert.equal(permitFor({ method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 3, y: 4 } }, false).once, undefined);
   assert.equal(permitFor({ method: 'Input.synthesizeScrollGesture', params: { x: 3, y: 4, yDistance: -200 } }, false).once, undefined);
+});
+
+test('a synthesized gesture becomes steps that Chrome ends soon, whatever was asked for', () => {
+  const gesture = (name: string, params: object, extra: object = {}) => gestureSteps({ method: `Input.synthesize${name}Gesture`, params: { x: 3, y: 4, ...params }, ...extra } as unknown as Parameters<typeof gestureSteps>[0]);
+  const plain = { method: 'Input.insertText' as const, params: { text: 'a' } };
+  assert.deepEqual(gestureSteps(plain), [plain]);
+
+  const taps = gesture('Tap', { tapCount: 3, duration: 200 }, { sessionId: 'child' });
+  assert.deepEqual(taps.map((s) => s.params.type), ['touchStart', 'touchEnd', 'touchStart', 'touchEnd', 'touchStart', 'touchEnd']);
+  assert.ok(taps.every((s) => s.sessionId === 'child'));
+  assert.equal(taps[1].delayMs, 200);
+  assert.deepEqual(gesture('Tap', { tapCount: 2, gestureSourceType: 'mouse' }).map((s) => [s.params.type, s.params.clickCount]), [['mousePressed', 1], ['mouseReleased', 1], ['mousePressed', 2], ['mouseReleased', 2]]);
+
+  const scrolls = gesture('Scroll', { yDistance: -3000, speed: 1, repeatCount: 2, repeatDelayMs: 100 });
+  assert.equal(scrolls.length, 3);
+  assert.deepEqual(scrolls.map((s) => s.delayMs), [undefined, 100, 100]);
+  for (const { params } of scrolls) {
+    assert.equal(params.speed, 10_000);
+    assert.ok(!('repeatCount' in params) && !('repeatDelayMs' in params));
+  }
+  assert.equal(gesture('Scroll', { yDistance: -100 })[0].params.speed, 800, 'the speed Chrome uses by itself is enough');
+  for (const scaleFactor of [0.1, 10]) assert.ok(gesture('Pinch', { scaleFactor, relativeSpeed: 1 })[0].params.relativeSpeed as number > 3000);
+
+  for (const [name, params] of [
+    ['Tap', { duration: 60_000 }], ['Tap', { tapCount: 1e9 }], ['Tap', { tapCount: 0 }], ['Tap', { duration: 'long' }], ['Tap', { x: undefined }],
+    ['Scroll', { yDistance: -100, speed: 0 }], ['Scroll', { yDistance: -100, speed: -5 }], ['Scroll', { yDistance: Infinity }], ['Scroll', { yDistance: -9, preventFling: false }], ['Scroll', { repeatCount: 1e6 }],
+    ['Pinch', {}], ['Pinch', { scaleFactor: 0 }],
+  ] as const) assert.throws(() => gesture(name, params), /BAD_REQUEST|must be|not supported/, `${name} ${JSON.stringify(params)}`);
 });
 
 /** A FrameInput on a top document whose answers `reply` gives. */
