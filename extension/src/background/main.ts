@@ -2282,6 +2282,8 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'record.state': {
       const { space, tabId } = managedTab(agentKey, args.tabId);
       const mode = args.mode === 'live' || args.mode === 'clean' ? args.mode : null;
+      // The agent's own stop is refused while the person has control: no more frames of their page.
+      if (!mode && space.recording) void dbg.sendOwn(tabId, 'Page.stopScreencast').catch(() => {});
       space.recording = mode;
       space.recordingAt = mode && typeof args.startedAt === 'number' ? args.startedAt : undefined;
       pushOverlay(space);

@@ -288,6 +288,9 @@ test('a dialog that opens before the input is complete: only what was sent is cl
   assert.equal(cut.code, ErrorCode.INPUT_INTERRUPTED);
   assert.match(cut.message, /2 of 3 input steps had been dispatched when it opened\. The other step will not be sent\./);
   assert.doesNotMatch(cut.message, /not confirmed/);
+  assert.match(cut.message, /the page may still see it held/);
+  assert.equal((cut.data as { held?: boolean }).held, true);
+  assert.doesNotMatch(held.message, /held/, 'the release went out');
 });
 
 test('a dialog ends a command the way its timer does, and the work is told which it was', () => {
