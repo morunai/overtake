@@ -99,7 +99,7 @@ export type ControlState = 'USER_CONTROL' | 'AGENT_CONTROL' | 'AGENT_PAUSED' | '
 /** Why a space is in USER_CONTROL. Determines who may move it back to the agent. */
 export type UserControlReason =
   | 'unclaimed' // never owned by an agent (user-created space)
-  | 'takeover' // human pressed Take Over — only the human can Give Back
+  | 'takeover' // human pressed Take Over (or paused an agent that then left): only the human can end it
   | 'handoff' // agent asked the human to act — the owner may resume
   | 'released' // owner released it
   | 'agent-disconnected'; // owning agent's connection dropped

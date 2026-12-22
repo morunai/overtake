@@ -606,6 +606,9 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   reclaim an eligible Space when it reconnects; a new process, even with the same agent name,
   needs a human assignment in the overview. A prior takeover, pause or stop also needs human
   assignment.
+- A take-over or a pause holds for every agent, also after its own agent released the Space, was
+  restarted or lost the connection. If that agent is gone, press Give back: the Space is then free
+  for any agent to claim. Or assign an agent in the overview's details.
 - A service worker restart or an extension reload also hands every Space back to you: the agent
   gets `NOT_OWNER` and must call `space_claim` again. Reports and recordings in progress end
   whenever the browser connection is lost, including on a service worker restart.

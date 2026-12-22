@@ -20,7 +20,7 @@ import { aheadOf, inputBlocked, mayHaveActed, mustReachPage } from './input-bloc
 import { scaledSize, type Size } from './scaled-size.ts';
 import { drawMark, readMark, type Mark } from './mark-image.ts';
 import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
-import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
+import { initialControl, transition, gate, shieldActive, agentHolds, humanHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
 import { FOCUS_STATE_FN, HELD_FOCUS_STATES, IS_FOCUSED_FN } from '../../../shared/focus.ts';
 import {
@@ -463,7 +463,8 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
   }
   s.ctl = r.state;
   if (ev.type === 'HUMAN_ASSIGN' && s.reclaim) s.reclaim = reclaimFor(s.ctl, agents.get(ev.agent)?.reconnectProof);
-  else if (s.reclaim && ev.type === 'HUMAN_GIVE_BACK') s.reclaim = reclaimFor(s.ctl, agents.get(s.ctl.owner!)?.reconnectProof);
+  // Given back with no agent connected, the Space is free for any agent: no session keeps it.
+  else if (s.reclaim && ev.type === 'HUMAN_GIVE_BACK') s.reclaim = s.ctl.ownerConnected ? reclaimFor(s.ctl, agents.get(s.ctl.owner!)?.reconnectProof) : undefined;
   else if (s.reclaim && (ev.type === 'HUMAN_STOP' || ev.type === 'HUMAN_TAKEOVER' || ev.type === 'AGENT_RELEASE')) s.reclaim = { agentKey: null, proof: null };
   if (s.ctl.owner) s.ownerProof = agents.get(s.ctl.owner)?.reconnectProof;
   if (prevOwner !== s.ctl.owner || !s.ctl.ownerConnected) s.recording = null;
@@ -569,14 +570,17 @@ async function closeSpace(s: Space, by: { agent: string } | 'human', message: st
   const ended = () => spaces.get(s.id) !== s;
   const gone: CloseOutcome = { gone: true, kept: [], left: [] };
   if (ended()) return gone;
-  if (by !== 'human') requireOwner(s, by.agent); // it may have been stopped while this waited
+  if (by !== 'human') {
+    requireOwner(s, by.agent); // it may have been stopped while this waited
+    if (humanHolds(s.ctl)) throw new OvertakeError(ErrorCode.USER_IN_CONTROL, `The human ${s.ctl.control === 'AGENT_PAUSED' ? 'paused the agent in' : 'took over'} Space ${s.id}, so it stays open. Do not retry; wait until they let you go on.`);
+  }
   const windowId = s.windowId;
   if (windowId === null) {
     endSpace(s, ErrorCode.SPACE_CLOSED, message);
     return gone;
   }
   const startControl = s.ctl.control;
-  const mayContinue = () => by === 'human' || !ended() && s.ctl.owner === by.agent && (s.ctl.control === startControl || s.ctl.control === 'AGENT_CONTROL');
+  const mayContinue = () => by === 'human' || !ended() && s.ctl.owner === by.agent && !humanHolds(s.ctl) && (s.ctl.control === startControl || s.ctl.control === 'AGENT_CONTROL');
   const asked = new Set<number>();
   let wentAway = false;
   const host: CloseHost = {
@@ -654,6 +658,7 @@ function spaceOfWindow(windowId: number): Space | undefined {
 function requireOwner(s: Space, agentKey: string) {
   if (s.ctl.owner === agentKey && (!s.reclaim || mayReclaim(s.reclaim, agentKey, agents.get(agentKey)?.reconnectProof))) return;
   if (s.ctl.control === 'STOPPED') throw new OvertakeError(ErrorCode.STOPPED, `The human stopped the agent in Space ${s.id}. Claim it again only if the user asks.`);
+  if (s.ctl.userReason === 'takeover' && (s.ctl.owner === agentKey || !s.ctl.ownerConnected)) throw new OvertakeError(ErrorCode.USER_IN_CONTROL, `The human took over Space ${s.id}. This is a hard stop: do not retry or claim it; wait until they give control back.`);
   throw new OvertakeError(ErrorCode.NOT_OWNER, `Space ${s.id} is not owned by this agent. Use space_claim first.`);
 }
 
@@ -1909,6 +1914,33 @@ const IMMEDIATE = new Set([
   'Runtime.terminateExecution', 'Page.handleJavaScriptDialog', 'Runtime.getProperties',
 ]);
 
+/** The commands above that a pause does not hold: they only let go of what the page waits for, as
+ *  it is. The others act on the page or read it, so they wait for Resume like any command. */
+function letsGo(method: string, params: Record<string, unknown>) {
+  if (method === 'Fetch.continueRequest' || method === 'Fetch.continueResponse') return Object.keys(params).every((k) => k === 'requestId' || k === 'interceptResponse');
+  return ['Fetch.failRequest', 'Debugger.resume', 'Runtime.terminateExecution'].includes(method);
+}
+
+/** How long a command that skips the queue waits for Resume. Below the MCP server's own limit for a
+ *  request (60 s), so that the agent hears that nothing ran and nothing runs later. */
+const IMMEDIATE_PAUSED_MS = 50_000;
+
+/** Waits out a pause beside the queue, whose head such a command may have to unblock. */
+async function untilResumed(agentKey: string, tabId: number, method: string, runKey?: string) {
+  // A request the page made is answered whenever the human resumes: nobody would answer it later.
+  const until = method.startsWith('Fetch.') ? Infinity : Date.now() + IMMEDIATE_PAUSED_MS;
+  const dialog = openDialogs.get(tabId);
+  for (;; await new Promise((r) => setTimeout(r, 100))) {
+    const d = gate(managedTab(agentKey, tabId).space.ctl, agentKey);
+    if (runKey !== undefined && endedRuns.has(runKey)) throw new OvertakeError(ErrorCode.STOPPED, `${method} came from a script run that has ended, so it did not run.`);
+    if (d.run) break;
+    if (!d.wait) throw new OvertakeError(d.code, d.message);
+    if (Date.now() >= until) throw new OvertakeError(ErrorCode.AGENT_PAUSED_TIMEOUT, `The human paused the agent and did not resume within ${IMMEDIATE_PAUSED_MS} ms. ${method} did not run.`);
+  }
+  // An answer is for the dialog that was open when it was given.
+  if (method === 'Page.handleJavaScriptDialog' && openDialogs.get(tabId) !== dialog) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The dialog changed while the agent was paused, so nothing was answered. Check the page.');
+}
+
 /** Chrome does these without the page's answer, and they close a dialog the page has open. */
 const LEAVE_PAGE = new Set(['Page.navigate', 'Page.navigateToHistoryEntry', 'Page.reload']);
 
@@ -2249,6 +2281,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         // waiting on, e.g. a paused fetch or breakpoint) but are still ownership-gated.
         const d = gate(space.ctl, agentKey);
         if (!d.run && !d.wait) throw new OvertakeError(d.code, d.message);
+        if (!d.run && !letsGo(method, params)) await untilResumed(agentKey, tabId, method, runKey);
         takeLocalNotice(tabId);
         await dbg.ensureAttached(tabId);
         return dbg.send(tabId, method, params, sessionId).catch((e) => {

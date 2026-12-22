@@ -244,7 +244,7 @@ server.registerTool('spaces_create', {
   return { ...s, tabId: s.tabs[0]?.tabId };
 }));
 
-server.registerTool('spaces_close', { description: 'Close a Space you own and its agent tabs. User-opened tabs are protected: then the Space is released instead. closed: false means the window is still open; note says why.', inputSchema: { spaceId } },
+server.registerTool('spaces_close', { description: 'Close a Space you own and its agent tabs. Refused while the user has taken it over or paused you. User-opened tabs are protected: then the Space is released instead. closed: false means the window is still open; note says why.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('spaces.close', { spaceId })));
 
 server.registerTool('spaces_switch', { description: 'Bring a Space window you own to the front (this takes focus from the user; only do it when asked). Returns switched: false when the window manager refuses (some Wayland desktops do).', inputSchema: { spaceId } },
@@ -253,14 +253,14 @@ server.registerTool('spaces_switch', { description: 'Bring a Space window you ow
 server.registerTool('spaces_rename', { description: 'Rename a Space you own.', inputSchema: { spaceId, name: z.string().min(1).max(80) } },
   wrap(async (a: { spaceId: number; name: string }) => client.request('spaces.rename', a)));
 
-server.registerTool('space_claim', { description: 'Claim an existing Space (one you released, an unowned one, or one whose agent disconnected). Never claim a Space the user took over; claim other Spaces only when the user asks.', inputSchema: { spaceId } },
+server.registerTool('space_claim', { description: 'Claim an existing Space (one you released, an unowned one, or one whose agent disconnected). Refused while the user has it (took over, or paused its agent), also after a release or a reconnect, until they give it back; claim other Spaces only when the user asks.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.claim', { spaceId })));
 
-server.registerTool('space_release', { description: 'Release ownership of a Space, keeping its tabs open for the user.', inputSchema: { spaceId } },
+server.registerTool('space_release', { description: 'Release ownership of a Space, keeping its tabs open for the user. If the user took it over or paused you, it stays theirs until they give it back.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.release', { spaceId })));
 
 server.registerTool('space_handoff', {
-  description: 'Hand control to the human (e.g. login, CAPTCHA, 2FA, a decision). The page shows "Need your action" with your reason and unblocks human input. End your turn afterwards; resume with space_resume when the user says so.',
+  description: 'Hand control to the human (e.g. login, CAPTCHA, 2FA, a decision). The page shows "Need your action" with your reason and unblocks human input. End your turn afterwards; resume with space_resume when the user says so. Refused while the user has paused you.',
   inputSchema: { spaceId, reason: z.string().max(200).describe('What the user should do, shown in the dock.') },
 }, wrap(async (a: { spaceId: number; reason: string }) => client.request('space.handoff', a)));
 

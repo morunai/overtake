@@ -64,16 +64,21 @@ export function activity(s: SpaceV): string {
   if (s.control === 'AGENT_CONTROL') return s.statusText && s.statusText !== 'Starting' ? s.statusText : 'Browsing the web';
   if (s.control === 'AGENT_PAUSED') return 'Waiting for you to resume';
   if (s.userReason === 'handoff') return s.actionRequired || 'The agent needs your help';
-  if (s.userReason === 'takeover') return s.ownerConnected ? 'You took over · agent waiting' : 'You took over';
+  if (s.userReason === 'takeover') return s.ownerConnected ? 'You took over · agent waiting' : 'Yours until you give it back';
   if (s.userReason === 'agent-disconnected') return 'The agent disconnected';
   return tab?.title || host(tab?.url) || 'New tab';
+}
+
+/** To the agent that waits for it, or, after a take-over whose agent is gone, to any agent. */
+export function canGiveBack(s: SpaceV): boolean {
+  return s.control === 'USER_CONTROL' && (s.userReason === 'takeover' || !!s.owner && s.ownerConnected);
 }
 
 /** Contextual actions only: the ones that make sense in this state. */
 export function controls(s: SpaceV): { action: string; label: string; kind?: 'primary' | 'accent' | 'icon'; icon?: string }[] {
   if (s.control === 'AGENT_CONTROL') return [{ action: 'takeover', label: 'Take over', kind: 'primary' }, { action: 'pause', label: 'Pause', kind: 'icon', icon: ICON.pause }, { action: 'stop', label: 'Stop', kind: 'icon', icon: ICON.stop }];
   if (s.control === 'AGENT_PAUSED') return [{ action: 'resume', label: 'Resume', kind: 'primary' }, { action: 'stop', label: 'Stop', kind: 'icon', icon: ICON.stop }];
-  if (s.control === 'USER_CONTROL' && s.owner && s.ownerConnected) return [{ action: 'giveback', label: 'Give back', kind: 'accent' }];
+  if (canGiveBack(s)) return [{ action: 'giveback', label: 'Give back', kind: 'accent' }];
   if (s.error) return [{ action: 'dismissError', label: 'Dismiss' }];
   return [];
 }

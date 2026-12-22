@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { initialControl, transition, gate, shieldActive, type ControlSnapshot, type ControlEvent } from '../../shared/control.ts';
+import { initialControl, transition, gate, humanHolds, shieldActive, type ControlSnapshot, type ControlEvent } from '../../shared/control.ts';
 
 const A = 'agentA_123';
 const B = 'agentB_456';
@@ -78,13 +78,55 @@ test('stop releases ownership and unblocks the page', () => {
 });
 
 test('disconnect never leaves an agent state behind', () => {
-  for (const start of [initialControl(A), step(initialControl(A), { type: 'HUMAN_PAUSE' })]) {
+  for (const [start, reason] of [[initialControl(A), 'agent-disconnected'], [step(initialControl(A), { type: 'HUMAN_PAUSE' }), 'takeover']] as const) {
     const s = step(start, { type: 'AGENT_DISCONNECTED', agent: A });
     assert.equal(s.control, 'USER_CONTROL');
-    assert.equal(s.userReason, 'agent-disconnected');
+    assert.equal(s.userReason, reason);
     assert.equal(s.ownerConnected, false);
     assert.equal(shieldActive(s), false);
-    refuse(s, { type: 'HUMAN_GIVE_BACK' }, 'BAD_REQUEST');
+    if (reason === 'agent-disconnected') refuse(s, { type: 'HUMAN_GIVE_BACK' }, 'BAD_REQUEST');
+  }
+});
+
+/** Every state an agent alone can reach from `s`: what it and another agent can send, in any order. */
+function reachableByAgents(s: ControlSnapshot): ControlSnapshot[] {
+  const seen = new Map([[JSON.stringify(s), s]]);
+  for (const cur of seen.values()) {
+    for (const agent of [A, B]) {
+      for (const type of ['AGENT_CLAIM', 'AGENT_RELEASE', 'AGENT_HANDOFF', 'AGENT_RESUME', 'AGENT_DISCONNECTED', 'AGENT_RECONNECTED'] as const) {
+        const r = transition(cur, { type, agent });
+        if (r.ok) seen.set(JSON.stringify(r.state), r.state);
+      }
+    }
+  }
+  return [...seen.values()];
+}
+
+test('nothing an agent does ends a human take-over or pause', () => {
+  for (const type of ['HUMAN_TAKEOVER', 'HUMAN_PAUSE'] as const) {
+    const states = reachableByAgents(step(initialControl(A), { type }));
+    assert.ok(states.length > 2);
+    for (const s of states) {
+      assert.ok(humanHolds(s), `${type}: ${JSON.stringify(s)}`);
+      for (const agent of [A, B]) assert.equal(gate(s, agent).run, false);
+      assert.doesNotMatch(JSON.stringify(gate(s, B)), s.ownerConnected ? /^$/ : /space_claim/, 'no advice to claim it');
+    }
+  }
+});
+
+test('from every state a take-over or pause can end in, the human has a way back', () => {
+  for (const type of ['HUMAN_TAKEOVER', 'HUMAN_PAUSE'] as const) {
+    for (const s of reachableByAgents(step(initialControl(A), { type }))) {
+      assert.equal(step(s, { type: 'HUMAN_ASSIGN', agent: B }).owner, B);
+      assert.equal(step(s, { type: 'HUMAN_STOP' }).control, 'STOPPED');
+      const back = step(s, { type: s.control === 'AGENT_PAUSED' ? 'HUMAN_RESUME' : 'HUMAN_GIVE_BACK' });
+      if (s.ownerConnected) assert.deepEqual(back, initialControl(A), 'the agent that waits gets it');
+      else {
+        // Nobody waits: the Space stays with the human, and any agent may claim it.
+        assert.equal(back.control, 'USER_CONTROL');
+        for (const agent of [A, B]) assert.equal(step(back, { type: 'AGENT_CLAIM', agent }).owner, agent);
+      }
+    }
   }
 });
 

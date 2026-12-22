@@ -125,6 +125,21 @@ test('tab movement and creation during recovery cannot leave agent access outsid
     assert.equal((await preference({ action: 'set', position: { x: 120, y: 80, stash: 'left', spaceCheckpoint: 'cannot overwrite' } })).ok, true);
     assert.deepEqual(await preference({ action: 'get', key: 'spaceCheckpoint' }), { x: 120, y: 80, stash: 'left' });
     assert.ok(checkpoint.spaces, 'dock writes cannot replace the checkpoint');
+    // A restored Space the person takes over and whose agent leaves: given back, it is no longer
+    // kept for anyone, so another agent can claim it.
+    const person = (action: string) => new Promise<any>(resolve => fake.runtime.onMessage.fire(
+      { type: 'overtake:human', action, spaceId: 1 }, { id: 'unit-extension', url: 'chrome-extension://unit-extension/overview.html' }, resolve,
+    ));
+    const claim = async (id: number) => {
+      port.onMessage.fire({ t: 'req', id, agentKey: 'other', op: 'space.claim', args: { spaceId: 1 } });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      return replies.find(m => m.t === 'res' && m.id === id).ok;
+    };
+    assert.equal((await person('takeover')).ok, true);
+    port.onMessage.fire({ t: 'agent', agentKey: 'original-owner', agentName: 'owner', connected: false });
+    assert.equal(await claim(201), false);
+    assert.equal((await person('giveback')).ok, true);
+    assert.equal(await claim(202), true);
   } finally {
     finishRecovery();
     await new Promise(resolve => setTimeout(resolve, 450));

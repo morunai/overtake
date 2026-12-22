@@ -726,8 +726,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           show.giveback = s.ownerConnected;
         } else if (s.userReason === 'takeover') {
           t1 = "You're in control";
-          t2 = s.ownerConnected ? `${who.label} is waiting` : `${who.label} disconnected`;
-          show.giveback = s.ownerConnected;
+          t2 = s.ownerConnected ? `${who.label} is waiting` : 'Give it back to let agents use it';
+          show.giveback = true;
         } else if (s.userReason === 'agent-disconnected') {
           t1 = "You're in control";
           t2 = `${who.label} disconnected`;

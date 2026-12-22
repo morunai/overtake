@@ -63,11 +63,20 @@ else is reachable through `browser_cdp`.
 | From \ event | agent claim | agent handoff | agent resume | human Take over | human Give back | human Pause / Resume | human Stop | owner disconnects |
 |---|---|---|---|---|---|---|---|---|
 | AGENT_CONTROL | – | USER(handoff) | – | USER(takeover) | – | → PAUSED | STOPPED, owner cleared | USER(agent-disconnected) |
-| AGENT_PAUSED | – | USER(handoff) | refused | USER(takeover) | – | → AGENT | STOPPED | USER(agent-disconnected) |
-| USER(takeover) | **refused** | – | **refused** | – | → AGENT | – | STOPPED | flag only |
+| AGENT_PAUSED | – | **refused** | **refused** | USER(takeover) | – | → AGENT | STOPPED | USER(takeover) |
+| USER(takeover) | **refused**, for every agent | – | **refused** | – | → AGENT; free to claim if no agent is connected | – | STOPPED | flag only |
 | USER(handoff) | → AGENT | – | → AGENT (owner) | – | → AGENT | – | STOPPED | flag only |
 | USER(unclaimed/released/disconnected) | → AGENT | – | – | – | if owner is connected | – | STOPPED | – |
 | STOPPED | → AGENT (explicit) | – | – | – | – | – | – | – |
+
+A take-over and a pause are the person's, and nothing an agent does ends them (`humanHolds()`): only
+Give back, Resume, Stop or assigning an agent in the overview does. `space_release` during either, and
+a lost connection during a pause (its agent went away, or the broker restarted), leave the Space in
+USER(takeover), with no owner after a release. When the owner reconnects with its key it is the one
+that Give back returns the Space to. With no agent connected, Give back (in the dock, the popup, the
+side panel and the overview) ends the take-over and leaves the Space with the person, free for any
+agent to claim, a restored Space included. An agent also cannot close a Space during a take-over or a
+pause; during its own hand-off it can.
 
 Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue*:
 - owner and AGENT_CONTROL: run
@@ -110,7 +119,12 @@ Commands that resolve work the
 queue head is waiting on bypass the FIFO but are still ownership-gated. These are
 `Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
 `Page.handleJavaScriptDialog`, `Runtime.getProperties` and `Runtime.terminateExecution`; without the bypass, a breakpoint
-or a paused request would deadlock the queue. Every queued command has a 45 s deadline
+or a paused request would deadlock the queue. During a pause only those that let held work go on as
+it is run at once: `Debugger.resume`, `Runtime.terminateExecution`, `Fetch.failRequest`, and
+`Fetch.continueRequest` and `continueResponse` without changes. The others wait for Resume beside the
+queue, for 50 s at most, then `AGENT_PAUSED_TIMEOUT` (an answer to a request the page made waits as
+long as the pause, since nothing would send it again). An answer to a dialog that waited is not given
+when another dialog, or none, is open by then. Every queued command has a 45 s deadline
 (callers can raise it to 300 s), so a hung CDP call fails with `TIMEOUT` instead of wedging
 a Space. A real Claude Code session hit exactly this before it was fixed.
 
@@ -493,6 +507,8 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   after 5 s.
 * Origin restriction: Chrome launches the broker only for `chrome-extension://<fixed id>/`
   (the manifest `key` pins the id).
+* A request is measured as it goes to the extension: over 1 MB in bytes it is refused with
+  `BAD_REQUEST`, since Chrome would end the broker, and with it every agent's connection.
 * Per-session authorization: the broker stamps each request with the connection's agentKey
   (clients cannot spoof one; tested), and the extension enforces ownership per Space and tab.
 * GNOME focus guard (`bridge/focus-guard.ts`): on GNOME Wayland the extension sends the broker
