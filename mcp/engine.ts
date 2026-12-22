@@ -2492,10 +2492,11 @@ export class Engine {
     const sid = node.sessionId;
     // Only a prelude: the scroll and the checks below run as always, on the page as it is then.
     if (this.wantsSmoothScroll(tabId)) await this.#glideTo(tabId, node);
-    await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, sid).catch(() => {});
+    // The first commands for a @ref: a take-over or an open dialog is reported as that, not as a stale ref.
+    await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, sid).catch(softFail(null));
     let objectId = node.objectId;
     if (!objectId || sid) {
-      const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
+      const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(softFail(null));
       if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
       objectId = res.object.objectId;
     }
@@ -3078,7 +3079,7 @@ export class Engine {
       const sid = r.node.sessionId;
       let objectId = sid ? undefined : r.node.objectId;
       if (!objectId) {
-        const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: r.node.backendNodeId }, sid).catch(() => null);
+        const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: r.node.backendNodeId }, sid).catch(softFail(null));
         if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
         objectId = res.object.objectId;
       }
