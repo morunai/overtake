@@ -227,12 +227,22 @@ export class InputLedger {
     if (this.sent === 0) return new OvertakeError(ErrorCode.DIALOG_OPEN, `${dialogOpenText(dialog)} None of the input was dispatched.`, { dispatched: 0, steps, dialog });
     const left = steps - this.sent;
     const open = this.confirmed < this.sent || this.#checking;
+    const held = this.#mouseHeld();
     return new OvertakeError(ErrorCode.INPUT_INTERRUPTED, [
       dialogOpenText(dialog), `${this.#count()} when it opened.`,
       open ? 'Whether the page got the last step is not confirmed: it may handle it only once the dialog is answered.' : '',
       left ? `The other ${left === 1 ? 'step' : `${left} steps`} will not be sent.` : '',
+      held ? 'The mouse button went down and its release is one of those, so the page may still see it held (a drag can still be on): the next click there also ends that.' : '',
       'Answer the dialog, then check the page before you repeat anything.',
-    ].filter(Boolean).join(' '), { dispatched: this.sent, steps, dialog });
+    ].filter(Boolean).join(' '), { dispatched: this.sent, steps, dialog, ...(held ? { held: true } : {}) });
+  }
+
+  /** The last mouse button step that went out was a press. (On the native path of a drag, the
+   *  burst cancels the drag itself.) */
+  #mouseHeld(): boolean {
+    if (this.#path().native) return false;
+    const last = this.#steps.slice(0, this.#next).findLast((s) => s.params.type === 'mousePressed' || s.params.type === 'mouseReleased');
+    return last?.params.type === 'mousePressed';
   }
 
   /** An error that ends the burst, with the dispatched count added once input went out. A

@@ -294,3 +294,17 @@ test('a device switched on and off while recording is followed, and the reset st
   assert.ok(phone.every((f: { img: { h: number } }) => f.img.h >= 844), `at full size, not cut down to the window's height: ${JSON.stringify(phone)}`);
   assert.ok((await A.call('browser_evaluate', { tabId, expression: 'innerWidth' })).value > 1000);
 });
+
+test('a recording that ends while the person has control leaves no screencast behind', async () => {
+  const { spaceId, tabId } = await A.call('spaces_create', { name: 'Handed off', url: `${SITE}/shop` });
+  await A.call('browser_wait', { tabId, selector: '#add' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  await A.call('space_handoff', { spaceId, reason: 'Sign in' });
+  await A.call('browser_record', { tabId, action: 'stop' });
+  await A.call('space_resume', { spaceId });
+  // Chrome refuses this start while the last screencast still runs.
+  await A.call('browser_record', { tabId, action: 'start' });
+  const stopped = await A.call('browser_record', { tabId, action: 'stop' });
+  assert.ok(stopped.frames > 0, JSON.stringify(stopped));
+  await A.call('spaces_close', { spaceId });
+});

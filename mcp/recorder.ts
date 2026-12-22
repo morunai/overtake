@@ -30,6 +30,7 @@ import { agentIdentity } from '../extension/src/ui/identity.ts';
 const MARK_MS = 4000; // a note's box on the page, at most
 const KEEP_MOVED_MS = 3000; // long enough for the frame with the overlay back
 const SHOWN_MS = 3000; // for the browser to show the page without the effects, at most
+const REDUCE_RETRY_MS = 2000;
 const MAX_FPS = 10;
 const MOTION_FPS = 25; // while the page scrolls
 const MAX_BYTES = 400 * 1024 * 1024;
@@ -117,7 +118,9 @@ export function moments(tl: Pick<Timeline, 'frames' | 'actions' | 'steps'>): num
   const m: number[] = [];
   for (const a of tl.actions) m.push(a.t, a.tEnd);
   for (const s of tl.steps) {
-    m.push(s.t, ...(s.marks ?? []).map((k) => k.t));
+    m.push(s.t);
+    // All the time a box is shown, so that skipping idle time does not cut it short.
+    for (const k of s.marks ?? []) for (let t = k.t; t <= k.tEnd; t += 500) m.push(t);
     for (const q of s.requests) m.push(q.t, q.t + (q.ms ?? 0));
   }
   if (!m.length) for (const f of tl.frames) m.push(f.t);
@@ -462,9 +465,16 @@ export class Recorder {
     // A page that never stops moving: go on with smaller frames rather than stop early.
     if (r.scale > 1 && !r.reduced && !r.stopping && r.bytes > MAX_BYTES / 2) {
       r.reduced = true;
-      void this.#screencast(r, 1).catch(() => {});
+      this.#reduce(r);
     }
     if (r.bytes > MAX_BYTES) void this.#finish(r.tabId, `the ${MAX_BYTES / 1048576} MB limit`).catch(() => {});
+  }
+
+  /** Smaller frames from now on. While that is refused (the person has control, a dialog is open)
+   *  it is tried again. */
+  #reduce(r: Rec) {
+    if (r.stopping || this.#active.get(r.tabId) !== r) return;
+    this.#screencast(r, 1).catch(() => { setTimeout(() => this.#reduce(r), REDUCE_RETRY_MS).unref(); });
   }
 
   #finish(tabId: number, by: string, disconnected = false): Promise<Timeline> {

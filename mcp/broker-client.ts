@@ -90,7 +90,14 @@ export class BrokerClient extends EventEmitter {
             const err = msg.error as { code: string; message: string };
             reject(new OvertakeError(err.code, err.message));
           } else if (msg.t === 'res') this.#onResponse(msg as unknown as ResponseMessage);
-          else if (msg.t === 'evt') this.emit('event', msg.event as AgentEvent);
+          else if (msg.t === 'evt') {
+            try {
+              this.emit('event', msg.event as AgentEvent);
+            } catch (e) {
+              // Still an uncaught error, but the messages after this one are read first.
+              queueMicrotask(() => { throw e; });
+            }
+          }
         }
         if (from < chunk.length) parts.push(chunk.slice(from));
       });
