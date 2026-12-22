@@ -25,8 +25,9 @@ export function capResult(r: ToolResult): ToolResult {
   const mb = `${(bytes / 1e6).toFixed(1)} MB, the limit is ${MAX_RESULT_BYTES / 1e6} MB`;
   const [first] = r.content;
   if (r.isError) {
-    const message = first.type === 'text' ? first.text.slice(0, ERROR_CHARS) : '';
-    return { isError: true, content: [{ type: 'text', text: `${message}... (cut: the error was ${mb})` }] };
+    const message = r.content.find((c) => c.type === 'text')?.text ?? '';
+    const start = message.length > ERROR_CHARS ? `${message.slice(0, ERROR_CHARS)}...` : message;
+    return { isError: true, content: [{ type: 'text', text: `${start} (cut: the error was ${mb})` }] };
   }
   if (r.content.length > 1 && size([first]) <= MAX_RESULT_BYTES) {
     return { content: [first, { type: 'text', text: `RESULT_TOO_LARGE: the rest of this result was left out (${mb}). The call ran and its receipt is above: do not repeat it to get the rest. To see the page, use browser_snapshot with a root.` }] };

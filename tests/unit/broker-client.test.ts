@@ -108,3 +108,27 @@ test('a large result is searched for its end once, not again for every chunk', a
   assert.ok(searched >= result.length && searched < 2 * res.length, `searched ${searched} characters for a message of ${res.length}`);
   client.close();
 });
+
+test('a listener that throws does not lose the messages after it', async (t) => {
+  const { client, events, socket } = await connected(t);
+  const thrown: unknown[] = [];
+  t.mock.method(globalThis, 'queueMicrotask', (fn: () => void) => {
+    try {
+      fn();
+    } catch (e) {
+      thrown.push(e);
+    }
+  });
+  client.on('event', (e: unknown) => { if (e === 'bad') throw new Error('listener'); });
+  const reply = client.request('spaces.list');
+  await settle();
+  const last = line({ t: 'evt', event: 'last' });
+  socket.push(Buffer.concat([line({ t: 'evt', event: 'bad' }), line({ t: 'res', id: 1, ok: true, result: 'answer' }), last.subarray(0, 9)]));
+  await settle();
+  socket.push(last.subarray(9));
+  assert.equal(await reply, 'answer');
+  await settle();
+  assert.deepEqual(events, ['bad', 'last']);
+  assert.equal(thrown.length, 1, 'the error is still raised');
+  client.close();
+});

@@ -53,6 +53,8 @@ test('idle time is judged by actions, steps and requests, not by repaints', () =
   assert.deepEqual(moments({ frames, steps: [], actions: [] }), [0, 500, 1000, 1500], 'nothing else known: frames');
   const marks = [{ note: 'n', box: { x: 0, y: 0, w: 1, h: 1 }, t: 600, tEnd: 4600 }];
   assert.ok(moments({ frames, actions, steps: [{ ...steps[0], marks }] }).includes(600), 'a note that points at something is one, or its box could fall into a wait that is cut');
+  const shown = timeMap(moments({ frames: [], actions: [], steps: [{ ...steps[0], marks }] }), 60_000, 1500);
+  assert.ok(shown.toOut(4600) - shown.toOut(600) >= 4000, 'the box is shown in full although nothing else happens');
   assert.deepEqual(frameSize([{ file: '', t: 0, w: 1280, h: 747 }, ...frames], { w: 1, h: 1 }), { w: 1280, h: 717 }, 'the size most frames have');
   assert.deepEqual(frameSize([], { w: 1280, h: 800 }), { w: 1280, h: 800 });
 });

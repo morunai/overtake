@@ -116,7 +116,9 @@ export function moments(tl: Pick<Timeline, 'frames' | 'actions' | 'steps'>): num
   const m: number[] = [];
   for (const a of tl.actions) m.push(a.t, a.tEnd);
   for (const s of tl.steps) {
-    m.push(s.t, ...(s.marks ?? []).map((k) => k.t));
+    m.push(s.t);
+    // All the time a box is shown, so that skipping idle time does not cut it short.
+    for (const k of s.marks ?? []) for (let t = k.t; t <= k.tEnd; t += 500) m.push(t);
     for (const q of s.requests) m.push(q.t, q.t + (q.ms ?? 0));
   }
   if (!m.length) for (const f of tl.frames) m.push(f.t);
