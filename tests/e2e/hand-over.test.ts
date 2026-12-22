@@ -258,7 +258,10 @@ for (const action of ['takeover', 'stop']) for (const method of ['Page.navigate'
   test(`a navigation of the agent that a busy page has not let begin yet ends with the agent (${method}, ${action})`, async () => {
     const { spaceId, tabId, page, cdp } = await open();
     if (method === 'Page.navigateToHistoryEntry') await cdp('Page.navigate', { url: `${SITE}/?second` });
-    const { currentIndex, entries } = await cdp('Page.getNavigationHistory');
+    // Chrome refuses it for a moment while the new page takes over from the old one.
+    let history: any;
+    await until('the history', async () => history = (await outcome(cdp('Page.getNavigationHistory'))).value);
+    const { currentIndex, entries } = history;
     const params = { 'Page.navigate': { url: `${SITE}/?replaced` }, 'Page.reload': {}, 'Page.navigateToHistoryEntry': { entryId: entries[currentIndex - 1]?.id } }[method]!;
     await hook(tabId);
     // Chrome asks the page's handler first, and the page answers only once it is free.
@@ -283,6 +286,29 @@ test('a navigation that went on after a hand-off still ends when the person take
   await h.humanAction(ext, 'takeover', spaceId);
   await sleep(3500);
   assert.match(await h.eval(page, 'location.href'), /hand-over-/);
+});
+
+for (const action of ['takeover', 'stop']) test(`a navigation that begins while the agent is paused ends with the agent (${action})`, async () => {
+  const { spaceId, page, cdp } = await open();
+  await cdp('Runtime.evaluate', { expression: `setTimeout(() => location.assign('/api/data?delay=2500'), 600); 0` });
+  await h.humanAction(ext, 'pause', spaceId);
+  await sleep(1000);
+  await h.humanAction(ext, action, spaceId);
+  await sleep(3500);
+  assert.match(await h.eval(page, 'location.href'), /hand-over-/);
+});
+
+for (const action of ['takeover', 'pause']) test(`a tab the agent is closing stays open when the person steps in first (${action})`, async () => {
+  const { raw, spaceId, tabId, page, cdp } = await open();
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 500, height: 400, deviceScaleFactor: 1, mobile: false });
+  // The close first lifts the emulation, which a slow page holds up.
+  await hook(tabId, `if (method === 'Emulation.clearDeviceMetricsOverride') await new Promise((r) => setTimeout(r, 700)); return go();`);
+  const closing = outcome(raw.request('tabs.close', { tabId }));
+  await until('the close to begin', () => h.eval(sw, `sent.includes('Emulation.clearDeviceMetricsOverride')`));
+  await h.humanAction(ext, action, spaceId);
+  assert.equal(code((await closing).error), 'USER_IN_CONTROL', String((await closing).error));
+  await sleep(300);
+  assert.match(await h.eval(page, 'location.href'), /hand-over-/, 'the tab is still there');
 });
 
 for (const action of ['takeover', 'stop', 'handoff']) {
