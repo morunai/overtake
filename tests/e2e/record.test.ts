@@ -180,3 +180,17 @@ test('a removed password field keeps the secret out of the report and recording 
   const typed = JSON.parse(timeline).actions.find((a: { kind: string }) => a.kind === 'type');
   assert.ok(typed?.secret, JSON.stringify(typed));
 });
+
+test('a recording that ends while the person has control leaves no screencast behind', async () => {
+  const { spaceId, tabId } = await A.call('spaces_create', { name: 'Handed off', url: `${SITE}/shop` });
+  await A.call('browser_wait', { tabId, selector: '#add' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  await A.call('space_handoff', { spaceId, reason: 'Sign in' });
+  await A.call('browser_record', { tabId, action: 'stop' });
+  await A.call('space_resume', { spaceId });
+  // Chrome refuses this start while the last screencast still runs.
+  await A.call('browser_record', { tabId, action: 'start' });
+  const stopped = await A.call('browser_record', { tabId, action: 'stop' });
+  assert.ok(stopped.frames > 0, JSON.stringify(stopped));
+  await A.call('spaces_close', { spaceId });
+});
