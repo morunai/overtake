@@ -61,6 +61,8 @@ const spaces = new Map<number, Space>();
 /** Spaces saved before Chrome restarted. They wait, without a window, until the user restores
  *  them in the overview or their original agent session reconnects. */
 const dormant = new Map<number, SavedSpace>();
+/** Saved Spaces being reopened: no longer dormant, and not in `spaces` until their window is there. */
+const opening = new Map<number, SavedSpace>();
 const executors = new Map<number, SpaceExecutor>();
 const agents = new Map<string, { name: string; connected: boolean; reconnectProof?: string }>();
 let nextSpaceId = 1;
@@ -266,6 +268,7 @@ async function reopen(spaceId: number): Promise<Space> {
   const s = dormant.get(spaceId);
   if (!s) throw new OvertakeError(ErrorCode.SPACE_NOT_FOUND, `No saved Space ${spaceId}.`);
   dormant.delete(spaceId);
+  opening.set(s.id, s);
   const space: Space = {
     id: s.id, name: s.name, windowId: null, groupId: null,
     createdBy: s.createdBy, createdAt: s.createdAt, ctl: { ...initialControl(null), userReason: 'released' },
@@ -282,6 +285,7 @@ async function reopen(spaceId: number): Promise<Space> {
     if (win?.id === undefined || firstId === undefined) throw new Error('Chrome did not open a window for the Space');
     space.windowId = win.id;
     spaces.set(space.id, space);
+    opening.delete(s.id);
     let activeId = firstId;
     for (const [i, t] of tabs.entries()) {
       const url = reopenableUrl(t.url);
@@ -297,6 +301,7 @@ async function reopen(spaceId: number): Promise<Space> {
     pushOverlay(space);
   } catch (e) {
     spaces.delete(space.id);
+    opening.delete(s.id);
     dormant.set(s.id, s);
     throw e;
   } finally {
@@ -1922,10 +1927,10 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
 
     case 'spaces.list': {
       // Spaces that were this agent's before a restart or reload and are still kept for it alone,
-      // open or saved: only their ids, and only to the session that can claim them.
+      // open, saved or just being reopened: only their ids, and only to the session that can claim them.
       const proof = agents.get(agentKey)?.reconnectProof;
       const mine = (r?: Reclaim) => !!r && mayReclaim(r, agentKey, proof);
-      const reclaimable = [...[...spaces.values()].filter((s) => !s.ctl.owner && mine(s.reclaim)), ...[...dormant.values()].filter((s) => mine(s.reclaim))].map((s) => s.id);
+      const reclaimable = [...[...spaces.values()].filter((s) => !s.ctl.owner && mine(s.reclaim)), ...[...dormant.values(), ...opening.values()].filter((s) => mine(s.reclaim))].map((s) => s.id);
       return { spaces: [...spaces.values()].map((s) => summary(s)), you: agentKey, reclaimable };
     }
 
