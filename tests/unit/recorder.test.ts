@@ -232,7 +232,7 @@ test('disconnect finalizes captured recording frames without reconnecting to any
     wantsActionNames: () => false, onAction: () => {},
     onFrame: (fn: typeof frame) => { frame = fn; }, subscribe: (fn: typeof listener) => { listener = fn; },
     evaluate: async () => ({ ok: true, value: { w: 800, h: 600, url: 'https://example.test/', title: 'Test' } }),
-    recordState: browserCall, startScreencast: browserCall, stopScreencast: browserCall, panelData: browserCall, cdp: browserCall,
+    recordState: browserCall, pictureNow: browserCall, startScreencast: browserCall, stopScreencast: browserCall, panelData: browserCall, cdp: browserCall,
     overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
     spaceOf: () => new Promise((_, reject) => { rejectSpace = reject; }),
   };
@@ -255,7 +255,7 @@ test('disconnect finalizes captured recording frames without reconnecting to any
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
+for (const phase of ['evaluate', 'recordState', 'pictureNow', 'startScreencast'] as const) {
   test(`disconnect cancels a recording start pending in ${phase} without disturbing a fresh start`, async () => {
     const { Recorder } = await import('../../mcp/recorder.ts');
     const { mkdtemp, rm } = await import('node:fs/promises');
@@ -276,6 +276,7 @@ for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
       subscribe: (fn: typeof listener) => { listener = fn; },
       evaluate: async () => { await wait('evaluate'); return { ok: true, value: { w: 800, h: 600 } }; },
       recordState: async (_tabId: number, mode: unknown) => { await wait(mode ? 'recordState' : 'clearState'); },
+      pictureNow: async () => { await wait('pictureNow'); },
       startScreencast: async () => { await wait('startScreencast'); },
       stopScreencast: async () => {}, panelData: async () => {}, cdp: async () => null,
       emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
@@ -304,6 +305,29 @@ for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
     }
   });
 }
+
+test('a recording starts without an answer about the picture, too', async () => {
+  const { Recorder } = await import('../../mcp/recorder.ts');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const calls: string[] = [];
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, onFrame: () => {}, subscribe: () => {},
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600 } }),
+    recordState: async (_tabId: number, mode: unknown) => { calls.push(mode ? 'hide' : 'show'); },
+    pictureNow: async () => { calls.push('picture'); throw new Error('no answer'); },
+    startScreencast: async () => { calls.push('screencast'); }, stopScreencast: async () => {}, panelData: async () => {}, cdp: async () => null,
+    emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'record-no-picture-'));
+  try {
+    const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
+    await recorder.start(1);
+    assert.deepEqual(calls, ['hide', 'picture', 'screencast']);
+    await recorder.stop(1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 test('a running screencast gets new settings: Chrome refuses a second start without a stop', async () => {
   const { EventEmitter } = await import('node:events');
@@ -626,7 +650,7 @@ for (const captured of [true, false]) {
     const engine = {
       wantsActionNames: () => false, onAction: () => {}, subscribe: () => {}, onFrame: (fn: typeof frame) => { frame = fn; },
       evaluate: async () => ({ ok: true, value: { w: 980, h: 2121, dpr: 1 } }),
-      recordState: async () => {}, stopScreencast: async () => {}, panelData: async () => {}, overlayHiddenAt: () => false,
+      recordState: async () => {}, pictureNow: async () => {}, stopScreencast: async () => {}, panelData: async () => {}, overlayHiddenAt: () => false,
       startScreencast: async (_tabId: number, params: unknown) => { casts.push(params); },
       emulatedView: () => ({ w: 390, h: 844, screenDpr: 2 }), holdsFrame: () => true, takeMisfit: () => held,
       cdp: async () => { if (!captured) throw new Error('gone'); return { data: Buffer.from('shot').toString('base64') }; },
@@ -649,6 +673,38 @@ for (const captured of [true, false]) {
   });
 }
 
+for (const [code, tries] of [['PAGE_NAVIGATED', 2], ['CDP_ERROR', 1]] as const) {
+  test(`a recording's own picture that fails with ${code} is ${tries > 1 ? 'taken once more' : 'not taken again'}`, async () => {
+    const { Recorder } = await import('../../mcp/recorder.ts');
+    const { OvertakeError, ErrorCode } = await import('../../shared/protocol.ts');
+    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    let shots = 0;
+    const engine = {
+      wantsActionNames: () => false, onAction: () => {}, subscribe: () => {}, onFrame: () => {},
+      evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }),
+      recordState: async () => {}, pictureNow: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
+      overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null,
+      cdp: async (_tabId: number, method: string) => {
+        assert.equal(method, 'Page.captureScreenshot');
+        if (!shots++) throw new OvertakeError(ErrorCode[code], 'no picture');
+        return { data: Buffer.from('the new page').toString('base64') };
+      },
+    };
+    const dir = await mkdtemp(join(tmpdir(), 'record-replaced-'));
+    try {
+      const recorder = new Recorder(engine as any, { timeline: () => null } as any, () => 'test', dir);
+      const { recording } = await recorder.start(1);
+      await recorder.stop(1);
+      const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
+      assert.equal(shots, tries);
+      assert.equal(tl.frames.length, tries - 1);
+      if (tries > 1) assert.equal(await readFile(join(dir, recording, tl.frames[0].file), 'utf8'), 'the new page');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}
+
 test('a scroll, a change of the view and a navigation while recording end the box of a note; without the column there is none', async () => {
   const { Recorder } = await import('../../mcp/recorder.ts');
   const { mkdtemp, readFile, rm } = await import('node:fs/promises');
@@ -657,7 +713,7 @@ test('a scroll, a change of the view and a navigation while recording end the bo
   let frame: (f: any) => void = () => {}, listener: (e: any) => void = () => {};
   const engine = {
     wantsActionNames: () => false, onAction: () => {}, subscribe: (fn: typeof listener) => { listener = fn; }, onFrame: (fn: typeof frame) => { frame = fn; },
-    evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }), recordState: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
+    evaluate: async () => ({ ok: true, value: { w: 800, h: 600, dpr: 1 } }), recordState: async () => {}, pictureNow: async () => {}, startScreencast: async () => {}, stopScreencast: async () => {}, panelData: async () => {},
     overlayHiddenAt: () => false, emulatedView: () => null, holdsFrame: () => false, takeMisfit: () => null, cdp: async () => null,
     isPageNavigation: (e: any) => e.params.frame.id === 'main',
   };

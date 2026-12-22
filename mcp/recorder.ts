@@ -29,6 +29,7 @@ import { agentIdentity } from '../extension/src/ui/identity.ts';
 
 const MARK_MS = 4000; // a note's box on the page, at most
 const KEEP_MOVED_MS = 3000; // long enough for the frame with the overlay back
+const SHOWN_MS = 3000; // for the browser to show the page without the effects, at most
 const REDUCE_RETRY_MS = 2000;
 const MISFIT_MS = 3000;
 const MAX_FPS = 10;
@@ -365,6 +366,10 @@ export class Recorder {
       this.#active.set(tabId, r);
       await this.#engine.recordState(tabId, live ? 'live' : 'clean', r.startedAt);
       checkStarting();
+      // The page has painted without the effects, but the screencast starts with what the browser
+      // shows, and that can still be the picture from before. Without an answer, start anyway.
+      await this.#engine.pictureNow(tabId, SHOWN_MS).catch(() => {});
+      checkStarting();
       await this.#screencast(r, scale);
       checkStarting();
       // Chrome sends frames only when the page paints: a still page needs a first one.
@@ -464,7 +469,9 @@ export class Recorder {
   }
 
   async #capture(r: Rec, zoom: number): Promise<ScreencastFrame | null> {
-    const shot = await this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }).catch(() => null);
+    const take = () => this.#engine.cdp<{ data: string }>(r.tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 });
+    // Once more when the page was replaced meanwhile.
+    const shot = await take().catch((e) => (e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED ? take() : null)).catch(() => null);
     const view = this.#engine.emulatedView(r.tabId) ?? r.viewport;
     return shot?.data ? { tabId: r.tabId, data: shot.data, receivedAt: Date.now(), metadata: { offsetTop: 0, pageScaleFactor: zoom, deviceWidth: view.w, deviceHeight: view.h, scrollOffsetX: 0, scrollOffsetY: 0 } } : null;
   }
