@@ -146,9 +146,48 @@ test('the parts of a date or time field take text without slowly', async () => {
     if (/spinbutton "[^"]*AM/.test(await A.call('browser_snapshot', { tabId, scope: 'full_page' }))) await type(at('AM/PM'), 'AM');
     assert.equal(await js('t.value', frame), '09:45');
   }
-  // What a part cannot take is refused with what it does take.
-  await page('<input id="d" type="date">');
-  const at = await parts();
-  await assert.rejects(type(at('day'), 'Monday'), (e: Error & { code?: string }) => { assert.equal(e.code, 'INPUT_INTERRUPTED'); assert.match(e.message, /one part of a date field.*digits.*Check the page/); return true; });
-  assert.equal(await js('d.value'), '');
+});
+
+test('a part of a date field: what it does not take is an error, and Enter waits for the text', async () => {
+  const part = async (attrs: string, script = '', label = 'Start') => {
+    await page(`<label>${label} <input id="d" type="date" ${attrs}></label><input id="o"><button>Go</button>`);
+    if (script) await js(`${script}; 1`);
+    const snap: string = await A.call('browser_snapshot', { tabId, scope: 'full_page' });
+    return (name: string) => new RegExp(`spinbutton "[^"]*${name}[^"]*" (@\\d+)`).exec(snap)?.[1] ?? assert.fail(`no ${name} in ${snap}`);
+  };
+  const state = () => js(`[d.value, o.value, log.includes('submit')].join('|')`);
+  const fails = (code: string, says: RegExp) => (e: Error & { code?: string }) => { assert.equal(e.code, code, e.message); assert.match(e.message, says); return true; };
+  const notTaken = fails('INPUT_INTERRUPTED', /one part of a date field and took none of the text: type its digits.*Check the page/);
+
+  let at = await part('');
+  await assert.rejects(type(at('Day'), 'Monday', { submit: true }), notTaken);
+  assert.equal(await state(), '||false');
+  // A value that stays as it was is not a success.
+  at = await part('value="2027-03-14"');
+  await assert.rejects(type(at('Day'), 'Monday', { submit: true }), notTaken);
+  assert.equal(await state(), '2027-03-14||false');
+  assert.equal((await type(at('Day'), '14')).partShows, '14');
+  assert.equal((await type(at('Day'), '15', { submit: true })).value, '2027-03-15');
+  assert.equal(await state(), '2027-03-15||true');
+  at = await part('value="2027-03-14" readonly');
+  await assert.rejects(type(at('Day'), '15'), notTaken);
+
+  // Partly filled, the field has no value: clear works on the part all the same.
+  at = await part('');
+  await type(at('Month'), '03');
+  const typed = await type(at('Day'), '14');
+  assert.deepEqual([typed.partShows, typed.value, typed.note], ['14', '', undefined]);
+  assert.equal((await type(at('Day'), '15', { clear: true })).partShows, '15');
+  assert.doesNotMatch((await type(at('Day'), '', { clear: true })).partShows, /\d/);
+
+  // The page moves the focus: on the click nothing is typed elsewhere, after the text Enter is not pressed.
+  at = await part('', `d.addEventListener('focusin', () => setTimeout(() => o.focus(), 0))`);
+  await assert.rejects(type(at('Day'), '15', { submit: true }), fails('ELEMENT_NOT_ACTIONABLE', /nothing was typed/));
+  assert.equal(await state(), '||false');
+  at = await part('', `d.addEventListener('keyup', () => o.focus())`);
+  await assert.rejects(type(at('Year'), '2', { submit: true }), fails('INPUT_INTERRUPTED', /Enter was not pressed/));
+  assert.equal(await state(), '||false');
+
+  at = await part('', '', 'Security code');
+  assert.equal('partShows' in (await type(at('Day'), '14')), false);
 });

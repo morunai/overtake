@@ -49,6 +49,8 @@ export interface TypingContext {
   chars: number;
   /** The input type when the target is one part of a date or time field. */
   part?: string;
+  /** Enter was to follow that part. */
+  submit?: boolean;
   data?: unknown;
 }
 
@@ -64,10 +66,10 @@ export function typingFailure(problem: TypingProblem, typed: TypedSoFar, c: Typi
     return fail('INPUT_INTERRUPTED', `${c.clicked ? `${c.desc} was clicked, but ` : ''}Overtake could not confirm that ${c.clicked ? 'it' : c.desc} was cleared, so the text was not typed. The page may have handled the Backspace itself. Check the page before you retry.`);
   }
   if (problem === 'refused' || problem === 'nowhere') {
-    const what = problem === 'refused' ? c.part ? `it is one part of a ${c.part} field and took none of the text: type its digits, like "03" (AM or PM for that part), unless the field is read-only`
+    const what = problem === 'refused' ? c.part ? `it is one part of a ${c.part} field and took none of the text: type its digits, like "03" (AM or PM for that part), unless the field is read-only${c.submit ? '. Enter was not pressed' : ''}`
         : 'the field took none of the text (it is read-only or full, or does not accept these characters)'
       : `the text did not reach a text field${c.slowly ? '' : ': slowly sends it as key presses, which a page without one can take'}`;
-    return touched ? fail('INPUT_INTERRUPTED', `${start}${what}${gone > 1 ? ` after ${progress(typed, c.chars)}` : ''}. Check the page before you retry.`)
+    return touched ? fail('INPUT_INTERRUPTED', `${start}${what}${gone > 1 && !c.part ? ` after ${progress(typed, c.chars)}` : ''}. Check the page before you retry.`)
       : fail('ELEMENT_NOT_ACTIONABLE', `${start}${what}. Nothing was typed.`);
   }
   if (problem === 'refilled') {
