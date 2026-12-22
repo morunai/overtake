@@ -167,7 +167,9 @@ test('typing classification precedes scripts that remove a password and follows 
   await A.call('browser_report', { tabId: sp.tabId, action: 'start', title: 'Sensitive typing' });
   await A.call('browser_report', { tabId: sp.tabId, action: 'step', step: 'Enter test credentials' });
   await A.call('browser_evaluate', { tabId: sp.tabId, expression: `(() => { const p = document.createElement('input'); p.id = 'access'; p.type = 'password'; p.setAttribute('aria-label', 'Access code'); p.oninput = () => p.remove(); document.body.prepend(p); return true; })()` });
-  await A.call('browser_type', { tabId: sp.tabId, target: '#access', text: 'test-only-password-secret', submit: true });
+  // The field takes the text and is gone before the Enter: the error says so, without the text, and the report has the step.
+  await assert.rejects(A.call('browser_type', { tabId: sp.tabId, target: '#access', text: 'test-only-password-secret', submit: true }), (e: Error) =>
+    /The text was typed, but .*so Enter was not pressed/.test(e.message) && !e.message.includes('test-only-password-secret'));
   await A.call('browser_evaluate', { tabId: sp.tabId, expression: `(() => { const p = document.createElement('input'); p.name = 'otp'; p.id = 'otp'; document.body.prepend(p); p.focus(); return true; })()` });
   await A.call('browser_type', { tabId: sp.tabId, text: 'test-only-otp-secret' });
   await A.call('browser_evaluate', { tabId: sp.tabId, expression: `(() => { const p = document.createElement('input'); p.type = 'password'; p.setAttribute('aria-label', 'Access code'); document.body.prepend(p); p.focus(); return true; })()` });

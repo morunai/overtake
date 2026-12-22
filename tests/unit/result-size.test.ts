@@ -45,3 +45,10 @@ test('an error keeps its code and the start of its message', () => {
   assert.match(textOf(r), /^USER_IN_CONTROL: The human took over\. x+\.\.\. \(cut: the error was 9\.0 MB/);
   assert.ok(textOf(r).length < 5000);
 });
+
+test('an error whose first part is short or an image keeps its whole message', () => {
+  const image: Content = { type: 'image', data: 'A'.repeat(9_000_000), mimeType: 'image/png' };
+  for (const content of [[text('TIMEOUT: No answer.'), image], [image, text('TIMEOUT: No answer.')]]) {
+    assert.match(textOf(capResult({ isError: true, content })), /^TIMEOUT: No answer\. \(cut: the error was 9\.0 MB/);
+  }
+});

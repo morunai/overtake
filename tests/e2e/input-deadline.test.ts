@@ -477,7 +477,9 @@ test('a frame that never acknowledges fails the action within the bound and noth
   }
 });
 
-test('a step is not dispatched when its permit runs out while the gate opens', async () => {
+// A step is never sent with a permit that ran out while Chrome opened the gate. After one stall it is
+// made ready again and goes out once; when Chrome stalls every time, it is not sent at all.
+for (const stalls of ['once', 'every time']) test(`a step is not dispatched when its permit runs out while the gate opens (${stalls})`, async () => {
   const { tabId } = await A.call('spaces_create', { name: 'slow gate', url: `${SITE}/?slow-gate=1` });
   try {
     await A.call('browser_wait', { tabId, selector: '#btn' });
@@ -485,11 +487,17 @@ test('a step is not dispatched when its permit runs out while the gate opens', a
     // Opening the gate for the press takes 1.6 s, as when Chrome stalls: by then the permit the
     // page acknowledged has run out, and the press would be blocked by the shield.
     await hookCommands(tabId, `
-      if (args[1] === 'Input.setIgnoreInputEvents' && !args[2].ignore && hooked.sent.includes('mouseMoved') && !hooked.slowed) {
-        hooked.slowed = true;
+      if (args[1] === 'Input.setIgnoreInputEvents' && !args[2].ignore && hooked.sent.includes('mouseMoved') && !(hooked.slowed && ${stalls === 'once'})) {
+        hooked.slowed = (hooked.slowed ?? 0) + 1;
         await new Promise((resolve) => setTimeout(resolve, 1600));
       }
       return send(...args);`);
+    if (stalls === 'once') {
+      await A.call('browser_click', { tabId, target: '#btn' });
+      assert.deepEqual(await h.eval(sw, '[hooked.slowed, hooked.sent]'), [1, ['mouseMoved', 'mousePressed', 'mouseReleased']], 'each step was sent once');
+      assert.equal(await h.eval(human, `document.getElementById('count').dataset.count`), '1');
+      return;
+    }
     await assert.rejects(A.call('browser_click', { tabId, target: '#btn' }), (e: Error) => {
       assert.match(e.message, /Could not acknowledge input/);
       return true;

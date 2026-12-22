@@ -265,9 +265,13 @@ Apps that put their UI in iframes (cloud consoles, embedded editors) work like a
 Selectors (CSS, `text=`, `xpath=`) search the top document first, then same-origin iframes, then
 cross-site ones. `browser_wait` checks every frame, and snapshots follow nested iframes.
 `browser_type` clears and reads the focused field wherever it is. It returns that field's value,
-capped in length, or `null` when focus is not on a text field. A target that typed text does not
-fill (a date, color, range, file, checkbox or `<select>`, for example) is refused before the click,
-and the error says what to use instead.
+capped in length, or `null` when focus is not on a text field. When the page moves the focus while
+the text goes in, the rest is not typed and the error says how much was; one-time code boxes are
+followed from box to box (`acrossFields` says how many fields took the text), and `note` says what
+could not be confirmed, or that the field does not show the text as it was typed. With `clear`,
+`submit` does not press Enter while the page has put text back in the field beside the new one. A
+target that typed text does not fill (a date, color, range, file, checkbox or `<select>`, for
+example) is refused before the click, and the error says what to use instead.
 
 Screenshots are in CSS pixels, the same units as click coordinates, also on HiDPI screens
 (`hiDpi: true` gives device pixels). A viewport capture of a pinch-zoomed page is left as it is,

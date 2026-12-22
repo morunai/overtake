@@ -10,10 +10,10 @@ import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHos
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { axName, buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, showsAnotherItem, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
-import { OvertakeError, ErrorCode, type AgentEvent, type InputStep, type SpaceSummary } from '../shared/protocol.ts';
+import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, type SpaceSummary, type TypedSoFar, type TypingKind, type TypingProblem } from '../shared/protocol.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
-import { inputFailure } from './input-error.ts';
+import { inputFailure, typingFailure, typingNote } from './input-error.ts';
 import { dialogOpenText } from '../shared/page-dialog.ts';
 import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
@@ -857,13 +857,21 @@ export class Engine {
     await this.ensureTab(tabId);
     if (generation !== this.#disconnectGeneration) throw new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'The browser disconnected while the screencast was starting.');
     // Chrome refuses a second start ("Screencast is already active"): other settings need a stop.
-    const running = this.#screencasts.has(tabId);
-    this.#screencasts.set(tabId, { ...params, everyNthFrame: 1 });
+    const running = this.#screencasts.get(tabId);
+    const next: Json = { ...params, everyNthFrame: 1 };
+    this.#screencasts.set(tabId, next);
     try {
       if (running) await this.cdp(tabId, 'Page.stopScreencast');
-      await this.cdp(tabId, 'Page.startScreencast', this.#screencasts.get(tabId));
+      // Ended while the stop was on its way: do not start another one.
+      if (this.#screencasts.get(tabId) !== next) return;
+      await this.cdp(tabId, 'Page.startScreencast', next);
     } catch (e) {
-      if (generation === this.#disconnectGeneration) this.#screencasts.delete(tabId);
+      // A refused restart (the person has control) can leave the old one running: keep it known,
+      // so that it is stopped at the end and before the next start.
+      if (generation === this.#disconnectGeneration && this.#screencasts.get(tabId) === next) {
+        if (running) this.#screencasts.set(tabId, running);
+        else this.#screencasts.delete(tabId);
+      }
       throw e;
     }
   }
@@ -2484,10 +2492,11 @@ export class Engine {
     const sid = node.sessionId;
     // Only a prelude: the scroll and the checks below run as always, on the page as it is then.
     if (this.wantsSmoothScroll(tabId)) await this.#glideTo(tabId, node);
-    await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, sid).catch(() => {});
+    // The first commands for a @ref: a take-over or an open dialog is reported as that, not as a stale ref.
+    await this.cdp(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node.backendNodeId }, sid).catch(softFail(null));
     let objectId = node.objectId;
     if (!objectId || sid) {
-      const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null);
+      const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(softFail(null));
       if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
       objectId = res.object.objectId;
     }
@@ -3070,7 +3079,7 @@ export class Engine {
       const sid = r.node.sessionId;
       let objectId = sid ? undefined : r.node.objectId;
       if (!objectId) {
-        const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: r.node.backendNodeId }, sid).catch(() => null);
+        const res = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: r.node.backendNodeId }, sid).catch(softFail(null));
         if (!res) throw new OvertakeError(ErrorCode.ELEMENT_NOT_FOUND, STALE_ELEMENT);
         objectId = res.object.objectId;
       }
@@ -3214,38 +3223,59 @@ export class Engine {
       }
       const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
-      const clearSteps: InputStep[] = opts.clear && (await this.#onFocused(t, 'clear')) ? chordSteps('Backspace') : [];
-      const textSteps: InputStep[] = opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [];
+      if (opts.clear && !(await this.#onFocused(t, 'clear'))) {
+        const on = await moved('nothing on the page has the focus');
+        throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `clear works on a text field only, and ${on}, so nothing was typed${opts.target ? ` (${desc} was clicked)` : ''}. Without clear, slowly sends the keys to whatever has the focus.`);
+      }
+      // Marked, so that the document that gets a key or the text turns it away when the focus is
+      // not where the text belongs, and the extension says what each one led to (InputStep.typing).
+      const mark = (list: InputStep[], typing: TypingKind) => list.map((s): InputStep => (s.params.type === 'keyUp' ? s : { ...s, typing }));
+      const clearSteps = opts.clear ? mark(chordSteps('Backspace'), 'clear') : [];
+      const textSteps = mark(opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [], 'text');
+      const submitSteps = opts.submit ? mark(chordSteps('Enter'), 'submit') : [];
       // The page can still move the focus after the check above (on a timer, in an effect after a
       // re-render, in a select handler): the extension checks again right before the clearing
-      // key and the first text go out. Once the text started in the target, the focus may
-      // follow the page (a code field that moves to the next box after each digit).
+      // key and the first text go out, or Enter when there is neither. Once the text started in the target, it may follow the
+      // page only where the page reacts to the typing (a code field that moves to the next box
+      // after each digit).
       if (held && field && focusedNodeId !== null) {
         const focus = { backendNodeId: field.backendNodeId, ...(field.sessionId ? { sessionId: field.sessionId } : {}), state: held, focusedNodeId };
-        for (const list of [clearSteps, textSteps]) if (list[0]) list[0] = { ...list[0], focus };
+        for (const list of clearSteps.length || textSteps.length ? [clearSteps, textSteps] : [submitSteps]) if (list[0]) list[0] = { ...list[0], focus };
       }
-      steps.push(...clearSteps, ...textSteps);
-      if (opts.submit) steps.push(...chordSteps('Enter'));
+      steps.push(...clearSteps, ...textSteps, ...submitSteps);
+      let typed: TypedSoFar | undefined;
+      const acted = (text: string, submit: boolean) => this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text }), ...(submit ? { submit: true } : {}) });
       const navBefore = t.navFrom = Date.now();
       if (steps.length) {
         try {
-          await this.#input({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined);
+          ({ typed } = await this.#input<{ typed?: TypedSoFar }>({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined));
         } catch (e) {
-          if (!(e instanceof OvertakeError) || !(e.data as { focusMoved?: unknown } | undefined)?.focusMoved) throw e;
-          const now = await moved('nothing on the page has the focus any more');
-          const cleared = Number((e.data as { dispatched?: unknown }).dispatched) > 0;
-          if (cleared) throw new OvertakeError(ErrorCode.INPUT_INTERRUPTED, `${desc} was clicked and cleared, but then the page moved the focus (${now}), so the text was not typed. Check the page before you retry.`, e.data);
-          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} was clicked, but ${now}, so nothing was typed. The page moved the focus; check the page before you retry.`, { focusMoved: true, dispatched: 0 });
+          const at = e instanceof OvertakeError ? (e.data as { typing?: TypedSoFar & { problem?: TypingProblem } } | undefined)?.typing : undefined;
+          if (!at?.problem) throw e;
+          // What did go in is part of what the report and a recording show.
+          const gone = at.landed + at.handled + at.unknown;
+          if (gone) acted(opts.slowly ? [...opts.text].slice(0, gone + at.refused).join('') : opts.text, false);
+          const now = at.problem === 'moved' || at.problem === 'enter' || at.problem === 'elsewhere' ? await moved('nothing on the page has the focus any more') : '';
+          throw typingFailure(at.problem, at, { desc, clicked: !!opts.target, now, slowly: !!opts.slowly, chars: textSteps.filter((s) => s.typing).length, data: (e as OvertakeError).data });
+        }
+        // Every key went to the field, and it took none of them.
+        if (typed && noneTaken(typed)) {
+          throw typingFailure('refused', typed, { desc, clicked: !!opts.target, now: '', slowly: !!opts.slowly, chars: typed.refused, data: { typing: typed } });
         }
       }
       // The field's value, to check what was typed. Null when focus is not on an editable
       // field (the page body, say), capped for long values.
       const value = await this.#onFocused(t, 'value').catch(() => null);
       const receipt = opts.submit ? await this.#receiptAfter(t, navBefore) : await this.#navReceiptIf(t, navBefore);
-      this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text: opts.text }), ...(opts.submit ? { submit: true } : {}) });
+      acted(opts.text, !!opts.submit);
       // The element that took the text, when it is not the target itself (a field inside it, the
       // field a label is for, or wherever a custom control put the focus).
-      return { typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value, ...receipt };
+      const readable = !opts.submit && (typed?.fields ?? 0) <= 1 && typeof value === 'string' && !/^\(password, \d+ chars\)$|…\(\+\d+ chars\)$/.test(value);
+      const note = typed && typingNote(typed, opts.text, value, readable);
+      return {
+        typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value,
+        ...(typed && typed.fields > 1 ? { acrossFields: typed.fields } : {}), ...(note ? { note } : {}), ...receipt,
+      };
     });
   }
 

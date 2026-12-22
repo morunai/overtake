@@ -53,6 +53,8 @@ test('idle time is judged by actions, steps and requests, not by repaints', () =
   assert.deepEqual(moments({ frames, steps: [], actions: [] }), [0, 500, 1000, 1500], 'nothing else known: frames');
   const marks = [{ note: 'n', box: { x: 0, y: 0, w: 1, h: 1 }, t: 600, tEnd: 4600 }];
   assert.ok(moments({ frames, actions, steps: [{ ...steps[0], marks }] }).includes(600), 'a note that points at something is one, or its box could fall into a wait that is cut');
+  const shown = timeMap(moments({ frames: [], actions: [], steps: [{ ...steps[0], marks }] }), 60_000, 1500);
+  assert.ok(shown.toOut(4600) - shown.toOut(600) >= 4000, 'the box is shown in full although nothing else happens');
   assert.deepEqual(frameSize([{ file: '', t: 0, w: 1280, h: 747 }, ...frames], { w: 1, h: 1 }), { w: 1280, h: 717 }, 'the size most frames have');
   assert.deepEqual(frameSize([], { w: 1280, h: 800 }), { w: 1280, h: 800 });
 });
@@ -325,6 +327,40 @@ test('a running screencast gets new settings: Chrome refuses a second start with
   assert.deepEqual(sizes, [2880, 1440]);
   await engine.stopScreencast(1);
   assert.equal(active, false, 'and it is stopped at the end');
+});
+
+test('a screencast restart that is refused keeps the old screencast known, so it is stopped at the end', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { Engine } = await import('../../mcp/engine.ts');
+  for (const refused of ['Page.stopScreencast', 'Page.startScreencast']) {
+    const client = new EventEmitter();
+    let active = false;
+    let refuse = false;
+    const sizes: number[] = [];
+    Object.assign(client, { request: async (_op: string, args: any) => {
+      if (refuse && args.method === refused) throw new Error('USER_IN_CONTROL');
+      if (args.method === 'Page.stopScreencast') active = false;
+      if (args.method === 'Page.startScreencast') {
+        if (active) throw new Error('Screencast is already active');
+        active = true;
+        sizes.push(args.params.maxWidth);
+      }
+      return {};
+    } });
+    const engine = new Engine(client as any);
+    engine.ensureTab = async () => ({}) as any;
+    await engine.startScreencast(1, { format: 'jpeg', maxWidth: 2880 });
+    refuse = true;
+    await assert.rejects(engine.startScreencast(1, { format: 'jpeg', maxWidth: 1440 }), /USER_IN_CONTROL/);
+    refuse = false;
+    await engine.startScreencast(1, { format: 'jpeg', maxWidth: 1440 });
+    assert.deepEqual(sizes, [2880, 1440], `${refused}: a later try works`);
+    refuse = true;
+    await assert.rejects(engine.startScreencast(1, { format: 'jpeg', maxWidth: 720 }), /USER_IN_CONTROL/);
+    refuse = false;
+    await engine.stopScreencast(1);
+    assert.equal(active, false, `${refused}: stopped at the end`);
+  }
 });
 
 test('screencast setup cannot continue after ensureTab spans a browser disconnect', async () => {

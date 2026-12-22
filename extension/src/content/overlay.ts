@@ -30,6 +30,7 @@ interface OverlayState {
 
 import { childAt, innerTargetAt, installFrameOwnerLookup, nearPath, pressLands, targetAt } from './frame-input.ts';
 import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
+import { EMBEDDED, TypingGuard } from './typing-guard.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
@@ -231,6 +232,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     return !p.disturbed || p.clicked ? undefined : p.down === p.up && p.downIn === p.upIn ? 'lost' : 'unclear';
   }
 
+  const typing = new TypingGuard(() => targetAt(), late);
+
   const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
   // When this document last let a permitted event through, for steps that must see it arrive.
   let permittedAt = 0;
@@ -267,7 +270,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       setTimeout(() => { if (permit === cleanup) permit = null; }, abortedClick ? 0 : 100);
     }
     if (!abortedClick && !state?.shield) return;
-    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e) && !strayClick(e)) {
+    // Last: a key or a text of browser_type is turned away here when the page moved the focus.
+    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e) && !strayClick(e) && typing.admit(e)) {
       followClick(e, true);
       permittedAt = Date.now();
       for (const wake of permittedWaiters) wake();
@@ -278,6 +282,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     e.stopImmediatePropagation();
   }
   for (const t of BLOCKED) window.addEventListener(t, onInput, { capture: true, passive: false });
+  // What the text of the agent's step led to: evidence only, nothing is blocked here.
+  const onTextResult = (e: Event) => {
+    if (!alive || !e.isTrusted || !permit) return;
+    if (e.type === 'input') typing.landed(e);
+    else typing.admit(e);
+  };
+  for (const t of ['input', 'textInput']) window.addEventListener(t, onTextResult, true);
 
   // ---------------------------------------------------------------------------
   // Top-frame UI
@@ -897,9 +908,6 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     render();
   }
 
-  // Elements whose input goes to another document, past this one: frames, plugins (a PDF viewer,
-  // say), <object> documents.
-  const EMBEDDED = ['iframe', 'frame', 'embed', 'object', 'fencedframe', 'portal'];
   // Controls that open a page popup (the list of a select on Linux and Windows, the date, time
   // and color pickers): while it is open, keys go to the popup and not to this document.
   const POPUP_INPUTS = ['date', 'datetime-local', 'month', 'week', 'time', 'color'];
@@ -1009,10 +1017,17 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           if (element && element !== targetAt(location.points[0])) ahead = { point, element, burstId: msg.burstId };
         }
         const child = childAt(location, msg.captured);
+        // The text belongs in a field of this document, and the focus is in a frame now; or it is
+        // on another element here, or came here from another document.
+        if (msg.typing && (child ? child !== 'unavailable' && typing.holds(msg.burstId) : !typing.arm(msg.burstId, msg.typing))) {
+          sendResponse('focus-moved');
+          return false;
+        }
         if (child) {
           sendResponse(child);
           return false;
         }
+        if (!msg.typing) typing.rest(msg.burstId);
         // A cleanup release is dispatched right after it is armed: keep its window short.
         const until = msg.permit.cleanup ? Math.min(msg.until, Date.now() + 500) : msg.until;
         permit = { ...msg.permit, ...('points' in location ? { ...location, aimed: targetAt(location.points[0]) } : {}), until, burstId: msg.burstId };
@@ -1032,9 +1047,24 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           permit = null;
         }
         const outcome = msg.permit ? undefined : clickOutcome(msg.burstId);
-        sendResponse(blocked ? 'blocked' : outcome ? `click-${outcome}` : 'ack');
+        const reply = blocked ? 'blocked' : outcome ? `click-${outcome}` : 'ack';
+        sendResponse(msg.typing ? { reply, typing: typing.evidence() } : reply);
         return false;
       }
+      case 'overtake:frame': {
+        // The page's handlers for a selection run with the next frame. A hidden page draws none, so
+        // there is nothing to wait for.
+        if (document.visibilityState === 'hidden') {
+          sendResponse(true);
+          return false;
+        }
+        const none = setTimeout(() => sendResponse(false), 100);
+        requestAnimationFrame(() => setTimeout(() => { clearTimeout(none); sendResponse(true); }));
+        return true;
+      }
+      case 'overtake:cleared':
+        sendResponse(typing.cleared());
+        return false;
       case 'overtake:input-seen':
         // A late document cannot tell that nothing reached it.
         sendResponse(late || reachedAt >= msg.since);
@@ -1075,6 +1105,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     frameObserver = null;
     if (sweepTimer) clearInterval(sweepTimer);
     for (const t of BLOCKED) window.removeEventListener(t, onInput, { capture: true });
+    for (const t of ['input', 'textInput']) window.removeEventListener(t, onTextResult, true);
     window.removeEventListener('gotpointercapture', onMouseCapture, true);
     window.removeEventListener('lostpointercapture', onMouseCapture, true);
     try {

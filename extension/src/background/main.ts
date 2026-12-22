@@ -11,7 +11,7 @@ import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { waitForFirstCommit } from './tab-commit.ts';
 import { PanelHub } from './panel-hub.ts';
 import { HandoffNotices, attachNoticeListeners, chromeHost } from './handoff-notice.ts';
-import { FrameInput, type ClickOutcome, type FrameRoute } from './frame-input.ts';
+import { FrameInput, focusMoved, type ClickOutcome, type FrameRoute } from './frame-input.ts';
 import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, DragDecision, InputLedger } from './input-deadline.ts';
 import { dialogOpenText, type PageDialog } from '../../../shared/page-dialog.ts';
@@ -23,8 +23,8 @@ import { initialControl, transition, gate, shieldActive, agentHolds, type Contro
 import { SpaceExecutor } from '../../../shared/executor.ts';
 import { FOCUS_STATE_FN, HELD_FOCUS_STATES, IS_FOCUSED_FN } from '../../../shared/focus.ts';
 import {
-  OvertakeError, ErrorCode, NATIVE_HOST_NAME, PROTOCOL_VERSION, toWireError,
-  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab, type UpdateState,
+  OvertakeError, ErrorCode, NATIVE_HOST_NAME, PROTOCOL_VERSION, TYPING_KINDS, noneTaken, toWireError,
+  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab, type TypedSoFar, type TypingProblem, type UpdateState,
 } from '../../../shared/protocol.ts';
 
 // ---------------------------------------------------------------------------
@@ -952,7 +952,71 @@ async function focusStillOn(tabId: number, f: NonNullable<InputStep['focus']>): 
   return (where as { state?: string } | null | undefined)?.state === f.state && focused === true;
 }
 
-async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: CommandDeadline, label?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean }> {
+/** How often a step is made ready before its burst gives up on a Chrome that stalls each time. */
+const READY_ATTEMPTS = 3;
+
+/** Counts what a typing step led to, and says why the burst must stop there, if it must. */
+async function typingProblem(step: InputStep, routing: FrameInput | undefined, route: FrameRoute | undefined, tally: TypedSoFar, check: () => void): Promise<TypingProblem | undefined> {
+  const seen = routing?.typed;
+  // The document did not answer: it was replaced (Enter that submits), or it is very slow.
+  const outcome = seen?.outcome ?? 'unknown';
+  if (seen) tally.fields = seen.fields;
+  if (outcome === 'strayed') {
+    if (seen?.refilled) return 'refilled';
+    // The page got the key and moved the focus while it handled it: something may have happened.
+    if (seen?.reached && step.typing === 'clear') return 'clear';
+    if (seen?.reached && step.typing === 'text') tally.handled++;
+    return 'moved';
+  }
+  if (outcome === 'elsewhere' && step.typing === 'text') {
+    tally.handled++;
+    return 'elsewhere';
+  }
+  if (step.typing === 'clear') {
+    if (seen && routing && route && outcome !== 'none') tally.cleared = seen.cleared === true || await routing.cleared(route, check);
+    return tally.cleared ? undefined : 'clear';
+  }
+  // Nothing came to the document the step was meant for: the focus went elsewhere at the last moment.
+  if (outcome === 'none') {
+    if (seen?.away) return 'moved';
+    if (step.typing === 'submit') return 'enter';
+    if (seen?.bound || step.method === 'Input.insertText') return 'nowhere';
+  }
+  // What the field held before Enter counts, and Enter is not sent when that is more than the text.
+  tally.refilled = step.typing === 'text' && seen?.refilled === true;
+  if (step.typing === 'submit') return undefined;
+  // Enter in the text: that the page got it is all there is to know (a field for one line takes
+  // nothing from it).
+  if (step.params.key === 'Enter' && seen?.reached) tally.landed++;
+  else if (outcome === 'landed' || outcome === 'refused' || outcome === 'unknown') tally[outcome]++;
+  else tally.handled++;
+  if (step.method !== 'Input.insertText') return undefined;
+  return outcome === 'refused' ? 'refused' : undefined;
+}
+
+const TYPING_STOPPED: Record<TypingProblem, string> = {
+  moved: 'The page moved the focus off the field, so the rest of the input was not sent.',
+  clear: 'Whether the old text was deleted could not be confirmed, so the rest of the input was not sent.',
+  refilled: 'The page put text back in the field after it was cleared, so Enter was not sent.',
+  refused: 'The field took none of the text.',
+  nowhere: 'The text did not reach a text field.',
+  elsewhere: 'The page moved the focus as the text came, so the text may be in another field.',
+  enter: 'Enter did not reach the page.',
+};
+
+function typingStopped(problem: TypingProblem, tally: TypedSoFar): OvertakeError {
+  return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, TYPING_STOPPED[problem], { ...(problem === 'moved' ? { focusMoved: true } : {}), typing: { problem, ...tally } });
+}
+
+/** What was typed before a burst with typing steps failed goes with its error. */
+function withTally(e: unknown, typing: boolean, tally: TypedSoFar): unknown {
+  if (!typing || !(e instanceof OvertakeError)) return e;
+  const data = (e.data && typeof e.data === 'object' ? e.data : {}) as { focusMoved?: unknown; typing?: unknown };
+  if (data.typing) return e;
+  return new OvertakeError(e.code, e.message, { ...data, typing: { ...(data.focusMoved ? { problem: 'moved' } : {}), ...tally } });
+}
+
+async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: CommandDeadline, label?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean; typed?: TypedSoFar }> {
   if (deadline.passed()) throw new InputLedger(steps).cutOff('deadline');
   const burstId = crypto.randomUUID();
   const burstStartedAt = Date.now();
@@ -971,8 +1035,13 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   const drag = new DragDecision(() => activeInputBursts.get(tabId) === burstId);
   // Counted on the path the drag takes: pointer steps, or the native drag events instead.
   const ledger = new InputLedger(steps, () => drag.path());
+  const typingBurst = steps.some((st) => st.typing);
+  const tally: TypedSoFar = { landed: 0, handled: 0, refused: 0, unknown: 0, fields: 0, cleared: false };
+  // Whether the text belongs in one field, once the first typing step found out.
+  let typedBound: boolean | undefined;
   const result = () => {
     const dispatched = ledger.sent;
+    if (typingBurst) return { dispatched, typed: { ...tally } };
     return dragBurst ? { dispatched, nativeDrag: !!drag.data, ...(crossFrame ? { crossFrame } : {}) } : { dispatched };
   };
   // The error a failed burst reports, once worded (in its catch, before the cleanup).
@@ -1049,6 +1118,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       // Numbered like the ledger: steps skipped off the drag path are not counted.
       ledger.stage = `step ${ledger.sent + 1} to be made ready`;
       if (step.drag === 'pointer' && drag.data) continue; // the page took it as a native drag
+      // No Enter in a form that took none of the text.
+      if (step.typing === 'submit' && noneTaken(tally)) throw typingStopped('refused', tally);
       if (step.drag === 'native') {
         // The drag may start on the last move: give Chrome's event a moment to arrive, once,
         // still answering to the human meanwhile.
@@ -1104,54 +1175,67 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       const armedAt = Date.now();
       const synthetic = isSyntheticGesture(step);
       try {
-        if (shield && step.method === 'Input.dispatchDragEvent') {
-          if (isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit, burstId });
-        } else if (routing) {
-          let captured = activeTouch?.route;
-          if (step.method === 'Input.dispatchMouseEvent' && step.params.type === 'mouseReleased') {
-            const press = activeMousePresses.get(tabId);
-            if (press && press.step.sessionId === step.sessionId) {
-              captured = await routing.mouseCapture(press.route, press.step.params.pointerType === 'pen' ? 'pen' : 'mouse');
+        for (let attempt = 1; ; attempt++) {
+          if (shield && step.method === 'Input.dispatchDragEvent') {
+            if (isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit, burstId });
+          } else if (routing) {
+            let captured = activeTouch?.route;
+            if (step.method === 'Input.dispatchMouseEvent' && step.params.type === 'mouseReleased') {
+              const press = activeMousePresses.get(tabId);
+              if (press && press.step.sessionId === step.sessionId) {
+                captured = await routing.mouseCapture(press.route, press.step.params.pointerType === 'pen' ? 'pen' : 'mouse');
+              }
+            }
+            let scale = 1;
+            if (step.method === 'Input.emulateTouchFromMouseEvent' || (synthetic && step.params.gestureSourceType === 'touch')) {
+              const [zoom, { cssVisualViewport }] = await Promise.all([
+                chrome.tabs.getZoom(tabId),
+                dbg.send<{ cssVisualViewport: { scale: number } }>(tabId, 'Page.getLayoutMetrics'),
+              ]);
+              scale = zoom * cssVisualViewport.scale;
+            }
+            route = await routing.arm(locationFor(step, activeTouch?.points, scale), permit, {
+              sessionId: step.sessionId, captured, ahead: aheadOf(steps, index), deadline: deadline.at, check: () => checkControl(),
+              ...(step.typing ? { typing: { kind: step.typing, ...(typedBound !== undefined ? { bound: typedBound } : attempt > 1 ? { again: true } : {}) } } : {}),
+            });
+            if (permit.loose?.includes('dragstart')) {
+              const press = activeMousePresses.get(tabId);
+              if (press && press.step.sessionId === step.sessionId) {
+                await routing.armDragStart(press.route, route, deadline.at, () => checkControl());
+              }
             }
           }
-          let scale = 1;
-          if (step.method === 'Input.emulateTouchFromMouseEvent' || (synthetic && step.params.gestureSourceType === 'touch')) {
-            const [zoom, { cssVisualViewport }] = await Promise.all([
-              chrome.tabs.getZoom(tabId),
-              dbg.send<{ cssVisualViewport: { scale: number } }>(tabId, 'Page.getLayoutMetrics'),
-            ]);
-            scale = zoom * cssVisualViewport.scale;
-          }
-          route = await routing.arm(locationFor(step, activeTouch?.points, scale), permit, {
-            sessionId: step.sessionId, captured, ahead: aheadOf(steps, index), deadline: deadline.at, check: () => checkControl(),
-          });
-          if (permit.loose?.includes('dragstart')) {
-            const press = activeMousePresses.get(tabId);
-            if (press && press.step.sessionId === step.sessionId) {
-              await routing.armDragStart(press.route, route, deadline.at, () => checkControl());
+          if (isDrop && step.drag === 'native') {
+            // Checked right before dispatch: an iframe may have moved under the point meanwhile.
+            const p = step.params as { x: number; y: number };
+            if (await overRemoteFrame(tabId, p.x, p.y)) {
+              // Cancel at the press origin: a drag event sent over the remote frame goes nowhere.
+              crossFrame = true;
+              step = { ...step, params: { ...step.params, type: 'dragCancel', x: pressed?.params.x ?? p.x, y: pressed?.params.y ?? p.y } };
             }
           }
-        }
-        if (isDrop && step.drag === 'native') {
-          // Checked right before dispatch: an iframe may have moved under the point meanwhile.
-          const p = step.params as { x: number; y: number };
-          if (await overRemoteFrame(tabId, p.x, p.y)) {
-            // Cancel at the press origin: a drag event sent over the remote frame goes nowhere.
-            crossFrame = true;
-            step = { ...step, params: { ...step.params, type: 'dragCancel', x: pressed?.params.x ?? p.x, y: pressed?.params.y ?? p.y } };
+          if (step.typing === 'clear' && routing && route) await routing.settleSelection(route, () => checkControl());
+          // Typing: the page may have moved the focus since the engine checked it. Checked last,
+          // so that as little as possible runs between this and the step. The document that gets
+          // the step checks once more, as the event comes (content/typing-guard.ts).
+          // After a clear, that document knows the field and has judged this step already, a copy
+          // the page drew in place of the field included.
+          const judged = step.typing === 'text' && !!routing && typedBound === true;
+          if (step.focus && !judged && !(await focusStillOn(tabId, step.focus))) throw focusMoved();
+          checkControl();
+          ledger.stage = 'Chrome to open the input gate';
+          await setNativeIgnore(tabId, false);
+          checkControl();
+          // Opening the gate can stall too: the permits must still be live as the step goes out.
+          // Nothing was dispatched yet, so close it again and make the step ready anew.
+          if (routing && !routing.live()) {
+            if (attempt >= READY_ATTEMPTS) routing.assertLive();
+            await setNativeIgnore(tabId, true);
+            checkControl();
+            continue;
           }
+          break;
         }
-        // Typing: the page may have moved the focus since the engine checked it. Checked last,
-        // so that as little as possible runs between this and the step.
-        if (step.focus && !(await focusStillOn(tabId, step.focus))) {
-          throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page moved the focus off the target before the input went out.', { focusMoved: true });
-        }
-        checkControl();
-        ledger.stage = 'Chrome to open the input gate';
-        await setNativeIgnore(tabId, false);
-        checkControl();
-        // Opening the gate can stall too: the permits must still be live as the step goes out.
-        routing?.assertLive();
         if (synthetic) stopRenewing = routing?.renewUntil(deadline.at, () => !!ownsGate() && !deadline.passed() && gate(s.ctl, agentKey).run);
         const mouseDispatch = step.method === 'Input.dispatchMouseEvent' ? route?.dispatch : undefined;
         const sentAt = Date.now();
@@ -1233,6 +1317,11 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       }
       if (isDrop) dropped = true;
       if (answered && mayHaveActed(step)) actedBefore = true;
+      if (step.typing) {
+        const problem = await typingProblem(step, routing, route, tally, () => checkControl(index === steps.length - 1));
+        typedBound = routing?.typed?.bound ?? typedBound ?? true;
+        if (problem) throw typingStopped(problem, tally);
+      }
       // Arrived as far as the page can tell: the step counts as confirmed only now.
       ledger.verified();
       ledger.stage = undefined;
@@ -1245,7 +1334,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     // A failed burst never counts as complete, even if the timer fires during the cleanup below.
     ledger.fail();
     // Worded now: what went to the page before this failure, not the cleanup below.
-    const reported = ledger.explain(e, deadline.ms);
+    const reported = ledger.explain(withTally(e, typingBurst, tally), deadline.ms);
     if (reported instanceof OvertakeError) failure = reported;
     // Never leave a native drag or a held button in the page after an aborted burst.
     if (drag.data && !dropped && ownsGate()) {
@@ -2187,6 +2276,9 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
             && (HELD_FOCUS_STATES as readonly string[]).includes(f.state) && (st.method === 'Input.insertText' || st.method === 'Input.dispatchKeyEvent');
           if (!ok) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'focus checks go on key or text steps, with a backendNodeId, a focus state and a focusedNodeId.');
         }
+        if (st.typing !== undefined && !((TYPING_KINDS as readonly string[]).includes(st.typing) && (st.method === 'Input.insertText' || (st.method === 'Input.dispatchKeyEvent' && st.params?.type !== 'keyUp')))) {
+          throw new OvertakeError(ErrorCode.BAD_REQUEST, 'typing marks go on steps that press a key or insert text.');
+        }
         if (st.drag !== undefined) {
           const ok = (st.drag === 'pointer' && st.method === 'Input.dispatchMouseEvent') || (st.drag === 'native' && st.method === 'Input.dispatchDragEvent');
           if (!ok || st.sessionId) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'drag steps are mouse events (pointer) or drag events (native) in the top frame.');
@@ -2202,6 +2294,8 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'record.state': {
       const { space, tabId } = managedTab(agentKey, args.tabId);
       const mode = args.mode === 'live' || args.mode === 'clean' ? args.mode : null;
+      // The agent's own stop is refused while the person has control: no more frames of their page.
+      if (!mode && space.recording) void dbg.sendOwn(tabId, 'Page.stopScreencast').catch(() => {});
       space.recording = mode;
       space.recordingAt = mode && typeof args.startedAt === 'number' ? args.startedAt : undefined;
       pushOverlay(space);

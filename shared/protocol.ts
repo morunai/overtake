@@ -290,6 +290,29 @@ const inputMethods = [
 ] as const;
 export const INPUT_METHODS: ReadonlySet<string> = new Set(inputMethods);
 
+/** What a step of browser_type does: delete the old text, put in some of the new, press Enter. */
+export const TYPING_KINDS = ['clear', 'text', 'submit'] as const;
+export type TypingKind = (typeof TYPING_KINDS)[number];
+
+/** What became of the text of a burst with typing steps, in steps (a character, or a whole text
+ *  that goes in at once). */
+export interface TypedSoFar {
+  /** The field took it (for Enter in the text: the page got the key). */
+  landed: number;
+  /** The page got it and may have used it itself: it cancelled the key, or no text field had the focus. */
+  handled: number;
+  /** The field took nothing of it. */
+  refused: number;
+  /** Not known. */
+  unknown: number;
+  /** How many fields it went to. */
+  fields: number;
+  /** The old text was deleted. */
+  cleared: boolean;
+  /** But the field holds more than the new text: the page put something back. */
+  refilled?: boolean;
+}
+
 /** One step of an agent input burst executed atomically behind the input gate. */
 export interface InputStep {
   method: (typeof inputMethods)[number];
@@ -308,4 +331,19 @@ export interface InputStep {
    *  not on another field inside the target. Otherwise the burst ends there with
    *  ELEMENT_NOT_ACTIONABLE and data.focusMoved, and this step and the rest are not sent. */
   focus?: { backendNodeId: number; sessionId?: string; state: HeldFocusState; focusedNodeId: number };
+  /** Typing (browser_type), on the step that presses the key or inserts the text. The document that
+   *  gets it turns it away when the focus is not where the text belongs, and says what it led to
+   *  (extension/src/content/typing-guard.ts). The burst stops when the step went astray, when the
+   *  old text did not go, or when a whole text was refused; its error carries
+   *  data.typing: { problem, ...TypedSoFar }, its result `typed`. */
+  typing?: TypingKind;
 }
+
+/** The text reached the field, and the field took nothing of it. */
+export const noneTaken = (t: TypedSoFar): boolean => t.refused > 0 && t.landed + t.handled + t.unknown === 0;
+
+/** Why a burst with typing steps stopped. moved: the focus left the field. clear: the old text did
+ *  not go. refilled: it went, but was back before Enter. refused: the field took nothing. nowhere: the
+ *  text reached no text field. elsewhere: the page led it into another field, or may have. enter: the
+ *  page did not get Enter although the focus is where it was. */
+export type TypingProblem = 'moved' | 'clear' | 'refilled' | 'refused' | 'nowhere' | 'elsewhere' | 'enter';

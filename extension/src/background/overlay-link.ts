@@ -1,5 +1,7 @@
 // Messaging between the service worker and the in-page overlay content script.
 
+import type { TypingKind } from '../../../shared/protocol.ts';
+
 export interface OverlayState {
   shield: boolean; // block human page input + show glow
   control: string;
@@ -44,6 +46,45 @@ export interface Permit {
   wheel?: { x: number; y: number };
 }
 
+/** A step of browser_type that puts something in a field, for the document that gets it (see
+ *  content/typing-guard.ts). `bound`: what the step before it found, whether the text belongs in
+ *  one field; undefined for the first such step of a burst. */
+export interface TypingStep {
+  kind: TypingKind;
+  bound?: boolean;
+  /** The first step is made ready once more: the document that was asked before knows the field, and
+   *  no other one may take the text. */
+  again?: true;
+}
+
+/** What a typing step led to in its document. */
+export interface TypingEvidence {
+  /**
+   * - landed: an input event, so the field took it.
+   * - handled: the page cancelled the key or the text, and may have used it itself.
+   * - refused: the field took nothing (read-only, full, a letter in a number field).
+   * - keyed: the page got the key, and no text field was there to take it.
+   * - strayed: the focus was not where the text belongs, or `refilled`, and the text or the key was
+   *   turned away.
+   * - elsewhere: the page moved the focus as it got the text, which went into another field, or may
+   *   have.
+   * - none: nothing of the step came to this document.
+   * - unknown: this document cannot tell.
+   */
+  outcome: 'landed' | 'handled' | 'refused' | 'keyed' | 'strayed' | 'elsewhere' | 'none' | 'unknown';
+  bound: boolean;
+  /** The text belongs in one field, and the focus is not on it now. */
+  away: boolean;
+  /** The page got the key or the text, or its start (a strayed step whose keydown moved the focus). */
+  reached: boolean;
+  /** How many fields the text went to so far. */
+  fields: number;
+  /** For the clearing key: whether the old text is gone. */
+  cleared?: boolean;
+  /** The field was cleared, and holds more than the new text now: the page put something back. */
+  refilled?: boolean;
+}
+
 export type OverlayMessage =
   // paint: the top frame answers once it has painted the new state.
   | { type: 'overtake:state'; state: OverlayState; paint?: boolean }
@@ -51,7 +92,13 @@ export type OverlayMessage =
   // A native drop, or a revocation. `expect`: the step went out and must have produced a page
   // event (a press, a key down); the answer is 'blocked' when no input reached the document
   // while this permit was current.
-  | { type: 'overtake:permit'; permit: Permit | null; burstId: string; expect?: boolean }
+  // `typing`: the answer carries what the typing step led to ({ reply, typing }).
+  | { type: 'overtake:permit'; permit: Permit | null; burstId: string; expect?: boolean; typing?: boolean }
+  // Answered true once the document has drawn a frame (or is hidden, and draws none), false when
+  // none came within a moment.
+  | { type: 'overtake:frame' }
+  // Whether the clearing key of this burst did its work by now.
+  | { type: 'overtake:cleared'; burstId: string }
   // Whether trusted input reached the document since `since` (answered true or false).
   | { type: 'overtake:input-seen'; since: number }
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
@@ -64,13 +111,14 @@ export type OverlayMessage =
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
   | { type: 'overtake:paint'; since?: number; timeoutMs?: number }
   // `ahead`: for a move, the point the rest of the action is for (with `root` only).
-  | { type: 'overtake:route-input'; location: InputLocation; ahead?: Point; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number }
+  | { type: 'overtake:route-input'; location: InputLocation; ahead?: Point; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number; typing?: TypingStep }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }
   | { type: 'overtake:busy'; busy: boolean; label?: string }
   | { type: 'overtake:purge' }; // remove foreign extension frames now (acknowledged)
 
-export type RouteReply = 'ack' | 'unavailable' | { ownerKey: string; location: InputLocation };
+/** 'focus-moved': the focus is not where the text of the typing step belongs; no permit was given. */
+export type RouteReply = 'ack' | 'unavailable' | 'focus-moved' | { ownerKey: string; location: InputLocation };
 
 const FRAME_TIMEOUT_MS = 400;
 

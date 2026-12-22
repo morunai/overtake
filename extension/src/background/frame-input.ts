@@ -1,6 +1,6 @@
 import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
 import type { DebuggerManager, OverlayContext } from './debugger.ts';
-import { anyFrameSawInput, askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply } from './overlay-link.ts';
+import { anyFrameSawInput, askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply, type TypingEvidence, type TypingStep } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
 /** A document a permit request went to. `late`: a request was not answered in time, so whether
@@ -32,10 +32,21 @@ const CLEANUP_PERMIT_MS = 500;
 const CLEANUP_LOOKUP_MS = 400;
 /** How long a pointer move may go without Chrome's reply before the page is asked (see moveAnswered). */
 const MOVE_REPLY_MS = 3000;
+/** How long the clearing key waits for the page to draw a frame, which its handlers for the
+ *  selection run with (see settleSelection). */
+const SELECTION_WAIT_MS = 1000;
+/** How long an editor that handles the clearing key itself may take to show the result. */
+const CLEARED_WAIT_MS = 500;
 
 /** `why`: what exactly failed, so that a report of it can be told from the other ways to get here. */
 function unavailable(why?: string): OvertakeError {
   return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Could not acknowledge input in the destination document${why ? ` (${why})` : ''}. The frame may be unavailable or changing.`);
+}
+
+/** The focus is not where the text of a typing step belongs; the step did not go out, or was
+ *  turned away before the page got it. */
+export function focusMoved(): OvertakeError {
+  return new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'The page moved the focus off the target before the input went out.', { focusMoved: true });
 }
 
 export class FrameInput {
@@ -51,6 +62,9 @@ export class FrameInput {
   #pending: Armed | undefined;
   /** The press document's dragstart permit, when a held-button move leaves it. */
   #dragStart: Armed | undefined;
+  /** The step being made ready or dispatched is a typing step, and what the last one led to. */
+  #typing: TypingStep | undefined;
+  typed: TypingEvidence | undefined;
   /** Whether the burst still owns the tab's input gate: a superseded burst asks nothing more. */
   #owns: () => boolean;
   /** The top document that holds this burst's pass. */
@@ -63,12 +77,38 @@ export class FrameInput {
     this.#owns = owns;
   }
 
-  /** Called right before the step is dispatched, with the gate already open: throws when a permit
-   *  the step needs has less than DISPATCH_MARGIN_MS left, so input is never sent to a document
-   *  that would no longer admit it. */
+  /** Asked right before the step is dispatched, with the gate already open: false when a permit
+   *  the step needs has less than DISPATCH_MARGIN_MS left. Input is never sent to a document that
+   *  would no longer admit it: the caller closes the gate and makes the step ready again. */
+  live(): boolean {
+    return [this.#pending, this.#dragStart].every((p) => !p || p.until - Date.now() >= DISPATCH_MARGIN_MS);
+  }
+
   assertLive(): void {
-    for (const p of [this.#pending, this.#dragStart]) {
-      if (p && p.until - Date.now() < DISPATCH_MARGIN_MS) throw unavailable('its permit ran out before Chrome opened the input gate');
+    if (!this.live()) {
+      throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, 'Could not acknowledge input in the destination document in time: Chrome took too long to open its input gate, so this step was not sent. The browser or the computer may be very busy.');
+    }
+  }
+
+  /** Before the clearing key: the engine selected the field's text, and the page's handlers for that
+   *  (a 'select' handler that moves the focus, say) run with the next frame Chrome draws, not at
+   *  once. Waits for one from here, with `check` (the step's control check) between the questions,
+   *  so the wait ends when the person takes over and cannot be held up by the page. A page that
+   *  draws none (hidden, or very slow) is not waited for any longer: the document that gets the key
+   *  checks the focus once more. */
+  async settleSelection(route: FrameRoute, check: () => void): Promise<void> {
+    const end = Date.now() + SELECTION_WAIT_MS;
+    while (Date.now() < end && await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:frame' }) !== true) check();
+    check();
+  }
+
+  /** After the clearing key: whether the old text is gone, asked again for a moment. */
+  async cleared(route: FrameRoute, check: () => void): Promise<boolean> {
+    for (const end = Date.now() + CLEARED_WAIT_MS; ;) {
+      if (await askFrame<boolean>(this.#tabId, route.target, { type: 'overtake:cleared', burstId: this.#burstId }) === true) return true;
+      check();
+      if (Date.now() >= end) return false;
+      await new Promise((r) => setTimeout(r, 50));
     }
   }
 
@@ -292,8 +332,10 @@ export class FrameInput {
 
   /** Each ancestor only hit-tests. The final document installs and acknowledges the permit.
    *  `ahead`: for a move in the top page, the point the rest of the action is for (see moveAnswered). */
-  async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; ahead?: Point; deadline?: number; check?: () => void } = {}): Promise<FrameRoute> {
-    const { sessionId, captured, ahead, deadline, check } = options;
+  async arm(location: InputLocation, permit: Permit, options: { sessionId?: string; captured?: FrameRoute; ahead?: Point; deadline?: number; check?: () => void; typing?: TypingStep } = {}): Promise<FrameRoute> {
+    const { sessionId, captured, ahead, deadline, check, typing } = options;
+    this.#typing = typing;
+    this.typed = undefined;
     const owners: string[] = [];
     let dispatch: FrameRoute['dispatch'];
     let context: OverlayContext | undefined;
@@ -321,11 +363,13 @@ export class FrameInput {
         type: 'overtake:route-input', location, root: depth === 0, permit, burstId: this.#burstId, until,
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
         ...(ahead && target === TOP ? { ahead } : {}),
+        ...(typing ? { typing } : {}),
       }), deadline, check, Infinity, permit.cleanup ? CLEANUP_PERMIT_MS : PERMIT_MS);
       if (reply === 'ack') {
         this.#pending = armed;
         return { target, owners, dispatch };
       }
+      if (reply === 'focus-moved') throw focusMoved();
       if (!reply || reply === 'unavailable') {
         if (depth === 0 && !context && !rearmed && await this.#rearmTop()) {
           rearmed = true;
@@ -378,7 +422,9 @@ export class FrameInput {
     this.#armed.clear();
     this.#pending = undefined;
     this.#dragStart = undefined;
-    const outcomes = await Promise.all(armed.map((p) => this.#clear(p, !!expect && p === destination)));
+    const typing = this.#typing;
+    this.#typing = undefined;
+    const outcomes = await Promise.all(armed.map((p) => this.#clear(p, !!expect && p === destination, !!typing && p === destination)));
     if (outcomes.includes('blocked') && expect && await anyFrameSawInput(this.#tabId, expect.since)) {
       outcomes.splice(outcomes.indexOf('blocked'), 1, undefined);
     }
@@ -386,8 +432,11 @@ export class FrameInput {
     return undefined;
   }
 
-  async #clear(pending: Armed, expect: boolean): Promise<ClickOutcome> {
-    const reply = await askFrame<string>(this.#tabId, pending.target, { type: 'overtake:permit', permit: null, burstId: this.#burstId, ...(expect ? { expect } : {}) });
+  async #clear(pending: Armed, expect: boolean, typing: boolean): Promise<ClickOutcome> {
+    const answer = await askFrame<string | { reply: string; typing?: TypingEvidence }>(this.#tabId, pending.target,
+      { type: 'overtake:permit', permit: null, burstId: this.#burstId, ...(expect ? { expect } : {}), ...(typing ? { typing } : {}) });
+    const reply = typeof answer === 'object' ? answer?.reply : answer;
+    if (typeof answer === 'object') this.typed = answer?.typing;
     if (reply === 'blocked') return 'blocked';
     if (reply === 'click-lost') return 'lost';
     if (reply === 'click-unclear') return 'unclear';
