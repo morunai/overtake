@@ -177,3 +177,51 @@ test('only the top document is told the point an action is for', async (t) => {
   await input.arm(POINT, PRESS, { ahead: { x: 50, y: 80 }, deadline: Date.now() + 45_000 });
   assert.deepEqual(asked, [{ ahead: { x: 50, y: 80 } }, { ahead: undefined }]);
 });
+
+/** How the wait for the pointer before a press ends. `here`: the destination's answers, in turn (the
+ *  last one stays); `anywhere`: what it, and the page around it, say about moves anywhere. */
+async function reach(t: TestContext, here: unknown[], anywhere: { frame: boolean; page: boolean } = { frame: false, page: false }, check: () => void = () => {}) {
+  const { input } = routing(t);
+  const api = (globalThis as unknown as { chrome: { tabs: Record<string, unknown>; webNavigation?: unknown } }).chrome;
+  api.webNavigation = { getAllFrames: async () => [{ frameId: 0 }] };
+  api.tabs.sendMessage = async (_tab: number, m: { anywhere?: true }, target: { documentId?: string }) => {
+    if (m.anywhere) return target.documentId ? anywhere.frame : anywhere.page;
+    await new Promise((r) => setTimeout(r, 60));
+    return here.length > 1 ? here.shift() : here[0];
+  };
+  let again = 0;
+  let outcome: string | undefined;
+  const started = Date.now();
+  void input.pointerReached(ROUTE, started, started + 45_000, async () => { again++; }, check).then(() => { outcome = 'goes on'; }, (e) => { outcome = String(e); });
+  for (let i = 0; i < 200 && !outcome; i++) await advance(t, 20);
+  return { outcome, again, ms: Date.now() - started };
+}
+
+test('a press into a frame waits until the pointer gets there, with the move sent again', async (t) => {
+  assert.deepEqual(await reach(t, [false, false, true]).then(({ outcome, again }) => ({ outcome, again })), { outcome: 'goes on', again: 2 });
+});
+
+test('a pointer that is in the frame already, or a frame that does not answer, costs no further move', async (t) => {
+  assert.equal((await reach(t, [true])).again, 0);
+  t.mock.timers.reset();
+  assert.equal((await reach(t, [undefined])).outcome, 'goes on');
+});
+
+test('a press into a frame that the pointer never reaches fails when the page around it gets the moves', async (t) => {
+  const r = await reach(t, [false], { frame: false, page: true });
+  assert.match(r.outcome!, /Could not acknowledge input.*the pointer does not reach it/);
+  assert.ok(r.ms >= 1000 && r.ms <= 1300, `after ${r.ms} ms`);
+});
+
+test('a press goes out to be judged as ever when no document gets moves, or the frame gets them elsewhere', async (t) => {
+  assert.equal((await reach(t, [false])).outcome, 'goes on');
+  t.mock.timers.reset();
+  assert.equal((await reach(t, [false], { frame: true, page: true })).outcome, 'goes on');
+});
+
+test('a person who takes over while the pointer is on its way ends the wait', async (t) => {
+  let asked = 0;
+  const r = await reach(t, [false], undefined, () => { if (++asked > 2) throw new Error('USER_IN_CONTROL'); });
+  assert.match(r.outcome!, /USER_IN_CONTROL/);
+  assert.equal(r.again, 1);
+});

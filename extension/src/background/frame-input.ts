@@ -1,6 +1,6 @@
 import { ErrorCode, OvertakeError } from '../../../shared/protocol.ts';
 import type { DebuggerManager, OverlayContext } from './debugger.ts';
-import { anyFrameSawInput, askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply, type TypingEvidence, type TypingStep } from './overlay-link.ts';
+import { anyFrameSawInput, anyFrameSawMove, askFrame, askFrameOnce, sendTopAcked, withFrameTimeout, type InputLocation, type OverlayMessage, type Permit, type Point, type PointerKind, type RouteReply, type TypingEvidence, type TypingStep } from './overlay-link.ts';
 
 type Target = { frameId: number } | { documentId: string };
 /** A document a permit request went to. `late`: a request was not answered in time, so whether
@@ -32,6 +32,8 @@ const CLEANUP_PERMIT_MS = 500;
 const CLEANUP_LOOKUP_MS = 400;
 /** How long a pointer move may go without Chrome's reply before the page is asked (see moveAnswered). */
 const MOVE_REPLY_MS = 3000;
+/** How long a pointer move may take to reach the document a press is for (see pointerReached). */
+const REACH_WAIT_MS = 1000;
 /** How long the clearing key waits for the page to draw a frame, which its handlers for the
  *  selection run with (see settleSelection). */
 const SELECTION_WAIT_MS = 1000;
@@ -314,6 +316,32 @@ export class FrameInput {
       throw unavailable('it was replaced while the pointer moved over it');
     }
     if (got.error) throw got.error;
+  }
+
+  /**
+   * Before a press into a child frame, with the gate open: waits until the pointer move that went
+   * out just before it (at `since`) has come to the document the press is for. Chrome finds the
+   * frame for mouse input by what it last drew. For a frame that has just loaded, appeared or moved
+   * that is still the page around it: the press would go there and be lost, while Chrome says it was
+   * dispatched. `again` sends the move once more. Fails when only other documents get the moves. When
+   * none does, a browser dialog may cover the tab: the press goes out and is judged as ever (see
+   * clear).
+   */
+  async pointerReached(route: FrameRoute, since: number, deadline: number, again: () => Promise<unknown>, check: () => void): Promise<void> {
+    if (!route.owners.length) return;
+    const end = Math.min(Date.now() + REACH_WAIT_MS, deadline);
+    const ask = (anywhere?: true) => askFrameOnce<boolean>(this.#tabId, route.target, { type: 'overtake:pointer-here', burstId: this.#burstId, since, ...(anywhere ? { anywhere } : {}) });
+    for (;;) {
+      const here = await ask();
+      check();
+      // Without an answer the document is busy or gone, which shows in what follows.
+      if (here !== false) return;
+      if (Date.now() >= end || !this.#owns()) break;
+      await withFrameTimeout(again(), Math.max(0, end - Date.now()));
+      check();
+    }
+    if (await ask(true) === false && await anyFrameSawMove(this.#tabId, this.#burstId, since)) throw unavailable('the pointer does not reach it');
+    check();
   }
 
   /** Wait until the destination saw input that its permit admitted since `since`, or painted

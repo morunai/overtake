@@ -248,6 +248,16 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   let permittedAt = 0;
   const permittedWaiters = new Set<() => void>();
 
+  // The last pointer move that came to this document. Moves are never blocked: one shows that Chrome
+  // routes the pointer here (see 'overtake:pointer-here').
+  let moved: { event: PointerEvent; at: number } | null = null;
+  const moveWaiters = new Set<() => void>();
+  const onMove = (event: PointerEvent) => {
+    if (!alive || !event.isTrusted) return;
+    moved = { event, at: Date.now() };
+    for (const wake of moveWaiters) wake();
+  };
+
   function onInput(e: Event) {
     if (!alive || !e.isTrusted) return;
     if (!DRAG_EVENTS.includes(e.type)) {
@@ -306,6 +316,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     window.oninvalid = mark;
     for (const t of BLOCKED) window.addEventListener(t, onInput, { capture: true, passive: false });
     for (const t of ['input', 'textInput']) window.addEventListener(t, onTextResult, true);
+    window.addEventListener('pointermove', onMove, { capture: true, passive: true });
     window.addEventListener('gotpointercapture', onMouseCapture, true);
     window.addEventListener('lostpointercapture', onMouseCapture, true);
     if (!isTop) return;
@@ -1038,6 +1049,22 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       case 'overtake:paint':
         if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, typeof msg.timeoutMs === 'number' ? Math.min(Math.max(msg.timeoutMs, 0), 2000) : 350);
         return ackAfterPaint(sendResponse, 50);
+      case 'overtake:pointer-here': {
+        const here = () => !!moved && moved.at >= msg.since && (!!msg.anywhere || (permit?.burstId === msg.burstId && matchesPoint(moved.event, permit)));
+        if (msg.anywhere || here()) {
+          sendResponse(here());
+          return false;
+        }
+        const answer = () => {
+          moveWaiters.delete(wake);
+          clearTimeout(timer);
+          sendResponse(here());
+        };
+        const wake = () => { if (here()) answer(); };
+        const timer = setTimeout(answer, 60);
+        moveWaiters.add(wake);
+        return true;
+      }
       case 'overtake:mouse-capture':
         sendResponse(capturedPointers.has(msg.pointerType));
         return false;

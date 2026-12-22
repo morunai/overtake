@@ -8,6 +8,9 @@
     const where = new URLSearchParams(location.search).get('in');
     document.getElementById('hit').textContent = `Hit ${where}`;
     document.getElementById('field').setAttribute('aria-label', `Field ${where}`);
+    // Busy for a while each time it is shown, before it draws anything.
+    const busy = Number(new URLSearchParams(location.search).get('busy'));
+    if (busy) addEventListener('resize', () => { if (innerWidth) for (const t = performance.now(); performance.now() - t < busy;); });
     const tell = (what) => parent.postMessage({ seen: `${where}:${what}` }, '*');
     document.getElementById('hit').onclick = () => tell('click');
     document.getElementById('field').onkeydown = (e) => tell(`key ${e.key}`);

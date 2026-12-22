@@ -239,7 +239,10 @@ Two layers follow from that:
   3. Only the destination installs and acknowledges a short-lived **permit** for the step's
      event types and local coordinates or key. The other documents keep filtering trusted input.
   4. The worker rechecks Space control, opens the native gate for the dispatch, closes it and
-     revokes the permit. At the end of the burst, the worker restores the top hit-test blocker
+     revokes the permit. Chrome finds the frame for mouse input by what it last drew, so before a
+     press into an iframe the worker asks its document whether the pointer move just before came
+     there, and sends the move again until it does (for up to 1 s). When only other documents get
+     the move, the press is not sent and the step fails with `ELEMENT_NOT_ACTIONABLE`. At the end of the burst, the worker restores the top hit-test blocker
      and reopens native input. When an interrupted burst must release a pressed button,
      its cleanup permit allows the release events and shields against click activation at
      the release point even after Take over lowers the ordinary shield. It is not sent once the

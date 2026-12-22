@@ -102,6 +102,9 @@ export type OverlayMessage =
   // Whether trusted input reached the document since `since` (answered true or false).
   // `press`: only a mouse press the shield was not up for, which is the person's.
   | { type: 'overtake:input-seen'; since: number; press?: boolean }
+  // Whether a pointer move since `since` came to the document, at the point of this burst's permit
+  // or (`anywhere`) at all. Answered at once when it did or with `anywhere`, else after a moment.
+  | { type: 'overtake:pointer-here'; burstId: string; since: number; anywhere?: true }
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
   // Whether the element that was at the step's point when its permit came is still there (answered
   // true or false; false also when the document does not hold a permit of this burst).
@@ -166,6 +169,12 @@ export async function anyFrameSawInput(tabId: number, since: number, press = fal
   const ids = await frameIds(tabId);
   const seen = await Promise.all(ids.map((frameId) => askFrame<boolean>(tabId, { frameId }, { type: 'overtake:input-seen', since, press })));
   return seen.includes(true);
+}
+
+/** Whether a pointer move since `since` came to any document of the tab. */
+export async function anyFrameSawMove(tabId: number, burstId: string, since: number): Promise<boolean> {
+  const ids = await frameIds(tabId);
+  return (await Promise.all(ids.map((frameId) => askFrame<boolean>(tabId, { frameId }, { type: 'overtake:pointer-here', burstId, since, anywhere: true })))).includes(true);
 }
 
 /** Whether any document of the tab gives no answer in time, such as one held by a dialog. */
