@@ -245,6 +245,18 @@ test('while the server says it is busy nothing is replaced; the agent is told on
   assert.deepEqual(await s.texts(s.call()), [`${NEW} `]);
 });
 
+test('while the person has control of the Space the agent gets no advice on how to move; it is told later', async (t) => {
+  const home = oldHome();
+  mode(home, OLD, { idle: { idle: false, reason: 'the person has it', human: true } });
+  const s = await new Session(t, home).open();
+  await s.texts(s.call());
+  switchTo(home);
+  confirm(home);
+  for (let i = 0; i < 2; i++) assert.deepEqual(await s.texts(s.call()), [`${OLD} `]);
+  mode(home, OLD, { idle: { idle: false, reason: 'this agent holds a Space' } });
+  assert.match((await s.texts(s.call()))[1], /this agent holds a Space/);
+});
+
 test('in doubt nothing is replaced: a used server that does not know the question', async (t) => {
   const home = oldHome();
   const s = await new Session(t, home).open();

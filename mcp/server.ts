@@ -628,23 +628,21 @@ server.registerTool('browser_capabilities', { description: 'Probe which CDP doma
   wrap(async ({ tabId }: { tabId: number }) => client.request('capabilities', { tabId }, 60_000)));
 
 // The launcher asks this before it ends this server for a newer one: does the agent hold a Space,
-// or is anything going on that only this process has? Anything unclear is a reason.
+// or is anything going on that only this process has? Anything unclear is a reason. `human` says
+// that the person has control of a Space of this agent.
 server.server.setRequestHandler(z.object({ method: z.literal('overtake/idle') }), async () => {
   const reason = (): string | null =>
     running ? 'a call or script is still running'
       : recorder.running ? 'a recording is running (browser_record stop ends it)'
         : reports.unsaved ? 'a report is not exported yet (browser_report export)' : null;
-  let why = reason();
-  if (!why) {
-    why = await engine.holdsSpace(4000).then(
-      (space) => (space === 'held' ? 'this agent holds a Space (spaces_close or space_release ends that)'
-        : space === 'kept' ? 'a Space this agent held before the browser connection was lost is still kept for it (space_claim it, then spaces_close or space_release ends that)' : null),
-      // Refused for its protocol, this agent has no Space and gets none; other errors say nothing.
-      () => (client.protocolRefused ? null : 'the browser did not say whether this agent holds a Space'),
-    );
-  }
-  why ??= reason();
-  return { idle: !why, ...(why ? { reason: why } : {}) };
+  // Refused for its protocol, this agent has no Space and gets none; other errors say nothing.
+  const space = await engine.holdsSpace(4000).catch(() => (client.protocolRefused ? null : 'unclear'));
+  const why = reason()
+    ?? (space === 'human' ? 'the person has control of a Space of this agent'
+      : space === 'held' ? 'this agent holds a Space (spaces_close or space_release ends that)'
+        : space === 'kept' ? 'a Space this agent held before the browser connection was lost is still kept for it (space_claim it, then spaces_close or space_release ends that)'
+          : space === 'unclear' ? 'the browser did not say whether this agent holds a Space' : null);
+  return { idle: !why, ...(why ? { reason: why } : {}), ...(space === 'human' ? { human: true } : {}) };
 });
 
 // While this server runs, its release folder is kept (browser_run and recording export load

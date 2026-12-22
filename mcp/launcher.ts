@@ -193,6 +193,9 @@ async function beforeCall(h: Held) {
   if (server.open.size || server.asked.size) return;
   const why = await replace(next);
   if (!why || h.msg?.id === undefined || told.has(next.version + why)) return;
+  // While the person has control of the agent's Space, no advice that would have the agent end the
+  // hold or come back as another one: it is told on a later call.
+  if (server.used && (await ask(server, 'overtake/idle', {}, IDLE_MS))?.result?.human === true) return;
   told.add(next.version + why);
   notes.set(h.msg.id, `Overtake was updated to ${next.version}, but this session still runs ${server.version}: ${why}`);
 }

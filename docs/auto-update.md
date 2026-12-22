@@ -299,7 +299,8 @@ while
 - a tool call or a `browser_run` script runs, also one the client has given up on;
 - a recording runs, or a report has something that was not exported yet;
 - the agent owns a Space, whoever controls it (paused, handed off, taken over). The extension is
-  asked each time;
+  asked each time. While the person has control of it, the agent is not told of the update: advice to
+  release, close or reconnect would be wrong then. It is told on a later call;
 - the agent held a Space when the browser connection was lost, and the extension still keeps it, open
   or saved, for this process alone: a new server could not claim it. `spaces.list` answers with the
   ids of these Spaces (`reclaimable`), so one that the person forgot or closed meanwhile no longer
