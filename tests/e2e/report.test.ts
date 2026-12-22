@@ -103,11 +103,13 @@ test('a note with a target boxes that element in a picture of the step, also in 
     const x = (b.left + b.right) / 2, y = (b.top + b.bottom) / 2;
     const points: [number, number][] = [[2, viewHeight - 20], [b.left + 6, y], [b.left - 6, y], [b.right + 6, y], [x, b.top - 6], [x, b.bottom + 6]];
     const marked = await colours(join(r.dir, m.picture), points), plain = await colours(join(r.dir, m.plain), points);
+    // Some browsers (Brave) round colours a step differently.
+    const near = (a: number[], b: number[]) => a.every((c, k) => Math.abs(c - b[k]) <= 3);
     assert.deepEqual(marked.size, plain.size);
-    assert.deepEqual(marked.at.slice(2), Array(4).fill([229, 36, 59]), `a red line on each side of the element: ${JSON.stringify([i, marked, b])}`);
-    assert.ok(plain.at.slice(2).every(([red, green]) => red === green), `not in the original: ${JSON.stringify(plain)}`);
-    assert.deepEqual(marked.at[1], plain.at[1], 'the element is not dimmed');
-    assert.deepEqual(plain.at[0], [255, 255, 255]);
+    assert.ok(marked.at.slice(2).every((c) => near(c, [229, 36, 59])), `a red line on each side of the element: ${JSON.stringify([i, marked, b])}`);
+    assert.ok(plain.at.slice(2).every(([red, green]) => Math.abs(red - green) <= 3), `not in the original: ${JSON.stringify(plain)}`);
+    assert.ok(near(marked.at[1], plain.at[1]), 'the element is not dimmed');
+    assert.ok(near(plain.at[0], [255, 255, 255]), JSON.stringify(plain));
     assert.ok(marked.at[0].every((c) => c > 90 && c < 150), `the rest is: ${JSON.stringify(marked)}`);
   }
   assert.match(readFileSync(join(r.dir, 'report.md'), 'utf8'), /> Note: It stays disabled\n\n!\[[^\]]*\]\(step-1-mark-1\.png\)/);
