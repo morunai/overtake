@@ -225,6 +225,14 @@ test('fields that hand over in another handler of the key are followed, and all 
     await expect(code, r, { code: undefined, values: Object.fromEntries([...'1234'].slice(0, boxes).map((c, i) => [`b${i}`, c])) });
     assert.equal(r.result!.acrossFields, boxes, r.message);
   }
+  // The first hand-over at the key, the next one when a box has no limit and the character is in.
+  const mixed = await open('<input id="a" maxlength="1"><input id="b"><input id="c">', `
+    const [a, b, c] = document.querySelectorAll('input');
+    a.addEventListener('keydown', () => { if (a.value) b.focus(); });
+    b.addEventListener('input', () => c.focus());`);
+  r = await type('#a', '1234', { slowly: true });
+  await expect(mixed, r, { code: undefined, values: { a: '1', b: '2', c: '34' } });
+  assert.equal(r.result!.acrossFields, 3, r.message);
 });
 
 test('text that the page led into another field as it came is no success, and its value is not shown', async () => {
@@ -234,6 +242,17 @@ test('text that the page led into another field as it came is no success, and it
     await expect(page, r, { code: 'INPUT_INTERRUPTED', message: /moved the focus as the text came.*may be in another field/, values: { [from]: '', [to]: 'secret' } });
     assert.doesNotMatch(r.message, /secret/);
   }
+  // To what takes no text, Chrome puts the text in the first field all the same.
+  const button = await open(FORM, `document.getElementById('user').addEventListener('beforeinput', () => document.getElementById('del').focus());`);
+  await expect(button, await type('#user', 'secret'), { code: undefined, values: { user: 'secret', pass: '', other: '' } });
+  // To a field in a frame: the same, and the result says that the focus is elsewhere.
+  const outer = await open(`<input id="user"><iframe id="f" src="${SITE}/frame.html?inside=led${n}"></iframe>`);
+  await A.call('browser_wait', { tabId: space.tabId, selector: '#inner', state: 'attached', timeoutMs: 15_000 });
+  await h.eval(outer, `(() => { const d = document.getElementById('f').contentDocument; d.body.innerHTML = '<input id="in">'; document.getElementById('user').addEventListener('beforeinput', () => d.getElementById('in').focus()); })()`);
+  const kept = await type('#user', 'secret');
+  await expect(outer, kept, { code: undefined, values: { user: 'secret' } });
+  assert.match(kept.result!.note, /the field that has the focus now does not show the text/, kept.message);
+  assert.equal(await h.eval(outer, `document.getElementById('f').contentDocument.getElementById('in').value`), '');
   // The same inside a closed shadow root, where the event names only the host.
   const page = await open('<div id="host"></div>', `
     const root = document.getElementById('host').attachShadow({ mode: 'closed' });

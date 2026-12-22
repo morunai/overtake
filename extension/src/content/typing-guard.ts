@@ -406,20 +406,16 @@ export class TypingGuard {
     const s = this.#seen;
     if (!s) return undefined;
     const now = this.#focused();
-    const away = this.#bound && now !== this.#receiver;
     const text = s.step.kind === 'text';
     if (text && s.field && isText(s.field) && !this.#took.has(s.field)) {
       this.#took.add(s.field);
       this.#fields++;
     }
     const cancelled = this.#cancelled();
-    // A text that came at once and left no input event here, with the focus gone: it may be in a
-    // document that this one does not see.
-    if (text && away && !s.strayed && !s.landed && !cancelled && s.before && !s.key) s.elsewhere = true;
     const outcome = s.strayed ? 'strayed' : s.landed ? 'landed' : cancelled ? 'handled' : s.elsewhere ? 'elsewhere' : s.before ? 'refused' : s.key ? 'keyed'
       : this.#late || (now && EMBEDDED.includes(now.localName)) ? 'unknown' : 'none';
     return {
-      outcome, bound: this.#bound, away, reached: !!(s.key || s.before), fields: this.#fields,
+      outcome, bound: this.#bound, away: this.#bound && now !== this.#receiver, reached: !!(s.key || s.before), fields: this.#fields,
       ...(s.step.kind === 'clear' ? { cleared: this.cleared() } : {}),
       ...(s.refilled || (text && this.#refilled()) ? { refilled: true } : {}),
     };
