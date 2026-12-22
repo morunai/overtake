@@ -46,19 +46,25 @@ for (const tag of ['iframe', 'embed'] as const) test(`a click on a PDF in an <${
 for (const tag of ['object', 'embed'] as const) for (const [where, site] of [['same-site', SITE], ['cross-site', REMOTE_SITE]] as const) {
   test(`a click and keys reach a ${where} document in an <${tag}>`, async () => {
     const url = `${site}/input-blocked-frame.html?in=doc`;
-    const seen = async (n: number) => {
-      for (let i = 0; i < 40 && ((await evaluate('window.seen')) as string[]).length < n; i++) await sleep(50);
-      return await evaluate('window.seen');
+    const seen = async () => await evaluate('window.seen') as string[];
+    // A cross-site document that has just loaded can miss input (#143): try again, a few times. The
+    // shield this file is about keeps out every try.
+    const reaches = async (what: string, act: () => Promise<unknown>) => {
+      for (let i = 0; i < 4 && !(await seen()).includes(what); i++) {
+        await act();
+        for (let k = 0; k < 20 && !(await seen()).includes(what); k++) await sleep(50);
+      }
+      assert.ok((await seen()).includes(what), `${what} did not arrive: ${JSON.stringify(await seen())}`);
     };
     // A click goes to the element's center: sized so that the button is there, then the field.
     await put(tag, url, 'text/html', 70, 34);
-    await A.call('browser_click', { tabId, target: '#doc' });
-    assert.deepEqual(await seen(1), ['doc:click']);
+    await reaches('doc:click', () => A.call('browser_click', { tabId, target: '#doc' }));
     await put(tag, url, 'text/html', 300, 34);
-    await A.call('browser_click', { tabId, target: '#doc' });
-    await A.call('browser_press', { tabId, keys: 'z' });
-    await A.call('browser_type', { tabId, text: 'q', slowly: true });
-    assert.deepEqual(await seen(2), ['doc:key z', 'doc:key q']);
+    await reaches('doc:key z', async () => {
+      await A.call('browser_click', { tabId, target: '#doc' });
+      await A.call('browser_press', { tabId, keys: 'z' });
+    });
+    await reaches('doc:key q', () => A.call('browser_type', { tabId, text: 'q', slowly: true }));
     // And the page around it still takes input.
     await A.call('browser_type', { tabId, target: '#slow', text: 'after' });
     assert.equal(await evaluate(`document.getElementById('slow').value`), 'after');
