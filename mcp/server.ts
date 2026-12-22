@@ -274,7 +274,7 @@ server.registerTool('spaces_switch', { description: 'Bring your Space window to 
 server.registerTool('spaces_rename', { description: 'Rename a Space you own.', inputSchema: { spaceId, name: z.string().min(1).max(80) } },
   wrap(async (a: { spaceId: number; name: string }) => client.request('spaces.rename', a)));
 
-server.registerTool('space_claim', { description: 'Claim an existing Space you released, that has no owner, or whose agent disconnected; others, or one the user stopped, only when the user asks. Refused while the user has taken it over or paused you, also after a release or reconnect.', inputSchema: { spaceId } },
+server.registerTool('space_claim', { description: 'Claim an existing Space you released, that has no owner, or whose agent disconnected; others, or one the user stopped, only when the user asks. Refused while the user has taken it over or paused you, even after a release or reconnect.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.claim', { spaceId })));
 
 server.registerTool('space_release', { description: 'Give up a Space and keep its tabs open for the user.', inputSchema: { spaceId } },
@@ -369,7 +369,7 @@ server.registerTool('browser_snapshot', {
 }));
 
 server.registerTool('browser_screenshot', {
-  description: 'Screenshot of the viewport (default), the full page or one element, for visual checks; read data with browser_evaluate or browser_run. Divide image coordinates by the returned scale before you click (1 unless hiDpi or a zoomed page). Images over 4.5 MB are only saved, by default in ~/.overtake/captures. path: not in "." folders of the home folder, ~/Library or the Overtake state folder.',
+  description: 'Screenshot of the viewport (default), the full page or one element, for visual checks; read data with browser_evaluate or browser_run. Divide image coordinates by the returned scale before you click (1 unless hiDpi or pinch zoom). Images over 4.5 MB are only saved, by default in ~/.overtake/captures. path: not in "." folders of the home folder, ~/Library or the Overtake state folder.',
   inputSchema: {
     tabId, fullPage: z.boolean().default(false), target: target.optional(), format: z.enum(['png', 'jpeg', 'webp']).default('png'), quality: z.number().int().min(1).max(100).optional(),
     path: z.string().optional().describe('Absolute path to save to; the image is then not returned unless inline is true.'),

@@ -96,7 +96,7 @@ test('the tool list stays small and carries no generated padding', async () => {
     assert.deepEqual(tool('spaces_close').inputSchema.properties!.spaceId, { type: 'integer' });
     for (const t of tools) {
       assert.ok(t.description, t.name);
-      assert.equal(t.execution, undefined, t.name);
+      assert.deepEqual(Object.keys(t).sort(), ['description', 'inputSchema', 'name'], t.name);
     }
     // Rules about the user that a shorter text must keep.
     for (const [name, rule] of [
