@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Smoke test of a release tarball before it is published (.github/workflows/release.yml):
-// unpacks it, registers its broker.mjs as the native host of a throwaway Chrome profile, loads
+// unpacks it, starts its MCP server the way agent clients do, registers its broker.mjs as the native host of a throwaway Chrome profile, loads
 // its extension in headless Chrome and waits until the extension's service worker has started
 // and reported ready to that broker. Exits 0 only then.
 //
@@ -59,6 +59,22 @@ if (!files.get('bin/recover.mjs').equals(readFileSync(join(root, 'bridge', 'reco
 const recoverCheck = spawnSync(process.execPath, ['--check', join(release, 'bin', 'recover.mjs')]);
 if (recoverCheck.status !== 0) fail(`bin/recover.mjs does not parse: ${recoverCheck.stderr}`);
 const extensionId = readFileSync(join(root, 'keys', 'extension-id.txt'), 'utf8').trim();
+
+// The MCP server, through the launcher that agent clients start: nothing rolls a release back
+// when only this part is broken.
+const greeting = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } } };
+const mcp = spawn(process.execPath, [join(release, 'mcp', 'server.mjs')], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, OVERTAKE_HOME: join(work, 'mcp-home') } });
+const answer = await new Promise((resolve) => {
+  let out = '';
+  const timer = setTimeout(() => resolve(out), 15_000);
+  const done = () => { clearTimeout(timer); resolve(out); };
+  mcp.on('error', done).on('exit', done);
+  mcp.stdout.setEncoding('utf8').on('data', (d) => { out += d; if (out.includes('\n')) done(); });
+  mcp.stdin.on('error', () => {});
+  mcp.stdin.write(JSON.stringify(greeting) + '\n');
+});
+mcp.stdin.end();
+if (!answer.includes(`"serverInfo":{"name":"overtake","version":"${manifest.version}"}`)) fail(`mcp/server.mjs did not start the MCP server: ${answer.slice(0, 500) || 'no answer'}`);
 
 // 2. Its broker as the native host of a throwaway profile, with a throwaway home.
 const profile = join(work, 'profile');

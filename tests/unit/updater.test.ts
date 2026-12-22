@@ -1226,3 +1226,56 @@ test('a switch record that is present but malformed is not a confirmation, and a
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('a version counts as confirmed only when it came up as the active one: after an update, after an install by hand, never on trial or after a rollback', async () => {
+  const home = installedHome();
+  const confirmed = () => loadState(home).confirmed ?? null;
+  try {
+    // An install by hand has no switch record: its own extension connecting confirms it.
+    await updater(home, OLD).u.onExtensionReady(NEW, true);
+    assert.equal(confirmed(), null, 'an extension of another version confirms nothing');
+    await updater(home, OLD).u.onExtensionReady(OLD, true);
+    assert.equal(confirmed(), OLD);
+
+    // An update: the old version stays the confirmed one until the new one has come up.
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    const { u, setIdle } = updater(home, OLD, { fetch: gh.fetchFn });
+    await u.onExtensionReady(OLD, true);
+    await u.maybeCheck(true);
+    setIdle(true);
+    assert.equal(await u.tryApply(), true);
+    assert.equal(currentVersion(home), NEW);
+    assert.equal(confirmed(), OLD);
+    await updater(home, NEW).u.onExtensionReady(OLD, true);
+    assert.equal(confirmed(), OLD, 'still on trial');
+
+    // Rolled back: the late broker of the new version is not the active one any more.
+    await runWatchdog(home, { timeoutMs: 1, pollMs: 1 });
+    assert.equal(currentVersion(home), OLD);
+    await updater(home, NEW).u.onExtensionReady(NEW, true);
+    assert.equal(confirmed(), OLD);
+
+    // Tried again, and up this time.
+    writeVersion(home, NEW, releaseFiles(NEW));
+    saveState(home, { ...loadState(home), switch: { from: OLD, to: NEW, at: Date.now(), phase: 'switched' } });
+    activate(home, NEW);
+    await updater(home, NEW).u.onExtensionReady(NEW, true);
+    assert.equal(confirmed(), NEW);
+    assert.equal(loadState(home).switch?.phase, 'applied');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a state file in doubt is neither a confirmation nor overwritten by one', async () => {
+  const home = installedHome();
+  try {
+    for (const doubt of ['{ not json', JSON.stringify({ bad: [NEW], switch: { from: 'x', to: OLD, at: Date.now(), phase: 'switched' } })]) {
+      writeFileSync(layout(home).state, doubt);
+      await updater(home, OLD).u.onExtensionReady(OLD, true);
+      assert.equal(readFileSync(layout(home).state, 'utf8'), doubt);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

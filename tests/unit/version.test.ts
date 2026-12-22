@@ -4,9 +4,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { OVERTAKE_VERSION, compareVersions, parseVersion } from '../../shared/version.ts';
+import { MIN_SESSION_VERSION, OVERTAKE_VERSION, compareVersions, parseVersion } from '../../shared/version.ts';
 import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, protocolSupported } from '../../shared/protocol.ts';
 import { agentHolds, initialControl, transition, type ControlSnapshot } from '../../shared/control.ts';
+import { checkRelease } from '../../bridge/release.ts';
+import { releaseFiles } from './release-fixture.ts';
 import { updateNotice } from '../../mcp/update-notice.ts';
 import { updateSummary } from '../../extension/src/overview/ui.ts';
 
@@ -83,4 +85,17 @@ test('the overview says plainly what the updater does', () => {
     { text: "updated to 0.3.0 (from 0.2.0). What's new", release: 'https://github.com/morunai/overtake/releases/tag/v0.3.0' });
   assert.equal(updateSummary({ ...base, status: 'failed', message: 'Update failed verification: x' }, ago).text, 'Update failed verification: x');
   assert.equal(updateSummary(null, ago).text, 'unknown until the bridge connects');
+});
+
+test('a release says which sessions need a new one, and only a sensible value is accepted', () => {
+  assert.ok(parseVersion(MIN_SESSION_VERSION) && compareVersions(MIN_SESSION_VERSION, OVERTAKE_VERSION) <= 0);
+  const check = (session: unknown) => {
+    const files = releaseFiles('1.2.0');
+    const m = JSON.parse(files.get('manifest.json')!.toString('utf8'));
+    files.set('manifest.json', Buffer.from(JSON.stringify({ ...m, ...(session === undefined ? {} : { session }) })));
+    return checkRelease(files, '1.2.0').session;
+  };
+  assert.equal(check(undefined), undefined, 'releases before the launcher have none');
+  assert.deepEqual(check({ min: '1.2.0' }), { min: '1.2.0' });
+  for (const bad of [null, {}, { min: 'latest' }, { min: '1.2.1' }]) assert.throws(() => check(bad), /session\.min/, JSON.stringify(bad));
 });

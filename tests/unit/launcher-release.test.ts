@@ -170,6 +170,29 @@ test('a held Space keeps the session where it is, whoever controls it, until the
   assert.notEqual(await s.me(), me, 'another agent\'s Space is no reason');
 });
 
+test('a call that the client gave up on but the server still works on keeps the session', async (t) => {
+  const s = await session(t);
+  const me = await s.me();
+  s.browser.spaces = [{ spaceId: 1, owner: 'someone_else', control: 'AGENT_CONTROL', tabs: [] }];
+  await s.update(PROTOCOL_VERSION);
+  s.confirm();
+  await until(() => loadState(s.home).confirmed === NEW, 'confirmation');
+  // Made while the old version was still the confirmed one, so it runs on the old server.
+  saveState(s.home, { ...loadState(s.home), confirmed: V });
+  const giveUp = new AbortController();
+  const waiting = s.client.callTool({ name: 'space_wait_for_control', arguments: { spaceId: 1, timeoutMs: 3000 } }, undefined, { signal: giveUp.signal });
+  s.browser.seen.length = 0;
+  await until(() => s.browser.seen.includes(`spaces.list ${me}`), 'the waiting call');
+  giveUp.abort();
+  await assert.rejects(waiting);
+  saveState(s.home, { ...loadState(s.home), confirmed: NEW });
+  const r = await s.call('spaces_list');
+  assert.equal(JSON.parse(r.text).you, me);
+  assert.match(r.note ?? '', /a call or script is still running/);
+  await new Promise((r) => setTimeout(r, 3500));
+  assert.notEqual(await s.me(), me);
+});
+
 test('a Space held when the connection was lost counts as held: it is kept for this process alone', async (t) => {
   const s = await session(t);
   const me = await s.me();

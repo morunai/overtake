@@ -36,7 +36,7 @@ before(async () => {
 
 /** A stand-in MCP server. It logs `<event> <version> <detail>` to <home>/log, and reads how to
  *  behave from <home>/mode-<version>.json: idle (the answer to overtake/idle; absent: unknown
- *  method), start ('ok', 'crash', 'hang', 'wrong'). The tool "die" ends it in the middle of a
+ *  method), start ('crash', 'hang', 'wrong'), stubborn (stays when its input ends). The tool "die" ends it in the middle of a
  *  call, "slow" answers when <home>/go exists. */
 const SERVER = (version: string) => `
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
@@ -53,7 +53,8 @@ process.stdin.on('data', (d) => {
   buf += d;
   for (let nl; (nl = buf.indexOf('\\n')) >= 0;) { const line = buf.slice(0, nl); buf = buf.slice(nl + 1); on(JSON.parse(line)); }
 });
-process.stdin.on('end', () => process.exit(0));
+process.stdin.on('end', () => { if (!mode().stubborn) process.exit(0); });
+if (mode().stubborn) setInterval(() => {}, 1000);
 async function on(m) {
   if (m.method === 'initialize') {
     if (mode().start === 'hang') return;
@@ -414,6 +415,22 @@ for (const how of ['input closed', 'SIGTERM', 'SIGINT', 'SIGKILL'] as const) {
     await until(() => !alive(pid), 5000, 'end of the server');
   });
 }
+
+test('a server that does not end with its input is ended by signal, before the new one gets a call and when the client goes away', async (t) => {
+  const home = oldHome();
+  mode(home, OLD, { ...IDLE, stubborn: true });
+  mode(home, NEW, { stubborn: true });
+  const s = await new Session(t, home).open();
+  await s.texts(s.call());
+  switchTo(home);
+  confirm(home);
+  await s.texts(s.call());
+  const [old, fresh] = s.pids();
+  assert.ok(!alive(old) && alive(fresh));
+  s.proc.stdin!.end();
+  assert.equal(await s.code, 0);
+  assert.ok(!alive(fresh));
+});
 
 test('a client that goes away during the wait: the held call is dropped and nothing is left', async (t) => {
   const home = oldHome();
