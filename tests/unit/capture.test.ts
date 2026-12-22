@@ -6,11 +6,11 @@ import { captureGrace, captureUnlessReplaced } from '../../extension/src/backgro
 import { ErrorCode, OvertakeError } from '../../shared/protocol.ts';
 
 /** Captures answered by hand, and commits. */
-function setup(over = () => false, holdMs = 5000) {
+function setup(over = () => false, holdMs = 5000, graceMs = 20) {
   const answers: { resolve: (v: string) => void; reject: (e: Error) => void }[] = [];
   const waiting = new Set<() => void>();
   const result = captureUnlessReplaced(() => new Promise<string>((resolve, reject) => { answers.push({ resolve, reject }); }), {
-    onCommit: (fn) => { waiting.add(fn); return () => { waiting.delete(fn); }; }, over, graceMs: 20, holdMs: () => holdMs,
+    onCommit: (fn) => { waiting.add(fn); return () => { waiting.delete(fn); }; }, over, graceMs, holdMs: () => holdMs,
   });
   result.catch(() => {});
   return { answers, waiting, result, commit: () => { for (const fn of [...waiting]) fn(); } };
@@ -95,6 +95,36 @@ test('another commit can take the second capture too: a third is asked for', asy
   assert.equal(c.answers.length, 3);
   c.answers[2].resolve('the last page');
   await assert.rejects(c.result, replaced);
+});
+
+test('a page that keeps being replaced faster than the grace still gets its second capture', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const c = setup(undefined, undefined, 2000);
+  const commits = (n: number) => { for (let i = 0; i < n; i++) { c.commit(); t.mock.timers.tick(1000); } };
+  commits(3);
+  assert.equal(c.answers.length, 1, 'each commit starts the grace again');
+  commits(1);
+  assert.equal(c.answers.length, 2, 'for twice the grace at most');
+  // That one is lost as well: the next commits get a grace of their own.
+  commits(3);
+  assert.equal(c.answers.length, 2);
+  commits(1);
+  assert.equal(c.answers.length, 3);
+  c.answers[2].resolve('the page now');
+  await assert.rejects(c.result, replaced);
+  assert.equal(c.waiting.size, 0);
+});
+
+test('a second commit gives its page the whole grace', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const c = setup(undefined, undefined, 2000);
+  c.commit();
+  t.mock.timers.tick(1000);
+  c.commit();
+  t.mock.timers.tick(1999);
+  assert.equal(c.answers.length, 1);
+  t.mock.timers.tick(1);
+  assert.equal(c.answers.length, 2);
 });
 
 test('nothing more is captured once the command is over or the person has the page', async () => {
