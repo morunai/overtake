@@ -30,17 +30,29 @@
   label.opt { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: 12.5px; white-space: nowrap; }
   aside { border-left: 1px solid var(--line); padding: 18px 18px 24px; overflow: auto; max-height: calc(100vh - 80px); position: sticky; top: 0; }
   aside h2 { font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--dim); margin: 0 0 10px; }
-  .step { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; cursor: pointer; background: var(--panel); }
-  .step.on { border-color: var(--red); }
-  .step .t { font-weight: 600; margin-bottom: 4px; }
-  .step .how { color: #c9c9d1; font-size: 13px; margin-bottom: 4px; }
-  .step .exp { color: var(--dim); font-size: 12.5px; }
-  .req { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 6px; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
-  .req .st { color: var(--green); }
-  .req .st.bad { color: var(--red); }
+  .bug { margin-bottom: 14px; }
+  .bug .id { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--dim); display: flex; justify-content: space-between; gap: 8px; }
+  .bug .rep { color: #ff4d5e; font-weight: 600; }
+  .bug dl { margin: 8px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 12.5px; }
+  .bug dt { color: var(--dim); } .bug dd { margin: 0; } .bug dd.act { color: #ff808c; }
+  .step { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 8px; padding: 8px; margin: 0 -8px 4px; border-radius: 10px; cursor: pointer; }
+  .step:hover { background: var(--panel); }
+  .step.on { background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); }
+  .step .n { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; background: #1f2229; color: var(--dim); }
+  .step.done .n { background: rgb(74 222 128 / .12); color: #4ade80; }
+  .step.bad .n { background: rgb(229 36 59 / .15); color: #ff4d5e; }
+  .step.on .n { background: #e5243b; color: #fff; }
+  .step .t { font-weight: 600; }
+  .step .how { color: #c9c9d1; font-size: 13px; margin-top: 2px; }
+  .step .exp, .step .note { color: var(--dim); font-size: 12.5px; margin-top: 2px; }
+  .req { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 6px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; overflow-wrap: anywhere; }
+  .req .st { color: #4ade80; } .req .st.redir { color: var(--amber); } .req .st.wait { color: var(--dim); }
+  .req .st.bad { color: #ff4d5e; }
   .req .p { grid-column: 1 / -1; font: 12px -apple-system, system-ui, sans-serif; color: var(--dim); }
   .empty { color: var(--dim); font-size: 13px; }
-  footer { padding: 14px 24px 22px; color: var(--dim); font-size: 12px; border-top: 1px solid var(--line); }
+  footer { padding: 10px 24px 16px; color: #6d7079; font-size: 11.5px; }
+  footer:empty { display: none; }
+  body.bare main { grid-template-columns: minmax(0, 1fr); } body.bare aside { display: none; }
   body.render { overflow: hidden; }
   body.render header, body.render aside, body.render footer, body.render .controls { display: none; }
   body.render main { display: block; min-height: 0; }
@@ -63,7 +75,7 @@
       <button id="save" title="Play once and save as a WebM video">Save video</button>
     </div>
   </section>
-  <aside><h2>Steps</h2><div id="steps"></div></aside>
+  <aside><div class="bug" id="bug"></div><h2 id="listName">Steps</h2><div id="steps"></div></aside>
 </main>
 <footer id="foot"></footer>
 <script>
@@ -77,8 +89,17 @@ const D = /*__OVERTAKE_DATA__*/null;
   const cv = $('cv'), ctx = cv.getContext('2d');
   const W = (D.canvas || D.viewport).w, H = (D.canvas || D.viewport).h;
   const K = D.scale || 1; // canvas pixels per CSS pixel: the frames' own resolution
-  cv.width = Math.round(W * K); cv.height = Math.round(H * K);
-  if (K !== 1) ctx.scale(K, K);
+  // The column beside the page: in the picture itself for a video, in the page's own HTML for the
+  // interactive player.
+  const L = D.layout || { col: 0, ui: 1 };
+  let lastSig = '';
+  let wide = render && L.col > 0;
+  function size() {
+    cv.width = Math.round((W + (wide ? L.col : 0)) * K); cv.height = Math.round(H * K);
+    if (K !== 1) ctx.scale(K, K);
+    lastSig = '';
+  }
+  size();
 
   // ---- time: optional idle skipping (same rule as the exporter) ----
   const moments = D.moments || D.frames.map((f) => f.t);
@@ -125,36 +146,139 @@ const D = /*__OVERTAKE_DATA__*/null;
     return pointed.filter((p) => /click|select|drag/.test(p.a.kind) && t >= p.at && t < p.at + 500).map((p) => ({ x: p.x, y: p.y, u: (t - p.at) / 500 }));
   }
 
-  // ---- captions and requests ----
-  function stepAt(t) { let s = null; for (const x of D.steps) if (x.t <= t) s = x; return s; }
-  function actionAt(t, step) {
-    let a = null;
-    for (const x of D.actions) if (x.t <= t && (!step || x.t >= step.t)) a = x;
-    if (a && !step && t > a.tEnd + 2500) return null;
-    return a;
-  }
+  // ---- the list beside the page: the report's steps, or without a report the actions ----
+  const LIST = D.steps.length ? D.steps : D.list || [];
+  const kindOf = (q) => (q.failed ? 'bad' : /^3/.test(q.status) ? 'redir' : /^[12]/.test(q.status) ? 'ok' : 'wait');
+  function currentAt(t) { let k = -1; for (let i = 0; i < LIST.length; i++) if (LIST[i].t <= t) k = i; return k; }
+  /** Requests of a step that were sent by t. The status shows once the answer was there. */
   function requestsAt(t, step) {
-    if (!step) return [];
-    return step.requests.filter((q) => q.t <= t && t - q.t < 3000).slice(-3);
+    return (step.requests || []).filter((q) => q.t <= t).map((q) => {
+      const answered = q.ms === undefined || q.t + q.ms <= t;
+      return { ...q, status: answered ? q.status : '...', failed: answered && q.failed, kind: answered ? kindOf(q) : 'wait' };
+    });
+  }
+  /** At most max requests: failed ones first, then the ones the report explains, then the latest. */
+  function pick(reqs, max) {
+    if (reqs.length <= max) return reqs;
+    const rank = (q) => (q.failed ? 0 : q.purpose ? 1 : 2);
+    const keep = new Set([...reqs.keys()].sort((a, b) => rank(reqs[a]) - rank(reqs[b]) || b - a).slice(0, max));
+    return reqs.filter((_, i) => keep.has(i));
   }
 
   // ---- drawing ----
   const ARROW = new Path2D('M3.2 2.3c-.4-.3-1 0-.9.6l2.3 17.6c.1.6.9.8 1.2.2l3.6-6.2 7.1.2c.6 0 .9-.7.5-1.1Z');
   const FONT = '-apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, system-ui, sans-serif';
   const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
-  const u = Math.max(1, W / 1280); // UI scale
+  const u = Math.max(1, W / 1280); // UI scale of the drawn cursor
   function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
   function fit(text, max) {
     if (ctx.measureText(text).width <= max) return text;
     let s = text; while (s.length > 1 && ctx.measureText(s + '...').width > max) s = s.slice(0, -1);
     return s + '...';
   }
-  let lastSig = '';
+  // Words, or single characters of scripts written without spaces.
+  const PIECES = /[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]|[^\s\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]+|\s+/g;
+  const wrapped = new Map();
+  function wrap(text, max, lines) {
+    const key = [ctx.font, max, lines, text].join('|');
+    if (wrapped.has(key)) return wrapped.get(key);
+    const out = [];
+    let line = '';
+    for (const piece of String(text).match(PIECES) || []) {
+      let rest = piece;
+      if (ctx.measureText(line + rest.trimEnd()).width > max && line.trim()) { out.push(line.trimEnd()); line = ''; rest = rest.trimStart(); }
+      while (rest.length > 1 && ctx.measureText(rest.trimEnd()).width > max) {
+        let n = rest.length - 1; while (n > 1 && ctx.measureText(rest.slice(0, n)).width > max) n--;
+        out.push(rest.slice(0, n)); rest = rest.slice(n);
+      }
+      line += rest;
+    }
+    if (line.trim()) out.push(line.trimEnd());
+    const cut = out.length > lines ? [...out.slice(0, lines - 1), fit(out.slice(lines - 1).join(' '), max)] : out;
+    wrapped.set(key, cut);
+    return cut;
+  }
+
+  const CHIP = { ok: ['#4ade80', 'rgba(74,222,128,.12)'], redir: ['#f5b544', 'rgba(245,181,68,.12)'], bad: ['#ff4d5e', 'rgba(229,36,59,.16)'], wait: ['#a1a1aa', '#1a1a1d'] };
+  const sans = (px, w) => `${w ? w + ' ' : ''}${px * L.ui}px ${FONT}`, mono = (px, w) => `${w ? w + ' ' : ''}${px * L.ui}px ${MONO}`;
+  /** Lay out or draw text from y down; returns the y below it. */
+  function text(str, x, y, max, lines, font, color, lh, paint) {
+    ctx.font = font;
+    for (const l of wrap(str, max, lines)) { if (paint) { ctx.fillStyle = color; ctx.fillText(l, x, y); } y += lh * L.ui; }
+    return y;
+  }
+  function drawItem(it, i, k, t, x, y, w, paint) {
+    const s = L.ui, state = i < k ? 'done' : i === k ? 'now' : 'next';
+    const reqs = i <= k ? requestsAt(t, it) : [], bad = reqs.some((q) => q.failed);
+    const r = 10 * s, tx = x + 28 * s, tw = w - 28 * s;
+    if (paint) {
+      const [fg, bg] = state === 'now' ? ['#fff', '#e5243b'] : state === 'next' ? ['#71717a', '#1a1a1d'] : bad ? CHIP.bad : CHIP.ok;
+      ctx.beginPath(); ctx.arc(x + r, y + r, r, 0, Math.PI * 2); ctx.fillStyle = bg; ctx.fill();
+      ctx.font = sans(11, 700); ctx.fillStyle = fg; ctx.textAlign = 'center';
+      ctx.fillText(state === 'done' && !bad ? '\u2713' : String(i + 1), x + r, y + 4.5 * s); ctx.textAlign = 'left';
+    }
+    y = text(it.title, tx, y + 2 * s, tw, state === 'now' ? 4 : 2, sans(state === 'now' ? 14.5 : 13, 600), state === 'next' ? '#71717a' : '#f4f4f5', state === 'now' ? 20 : 18, paint);
+    if (state === 'now') {
+      if (it.how) y = text(it.how, tx, y + 2 * s, tw, 5, sans(13), '#d4d4d8', 18.5, paint);
+      if (it.expect) y = text(`Expect: ${it.expect}`, tx, y + 3 * s, tw, 3, sans(12), '#a1a1aa', 17, paint);
+      for (const n of (it.notes || []).slice(-2)) y = text(n, tx, y + 3 * s, tw, 3, sans(12), '#a1a1aa', 17, paint);
+    }
+    // A finished step keeps only its failed requests.
+    for (const q of pick(state === 'now' ? reqs : reqs.filter((x) => x.failed), 4)) {
+      const pad = 9 * s, h = (q.purpose ? 48 : 30) * s;
+      y += 6 * s;
+      if (paint) {
+        roundRect(tx, y, tw, h, 8 * s); ctx.fillStyle = '#121214'; ctx.fill(); ctx.strokeStyle = '#26262b'; ctx.lineWidth = 1; ctx.stroke();
+        const [fg, bg] = CHIP[q.kind];
+        ctx.font = mono(11, 600);
+        const label = fit(q.status, tw * 0.45), cw = ctx.measureText(label).width + 14 * s;
+        roundRect(tx + tw - pad - cw, y + 6 * s, cw, 18 * s, 9 * s); ctx.fillStyle = bg; ctx.fill();
+        ctx.fillStyle = fg; ctx.fillText(label, tx + tw - pad - cw + 7 * s, y + 9.5 * s);
+        ctx.font = mono(11.5); ctx.fillStyle = '#e4e4e7'; ctx.fillText(fit(q.request, tw - pad * 3 - cw), tx + pad, y + 9.5 * s);
+        if (q.purpose) { ctx.font = sans(12); ctx.fillStyle = '#a1a1aa'; ctx.fillText(fit(q.purpose, tw - pad * 2), tx + pad, y + 28 * s); }
+      }
+      y += h;
+    }
+    return y + 14 * s;
+  }
+  function drawColumn(t) {
+    const s = L.ui, pad = 16 * s, x = W + pad, w = L.col - pad * 2, k = currentAt(t), R = D.report || {};
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#0b0b0c'; ctx.fillRect(W, 0, L.col, H);
+    ctx.fillStyle = '#26262b'; ctx.fillRect(W, 0, 1, H);
+    let y = pad;
+    const rep = R.attempts ? `Reproduced ${R.attempts.reproduced}/${R.attempts.total}` : '';
+    if (R.bugId || rep) {
+      ctx.font = sans(11.5, 600);
+      const rw = rep ? ctx.measureText(rep).width : 0;
+      if (rep) { ctx.fillStyle = R.attempts.reproduced ? '#ff4d5e' : '#a1a1aa'; ctx.fillText(rep, x + w - rw, y); }
+      ctx.font = mono(11.5); ctx.fillStyle = '#a1a1aa'; ctx.fillText(fit(R.bugId || '', w - rw - 8 * s), x, y);
+      y += 20 * s;
+    }
+    const title = R.title || D.title;
+    if (title) y = text(title, x, y, w, 3, sans(16, 650), '#f4f4f5', 21, true) + 4 * s;
+    if (R.expected) y = text(`Expected: ${R.expected}`, x, y, w, 2, sans(12), '#a1a1aa', 17, true);
+    if (R.actual) y = text(`Actual: ${R.actual}`, x, y, w, 2, sans(12), '#ff808c', 17, true);
+    y += 12 * s;
+    // Follow the current step when the list is longer than the column.
+    const top = y, room = H - top, tops = [];
+    let end = 0;
+    LIST.forEach((it, i) => { tops.push(end); end = drawItem(it, i, k, t, x, end, w, false); });
+    tops.push(end);
+    let shift = 0;
+    if (end > room && k >= 0) {
+      const below = Math.min(tops[Math.min(k + 2, LIST.length)], end); // the current step and the next title
+      shift = Math.min(Math.max(0, below - room), tops[k]);
+    }
+    ctx.save(); ctx.beginPath(); ctx.rect(W + 1, top, L.col - 1, room); ctx.clip();
+    LIST.forEach((it, i) => { if (tops[i + 1] - shift > 0 && tops[i] - shift < room) drawItem(it, i, k, t, x, top + tops[i] - shift, w, true); });
+    ctx.restore();
+  }
   function draw(tIn, force) {
     const fi = frameAt(tIn), f = D.frames[fi], img = imgs[fi];
-    const step = stepAt(tIn), act = actionAt(tIn, step), reqs = requestsAt(tIn, step);
+    const now = wide ? currentAt(tIn) : -1;
     const cur = D.live ? null : cursorAt(tIn), rip = D.live ? [] : ripplesAt(tIn);
-    const sig = [fi, step && step.n, act && act.t, reqs.map((q) => q.t).join(','), cur && [Math.round(cur.x), Math.round(cur.y), Math.round(cur.alpha * 10)].join(':'), rip.map((r) => Math.round(r.u * 20)).join(',')].join('|');
+    const sig = [fi, now, now >= 0 && LIST.slice(0, now + 1).map((it) => requestsAt(tIn, it).map((q) => q.status).join(',')).join(';'), cur && [Math.round(cur.x), Math.round(cur.y), Math.round(cur.alpha * 10)].join(':'), rip.map((r) => Math.round(r.u * 20)).join(',')].join('|');
     if (!force && sig === lastSig) return false;
     // An undecoded frame is only a placeholder, not a cached rendered picture.
     // The exporter's first seek after preload must redraw even at the same time.
@@ -176,30 +300,7 @@ const D = /*__OVERTAKE_DATA__*/null;
       ctx.lineJoin = 'round'; ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke(ARROW); ctx.fillStyle = '#0d0f14'; ctx.fill(ARROW);
       ctx.restore();
     }
-    // Requests, top right.
-    let y = 14 * u;
-    ctx.textBaseline = 'top';
-    for (const q of reqs) {
-      const bw = Math.min(W * 0.42, 460 * u), pad = 10 * u, lines = q.purpose ? 2 : 1, bh = pad * 2 + 16 * u * lines + (lines - 1) * 4 * u;
-      const bx = W - bw - 14 * u;
-      roundRect(bx, y, bw, bh, 8 * u); ctx.fillStyle = 'rgba(13,15,20,.86)'; ctx.fill();
-      ctx.font = `${12.5 * u}px ${MONO}`;
-      const st = q.status; const sw = ctx.measureText(st).width;
-      ctx.fillStyle = q.failed ? '#ff808c' : '#3ecf8e'; ctx.fillText(st, bx + bw - pad - sw, y + pad);
-      ctx.fillStyle = '#ececf1'; ctx.fillText(fit(q.request, bw - pad * 3 - sw), bx + pad, y + pad);
-      if (q.purpose) { ctx.font = `${12.5 * u}px ${FONT}`; ctx.fillStyle = '#b4b4bc'; ctx.fillText(fit(q.purpose, bw - pad * 2), bx + pad, y + pad + 20 * u); }
-      y += bh + 8 * u;
-    }
-    // Caption, bottom.
-    const l1 = step ? `Step ${step.n}${D.steps.length ? ` of ${D.steps.length}` : ''} · ${step.title}` : '';
-    const l2 = act ? act.says : step && step.how ? step.how : '';
-    if (l1 || l2) {
-      const pad = 14 * u, bh = pad * 2 + (l1 && l2 ? 46 : 22) * u, by = H - bh - 14 * u, bw = Math.min(W - 28 * u, 980 * u), bx = (W - bw) / 2;
-      roundRect(bx, by, bw, bh, 10 * u); ctx.fillStyle = 'rgba(13,15,20,.86)'; ctx.fill();
-      let ty = by + pad;
-      if (l1) { ctx.font = `600 ${17 * u}px ${FONT}`; ctx.fillStyle = '#fff'; ctx.fillText(fit(l1, bw - pad * 2), bx + pad, ty); ty += 24 * u; }
-      if (l2) { ctx.font = `${15 * u}px ${FONT}`; ctx.fillStyle = '#c9c9d1'; ctx.fillText(fit(l2, bw - pad * 2), bx + pad, ty); }
-    }
+    if (wide) drawColumn(tIn);
     return true;
   }
 
@@ -213,30 +314,46 @@ const D = /*__OVERTAKE_DATA__*/null;
   if (render) { draw(0, true); return; }
 
   // ---- interactive player ----
-  document.title = (D.title || 'Recording') + ' · Overtake recording';
+  document.title = D.title || 'Recording';
   $('title').textContent = D.title || 'Recording';
   const meta = $('meta');
   const add = (label, value) => { if (!value) return; const s = document.createElement('span'); if (label) { const b = document.createElement('b'); b.textContent = label + ' '; s.append(b); } s.append(value); meta.append(s); };
   add('', new Date(D.startedAt).toLocaleString());
   add('Page', D.url || '');
-  add('Recorded by', D.agent);
-  add('', D.live ? 'Agent cursor as recorded' : 'Cursor drawn from the actions');
-  $('foot').textContent = `Recorded with Overtake. The page frames, actions and requests were captured by Overtake; step titles, descriptions and API notes were written by ${D.agent}. Page content in the frames is not masked.`;
-  const stepsEl = $('steps');
-  if (!D.steps.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = 'No steps: start a browser_report on the same tab to get step captions.'; stepsEl.append(p); }
-  const cards = D.steps.map((s) => {
-    const c = document.createElement('div'); c.className = 'step';
-    const t = document.createElement('div'); t.className = 't'; t.textContent = `${s.n}. ${s.title}`; c.append(t);
-    if (s.how) { const h = document.createElement('div'); h.className = 'how'; h.textContent = s.how; c.append(h); }
-    if (s.expect) { const e = document.createElement('div'); e.className = 'exp'; e.textContent = 'Expect: ' + s.expect; c.append(e); }
-    for (const q of s.requests) {
-      const r = document.createElement('div'); r.className = 'req';
-      const a = document.createElement('span'); a.textContent = q.request;
-      const b = document.createElement('span'); b.className = 'st' + (q.failed ? ' bad' : ''); b.textContent = q.status;
-      r.append(a, b);
-      if (q.purpose) { const p = document.createElement('span'); p.className = 'p'; p.textContent = q.purpose; r.append(p); }
-      c.append(r);
+  // Who says what: the reader must be able to tell captured data from the agent's words.
+  if (D.credits !== false) $('foot').textContent = `Recorded with Overtake. The page, actions and requests are captured; step texts were written by ${D.agent}. Page content is not masked.`;
+  if (!L.col) document.body.classList.add('bare');
+  const node = (cls, txt) => { const d = document.createElement('div'); d.className = cls; if (txt) d.textContent = txt; return d; };
+  const R = D.report || {}, bug = $('bug');
+  if (R.bugId || R.attempts) {
+    const id = node('id'), a = document.createElement('span'), b = document.createElement('span');
+    a.textContent = R.bugId || ''; b.className = 'rep'; b.textContent = R.attempts ? `Reproduced ${R.attempts.reproduced}/${R.attempts.total}` : '';
+    id.append(a, b); bug.append(id);
+  }
+  if (R.expected || R.actual) {
+    const dl = document.createElement('dl');
+    for (const [k, v, c] of [['Expected', R.expected, ''], ['Actual', R.actual, 'act']]) if (v) {
+      const dt = document.createElement('dt'), dd = document.createElement('dd'); dt.textContent = k; dd.textContent = v; dd.className = c; dl.append(dt, dd);
     }
+    bug.append(dl);
+  }
+  const stepsEl = $('steps');
+  if (!D.steps.length) $('listName').textContent = 'Actions';
+  const cards = LIST.map((s, i) => {
+    const c = node('step'), body = node('');
+    c.append(node('n', String(i + 1)), body);
+    body.append(node('t', s.title));
+    if (s.how) body.append(node('how', s.how));
+    if (s.expect) body.append(node('exp', 'Expect: ' + s.expect));
+    for (const n of s.notes || []) body.append(node('note', n));
+    for (const q of s.requests || []) {
+      const r = node('req'), a = document.createElement('span'), b = document.createElement('span');
+      a.textContent = q.request; b.className = 'st ' + kindOf(q); b.textContent = q.status;
+      r.append(a, b);
+      if (q.purpose) r.append(node('p', q.purpose));
+      body.append(r);
+    }
+    c.classList.toggle('bad', (s.requests || []).some((q) => q.failed));
     c.addEventListener('click', () => { pos = tm.toOut(s.t); show(true); });
     stepsEl.append(c);
     return c;
@@ -247,18 +364,18 @@ const D = /*__OVERTAKE_DATA__*/null;
   const fmt = (ms) => { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
   function ticks() {
     for (const t of bar.querySelectorAll('.tick')) t.remove();
-    for (const s of D.steps) {
-      const k = document.createElement('div'); k.className = 'tick'; k.style.left = `${(tm.toOut(s.t) / tm.duration) * 100}%`; k.title = `${s.n}. ${s.title}`;
-      const n = document.createElement('span'); n.textContent = s.n; k.append(n); bar.append(k);
-    }
+    LIST.forEach((s, i) => {
+      const k = document.createElement('div'); k.className = 'tick'; k.style.left = `${(tm.toOut(s.t) / tm.duration) * 100}%`; k.title = `${i + 1}. ${s.title}`;
+      const n = document.createElement('span'); n.textContent = i + 1; k.append(n); bar.append(k);
+    });
   }
   function show(force) {
     const tIn = tm.toIn(pos);
     draw(tIn, force);
     fill.style.width = `${(pos / tm.duration) * 100}%`;
     $('time').textContent = `${fmt(pos)} / ${fmt(tm.duration)}`;
-    const st = stepAt(tIn);
-    cards.forEach((c, i) => c.classList.toggle('on', !!st && D.steps[i].n === st.n));
+    const k = currentAt(tIn);
+    cards.forEach((c, i) => { c.classList.toggle('on', i === k); c.classList.toggle('done', i < k); });
   }
   function tick(now) {
     if (!playing) return;
@@ -286,6 +403,7 @@ const D = /*__OVERTAKE_DATA__*/null;
   let onEnd = null;
   $('save').addEventListener('click', () => {
     if (!window.MediaRecorder || !cv.captureStream) { $('save').textContent = 'Not supported here'; return; }
+    wide = L.col > 0; size(); // the column goes into the saved video
     const stream = cv.captureStream(30);
     const type = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
     const rec = new MediaRecorder(stream, type ? { mimeType: type, videoBitsPerSecond: 6e6 } : undefined);
@@ -295,6 +413,7 @@ const D = /*__OVERTAKE_DATA__*/null;
       const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }));
       a.download = `${(D.title || 'recording').replace(/[^\w-]+/g, '-').slice(0, 50)}.webm`; a.click();
       $('save').textContent = 'Save video'; $('save').disabled = false; onEnd = null;
+      wide = false; size(); show(true);
     };
     $('save').textContent = 'Recording...'; $('save').disabled = true;
     speed = 1; $('speed').value = '1'; pos = 0;

@@ -44,7 +44,7 @@ Rules:
 - A CERT_ERROR (untrusted certificate, Chrome's "Privacy error" page) cannot be bypassed from the extension: hand off so the user clicks "Proceed" once, then navigate again.
 - INPUT_BLOCKED means Chrome held the input back and the page did not get it, most likely because a browser dialog covers the tab (an HTTP sign-in prompt, a password breach warning), which page screenshots do not show. Hand off so the user closes it. Then retry if the message says to; when it says earlier input of the action went out first (or may have), check the page and do only what is missing.
 - To show a person how to reproduce a bug (QC, another developer), build a report while you reproduce it: browser_report start, then step before each step (in plain words a person can follow), note the key requests by requestId (what the API does, expected vs actual), then export. It writes report.md with screenshots and cURL.
-- To show it as a video too, browser_record start before the first step and stop after the last; export html gives a player page with the steps and requests as captions (mp4 or gif need ffmpeg: if it is missing, ask the user before installing anything).
+- To show it as a video too, browser_report start and browser_record start before the first step, browser_report step before each step, and browser_record stop after the last. The export shows the steps and their requests in a column beside the page (mp4 or gif need ffmpeg: if it is missing, ask the user before installing anything). Never add captions or banners to the page itself: they cover it and change what is recorded.
 - Use browser_cdp for anything the higher-level tools do not cover. Profile-wide cookie/cache operations are denied by design.
 - When finished, close the Space with spaces_close (user-opened tabs are protected and kept).`;
 
@@ -491,10 +491,10 @@ server.registerTool('browser_report', {
 
 server.registerTool('browser_record', {
   description: [
-    'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and, with a browser_report on the same tab, its steps and requests as captions.',
+    'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and in a column beside it the steps and requests of a browser_report on the same tab (start one: without it the column only lists your actions). Never add captions or banners to the page itself.',
     'start: begin on this tab. The Overtake dock and visual effects are hidden while recording. live (default true) keeps your real cursor in the recording; live false hides it too and draws a cursor and clicks at export. maxMinutes: stops by itself after it (default 5, max 15).',
     'stop: end it; returns the recording id. status: frames and size so far.',
-    'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; frames up to 60 MB are embedded (one file to share), above that the page reads the frames/ folder next to it (selfContained false: share the whole folder); mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs.',
+    'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; frames up to 60 MB are embedded (one file to share), above that the page reads the frames/ folder next to it (selfContained false: share the whole folder); mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs. sidebar (default true): the column of steps; set false only when the user wants the page alone (a product demo, their own subtitles). It is applied at export, so one recording can be exported both ways. credits (default true, html): a small line at the bottom that says what was captured and what you wrote; set false only when the user asks.',
     'Recordings are kept 7 days in ~/.overtake/recordings. Page content in the frames is not masked: record test accounts.',
   ].join(' '),
   inputSchema: {
@@ -506,11 +506,13 @@ server.registerTool('browser_record', {
     format: z.enum(['html', 'mp4', 'gif']).optional(),
     skipIdle: z.boolean().optional(),
     maxIdleMs: z.number().int().min(300).max(10000).optional(),
+    sidebar: z.boolean().optional().describe('export: the column of steps beside the page (default true).'),
+    credits: z.boolean().optional().describe('export html: the line that says what was captured and what the agent wrote (default true).'),
   },
-}, wrap(async (a: { tabId?: number; action: 'start' | 'stop' | 'status' | 'export'; live?: boolean; maxMinutes?: number; recording?: string; format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number }) => {
+}, wrap(async (a: { tabId?: number; action: 'start' | 'stop' | 'status' | 'export'; live?: boolean; maxMinutes?: number; recording?: string; format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number; sidebar?: boolean; credits?: boolean }) => {
   if (a.action === 'export') {
     if (!a.recording) throw new OvertakeError('BAD_REQUEST', 'export needs recording (the id from stop).');
-    return recorder.export(a.recording, { format: a.format, skipIdle: a.skipIdle, maxIdleMs: a.maxIdleMs });
+    return recorder.export(a.recording, { format: a.format, skipIdle: a.skipIdle, maxIdleMs: a.maxIdleMs, sidebar: a.sidebar, credits: a.credits });
   }
   if (a.tabId === undefined) throw new OvertakeError('BAD_REQUEST', `${a.action} needs tabId.`);
   switch (a.action) {

@@ -290,12 +290,13 @@ To show the bug instead of describing it, the agent records the page with `brows
   (the input shield still works). Move your mouse over the page to show the dock for a moment,
   with a REC mark; the toolbar icon shows REC too. When the agent hands off to you, the dock
   shows as usual.
-- **Two modes.** `live: true` (the default) keeps the agent's real cursor and its labels in the
-  recording. `live: false` hides the cursor too and draws one, with click rings, from the
+- **Two modes.** `live: true` (the default) keeps the agent's real cursor in the recording, without
+  its label. `live: false` hides the cursor too and draws one, with click rings, from the
   recorded actions at export.
-- **Steps as captions.** With a `browser_report` on the same tab, each step's title and the
-  agent's action are shown at the bottom, and the step's requests (with what each API does) at
-  the top right.
+- **Steps beside the page.** With a `browser_report` on the same tab, a column to the right shows
+  the bug, the numbered steps with the current one marked, and that step's requests with their
+  status and what each API does. Nothing is drawn over the page. Without a report, the column
+  lists the agent's actions. `sidebar: false` at export leaves the page alone.
 - **Export.** `html` (the default) writes `recording.html`, a player with the steps beside the
   video, a scrubber with step marks, speeds, a "skip idle time" switch that shortens long waits,
   and a button that saves a WebM. It needs nothing installed. `mp4` and `gif` need

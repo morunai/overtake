@@ -31,6 +31,7 @@ const MAX_FPS = 10;
 const MAX_BYTES = 400 * 1024 * 1024;
 const MAX_FRAME_PIXELS = 2560 * 1600;
 const MAX_VIDEO_WIDTH = 3840;
+const GIF_WIDTH = 1280;
 const KEEP_DAYS = 7;
 const EMBED_LIMIT = 60 * 1024 * 1024; // frames above this stay files next to recording.html
 const ID_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
@@ -57,6 +58,8 @@ export interface Timeline {
   frames: TimelineFrame[];
   actions: TimelineAction[];
   steps: TimelineStep[];
+  /** The report's heading, when one ran on the tab. */
+  report?: { title?: string; bugId?: string; expected?: string; actual?: string; attempts?: { reproduced: number; total: number } };
 }
 
 interface Rec {
@@ -116,6 +119,32 @@ export function captureScale(viewport: { w: number; h: number }, dpr: number): n
   return Math.min(wanted, Math.max(1, Math.sqrt(MAX_FRAME_PIXELS / (viewport.w * viewport.h))));
 }
 
+/** The column beside the page in the picture: its width and text scale. A GIF is shrunk to
+ *  GIF_WIDTH, so its column gets larger text to stay readable. */
+export function columnLayout(canvas: { w: number; h: number }, format: 'html' | 'mp4' | 'gif'): { col: number; ui: number } {
+  let col = Math.min(Math.max(canvas.w * 0.25, 280), 420);
+  let ui = Math.max(1, col / 340);
+  if (format === 'gif') {
+    const shrink = Math.min(Math.max((canvas.w + col) / GIF_WIDTH, 1), 1.6);
+    col *= shrink;
+    ui *= shrink;
+  }
+  return { col: Math.round(col), ui: Math.round(ui * 100) / 100 };
+}
+
+/** The actions as a list to follow, for a recording without report steps. A hover right before an
+ *  action on the same element is part of it, and a run of scrolls is one. */
+export function actionList(actions: TimelineAction[]): { title: string; t: number }[] {
+  const out: { title: string; t: number }[] = [];
+  actions.forEach((a, i) => {
+    const prev = actions[i - 1], next = actions[i + 1];
+    if (a.kind === 'hover' && next && next.kind !== 'hover' && next.desc === a.desc) return;
+    if (a.kind === 'scroll' && prev?.kind === 'scroll' && prev.desc === a.desc) return;
+    out.push({ title: a.says, t: a.t });
+  });
+  return out;
+}
+
 /** Output time for a recording with long idle gaps shortened: between two moments where
  *  something happened, at most maxIdleMs pass. */
 export function timeMap(moments: number[], end: number, maxIdleMs: number | null) {
@@ -148,7 +177,7 @@ export function timeMap(moments: number[], end: number, maxIdleMs: number | null
 export function ffmpegArgs(format: 'mp4' | 'gif', fps: number, out: string): string[] {
   const input = ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'image2pipe', '-framerate', String(fps), '-c:v', 'mjpeg', '-i', '-'];
   if (format === 'gif') {
-    return [...input, '-vf', `fps=${fps},scale='min(1280,iw)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4`, '-loop', '0', out];
+    return [...input, '-vf', `fps=${fps},scale='min(${GIF_WIDTH},iw)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4`, '-loop', '0', out];
   }
   return [...input, '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out];
 }
@@ -275,7 +304,9 @@ export class Recorder {
     return {
       recording: id, live, maxMinutes: minutes,
       note: live ? 'Your cursor is in the recording; the Overtake dock and effects are hidden while recording.' : 'The Overtake overlay is hidden while recording; export draws the cursor and clicks.',
-      next: 'Do the steps (with browser_report steps for captions), then browser_record stop.',
+      next: this.#reports.timeline(tabId)
+        ? 'Call browser_report step before each step, do it, then browser_record stop.'
+        : 'No browser_report on this tab yet. For a recording that a person will watch, call browser_report start now and browser_report step before each step: the steps are what explains the video. Without them it only lists your actions. Then browser_record stop.',
     };
   }
 
@@ -394,7 +425,7 @@ export class Recorder {
         }));
       const tl: Timeline = {
         version: 1, id: r.id, live: r.live, startedAt: r.startedAt, durationMs: endedAt - r.startedAt, stoppedBy: by, url: r.url, title: rep?.title ?? r.title,
-        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, scale: r.scale, frames: r.frames, actions: r.actions, steps,
+        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, scale: r.scale, frames: r.frames, actions: r.actions, steps, ...(rep?.report && steps.length ? { report: rep.report } : {}),
       };
       await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
       this.#active.delete(tabId);
@@ -427,7 +458,7 @@ export class Recorder {
   }
 
   /** Write recording.html (a player), or recording.mp4 / recording.gif with ffmpeg. */
-  async export(id: string, o: { format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number } = {}) {
+  async export(id: string, o: { format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number; sidebar?: boolean; credits?: boolean } = {}) {
     const tl = await this.#load(id);
     if (!tl.frames.length) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Recording ${id} has no frames (the page never painted while recording).`);
     const dir = join(this.root, id);
@@ -436,8 +467,11 @@ export class Recorder {
     const template = await readFile(new URL('./recording-player.html', import.meta.url), 'utf8');
     const canvas = frameSize(tl.frames, tl.viewport);
     // Drawn at the resolution of the frames, up to what common video players take.
-    const scale = Math.max(1, Math.min(tl.scale ?? 1, MAX_VIDEO_WIDTH / canvas.w));
-    const base = { ...tl, scale, canvas, moments: moments(tl), trim };
+    const list = tl.steps.length ? [] : actionList(tl.actions);
+    const layout = (o.sidebar ?? true) && (tl.steps.length || list.length) ? columnLayout(canvas, format) : { col: 0, ui: 1 };
+    const picture = { w: canvas.w + layout.col, h: canvas.h };
+    const scale = Math.max(1, Math.min(tl.scale ?? 1, MAX_VIDEO_WIDTH / picture.w));
+    const base = { ...tl, scale, canvas, layout, list, credits: o.credits ?? true, moments: moments(tl), trim };
     if (format === 'html') {
       const sizes = await Promise.all(tl.frames.map((f) => stat(join(dir, f.file)).then((s) => s.size, () => 0)));
       const total = sizes.reduce((a, b) => a + b, 0);
@@ -468,7 +502,7 @@ export class Recorder {
     const page = join(dir, '.render.html');
     await writeFile(page, playerHtml(template, { ...base, frames: tl.frames.map((f) => ({ ...f, src: f.file })), render: true }), { mode: 0o600 });
     try {
-      const n = await renderVideo(chrome, ffmpeg, page, canvas, scale, fps, ffmpegArgs(format, fps, out));
+      const n = await renderVideo(chrome, ffmpeg, page, picture, scale, fps, ffmpegArgs(format, fps, out));
       await chmod(out, 0o600);
       const size = (await stat(out)).size;
       return { file: out, megabytes: +(size / 1048576).toFixed(1), seconds: +(n / fps).toFixed(1), frames: n };
