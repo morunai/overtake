@@ -13,8 +13,8 @@ name: CI
 # label `full-ci`: not on pushes to main or other pull requests.
 #
 # The three Linux x86_64 passes of the pull request tier are each split into 3 shards, separate
-# jobs that run in parallel ("(1/3)" in the job name); every other pass is one job that runs all
-# files (the account runs about 20 jobs at once, and about 5 on macOS). scripts/e2e-shard.mjs
+# jobs that run in parallel ("(1/3)" in the job name), and those of `e2e-extra` into 2; a macOS
+# pass is one job that runs all files (the account runs about 20 jobs at once, and about 5 on macOS). scripts/e2e-shard.mjs
 # assigns the files by their measured duration, and a new file by a hash of its name, so every
 # file runs in exactly one shard. In every e2e job, scripts/e2e-ci.mjs runs each file on its own
 # and a failed file once more: if the retry passes, the job passes, with a `::warning::`
