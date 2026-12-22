@@ -105,21 +105,37 @@ test('a person who takes over while a lookup stalls: no permit is asked for in t
 const ROUTE: FrameRoute = { target: { documentId: 'child-document' }, owners: ['owner'] };
 
 /** How the wait for a move's reply ends within 20 s, and after how long. */
-async function moveOutcome(t: TestContext, frame: () => Promise<unknown>, replyAfter?: number) {
+async function moveOutcome(t: TestContext, frame: () => Promise<unknown>, replyAfter?: number, refused?: Error, check?: () => void) {
   const { input, messages } = routing(t, undefined, frame);
   const started = Date.now();
   let outcome: string | undefined;
-  const reply = replyAfter === undefined ? never() : new Promise((r) => setTimeout(r, replyAfter));
-  void input.moveAnswered(ROUTE, reply, started + 45_000).then(() => { outcome = 'goes on'; }, (e) => { outcome = String(e); });
+  const reply = replyAfter === undefined ? never() : new Promise((r, reject) => setTimeout(() => refused ? reject(refused) : r({}), replyAfter));
+  void input.moveAnswered(ROUTE, reply, started + 45_000, check).then(() => { outcome = 'goes on'; }, (e) => { outcome = String(e); });
   for (let i = 0; i < 200 && !outcome; i++) await advance(t, 100);
   return { outcome, ms: Date.now() - started, asked: messages.map((m) => m.type) };
 }
 
-test('a move Chrome never replies to: the burst goes on once its document shows it is not busy', async (t) => {
-  const r = await moveOutcome(t, async () => false);
+test('a move Chrome never replies to: the burst goes on once its document says that its target is still there', async (t) => {
+  const r = await moveOutcome(t, async () => true);
   assert.equal(r.outcome, 'goes on');
   assert.ok(r.ms >= 3000 && r.ms <= 3200, `after ${r.ms} ms`);
-  assert.deepEqual(r.asked, ['overtake:input-seen']);
+  assert.deepEqual(r.asked, ['overtake:same-target']);
+});
+
+test('a move Chrome never replies to, with another element at its point now, fails the burst', async (t) => {
+  const r = await moveOutcome(t, async () => false);
+  assert.match(r.outcome!, /Could not acknowledge input.*what was under the pointer changed/);
+  assert.ok(r.ms <= 3200, `after ${r.ms} ms`);
+});
+
+test('a move that Chrome refuses while the document is asked fails the burst with that error', async (t) => {
+  const r = await moveOutcome(t, () => new Promise((resolve) => setTimeout(() => resolve(true), 200)), 3100, new Error('refused by Chrome'));
+  assert.match(r.outcome!, /refused by Chrome/);
+});
+
+test('a person who takes over while the document is asked: that is what the burst ends with', async (t) => {
+  const r = await moveOutcome(t, async () => false, undefined, undefined, () => { throw new Error('USER_IN_CONTROL'); });
+  assert.match(r.outcome!, /USER_IN_CONTROL/);
 });
 
 test('a move whose document is busy is waited for, and its late reply counts', async (t) => {

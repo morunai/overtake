@@ -210,11 +210,14 @@ the top document, also when it releases an interrupted press.
 Chrome never answers `Input.dispatchMouseEvent` for a move when the frame it sent the move to goes
 away, or moves to another process, before that frame answered; later input works. So a move with
 no button held that more steps follow does not wait for its reply until the command's deadline.
-After 3 s without one, the worker asks the destination document. A document that does not answer
-is busy, and the reply is still waited for. One that answers shows that the reply is lost: the move
-is not sent again, and the next step goes on after the usual checks. When the document is gone, the
-burst fails, since something else is under the pointer now. Presses, releases, keys and moves with
-a button held wait for their reply as before.
+After 3 s without one, the worker asks the destination document whether the element that was at the
+move's point when the permit came is still there. A document that does not answer is busy, and the
+reply is still waited for. When the element is still there, the reply is taken for lost: the move is
+not sent again, and the next step goes on after the usual checks. When another element is there, or
+the document is gone, the burst fails without a press. An `<embed>` or `<object>` has no route of
+its own: the document it is in answers for it, so one that was removed or covered fails the burst,
+and one that only loaded another document or changed process (a PDF viewer, say) does not. Presses,
+releases, keys and moves with a button held wait for their reply as before.
 
 While the native gate is open for a step, human input gets as far as the shield's listeners. They
 keep it from the page, but Chrome has one mouse per page and pairs button events whoever sent

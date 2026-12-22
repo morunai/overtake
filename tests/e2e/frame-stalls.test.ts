@@ -3,16 +3,24 @@
 // must get over the first, and must not spend its whole deadline on the second.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { Harness, REMOTE_SITE, SITE, sleep, type Agent } from './harness.ts';
+import { createServer, type ServerResponse } from 'node:http';
+import { envPort, Harness, REMOTE_SITE, SITE, sleep, type Agent } from './harness.ts';
 
 const h = new Harness();
 let A: Agent;
 let sw: string; // harness session on the extension's service worker
 let ext: string; // harness session on an extension page, for the person's actions
 
+// Holds a request until the test lets it go. On the port iframes.test.ts uses for its second origin.
+const ALT_PORT = envPort('E2E_ALT_PORT', 8767);
+const HOLD = `http://localhost:${ALT_PORT}/hold`;
+let onHold = (res: ServerResponse) => { res.end(); };
+const holder = createServer((_req, res) => onHold(res));
+
 const code = (e: unknown) => (e as { code?: string }).code;
 
 before(async () => {
+  await new Promise<void>((resolve, reject) => holder.once('error', reject).listen(ALT_PORT, '127.0.0.1', resolve));
   await h.start();
   A = await h.agent('frame-stalls');
   const { targetInfos } = await h.browser.send<{ targetInfos: { targetId: string; type: string; url: string }[] }>('Target.getTargets');
@@ -21,7 +29,11 @@ before(async () => {
   ({ sessionId: sw } = await h.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId: worker.targetId, flatten: true }));
   ext = await h.extensionPage('overview.html');
 });
-after(() => h.stop());
+after(async () => {
+  await h.stop();
+  holder.closeAllConnections();
+  holder.close();
+});
 
 /** Runs `run` in a Space of its own on `path`. Meanwhile `hook`, the body of a function of (args,
  *  send), stands in for chrome.debugger.sendCommand; `hooked.sent` lists the input it was given. */
@@ -57,7 +69,7 @@ async function until(session: string, expr: string, what: string) {
 }
 
 /** Puts a cross-site document into the page as `tag`. A pointer move over it keeps its process
- *  busy for 2 s. */
+ *  busy, in a request that the test answers when it is done (see clickWhile). */
 async function busyFrame(page: string, tag: 'iframe' | 'object') {
   const url = `${REMOTE_SITE}/input-blocked-frame.html?in=busy`;
   await h.eval(page, `(() => {
@@ -76,19 +88,31 @@ async function busyFrame(page: string, tag: 'iframe' | 'object') {
   const { sessionId } = await h.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId: frame.targetId, flatten: true });
   await until(sessionId, `document.readyState === 'complete'`, 'the cross-site document');
   await h.eval(sessionId, `(addEventListener('pointermove', () => {
-    for (const end = Date.now() + 2000; Date.now() < end;);
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '${HOLD}', false);
+    try { xhr.send(); } catch {}
   }, { once: true }), 1)`);
 }
 
 /** Clicks `target`, and has the page run `then` with the busy element as `el` while Chrome still
  *  waits for that document to handle the pointer move. */
 async function clickWhile(tabId: number, page: string, target: string, then: string) {
-  const started = Date.now();
-  const click = A.call('browser_click', { tabId, target }).then(() => null, (err: Error) => err);
-  await until(sw, `hooked.sent.includes('mouseMoved')`, 'the move');
-  await sleep(300);
-  await h.eval(page, `(() => { const el = document.getElementById('busy'); ${then} })()`);
-  return { e: await click, took: Date.now() - started };
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    onHold = (res) => {
+      release = () => res.writeHead(200, { 'access-control-allow-origin': '*' }).end();
+      resolve();
+    };
+  });
+  try {
+    const started = Date.now();
+    const click = A.call('browser_click', { tabId, target }).then(() => null, (err: Error) => err);
+    await Promise.race([held, click.then((err) => assert.fail(`the click ended before its move reached the document: ${err}`))]);
+    await h.eval(page, `(() => { const el = document.getElementById('busy'); ${then} })()`);
+    return { e: await click, took: Date.now() - started };
+  } finally {
+    release();
+  }
 }
 
 test('a click into an iframe gets over a stall of Chrome while its document is looked up', async () => {
@@ -130,6 +154,22 @@ test('a click into an iframe that goes away under the pointer fails soon, withou
     assert.match(e!.message, /replaced while the pointer moved over it.*1 of 3 input steps had been dispatched/);
     assert.ok(took < 15_000, `the click took ${took} ms`);
     assert.deepEqual(await sent(), ['mouseMoved']);
+    // The tab takes input again.
+    await A.call('browser_click', { tabId, target: '#btn' });
+    assert.equal(await count(page), '1');
+  });
+});
+
+test('a click on an embedded document that is removed under the pointer fails soon, without a press on what was below it', async () => {
+  await inSpace('embed gone', '?embed-gone=1', 'return send(...args);', async (tabId, page) => {
+    await busyFrame(page, 'object');
+    await h.eval(page, `(document.getElementById('btn').style = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:8', 1)`);
+    const { e, took } = await clickWhile(tabId, page, '#busy', 'el.remove();');
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', String(e));
+    assert.match(e!.message, /what was under the pointer changed.*1 of 3 input steps had been dispatched/);
+    assert.ok(took < 15_000, `the click took ${took} ms`);
+    assert.deepEqual(await sent(), ['mouseMoved']);
+    assert.equal(await count(page), '0');
     // The tab takes input again.
     await A.call('browser_click', { tabId, target: '#btn' });
     assert.equal(await count(page), '1');

@@ -219,22 +219,28 @@ export class FrameInput {
    * Waits for Chrome's `reply` to a pointer move with no button held, when more of the burst
    * follows. Chrome never replies when the frame it sent the move to went away, or moved to another
    * process, before that frame answered; later input works. So when the reply takes long, ask the
-   * destination document. While it does not answer, it is busy and the reply may still come. When
-   * it does, the reply is taken for lost, and the burst goes on: the move is not sent again, and
-   * nothing depends on it. When the document is gone, what is under the pointer now is not what the
-   * step was aimed at: the burst fails.
+   * destination document whether the element the move was aimed at is still under the pointer.
+   * While it does not answer, it is busy and the reply may still come. When it says yes, the reply
+   * is taken for lost, and the burst goes on: the move is not sent again, and nothing depends on
+   * it. When the element or the whole document is not there any more (an <embed> or <object> has
+   * no route of its own: its parent document is the destination), the press would hit something
+   * else: the burst fails. `check` is the step's control check: a takeover is told as such.
    */
-  async moveAnswered(route: FrameRoute, reply: Promise<unknown>, deadline: number): Promise<void> {
-    let answered = false;
-    const settled = reply.then(() => (answered = true));
-    settled.catch(() => {}); // when it fails after nobody waits for it any more
+  async moveAnswered(route: FrameRoute, reply: Promise<unknown>, deadline: number, check?: () => void): Promise<void> {
+    const got: { answered: boolean; error?: unknown } = { answered: false };
+    const settled = reply.then(() => { got.answered = true; }, (error: unknown) => { got.answered = true; got.error = error; });
     // Once the time is up or another burst has the gate, the caller's own check ends the burst.
-    while (this.#owns() && Date.now() < deadline) {
-      if (await withFrameTimeout(settled, Math.min(MOVE_REPLY_MS, deadline - Date.now()))) return;
-      const page = await askFrameOnce<boolean>(this.#tabId, route.target, { type: 'overtake:input-seen', since: Date.now() });
-      if (answered || typeof page === 'boolean') return;
-      if (page === undefined) throw unavailable('it was replaced while the pointer moved over it');
+    while (!got.answered && this.#owns() && Date.now() < deadline) {
+      await withFrameTimeout(settled, Math.min(MOVE_REPLY_MS, deadline - Date.now()));
+      if (got.answered) break;
+      const same = await askFrameOnce<boolean>(this.#tabId, route.target, { type: 'overtake:same-target', burstId: this.#burstId });
+      if (got.answered) break;
+      check?.();
+      if (same === true) return;
+      if (same === false) throw unavailable('what was under the pointer changed while it moved there');
+      if (same === undefined) throw unavailable('it was replaced while the pointer moved over it');
     }
+    if (got.error) throw got.error;
   }
 
   /** Wait until the destination saw input that its permit admitted since `since`, or painted

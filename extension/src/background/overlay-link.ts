@@ -55,6 +55,9 @@ export type OverlayMessage =
   // Whether trusted input reached the document since `since` (answered true or false).
   | { type: 'overtake:input-seen'; since: number }
   | { type: 'overtake:mouse-capture'; pointerType: PointerKind }
+  // Whether the element that was at the step's point when its permit came is still there (answered
+  // true or false; false also when the document does not hold a permit of this burst).
+  | { type: 'overtake:same-target'; burstId: string }
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
   | { type: 'overtake:paint'; since?: number; timeoutMs?: number }
   | { type: 'overtake:route-input'; location: InputLocation; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number }

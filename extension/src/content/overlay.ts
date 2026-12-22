@@ -63,7 +63,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   let host: HTMLElement | null = null;
 
   // Every document filters trusted input against its own current step.
-  let permit: (Permit & { until: number; burstId: string }) | null = null;
+  // `aimed`: the element at the step's point when the permit came (see 'overtake:same-target').
+  let permit: (Permit & { until: number; burstId: string; aimed?: Element | null }) | null = null;
   // Trusted input reaching this document, whether it was let through or not: tells a press or
   // key that reached the tab from one Chrome held back (see 'overtake:permit').
   // `reachedDuring`: the permit current when input last arrived; `reachedAt`: when.
@@ -973,6 +974,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       case 'overtake:mouse-capture':
         sendResponse(capturedPointers.has(msg.pointerType));
         return false;
+      case 'overtake:same-target':
+        sendResponse(permit?.burstId === msg.burstId && !!permit.points && targetAt(permit.points[0]) === permit.aimed);
+        return false;
       case 'overtake:renew-permit':
         if (state?.control === 'AGENT_CONTROL' && permit?.burstId === msg.burstId && Date.now() <= permit.until) {
           permit.until = Math.max(permit.until, msg.until);
@@ -998,7 +1002,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         }
         // A cleanup release is dispatched right after it is armed: keep its window short.
         const until = msg.permit.cleanup ? Math.min(msg.until, Date.now() + 500) : msg.until;
-        permit = { ...msg.permit, ...('points' in location ? location : {}), until, burstId: msg.burstId };
+        permit = { ...msg.permit, ...('points' in location ? { ...location, aimed: targetAt(location.points[0]) } : {}), until, burstId: msg.burstId };
         sendResponse('ack');
         return false;
       }
