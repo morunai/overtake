@@ -1,4 +1,4 @@
-import type { InputStep } from '../../../shared/protocol.ts';
+import { ErrorCode, OvertakeError, type InputStep } from '../../../shared/protocol.ts';
 import type { InputLocation, Permit, Point } from './overlay-link.ts';
 
 const MOUSE_TYPES: Record<string, string[]> = {
@@ -19,6 +19,63 @@ export function isSyntheticGesture(step: InputStep): boolean {
   return step.method === 'Input.synthesizeScrollGesture'
     || step.method === 'Input.synthesizePinchGesture'
     || step.method === 'Input.synthesizeTapGesture';
+}
+
+/** How long a scroll or a pinch may take. */
+const GESTURE_MS = 300;
+/** The longest hold of a tap: after about this long a touch is a long press. */
+const TAP_HOLD_MS = 500;
+/** Between the taps of one gesture: close enough for a double tap. */
+const TAP_GAP_MS = 60;
+const MAX_REPEATS = 100;
+
+/** The steps for one input command. Chrome runs a synthesized gesture to its end by itself, also
+ *  when the person has the page by then or the debugger is gone. So none runs for long: a tap is
+ *  sent as its press and release, each repeat is a step of its own, with the burst's control check
+ *  between them, and a scroll or a pinch goes at least as fast as it needs to end in GESTURE_MS. */
+export function gestureSteps(step: InputStep): InputStep[] {
+  if (!isSyntheticGesture(step)) return [step];
+  const refuse = (why: string) => new OvertakeError(ErrorCode.BAD_REQUEST, `${step.method}: ${why}`);
+  const num = (key: string, or: number | undefined, min = -Infinity, max = Infinity): number => {
+    const v = step.params[key] ?? or;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) {
+      throw refuse(`${key} must be a number${min > -Infinity ? ` from ${min}` : ''}${max < Infinity ? ` to ${max}` : ''}.`);
+    }
+    return v;
+  };
+  const x = num('x', undefined);
+  const y = num('y', undefined);
+  const base = step.sessionId ? { sessionId: step.sessionId } : {};
+  if (step.method === 'Input.synthesizeTapGesture') {
+    const hold = num('duration', 50, 0);
+    if (hold > TAP_HOLD_MS) throw refuse(`duration must be at most ${TAP_HOLD_MS} ms. For a context menu, click with the right button.`);
+    const mouse = step.params.gestureSourceType === 'mouse';
+    return Array.from({ length: Math.trunc(num('tapCount', 1, 1, MAX_REPEATS)) }, (_, i): InputStep[] => {
+      const delayMs = i ? TAP_GAP_MS : step.delayMs;
+      const button = { x, y, button: 'left', clickCount: i + 1 };
+      return mouse ? [
+        { ...base, method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', ...button }, delayMs },
+        { ...base, method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', ...button }, delayMs: hold },
+      ] : [
+        { ...base, method: 'Input.dispatchTouchEvent', params: { type: 'touchStart', touchPoints: [{ x, y }] }, delayMs },
+        { ...base, method: 'Input.dispatchTouchEvent', params: { type: 'touchEnd', touchPoints: [] }, delayMs: hold },
+      ];
+    }).flat();
+  }
+  const atLeast = (key: string, pixels: number) => Math.max(num(key, 800, 1), Math.ceil(pixels / (GESTURE_MS / 1000)));
+  if (step.method === 'Input.synthesizePinchGesture') {
+    const factor = num('scaleFactor', undefined, 0.01, 100);
+    // How far Chrome moves the two contacts together (see locationFor).
+    const pixels = factor > 1 ? 155 * factor - 125 : 125 / factor - 95;
+    return [{ ...step, params: { ...step.params, relativeSpeed: atLeast('relativeSpeed', pixels) } }];
+  }
+  // A fling goes on after the gesture, for as long as the page has room.
+  if (step.params.preventFling === false) throw refuse('preventFling: false is not supported.');
+  const { repeatCount: _count, repeatDelayMs: _delay, ...rest } = step.params;
+  const pixels = Math.hypot(num('xDistance', 0), num('yDistance', 0)) + Math.hypot(num('xOverscroll', 0), num('yOverscroll', 0));
+  const params = { ...rest, speed: atLeast('speed', pixels) };
+  const between = num('repeatDelayMs', 250, 0, 2000);
+  return Array.from({ length: 1 + Math.trunc(num('repeatCount', 0, 0, MAX_REPEATS)) }, (_, i) => ({ ...step, params, delayMs: i ? between : step.delayMs }));
 }
 
 /** The DOM events one input step will cause, so the in-page shield admits exactly those. */
@@ -60,15 +117,9 @@ export function permitFor(step: InputStep, held: boolean): Permit {
     const touchType = p.type === 'mousePressed' ? 'touchStart' : p.type === 'mouseReleased' ? 'touchEnd' : p.type === 'mouseMoved' ? 'touchMove' : undefined;
     return { types: [...new Set([...eventTypes(MOUSE_TYPES, p.type), ...eventTypes(TOUCH_TYPES, touchType)])] };
   }
-  if (p.gestureSourceType === 'touch') {
-    if (step.method === 'Input.synthesizeTapGesture') {
-      return { types: [...new Set([...TOUCH_TYPES.touchStart, ...TOUCH_TYPES.touchEnd])], touch: true };
-    }
-    return { types: ['touchstart', 'touchmove', 'touchend', 'pointerdown', 'pointerup'], touch: true };
-  }
+  if (p.gestureSourceType === 'touch') return { types: ['touchstart', 'touchmove', 'touchend', 'pointerdown', 'pointerup'], touch: true };
   if (p.gestureSourceType !== undefined && p.gestureSourceType !== 'default' && p.gestureSourceType !== 'mouse') return { types: [] };
-  return step.method === 'Input.synthesizeTapGesture'
-    ? { types: [...MOUSE_TYPES.mousePressed, ...MOUSE_TYPES.mouseReleased] } : { types: ['wheel'] };
+  return { types: ['wheel'] };
 }
 
 function eventTypes(types: Record<string, string[]>, type: unknown): string[] {

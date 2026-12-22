@@ -41,10 +41,10 @@ before(async () => {
   await A.call('browser_wait', { tabId, selector: '#choose' });
 });
 after(async () => {
-  await h.stop();
-  rmSync(dir, { recursive: true, force: true });
-  rmSync(fakeHome, { recursive: true, force: true });
+  // First, and whatever before() got to: a server left open keeps this file running for good.
   server?.close();
+  await h.stop();
+  for (const d of [dir, fakeHome]) if (d) rmSync(d, { recursive: true, force: true });
 });
 
 test('upload into a visible file input', async () => {

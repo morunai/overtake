@@ -3,7 +3,7 @@
 
 import { ErrorCode, OvertakeError, INPUT_METHODS } from '../../../shared/protocol.ts';
 import { KNOWN_CDP_METHODS } from './cdp-known-methods.ts';
-import { isLocalUrl, localPageMessage } from '../../../shared/local-url.ts';
+import { refusedPageUrl } from '../../../shared/local-url.ts';
 
 const METHOD_RE = /^[A-Z][A-Za-z]{1,40}\.[a-z][A-Za-z]{1,60}$/;
 
@@ -335,9 +335,8 @@ export function checkCdpMethod(method: unknown, params: unknown): PolicyResult {
   if (Object.hasOwn(DENY_DOMAINS, domain)) {
     throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed: ${DENY_DOMAINS[domain]}.`);
   }
-  if (method === 'Page.navigate' && isLocalUrl((params as Params | undefined)?.url)) {
-    throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage((params as Params).url as string));
-  }
+  const refused = method === 'Page.navigate' ? refusedPageUrl((params as Params | undefined)?.url) : null;
+  if (refused) throw new OvertakeError(ErrorCode.BAD_REQUEST, refused);
   if (method === 'Tracing.start') {
     const r = checkTraceStart((params ?? {}) as Params);
     if (r) throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `Tracing.start is not allowed: ${r}. A trace may only record the page's own categories (${TRACE_CATEGORIES.join(', ')}), so that it holds nothing from other tabs or processes.`);

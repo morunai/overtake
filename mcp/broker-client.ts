@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { paths, readToken } from '../bridge/paths.ts';
 import { OvertakeError, ErrorCode, PROTOCOL_VERSION } from '../shared/protocol.ts';
-import type { AgentEvent, Operation, ResponseMessage, BrowserIdentity } from '../shared/protocol.ts';
+import type { AgentEvent, Operation, ResponseMessage, BrowserIdentity, WireError } from '../shared/protocol.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 /** Per-call context for requests: browser_run tags its requests with its runId, so the
@@ -28,12 +28,13 @@ export class BrokerClient extends EventEmitter {
   browser: BrowserIdentity | null = null;
   /** Release version of the broker last connected to (null for brokers before 0.2.0). */
   brokerVersion: string | null = null;
+  /** The broker refused this server's protocol: it serves nothing for this process any more. */
+  protocolRefused = false;
   #opts: BrokerClientOptions;
   #sock: net.Socket | null = null;
   #ready: Promise<void> | null = null;
   #pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: ReturnType<typeof setTimeout> }>();
   #nextId = 1;
-  #buf = '';
   #closed = false;
   readonly #reconnectSecret = randomBytes(32).toString('base64url');
 
@@ -59,16 +60,20 @@ export class BrokerClient extends EventEmitter {
       const sockPath = this.#opts.socketPath || paths().socket;
       const sock = net.connect(sockPath);
       let welcomed = false;
+      // The start of a message still arriving, in the chunks it came in: joined once its end is here.
+      let parts: string[] = [];
       sock.setEncoding('utf8');
       sock.on('connect', () => {
         sock.write(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token, agentKey: this.agentKey, agentName: this.agentName, reconnectSecret: this.#reconnectSecret }) + '\n');
       });
       sock.on('data', (chunk: string) => {
-        this.#buf += chunk;
+        let from = 0;
         let nl: number;
-        while ((nl = this.#buf.indexOf('\n')) >= 0) {
-          const line = this.#buf.slice(0, nl);
-          this.#buf = this.#buf.slice(nl + 1);
+        while ((nl = chunk.indexOf('\n', from)) >= 0) {
+          parts.push(chunk.slice(from, nl));
+          const line = parts.join('');
+          parts = [];
+          from = nl + 1;
           if (!line) continue;
           let msg: { t: string } & Record<string, unknown>;
           try {
@@ -81,14 +86,24 @@ export class BrokerClient extends EventEmitter {
             this.browser = browser && typeof browser.key === 'string' && typeof browser.name === 'string' ? browser : null;
             this.brokerVersion = typeof msg.version === 'string' ? msg.version : null;
             welcomed = true;
+            this.protocolRefused = false;
             this.#sock = sock;
             resolve();
           } else if (msg.t === 'bye') {
-            const err = msg.error as { code: string; message: string };
+            const err = msg.error as WireError;
+            this.protocolRefused = (err.data as { protocolRefused?: unknown } | undefined)?.protocolRefused === true;
             reject(new OvertakeError(err.code, err.message));
           } else if (msg.t === 'res') this.#onResponse(msg as unknown as ResponseMessage);
-          else if (msg.t === 'evt') this.emit('event', msg.event as AgentEvent);
+          else if (msg.t === 'evt') {
+            try {
+              this.emit('event', msg.event as AgentEvent);
+            } catch (e) {
+              // Still an uncaught error, but the messages after this one are read first.
+              queueMicrotask(() => { throw e; });
+            }
+          }
         }
+        if (from < chunk.length) parts.push(chunk.slice(from));
       });
       sock.on('error', (e: NodeJS.ErrnoException) => {
         if (!welcomed) {
@@ -102,7 +117,6 @@ export class BrokerClient extends EventEmitter {
         this.browser = null;
         this.#sock = null;
         this.#ready = null;
-        this.#buf = '';
         for (const [, p] of this.#pending) {
           clearTimeout(p.timer);
           p.reject(new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'Connection to the Overtake broker closed.'));

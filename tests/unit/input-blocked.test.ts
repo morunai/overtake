@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { inputBlocked, mayHaveActed, mustReachPage } from '../../extension/src/background/input-blocked.ts';
+import { aheadOf, inputBlocked, mayFollowPage, mayHaveActed, mustReachPage } from '../../extension/src/background/input-blocked.ts';
 import { chordSteps, typeSteps } from '../../mcp/keys.ts';
 import type { InputStep } from '../../shared/protocol.ts';
 
@@ -10,6 +10,18 @@ const keyDown = (chord: string): InputStep => {
   return steps[(steps.length - 2) / 2];
 };
 const mouse = (type: string, extra: Record<string, unknown> = {}): InputStep => ({ method: 'Input.dispatchMouseEvent', params: { type, x: 10, y: 20, button: 'left', ...extra } });
+
+test('in a document that replaced the page only the end of a click or key goes out, or a move', () => {
+  assert.equal(mayFollowPage(mouse('mouseMoved', { button: 'none' })), true);
+  assert.equal(mayFollowPage(mouse('mouseMoved')), false, 'a drag');
+  assert.equal(mayFollowPage(mouse('mouseReleased')), true);
+  for (const type of ['mousePressed', 'mouseWheel']) assert.equal(mayFollowPage(mouse(type)), false, type);
+  const [down, up] = chordSteps('Enter', 'linux');
+  assert.equal(mayFollowPage(down), false);
+  assert.equal(mayFollowPage(up), true);
+  assert.equal(mayFollowPage({ method: 'Input.insertText', params: { text: 'a' } }), false);
+  for (const [type, ends] of [['touchStart', false], ['touchEnd', true], ['touchCancel', true]] as const) assert.equal(mayFollowPage({ method: 'Input.dispatchTouchEvent', params: { type, touchPoints: [] } }), ends, type);
+});
 
 test('only a press and a printable key down without Control, Alt or Meta must reach the page', () => {
   assert.equal(mustReachPage(mouse('mousePressed')), true);
@@ -56,4 +68,16 @@ test('INPUT_BLOCKED from the extension never says to retry outright: an earlier 
   assert.match(second.message, /went out before it \(3 of 5 input steps\).*check the page and do only what is missing, rather than repeating the action\./);
   assert.doesNotMatch(second.message, /then retry/);
   assert.deepEqual(second.data, { dispatched: 4, steps: 5, reached: 'partial' });
+});
+
+test('a move is made for the point of the next step that may act, or of the last move', () => {
+  const step = (type: string, x: number, more: Partial<InputStep> = {}): InputStep => ({ method: 'Input.dispatchMouseEvent', params: { type, x, y: 1 }, ...more });
+  const click = [step('mouseMoved', 1), step('mouseMoved', 2), step('mousePressed', 3), step('mouseReleased', 4)];
+  assert.deepEqual(click.map((_, i) => aheadOf(click, i)?.x), [3, 3, undefined, undefined]);
+  const hover = [step('mouseMoved', 1), step('mouseMoved', 2), step('mouseMoved', 5)];
+  assert.deepEqual(hover.map((_, i) => aheadOf(hover, i)?.x), [5, 5, undefined]);
+  // Points in another frame session, and steps without a point, cannot be compared.
+  assert.equal(aheadOf([step('mouseMoved', 1), step('mousePressed', 3, { sessionId: 's' })], 0), undefined);
+  assert.equal(aheadOf([step('mouseMoved', 1, { sessionId: 's' }), step('mousePressed', 3)], 0), undefined);
+  assert.equal(aheadOf([step('mouseMoved', 1), { method: 'Input.dispatchKeyEvent', params: { type: 'keyDown' } }], 0), undefined);
 });

@@ -5,6 +5,9 @@
 // The view's size is read from the frames of a screencast the test itself runs beside the agent.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { jpegSize } from '../../mcp/engine.ts';
 
 // Chrome takes the last of a repeated switch, so this overrides the harness's factor of 1.
 process.env.E2E_CHROME_FLAGS = `${process.env.E2E_CHROME_FLAGS ?? ''} --force-device-scale-factor=2`.trim();
@@ -93,4 +96,32 @@ test('a viewport screenshot of an emulated size at deviceScaleFactor 1 on a HiDP
   await A.call('browser_emulate', { tabId: space.tabId, reset: true });
   assert.deepEqual(during, ['390x844'], `the view went through ${during.join(' -> ')}`);
   assert.deepEqual(images, Array(3).fill('390x844 scale 1'));
+});
+
+test('starting a recording of an emulated phone does not resize the page in its window', async () => {
+  await A.call('browser_emulate', { tabId: space.tabId, device: 'iPhone 15' });
+  const during = await viewsDuring(async () => {
+    await A.call('browser_record', { tabId: space.tabId, action: 'start' });
+    await sleep(500);
+    await A.call('browser_record', { tabId: space.tabId, action: 'stop' });
+  });
+  await A.call('browser_emulate', { tabId: space.tabId, reset: true });
+  assert.deepEqual(during, ['393x852'], `the view went through ${during.join(' -> ')}`);
+});
+
+// The page is loaded under the emulation, so Chrome has given its view the window's size back, and
+// it stands still: no frame comes by itself once the view is right.
+test('a recording of an emulated phone on a HiDPI screen is sharp', async () => {
+  const still = await A.call('spaces_create', { name: 'still', url: `${SITE}/shop` });
+  for (const deviceScaleFactor of [1, 3]) {
+    await A.call('browser_emulate', { tabId: still.tabId, width: 390, height: 844, deviceScaleFactor });
+    await A.call('browser_navigate', { tabId: still.tabId, url: `${SITE}/shop?dpr=${deviceScaleFactor}`, waitFor: '#add' });
+    await sleep(500);
+    await A.call('browser_record', { tabId: still.tabId, action: 'start' });
+    await sleep(2500);
+    const { dir } = await A.call('browser_record', { tabId: still.tabId, action: 'stop' });
+    const { frames } = JSON.parse(readFileSync(join(dir, 'timeline.json'), 'utf8'));
+    const sizes = frames.map((f: { w: number; h: number; file: string }) => `${f.w}x${f.h} ${Object.values(jpegSize(readFileSync(join(dir, f.file)).toString('base64'))!).join('x')}`);
+    assert.ok(sizes.length > 0 && sizes.every((x: string) => x === '390x844 780x1688'), JSON.stringify([sizes, frames.map((f: { t: number }) => Math.round(f.t))]));
+  }
 });

@@ -542,6 +542,12 @@ export async function withUpdateLock<T>(home: string, fn: () => T | Promise<T>, 
   }
 }
 
+/** Whether a live process holds the update lock right now (an update or an install is at work). */
+export function updateLockHeld(home: string): boolean {
+  const holder = readLockOwner(layout(home).lock);
+  return holder !== null && !lockIsStale(holder);
+}
+
 /** Moves the lock out of the way as `<lock>.stale-<id>`. */
 function retireLock(lock: string, id: string): boolean {
   try {

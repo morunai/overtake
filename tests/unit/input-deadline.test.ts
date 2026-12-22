@@ -266,3 +266,40 @@ test('a deadline answer from the timer names what the burst was still waiting fo
   assert.doesNotMatch(ledger.cutOff('deadline', 45000, true).message, /waiting for/);
   assert.equal(new InputLedger(click()).cutOff('deadline', 45000, true).code, ErrorCode.TIMEOUT);
 });
+
+test('a dialog that opens before the input is complete: only what was sent is claimed', () => {
+  const dialog = { type: 'confirm', message: 'Delete 3 files?' };
+  const none = new InputLedger(click()).heldByDialog(dialog);
+  assert.equal(none.code, ErrorCode.DIALOG_OPEN);
+  assert.match(none.message, /confirm dialog is open: "Delete 3 files\?".*None of the input was dispatched/);
+  // The release went out and Chrome has not answered for it: the dialog may come from the click,
+  // or from a timer before the page got the release.
+  const last = new InputLedger(click());
+  run(last, 0, 1);
+  last.sending(2);
+  const held = last.heldByDialog(dialog);
+  assert.equal(held.code, ErrorCode.INPUT_INTERRUPTED);
+  assert.match(held.message, /All 3 input steps had been dispatched when it opened\. Whether the page got the last step is not confirmed/);
+  assert.deepEqual(held.data, { dispatched: 3, steps: 3, dialog });
+  // Between two steps: the press is confirmed, the release never goes out.
+  const pressed = new InputLedger(click());
+  run(pressed, 0, 1);
+  const cut = pressed.heldByDialog(dialog);
+  assert.equal(cut.code, ErrorCode.INPUT_INTERRUPTED);
+  assert.match(cut.message, /2 of 3 input steps had been dispatched when it opened\. The other step will not be sent\./);
+  assert.doesNotMatch(cut.message, /not confirmed/);
+  assert.match(cut.message, /the page may still see it held/);
+  assert.equal((cut.data as { held?: boolean }).held, true);
+  assert.doesNotMatch(held.message, /held/, 'the release went out');
+});
+
+test('a dialog ends a command the way its timer does, and the work is told which it was', () => {
+  const dialog = { type: 'alert', message: '' };
+  const d = new CommandDeadline(1000, 5000);
+  const told: unknown[] = [];
+  d.onExpire((by) => { told.push(by); return undefined; });
+  const why = new OvertakeError(ErrorCode.DIALOG_OPEN, 'open');
+  assert.deepEqual(d.expire(why, dialog), { error: why });
+  assert.deepEqual(told, [dialog]);
+  assert.equal(d.passed(5000), true, 'nothing more may start, whatever the clock says');
+});

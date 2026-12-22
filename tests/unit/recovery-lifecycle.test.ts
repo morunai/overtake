@@ -18,8 +18,10 @@ test('tab movement and creation during recovery cannot leave agent access outsid
     reclaim: { agentKey: 'original-owner', proof: 'private-proof' },
     tabs: [{ tabId: id * 11, openedBy: 'agent', managed: true, url: `https://${id}.test/`, active: true }],
   }));
+  // One from an earlier Chrome run. It cannot be reopened while there is no windows.create, so it stays saved at first.
+  saved.push({ ...saved[0], id: 3, name: 'Space 3', dormantSince: Date.now() } as typeof saved[0]);
   let dock: any;
-  let checkpoint: any = { version: 1, epoch: 'same-run', nextSpaceId: 3, spaces: saved };
+  let checkpoint: any = { version: 1, epoch: 'same-run', nextSpaceId: 4, spaces: saved };
   let atFinalAwait!: () => void, finishRecovery!: () => void, booted!: () => void;
   const reached = new Promise<void>(resolve => { atFinalAwait = resolve; });
   const held = new Promise<void>(resolve => { finishRecovery = resolve; });
@@ -36,6 +38,7 @@ test('tab movement and creation during recovery cannot leave agent access outsid
       onCreated: event(), onAttached: event(), onDetached: event(), onRemoved: event(), onUpdated: event(), onMoved: event(), onActivated: event(),
       query: async ({ windowId }: any) => [...tabs.values()].filter(t => t.windowId === windowId),
       sendMessage: async () => 'ack',
+      update: async (id: number) => tabs.get(id),
     },
     windows: { getAll: async () => [{ id: 1 }, { id: 2 }], onRemoved: event(), onFocusChanged: event() },
     debugger: { onEvent: event(), onDetach: event(), getTargets: async () => [], attach: async () => { debuggerAttachments++; } },
@@ -66,10 +69,42 @@ test('tab movement and creation during recovery cannot leave agent access outsid
     const space = snapshot().spaces.find((s: any) => s.spaceId === 1);
     assert.deepEqual(space.tabs.map((t: any) => [t.tabId, t.openedBy, t.managed]), [[33, 'user', false]]);
     port.onMessage.fire({ t: 'agent', agentKey: 'original-owner', agentName: 'owner', connected: true, reconnectProof: 'private-proof' });
+    // spaces.list tells a session, and no other, which restored Spaces are still kept for it.
+    const reclaimable = async (id: number, agentKey: string) => {
+      port.onMessage.fire({ t: 'req', id, agentKey, op: 'spaces.list', args: {} });
+      for (let i = 0; i < 100 && !replies.some(m => m.t === 'res' && m.id === id); i++) await new Promise(resolve => setTimeout(resolve, 10));
+      return replies.find(m => m.t === 'res' && m.id === id).result.reclaimable;
+    };
+    port.onMessage.fire({ t: 'agent', agentKey: 'other', agentName: 'other', connected: true, reconnectProof: 'other-proof' });
+    assert.deepEqual(await reclaimable(101, 'original-owner'), [1, 2, 3], 'open ones and saved ones');
+    assert.deepEqual(await reclaimable(102, 'other'), []);
+    // While the person restores the saved one and its window is still being made, it is neither saved
+    // nor open. It is kept all the same, or a session that asks just then would move and lose it.
+    const restore = async (id: number, finish: (made: (w: any) => void, refused: (e: Error) => void) => void) => {
+      let asked!: () => void, made!: (w: any) => void, refused!: (e: Error) => void;
+      const making = new Promise<void>(resolve => { asked = resolve; });
+      (fake.windows as any).create = () => new Promise((resolve, reject) => { made = resolve; refused = reject; asked(); });
+      const done = new Promise<any>(resolve => fake.runtime.onMessage.fire(
+        { type: 'overtake:human', action: 'restore', spaceId: 3 },
+        { id: 'unit-extension', url: 'chrome-extension://unit-extension/overview.html' }, resolve,
+      ));
+      await making;
+      assert.ok(!snapshot().spaces.some((s: any) => s.spaceId === 3), 'its window is not there yet');
+      assert.deepEqual(await reclaimable(id, 'original-owner'), [1, 2, 3], 'one that is being reopened');
+      assert.deepEqual(await reclaimable(id + 1, 'other'), []);
+      finish(made, refused);
+      return done;
+    };
+    assert.equal((await restore(110, (_, refused) => refused(new Error('no window')))).ok, false);
+    assert.deepEqual(await reclaimable(112, 'original-owner'), [1, 2, 3], 'saved again, and named once');
+    tabs.set(44, { id: 44, windowId: 4, index: 0, url: 'https://1.test/', active: true });
+    assert.equal((await restore(120, made => made({ id: 4, tabs: [tabs.get(44)] }))).ok, true);
+    assert.deepEqual(await reclaimable(122, 'original-owner'), [1, 2, 3], 'open now, and named once');
     port.onMessage.fire({ t: 'req', id: 1, agentKey: 'original-owner', op: 'space.claim', args: { spaceId: 1 } });
     port.onMessage.fire({ t: 'req', id: 2, agentKey: 'original-owner', op: 'cdp', args: { tabId: 11, method: 'Runtime.evaluate', params: { expression: '1' } } });
     await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal(replies.find(m => m.t === 'res' && m.id === 1).ok, true);
+    assert.deepEqual(await reclaimable(103, 'original-owner'), [2, 3], 'a claimed one has an owner again');
     assert.equal(replies.find(m => m.t === 'res' && m.id === 2).error.code, 'TAB_NOT_IN_SPACE');
     assert.equal(debuggerAttachments, 0);
     assert.ok(!checkpoint.spaces[0].tabs.some((t: any) => t.tabId === 11));
@@ -90,6 +125,21 @@ test('tab movement and creation during recovery cannot leave agent access outsid
     assert.equal((await preference({ action: 'set', position: { x: 120, y: 80, stash: 'left', spaceCheckpoint: 'cannot overwrite' } })).ok, true);
     assert.deepEqual(await preference({ action: 'get', key: 'spaceCheckpoint' }), { x: 120, y: 80, stash: 'left' });
     assert.ok(checkpoint.spaces, 'dock writes cannot replace the checkpoint');
+    // A restored Space the person takes over and whose agent leaves: given back, it is no longer
+    // kept for anyone, so another agent can claim it.
+    const person = (action: string) => new Promise<any>(resolve => fake.runtime.onMessage.fire(
+      { type: 'overtake:human', action, spaceId: 1 }, { id: 'unit-extension', url: 'chrome-extension://unit-extension/overview.html' }, resolve,
+    ));
+    const claim = async (id: number) => {
+      port.onMessage.fire({ t: 'req', id, agentKey: 'other', op: 'space.claim', args: { spaceId: 1 } });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      return replies.find(m => m.t === 'res' && m.id === id).ok;
+    };
+    assert.equal((await person('takeover')).ok, true);
+    port.onMessage.fire({ t: 'agent', agentKey: 'original-owner', agentName: 'owner', connected: false });
+    assert.equal(await claim(201), false);
+    assert.equal((await person('giveback')).ok, true);
+    assert.equal(await claim(202), true);
   } finally {
     finishRecovery();
     await new Promise(resolve => setTimeout(resolve, 450));

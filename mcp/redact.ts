@@ -38,6 +38,9 @@ export const isSensitiveName = (name: string) => {
 /** A request or response header whose value is a credential. */
 export const isSensitiveHeader = (name: string) => SENSITIVE_HEADERS.has(name.toLowerCase()) || isSensitiveName(name.toLowerCase());
 
+/** Text that is one URL, or a path with a query or a fragment. */
+const URL_TEXT = /^(?:[a-z][a-z\d+.-]*:\/\/|\/[^\s?#]*[?#])\S*$/i;
+
 const mask = (value: string) => `[redacted ${value.length} chars]`;
 
 /** Keep the auth scheme ("Bearer", "Basic") so the agent can still see what kind of auth was used. */
@@ -66,13 +69,22 @@ function maskHeader(name: string, value: string): string {
   return mask(value);
 }
 
+/** Headers that hold a URL, maybe with other text around it. */
+const URL_HEADERS = new Set(['referer', 'location', 'content-location', 'refresh', ':path']);
+
+/** A header's value as it may be shown: a credential masked, and what a URL carries in its query or
+ *  fragment. */
+function redactHeader(name: string, value: string): string {
+  const lower = name.toLowerCase();
+  if (SENSITIVE_HEADERS.has(lower) || isSensitiveName(lower)) return maskHeader(name, value);
+  return URL_HEADERS.has(lower) || URL_TEXT.test(value) ? redactUrl(value) : value;
+}
+
 export function redactHeaders(headers: unknown): unknown {
   if (!headers || typeof headers !== 'object') return headers;
   const out: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
-    const lower = name.toLowerCase();
-    const sensitive = SENSITIVE_HEADERS.has(lower) || isSensitiveName(lower);
-    out[name] = sensitive && typeof value === 'string' ? maskHeader(name, value) : value;
+    out[name] = typeof value === 'string' ? redactHeader(name, value) : value;
   }
   return out;
 }
@@ -138,7 +150,19 @@ function maskJsonSubtree(v: unknown, depth: number): unknown {
   return out;
 }
 
+/** Text in a JSON value: JSON of its own (a payload a gateway or a queue wraps), or a URL. Text
+ *  without a secret stays as it was written. */
+function redactJsonString(text: string, depth: number): string {
+  if (URL_TEXT.test(text)) return redactUrl(text);
+  if (!/^\s*[[{]/.test(text)) return text;
+  let inner: unknown;
+  try { inner = JSON.parse(text); } catch { return redactJsonText(text); }
+  const out = JSON.stringify(redactJsonValue(inner, depth + 1));
+  return out === JSON.stringify(inner) ? text : out;
+}
+
 function redactJsonValue(v: unknown, depth = 0): unknown {
+  if (typeof v === 'string') return depth > 20 && /^\s*[[{]/.test(v) ? mask(v) : redactJsonString(v, depth);
   if (v === null || typeof v !== 'object') return v;
   if (depth > 20) return mask(JSON.stringify(v) ?? '');
   if (Array.isArray(v)) return v.map((x) => redactJsonValue(x, depth + 1));
@@ -149,23 +173,113 @@ function redactJsonValue(v: unknown, depth = 0): unknown {
   return out;
 }
 
+/** A quoted name and the colon after it, as in JSON. */
+const JSON_NAME = /"((?:[^"\\\r\n]|\\.){1,200})"\s*:\s*/g;
+
+/** Where the JSON value at `at` ends: the end of the text when it is cut. Of what is not quoted only
+ *  a number can be a secret (not true, null or a script's own code). */
+function jsonValueEnd(text: string, at: number): number {
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === '\\') i++;
+    } else if (c === '{' || c === '[') depth++;
+    else if (c === '}' || c === ']') depth--;
+    else if (!depth) return i + /^(-?\d[\w.+-]*)?/.exec(text.slice(i, i + 100))![0].length;
+    else continue;
+    if (depth < 0) return i; // the end of what the name is in
+    if (!depth) return Math.min(i + 1, text.length);
+  }
+  return text.length;
+}
+
 /**
- * Masks sensitive fields in a request or response body. Handles JSON and
- * application/x-www-form-urlencoded; anything else is returned unchanged.
+ * Masks the values of sensitive names in text that is not one whole JSON value: a body that was
+ * cut, several values in a row, or JSON inside a script or a page. Everything up to the end of a
+ * value that is an object or an array is masked; one that is cut, up to the end of the text.
  */
-export function redactBody(body: string | undefined, contentType?: string): string | undefined {
+function redactJsonText(text: string): string {
+  let out = '', from = 0;
+  JSON_NAME.lastIndex = 0;
+  for (let m: RegExpExecArray | null; (m = JSON_NAME.exec(text));) {
+    let name = m[1];
+    if (name.includes('\\')) try { name = JSON.parse(`"${name}"`); } catch { /* as it is written */ }
+    if (!isSensitiveName(name)) {
+      JSON_NAME.lastIndex = m.index + m[1].length + 1; // its closing quote may open the next name
+      continue;
+    }
+    const at = JSON_NAME.lastIndex;
+    const end = jsonValueEnd(text, at);
+    const value = text.slice(at, end);
+    out += text.slice(from, at) + (value && `"${mask(value.replace(/^"|"$/g, ''))}"`);
+    JSON_NAME.lastIndex = from = end;
+  }
+  return out + text.slice(from);
+}
+
+/** Masks the sensitive fields of a multipart/form-data body; its first line is the separator. */
+function redactMultipart(body: string): string {
+  const separator = body.trimStart().split(/\r?\n/, 1)[0];
+  return body.split(separator).map((part) => {
+    const head = /^\r?\n(?:[^\r\n]+\r?\n)+\r?\n/.exec(part)?.[0] ?? '';
+    const name = /\bname=(?:"([^"\r\n]*)"|([^\s;"]+))/i.exec(head)?.slice(1).find((n) => n !== undefined);
+    if (!name || !isSensitiveName(name)) return part;
+    const end = /\r?\n$/.exec(part.slice(-2))?.[0] ?? '';
+    return head + mask(part.slice(head.length, part.length - end.length)) + end;
+  }).join(separator);
+}
+
+/** Masks XML text: the attributes with a sensitive name, and all that is in an element with one, up
+ *  to the end of the text when it is cut. A namespace prefix is not part of the name. */
+function redactXml(text: string): string {
+  const sensitive = (name: string) => isSensitiveName(name.slice(name.indexOf(':') + 1));
+  const xml = text.replace(/(?<![\w:.-])([\w:.-]{1,200})(\s{0,20}=\s{0,20})("[^"]*(?:"|$)|'[^']*(?:'|$))/g, (all, name: string, eq: string, value: string) =>
+    (sensitive(name) ? `${name}${eq}"${mask(value.replace(/^["']|["']$/g, ''))}"` : all));
+  let out = '', from = 0, inside = '', depth = 0;
+  for (const m of xml.matchAll(/<(\/?)([\w:.-]{1,200})(?:\s[^<>]*|\/)?>/g)) {
+    const [tag, close, name] = m;
+    if (inside ? name !== inside : close || !sensitive(name)) continue;
+    if (!close && tag.endsWith('/>')) continue;
+    if (!inside) {
+      out += xml.slice(from, from = m.index + tag.length);
+      inside = name;
+    }
+    depth += close ? -1 : 1;
+    if (depth) continue;
+    out += m.index > from ? mask(xml.slice(from, m.index)) : '';
+    from = m.index;
+    inside = '';
+  }
+  return out + (inside && from < xml.length ? mask(xml.slice(from)) : xml.slice(from));
+}
+
+/** Masks "name=value" pairs in plain text, each up to the next "&" or the end of the line. */
+const redactPairs = (text: string) => text.replace(/(^|[&\r\n])([\w.%[\]-]{1,200})=([^&\r\n]+)/g, (all, before: string, name: string, value: string) =>
+  (isSensitiveName(name) ? `${before}${name}=${mask(value)}` : all));
+
+/**
+ * Masks sensitive fields in a request or response body: JSON (whole, cut, or inside other text),
+ * form data (URL-encoded, multipart or plain name=value text) and XML; the rest is returned
+ * unchanged. Mask a body before cutting it.
+ */
+export function redactBody(body: string | undefined, contentType = ''): string | undefined {
   if (!body) return body;
   const t = body.trimStart();
   if (t.startsWith('{') || t.startsWith('[')) {
     try {
       return JSON.stringify(redactJsonValue(JSON.parse(body)));
     } catch {
-      return body;
+      return redactJsonText(body);
     }
   }
-  const looksForm = /x-www-form-urlencoded/i.test(contentType ?? '') || /^[\w.%[\]-]+=[^\s]*(&[\w.%[\]-]+=[^\s]*)*$/.test(body);
+  const looksForm = /x-www-form-urlencoded/i.test(contentType) || /^[\w.%[\]-]+=\S*$/.test(body);
   if (looksForm) return redactUrl(`?${body}`).slice(1);
-  return body;
+  let text = body;
+  if (t.startsWith('--')) text = redactMultipart(body);
+  else if (t.startsWith('<') && !/html/i.test(contentType) && !/^<(!doctype\s+)?html\b/i.test(t)) text = redactXml(body);
+  else if (/text\/plain/i.test(contentType) || !contentType && /^[\w.%[\]-]+=/.test(body)) text = redactPairs(body);
+  return redactJsonText(text);
 }
 
 const headerValue = (headers: unknown, name: string): string | undefined => {
@@ -179,6 +293,7 @@ export function redactNetworkEntry<T extends Record<string, unknown>>(e: T): T {
   return {
     ...e,
     url: typeof e.url === 'string' ? redactUrl(e.url) : e.url,
+    ...(typeof e.redirectedTo === 'string' ? { redirectedTo: redactUrl(e.redirectedTo) } : {}),
     requestHeaders: redactHeaders(e.requestHeaders),
     responseHeaders: redactHeaders(e.responseHeaders),
     postData: redactBody(e.postData as string | undefined, headerValue(e.requestHeaders, 'content-type')),
@@ -204,9 +319,9 @@ function redactHeadersText(text: string): string {
     const i = line.indexOf(':');
     if (i <= 0) return line;
     const name = line.slice(0, i).trim();
-    const lower = name.toLowerCase();
-    if (!SENSITIVE_HEADERS.has(lower) && !isSensitiveName(lower)) return line;
-    return `${line.slice(0, i)}: ${maskHeader(name, line.slice(i + 1).trim())}`;
+    const value = line.slice(i + 1).trim();
+    const shown = redactHeader(name, value);
+    return shown === value ? line : `${line.slice(0, i)}: ${shown}`;
   }).join('');
 }
 
@@ -216,8 +331,7 @@ function redactHeaderEntries(entries: unknown[]): unknown[] {
     if (!h || typeof h !== 'object') return h;
     const { name, value } = h as { name?: unknown; value?: unknown };
     if (typeof name !== 'string' || typeof value !== 'string') return h;
-    const lower = name.toLowerCase();
-    return SENSITIVE_HEADERS.has(lower) || isSensitiveName(lower) ? { ...(h as object), value: maskHeader(name, value) } : h;
+    return { ...(h as object), value: redactHeader(name, value) };
   });
 }
 

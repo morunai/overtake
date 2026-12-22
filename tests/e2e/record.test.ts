@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Harness, SITE, type Agent } from './harness.ts';
 import { findExecutable } from '../../mcp/recorder.ts';
+import { jpegSize } from '../../mcp/engine.ts';
 
 const h = new Harness();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -75,20 +76,15 @@ test('a live recording and an MP4 export (when ffmpeg is installed)', async (t) 
   assert.ok(mp4.frames > 0);
 });
 
-test('the first frame of a recording does not show the dock and effects', async () => {
+/** Four recordings, each on a newly loaded page that `setup` changed: how red the top edge of
+ *  each first frame is. The effects tint the edges of the page red; the page is white there. */
+async function firstFrameTints(setup: string): Promise<number[]> {
   const first: string[] = [];
   for (let i = 0; i < 4; i++) {
-    // Each on a newly loaded page. The start reads the viewport size, then hides the effects. This
-    // page is busy for a moment right after that read, so it paints without them late: a recording
-    // that does not wait for that paint starts with them.
     await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
     await A.call('browser_evaluate', { tabId, expression: `(() => {
       document.documentElement.style.background = '#fff';
-      const width = innerWidth;
-      Object.defineProperty(window, 'innerWidth', { configurable: true, get() {
-        setTimeout(() => { const until = performance.now() + 200; while (performance.now() < until); }, 0);
-        return width;
-      } });
+      ${setup}
       return true;
     })()` });
     await sleep(700); // the effects have faded in
@@ -97,7 +93,6 @@ test('the first frame of a recording does not show the dock and effects', async 
     const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
     first.push(readFileSync(join(dir, 'frames', '000001.jpg')).toString('base64'));
   }
-  // The effects tint the edges of the page red; the page itself is white there.
   const tints: number[] = [];
   for (const data of first) {
     const r = await A.call('browser_evaluate', { tabId, expression: `(async () => {
@@ -112,6 +107,29 @@ test('the first frame of a recording does not show the dock and effects', async 
     })()` });
     tints.push(Math.round(r.value * 10) / 10);
   }
+  return tints;
+}
+
+test('the first frame of a recording does not show the dock and effects', async () => {
+  // The start reads the viewport size, then hides the effects. This page is busy for a moment
+  // right after that read, so it paints without them late: a recording that does not wait for that
+  // paint starts with them.
+  const tints = await firstFrameTints(`const width = innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, get() {
+      setTimeout(() => { const until = performance.now() + 200; while (performance.now() < until); }, 0);
+      return width;
+    } });`);
+  assert.ok(tints.every((x) => x < 3), `red tint at the top edge per recording: ${tints.join(', ')}`);
+});
+
+test('nor on a page that is slow to draw', async () => {
+  // Noise that changes with every frame: the page is done with a frame long before the browser
+  // shows it. A recording that waits only for the page starts with the picture from before.
+  const tints = await firstFrameTints(`document.body.insertAdjacentHTML('beforeend', '<svg style="position:fixed;left:0;top:100px;width:100%;height:500px;pointer-events:none"><filter id="noise" x="0" y="0" width="1" height="1"><feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="10"/></filter><rect width="100%" height="100%" filter="url(#noise)"/></svg>');
+    const noise = document.querySelector('#noise feTurbulence');
+    let seed = 0;
+    const next = () => { noise.setAttribute('seed', ++seed); requestAnimationFrame(next); };
+    next();`);
   assert.ok(tints.every((x) => x < 3), `red tint at the top edge per recording: ${tints.join(', ')}`);
 });
 
@@ -155,6 +173,52 @@ test('while recording, the page scrolls to an element in a motion, and the click
   assert.ok(off.positions <= 2, `smoothScroll false: ${JSON.stringify(off)}`);
 });
 
+test('while recording, a covered element is scrolled to the middle in a motion too', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  try {
+    await A.call('browser_evaluate', { tabId, expression: `(() => {
+      document.body.innerHTML = '<div style="position:sticky;top:0;height:80px;background:#fc0">header</div><div style="height:2500px"></div><button id="under">Under</button><div style="height:2500px"></div>';
+      window.trail = []; window.clicks = 0;
+      under.onclick = () => { clicks++; };
+      scrollTo(0, under.offsetTop - 20);
+      return new Promise((r) => setTimeout(() => { addEventListener('scroll', () => trail.push(Math.round(scrollY))); r(true); }, 100));
+    })()` });
+    await A.call('browser_click', { tabId, target: '#under' });
+    const got = (await A.call('browser_evaluate', { tabId, expression: '({ clicks, positions: new Set(trail).size })' })).value;
+    assert.equal(got.clicks, 1);
+    assert.ok(got.positions >= 8, `a visible motion: ${JSON.stringify(got)}`);
+  } finally {
+    await A.call('browser_record', { tabId, action: 'stop' });
+  }
+});
+
+test('a note with a target is a box in the recording, until the page scrolls', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_evaluate', { tabId, expression: `document.body.insertAdjacentHTML('beforeend', '<div style="height:2500px"></div><button id="low">Low</button><div style="height:900px"></div>'); true` });
+  await A.call('browser_report', { tabId, action: 'start', title: 'Marked' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  await A.call('browser_report', { tabId, action: 'step', step: 'Look at the button' });
+  await A.call('browser_report', { tabId, action: 'note', target: '#low', note: 'This one' });
+  const at = (await A.call('browser_evaluate', { tabId, expression: '(() => { const r = low.getBoundingClientRect(); return { x: r.left, y: r.top, scroll: scrollY }; })()' })).value;
+  assert.ok(at.scroll > 1500, `scrolled to it: ${JSON.stringify(at)}`);
+  await sleep(600);
+  await A.call('browser_evaluate', { tabId, expression: 'scrollBy(0, 200); true' });
+  await sleep(600);
+  await A.call('browser_report', { tabId, action: 'note', target: '#add', note: 'And this one' });
+  await sleep(300);
+  await A.call('browser_report', { tabId, action: 'step', step: 'Go on' });
+  const stopped = await A.call('browser_record', { tabId, action: 'stop' });
+  const tl = JSON.parse(readFileSync(join(stopped.dir, 'timeline.json'), 'utf8'));
+  const [low, add] = tl.steps[0].marks;
+  assert.ok(Math.abs(low.box.x - at.x) <= 1 && Math.abs(low.box.y - at.y) <= 1, JSON.stringify([low, at]));
+  assert.ok(low.tEnd - low.t > 400 && low.tEnd - low.t < 3500, `ends with the scroll: ${JSON.stringify(low)}`);
+  assert.ok(add.t > low.tEnd && add.tEnd > add.t && add.tEnd <= tl.steps[0].tEnd, `ends with the step: ${JSON.stringify(tl.steps)}`);
+  assert.equal(tl.steps[1].marks, undefined);
+  const html = await A.call('browser_record', { action: 'export', recording: stopped.recording });
+  assert.match(readFileSync(html.file, 'utf8'), /"marks":\[\{"note":"This one"/);
+});
+
 test('a removed password field keeps the secret out of the report and recording timeline', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
   await A.call('browser_evaluate', { tabId, expression: `(() => {
@@ -169,7 +233,13 @@ test('a removed password field keeps the secret out of the report and recording 
   await A.call('browser_report', { tabId, action: 'step', step: 'Submit the access code' });
   await A.call('browser_record', { tabId, action: 'start', live: false });
   const secret = 'recording-dummy-secret-3948';
-  await A.call('browser_type', { tabId, target: '#record-secret', text: secret, submit: true });
+  // The form takes the text and is gone before the Enter: that is said, and the typing is recorded.
+  await assert.rejects(A.call('browser_type', { tabId, target: '#record-secret', text: secret, submit: true }), (e: Error & { code?: string }) => {
+    assert.equal(e.code, 'INPUT_INTERRUPTED', e.message);
+    assert.match(e.message, /The text was typed, but .*so Enter was not pressed/);
+    assert.ok(!e.message.includes(secret));
+    return true;
+  });
   const removed = await A.call('browser_evaluate', { tabId, expression: '!document.getElementById("record-secret")' });
   assert.equal(removed.value, true, 'the original password field disappeared before receipt');
   const draft = await A.call('browser_report', { tabId, action: 'get' });
@@ -179,6 +249,56 @@ test('a removed password field keeps the secret out of the report and recording 
   assert.ok(!timeline.includes(secret), 'timeline must not retain a submitted password');
   const typed = JSON.parse(timeline).actions.find((a: { kind: string }) => a.kind === 'type');
   assert.ok(typed?.secret, JSON.stringify(typed));
+});
+
+/** A recording's timeline, each frame with its image's size. */
+function frames(dir: string) {
+  const tl = JSON.parse(readFileSync(join(dir, 'timeline.json'), 'utf8'));
+  for (const f of tl.frames) f.img = jpegSize(readFileSync(join(dir, f.file)).toString('base64'));
+  return tl;
+}
+
+test('a recording of an emulated phone shows the phone page, whole', async () => {
+  // The shop has no viewport tag: a phone lays it out 980 pixels wide and scales it down.
+  const ready = `document.body.insertAdjacentHTML('beforeend', '<button id="low" style="position:fixed;right:20px;bottom:20px">Low</button>'); low.onclick = () => { low.textContent = 'Done'; }; true`;
+  await A.call('browser_emulate', { tabId, width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_record', { tabId, action: 'start', live: false });
+  await sleep(500);
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop?again`, waitFor: '#add' });
+  await A.call('browser_evaluate', { tabId, expression: ready });
+  await A.call('browser_click', { tabId, target: '#low' });
+  await sleep(300);
+  const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
+  const tl = frames(dir);
+  const click = tl.actions.find((a: { kind: string }) => a.kind === 'click');
+  const last = tl.frames.at(-1);
+  for (const f of tl.frames) {
+    assert.deepEqual([f.w, f.h], [390, 844], JSON.stringify(tl.frames));
+    assert.ok(f.img.w >= 390 && Math.abs(f.img.w / f.img.h - 390 / 844) < 0.01, JSON.stringify(tl.frames));
+  }
+  assert.ok(last.t > click.t, 'the end is there');
+  assert.ok(click.point.x > 390, `a point in the page's own pixels: ${JSON.stringify(click)}`);
+  assert.ok(click.point.x * last.zoom < 390 && click.point.x * last.zoom > 300 && click.point.y * last.zoom < 844 && click.point.y * last.zoom > 750, `in the bottom right corner of the frame: ${JSON.stringify([click, last])}`);
+});
+
+test('a device switched on and off while recording is followed, and the reset stays', async () => {
+  await A.call('browser_emulate', { tabId, reset: true });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  await sleep(500);
+  await A.call('browser_emulate', { tabId, width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await A.call('browser_hover', { tabId, target: '#add' });
+  await sleep(500);
+  await A.call('browser_emulate', { tabId, reset: true });
+  await A.call('browser_hover', { tabId, target: 'input[name=qty]' });
+  await sleep(500);
+  const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
+  const tl = frames(dir);
+  const phone = tl.frames.filter((f: { w: number }) => f.w === 390);
+  assert.ok(tl.frames[0].w > 1000 && phone.length && tl.frames.at(-1).w > 1000, JSON.stringify(tl.frames));
+  assert.ok(phone.every((f: { img: { h: number } }) => f.img.h >= 844), `at full size, not cut down to the window's height: ${JSON.stringify(phone)}`);
+  assert.ok((await A.call('browser_evaluate', { tabId, expression: 'innerWidth' })).value > 1000);
 });
 
 test('a recording that ends while the person has control leaves no screencast behind', async () => {

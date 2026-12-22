@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Reused Rows</title>
+<style>
+  body { font: 15px system-ui; margin: 24px; }
+  button { min-width: 180px; }
+  #view { height: 200px; width: 260px; overflow-y: auto; border: 1px solid #999; }
+  #tall { position: relative; height: 8000px; }
+  #tall button { position: absolute; left: 0; height: 24px; }
+</style>
+</head>
+<body>
+<!-- Lists that keep their elements and change what they show, and buttons whose own label changes. -->
+<div id="files"></div>
+<div id="people"></div>
+<div id="view"><div id="tall"></div></div>
+<button id="play">Play</button>
+<button id="save">Save</button>
+<button id="count">Remind me in 90 seconds</button>
+<button id="cart">Cart (0)</button>
+<p id="log"></p>
+<script>
+  window.log = [];
+  const note = (what) => { log.push(what); document.getElementById('log').textContent = log.join(', '); };
+  // Drawn by index: a removed or sorted row changes the text of the elements that stay.
+  const draw = (box, items, make) => {
+    while (box.children.length > items.length) box.lastChild.remove();
+    while (box.children.length < items.length) box.append(make(box.children.length));
+    items.forEach((item, i) => box.children[i].update(item));
+  };
+  window.names = ['alpha', 'bravo', 'charlie', 'delta', 'echo'];
+  window.drawFiles = () => draw(files, names, (i) => {
+    const b = document.createElement('button');
+    b.textContent = 'x';
+    b.update = (n) => b.setAttribute('aria-label', 'Delete ' + n);
+    b.onclick = () => { note('deleted ' + names[i]); names.splice(i, 1); drawFiles(); };
+    return b;
+  });
+  drawFiles();
+  window.persons = ['Ann', 'Bob', 'Cid'];
+  window.drawPeople = () => draw(people, persons, () => {
+    const l = document.createElement('label'), t = document.createElement('span'), f = document.createElement('input');
+    l.append(t, f);
+    l.update = (n) => { t.textContent = 'Phone of ' + n; };
+    return l;
+  });
+  drawPeople();
+  // A virtual list: ten elements for 300 rows, each showing row n where n % 10 is its number.
+  const slots = Array.from({ length: 10 }, () => tall.appendChild(document.createElement('button')));
+  const rows = () => {
+    const first = Math.floor(view.scrollTop / 26);
+    for (let n = first; n < first + 10; n++) {
+      const b = slots[n % 10];
+      b.style.top = n * 26 + 'px';
+      b.textContent = 'Open row ' + (n + 1);
+      b.onclick = () => note('opened ' + (n + 1));
+    }
+  };
+  view.onscroll = rows;
+  rows();
+  play.onclick = () => { note(play.textContent); play.textContent = play.textContent === 'Play' ? 'Pause' : 'Play'; };
+  save.onclick = () => { note('save'); save.textContent = 'Saving...'; };
+  let left = 90;
+  setInterval(() => { count.textContent = 'Remind me in ' + --left + ' seconds'; }, 200);
+  count.onclick = () => note('remind');
+  cart.onclick = () => { note('cart'); cart.textContent = 'Cart (' + log.filter((x) => x === 'cart').length + ')'; };
+</script>
+</body>
+</html>

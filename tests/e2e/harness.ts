@@ -272,10 +272,11 @@ export class Harness {
     await sleep(300);
   }
 
-  async agent(name: string, home = this.home, env: Record<string, string> = {}): Promise<Agent> {
+  /** `script`: what the client starts, by default the MCP server of this checkout. */
+  async agent(name: string, home = this.home, env: Record<string, string> = {}, script = join(ROOT, 'mcp', 'server.ts')): Promise<Agent> {
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [join(ROOT, 'mcp', 'server.ts')],
+      args: [script],
       env: { ...(process.env as Record<string, string>), OVERTAKE_HOME: home, OVERTAKE_AGENT_NAME: name, OVERTAKE_TIMING: '1', ...env },
       stderr: 'inherit',
     });

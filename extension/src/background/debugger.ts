@@ -59,6 +59,8 @@ export function localError(tabId: number, url: string): OvertakeError {
 const CHILD_SETUP_MS = 2000;
 /** How long detach waits for what must happen right before it (see detach). */
 const BEFORE_DETACH_MS = 1000;
+/** How long an attach waits for the page: one held by a dialog answers only after it. */
+const ATTACH_SETUP_MS = 5000;
 export interface OverlayContext { id: number; uniqueId: string; frameId: string; sessionId?: string }
 
 const PROTECTED_RE = /^(chrome|chrome-extension|devtools|edge|about:(?!blank)|view-source|chrome-search|chrome-untrusted):/i;
@@ -305,12 +307,15 @@ export class DebuggerManager {
     // Announce before auto-attach so child-session events arrive after the reset.
     this.#onAttach(tabId);
     // New children wait to start until #startChild has set them up.
-    await this.send(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }).catch(() => {});
+    const autoAttach = this.send(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }).catch(() => {});
     // Agent windows open without focus, usually behind the user's window. macOS occlusion
     // then marks the page hidden: rAF and input acks crawl (clicks took 1-12 s in the
     // benchmark) and focus-aware sites pause ("paused while you were away"). Focus emulation
     // keeps the page visible and focused while attached, without taking real focus.
-    await this.send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    const focus = this.send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all([autoAttach, focus]), new Promise((r) => (timer = setTimeout(r, ATTACH_SETUP_MS)))]);
+    clearTimeout(timer);
   }
 
   async #purge(tabId: number): Promise<void> {

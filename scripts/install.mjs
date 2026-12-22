@@ -99,7 +99,7 @@ if (dev) {
   // The release layout: this checkout, built as a release, becomes versions/<version>.
   const { releaseFiles } = await import('./release-files.mjs');
   const { writeVersion, activate, currentVersion, pruneVersions, layout, withUpdateLock, assertManagedLayout } = await import('../bridge/layout.ts');
-  const { supersedeForInstall } = await import('../bridge/updater.ts');
+  const { supersedeForInstall, unconfirmForInstall } = await import('../bridge/updater.ts');
   // Before anything is built or written: never take over folders Overtake did not make.
   try {
     assertManagedLayout(home);
@@ -112,6 +112,7 @@ if (dev) {
   // (it re-reads `current` under the lock and drops its pending update when it moved).
   const before = await withUpdateLock(home, () => {
     const was = currentVersion(home);
+    unconfirmForInstall(home, version);
     writeVersion(home, version, files);
     activate(home, version);
     // A switch the updater left in progress is over: its watchdog must not undo this install.
@@ -212,7 +213,8 @@ Next:
   1. chrome://extensions → Developer mode → "Load unpacked" → select the extension dir above${dev ? '' : ' (once)'}.
   2. In Claude Code (run from ${root}) approve the "overtake" MCP server from .mcp.json,
      or register it globally:  claude mcp add --scope user overtake -- ${shellQuote(node)} ${shellQuote(mcpServer)}${dev ? '' : `
-     Restart running agent sessions so they use this version.`}
+     Running agent sessions move to this version by themselves once the extension runs it; those
+     started with 0.3.1 or earlier need a reconnect (in Claude Code: /mcp, then reconnect overtake).`}
 `);
 
 function autoUpdateOn() {

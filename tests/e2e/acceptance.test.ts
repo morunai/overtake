@@ -896,13 +896,18 @@ test('browser_type types nothing when the page moves the focus to another field 
     window.creds = () => [user.value, pass.value, suser.value, spass.value];
   })()`);
   await ev(`document.getElementById('user').value = 'old'; document.getElementById('creds').nextElementSibling.shadowRoot.querySelector('input').value = 'old'; window.jump = true`);
+  // A failure here says which target it was, what the tool answered and where the text went.
+  await ev(`(() => {
+    window.trail = [];
+    const t0 = performance.now();
+    for (const t of ['focusin', 'select', 'keydown', 'beforeinput', 'input']) addEventListener(t, (e) => { const el = e.composedPath()[0]; trail.push(t + ' ' + (el.id || el.getAttribute('aria-label')) + ' ' + Math.round(performance.now() - t0)); }, true);
+  })()`);
   for (const target of ['#creds', '#shadowcreds']) {
-    await ev(`document.activeElement.blur()`);
-    await assert.rejects(A.call('browser_type', { tabId: space.tabId, target, text: 'meant for user', clear: true }), (e: Error) => {
-      assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', `${target}: ${e.message}`);
-      assert.match(e.message, /the focus is now on textbox "(Shadow p|P)ass", so nothing was typed/, target);
-      return true;
-    });
+    await ev(`trail.length = 0; document.activeElement.blur()`);
+    const e = await A.call('browser_type', { tabId: space.tabId, target, text: 'meant for user', clear: true }).then((r: unknown) => new Error(`resolved: ${JSON.stringify(r)}`), (err: Error) => err);
+    const state = `${target}: ${e.message}; fields and events ${JSON.stringify(await ev(`[creds(), trail, document.visibilityState]`))}`;
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', state);
+    assert.match(e.message, /the focus is now on textbox "(Shadow p|P)ass", so nothing was typed/, state);
   }
   assert.deepEqual(await ev(`creds()`), ['old', '', 'old', '']);
   // With the page leaving the focus alone, the text goes into the field that has it.
@@ -1211,6 +1216,17 @@ test('human input during an agent burst is dropped by the browser-level gate', a
   human = await h.humanSession('?burst=1');
   const before = await count();
   const box = await h.eval<{ x: number; y: number }>(human, `(() => { const r = document.getElementById('btn').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  // Runs of the same event as one entry, with the time of its first.
+  await h.eval(human, `(() => {
+    window.trail = [];
+    const t0 = performance.now();
+    for (const t of ['pointerdown', 'mousedown', 'click', 'focusin', 'focusout', 'keydown', 'input']) addEventListener(t, (e) => {
+      const what = t + ' ' + (e.target.id || e.target.nodeName);
+      const last = trail.findLast((x) => x[0] === what);
+      if (last && trail.indexOf(last) >= trail.length - 2) last[1]++;
+      else if (trail.length < 40) trail.push([what, 1, Math.round(performance.now() - t0)]);
+    }, true);
+  })()`);
   let stop = false;
   const spam = (async () => {
     let n = 0;
@@ -1221,17 +1237,21 @@ test('human input during an agent burst is dropped by the browser-level gate', a
     return n;
   })();
   let humanClicks: number;
+  let typed: string;
   try {
-    await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'x'.repeat(60), slowly: true });
+    typed = await A.call('browser_type', { tabId: space.tabId, target: '#name', text: 'x'.repeat(60), slowly: true }).then((r: unknown) => `resolved ${JSON.stringify(r)}`, (e: Error) => `failed: ${e.message}`);
   } finally {
     // A failed burst must not keep clicking the page during the next test.
     stop = true;
     humanClicks = await spam;
   }
+  // What the page saw, for the message of a failure.
+  const state = `browser_type ${typed}; ${humanClicks} human clicks; page ${JSON.stringify(await h.eval(human, `({ value: document.getElementById('name').value, active: document.activeElement.id || document.activeElement.nodeName, focus: document.hasFocus(), visibility: document.visibilityState, trail })`))}`;
+  assert.match(typed, /^resolved/, state);
   assert.ok(humanClicks > 5, `human clicked ${humanClicks} times during the burst`);
   console.log(`  ${humanClicks} human click attempts during a ${60 * 2}-event agent burst`);
-  assert.equal(await count(), before, 'no human click landed during agent control');
-  assert.equal((await h.eval<string>(human, `document.getElementById('name').value`)).length, 60, 'all agent keystrokes landed');
+  assert.equal(await count(), before, `no human click landed during agent control; ${state}`);
+  assert.equal((await h.eval<string>(human, `document.getElementById('name').value`)).length, 60, `all agent keystrokes landed; ${state}`);
 });
 
 test('the human closing the last agent tab ends the Space', async () => {

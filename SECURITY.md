@@ -21,10 +21,13 @@ credited in the release notes unless you prefer otherwise.
 
 Overtake is an early preview. Only the latest commit on `main` receives security fixes.
 
-Installs update themselves, but a running MCP server keeps the code it started with until its
-agent session restarts. A release with fixes in the MCP server can make the broker refuse
-servers of older releases; 0.3.0 does (protocol 2), so after updating to it, restart every agent
-session that uses Overtake. Until then their browser tools fail with a message that says so.
+Installs update themselves, and from the first release after 0.3.1 a running agent session moves
+to the new MCP server on its next tool call, once it holds no Space and has no script, recording or
+unexported report open. A session started with an older release keeps the code it started with until
+it is reconnected (in Claude Code: `/mcp`, then reconnect `overtake`) or restarted. A release with
+fixes in the MCP server can make the broker refuse servers of older releases; 0.3.0 does (protocol
+2). Until a session that uses such a server has moved or reconnected, its browser tools fail with a
+message that says so.
 See [docs/auto-update.md](docs/auto-update.md#mcp-server).
 
 ## In scope
