@@ -98,7 +98,11 @@ const bare = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
  *  `readable`: `value` is all that the field with the text holds, as far as the engine knows: not
  *  cut, not a password, not read after Enter, and not the last of several fields. */
 export function typingNote(typed: TypedSoFar, text: string, value: unknown, readable = false): string | undefined {
-  if (typeof value === 'string' && text && value.includes(text)) return undefined;
+  if (typeof value === 'string' && text && value.includes(text)) {
+    // The field was seen empty, so what else it holds came back from the page: the old text, a "0", a mask.
+    return readable && typed.cleared && bare(value) !== bare(text)
+      ? 'The field was cleared and took the text, but it holds more than that now (see value): the page put something back.' : undefined;
+  }
   const total = typed.landed + typed.handled + typed.refused + typed.unknown;
   const of = (n: number) => (total === 1 ? 'the text' : `${n} of ${count(total)}`);
   const notes = [

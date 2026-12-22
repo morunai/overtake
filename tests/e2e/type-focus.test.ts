@@ -316,6 +316,11 @@ test('clear: a key handler that drops the selection does not leave the old text 
   // A field that is never empty is cleared all the same.
   const zero = await open('<input id="user" value="0">', `document.getElementById('user').addEventListener('input', (e) => { e.target.value = String(Number(e.target.value) || 0); });`);
   await expect(zero, await type('#user', '5', { clear: true }), { code: undefined, values: { user: '5' } });
+  // The page puts the old text back once it is gone: the result says that the field holds more.
+  const back = await open('<input id="user" value="old">', `document.getElementById('user').addEventListener('input', (e) => { if (!e.target.value) e.target.value = 'old'; });`);
+  const r = await type('#user', 'new', { clear: true });
+  await expect(back, r, { code: undefined, values: { user: 'oldnew' } });
+  assert.match(r.result!.note, /holds more than that now/, r.message);
 });
 
 test('clear: a take-over during it ends the input, and what the person types stays', async () => {

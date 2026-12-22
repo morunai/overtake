@@ -99,4 +99,8 @@ test('a finished browser_type says what it cannot vouch for, unless the field sh
   for (const value of ['12', '', 'ab']) assert.match(typingNote(all, 'abc', value, true)!, /does not show the text as it was typed/, value);
   for (const [text, value] of [['5551234', '555-1234'], ['1.50', '$ 1.50'], ['ab c', 'AB-C'], ['\n', '']]) assert.equal(typingNote(all, text, value, true), undefined, text);
   assert.equal(typingNote(all, 'abc', '12'), undefined, 'a value that cannot be compared');
+  // After a clear the field should hold the text alone.
+  assert.match(typingNote({ ...all, cleared: true }, 'new', 'oldnew', true)!, /holds more than that now/);
+  assert.equal(typingNote({ ...all, cleared: true }, '5', '$ 5', true), undefined);
+  assert.equal(typingNote(all, 'new', 'oldnew', true), undefined, 'text added to what was there');
 });
