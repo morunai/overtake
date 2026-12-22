@@ -230,6 +230,26 @@ test('a request over 1 MB in bytes is refused, however it is made, and every age
   other.close();
 });
 
+test('a malformed message ends only the connection it came on', async () => {
+  const other = new BrokerClient({ socketPath: sock, token: TOKEN, agentKey: 'bystander_1' });
+  await other.connect();
+  const hello = JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: TOKEN, agentKey: 'rawagent_2' }) + '\n';
+  for (const text of ['null\n', `${hello}null\n`, `${hello}{"t":"req","id":1,"op":{"toString":1,"valueOf":1}}\n`]) {
+    const raw = net.connect(sock);
+    raw.on('error', () => {});
+    raw.resume();
+    const closed = new Promise((r) => raw.once('close', r));
+    raw.write(text);
+    await closed;
+    const p = other.request('spaces.list', {});
+    const req = await nextMsg((m) => m.t === 'req');
+    assert.equal(req.agentKey, 'bystander_1');
+    toBroker({ t: 'res', id: req.id, ok: true, result: { spaces: [] } });
+    await p;
+  }
+  other.close();
+});
+
 test('when Chrome is gone with an agent connected, the broker still shuts down in order', async () => {
   const own = mkdtempSync(join(tmpdir(), 'overtake-broker-'));
   writeFileSync(join(own, 'token'), TOKEN + '\n', { mode: 0o600 });

@@ -359,14 +359,14 @@ async function listen() {
           }
           continue;
         }
-        let msg: ClientMessage;
+        // Whatever a client sends, it can end only its own connection, never the broker.
         try {
-          msg = JSON.parse(line);
-        } catch {
+          handleClientMessage(c, JSON.parse(line));
+        } catch (e) {
+          log('dropped a client after a malformed message:', (e as Error).name);
           sock.destroy();
           return;
         }
-        handleClientMessage(c, msg);
       }
       // A request far over the limit is refused like any other, once its end is here: only its start
       // (with its id) is kept. Its connection stays, and so does the agent's Space.
