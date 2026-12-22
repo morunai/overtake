@@ -41,6 +41,8 @@ export interface NetEntry {
   sessionId?: string;
   /** Set on a redirect hop (a POST answered by a 302, say): where it redirected to. */
   redirectedTo?: string;
+  /** Made while the person had the page (a hand-off or a take-over): left out of reports. */
+  byPerson?: boolean;
 }
 
 /** An input or navigation action, as a person would describe it. For repro reports (and later
@@ -62,7 +64,8 @@ export interface ActionEvent {
   endedAt: number;
   desc?: string;
   point?: { x: number; y: number };
-  /** Typed text; omitted for password fields and fields that look secret (secret is set). */
+  /** Typed text; omitted for password fields and fields that look secret (secret is set). So are
+   *  the keys of a press there. */
   text?: string;
   secret?: boolean;
   submit?: boolean;
@@ -553,7 +556,8 @@ const FOCUSED_OP = (function focused(op: string, nameOf?: (this: Element) => str
       if (op === 'secret') {
         const names = ['type', 'name', 'id', 'autocomplete', 'aria-label', 'placeholder'].map((a) => e!.getAttribute(a) || '');
         names.push(...Array.from((e as HTMLInputElement).labels || [], (l) => l.textContent || ''));
-        return { result: names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
+        // One character long: a box of a code that is entered digit by digit.
+        return { result: field && (e as HTMLInputElement).maxLength === 1 || names.some((n) => /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number|cc-number|cc-csc/i.test(n)) };
       }
       if (op === 'clear') {
         if (field) (e as HTMLInputElement).select();
@@ -947,6 +951,12 @@ export class Engine {
     return true;
   }
 
+  /** Whether the person has the tab's page now (a pause leaves it to the agent). */
+  #personHas(tabId: number): boolean {
+    const s = this.#spaces.get(this.#tabSpace.get(tabId) ?? -1);
+    return !!s && s.control !== 'AGENT_CONTROL' && s.control !== 'AGENT_PAUSED';
+  }
+
   /** Whether the metrics may be sent again now: only while the agent drives the page. */
   #mayRefit(t: TabState): boolean {
     const spaceId = this.#tabSpace.get(t.tabId);
@@ -1117,6 +1127,9 @@ export class Engine {
             }
           }
         }
+        // Stopped, released or given to another agent: the recordings of this Space are over (see
+        // Recorder), and a later debugger session must not start their screencasts again.
+        if (e.space.owner !== this.client.agentKey) for (const tab of e.space.tabs) this.#screencasts.delete(tab.tabId);
         for (const w of this.#controlWaiters) w();
         return;
       }
@@ -1181,7 +1194,10 @@ export class Engine {
           const params = this.#screencasts.get(e.tabId)!;
           void this.ensureTab(e.tabId).then(() => {
             if (this.#screencasts.get(e.tabId) === params) return this.cdp(e.tabId, 'Page.startScreencast', params);
-          }).catch(() => {});
+          }).catch(() => {
+            // Refused while the person has the page: started when the agent has it again.
+            if (this.#screencasts.get(e.tabId) === params) this.#tab(e.tabId).castStopped = true;
+          });
         }
         return;
       }
@@ -1241,6 +1257,7 @@ export class Engine {
           ...(prev && !redirect ? prev : {}),
           requestId: id, url: req.url as string, method: req.method as string, type: p.type as string, requestHeaders: req.headers as Json,
           hasPostData: !!req.hasPostData, postData: req.postData as string | undefined, startedAt: Date.now(), frameId: p.frameId as string, sessionId,
+          ...(this.#personHas(tabId) ? { byPerson: true } : {}),
         });
         if (t.net.size > MAX_NET) t.net.delete(t.net.keys().next().value!);
         break;
@@ -3422,10 +3439,15 @@ export class Engine {
     return this.action(tabId, async (t) => {
       const steps: InputStep[] = [];
       for (let i = 0; i < Math.min(repeat, 50); i++) steps.push(...chordSteps(keys));
+      // A character pressed into a password or code field is part of the secret, as typed text is.
+      // Asked before the input (the page may move the focus after it), and only for a report or a
+      // recording. Null: the focus is on no text field, and the key is a shortcut of the page.
+      const text = steps.some((s) => typeof s.params.text === 'string' && s.params.text >= ' ');
+      const secret = text && this.wantsActionNames(tabId) && (await this.#onFocused(t, 'secret')) === true;
       const navBefore = t.navFrom = Date.now();
       await this.#input({ tabId, steps });
       const receipt = await this.#receiptAfter(t, navBefore);
-      this.#acted({ tabId, kind: 'press', at: navBefore, keys, ...(repeat > 1 ? { count: Math.min(repeat, 50) } : {}) });
+      this.#acted({ tabId, kind: 'press', at: navBefore, ...(secret ? { secret: true } : { keys, ...(repeat > 1 ? { count: Math.min(repeat, 50) } : {}) }) });
       return { pressed: keys, repeat, ...receipt };
     });
   }
@@ -3928,7 +3950,7 @@ export class Engine {
     if (opts.status !== undefined) list = list.filter((e) => e.status === opts.status);
     if (opts.failedOnly) list = list.filter((e) => e.failed || (e.status ?? 0) >= 400);
     list = list.slice(-(opts.limit ?? 50));
-    return list.map((e) => ({ requestId: e.requestId, method: e.method, url: redactUrl(e.url).slice(0, 300), type: e.type, status: e.status ?? (e.failed ? 'failed' : 'pending'), mimeType: e.mimeType, ms: e.endedAt ? e.endedAt - e.startedAt : undefined, bytes: e.encodedDataLength, failed: e.failed, fromCache: e.fromCache || undefined }));
+    return list.map((e) => ({ requestId: e.requestId, method: e.method, url: redactUrl(e.url).slice(0, 300), type: e.type, status: e.status ?? (e.failed ? 'failed' : 'pending'), mimeType: e.mimeType, ms: e.endedAt ? e.endedAt - e.startedAt : undefined, bytes: e.encodedDataLength, failed: e.failed, fromCache: e.fromCache || undefined, whileUserHadControl: e.byPerson }));
   }
 
   async networkDetail(tabId: number, requestId: string, includeBody = true) {
@@ -3947,7 +3969,9 @@ export class Engine {
       if (!postData && e.hasPostData && !e.redirectedTo) postData = (await this.cdp<{ postData: string }>(tabId, 'Network.getRequestPostData', { requestId }, e.sessionId).catch(() => null))?.postData;
       const text = body ? (body.base64Encoded ? `[base64 ${body.body.length} chars]` : body.body) : undefined;
       // Credentials (auth headers, cookies, tokens, passwords) are masked: tool results reach the model and its logs.
-      return redactNetworkEntry({ ...e, postData: postData?.slice(0, 20_000), responseBody: text?.slice(0, 100_000), responseBodyTruncated: (text?.length ?? 0) > 100_000, bodyError, redacted: true });
+      // Masked before they are cut: the start of a JSON body does not parse.
+      const { byPerson, ...d } = redactNetworkEntry({ ...e, postData, responseBody: text, bodyError, redacted: true });
+      return { ...d, postData: d.postData?.slice(0, 20_000), responseBody: d.responseBody?.slice(0, 100_000), responseBodyTruncated: (d.responseBody?.length ?? 0) > 100_000, whileUserHadControl: byPerson };
     });
   }
 

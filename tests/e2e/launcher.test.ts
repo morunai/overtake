@@ -100,7 +100,7 @@ test('a script that is running is not cut off, and runs once', async () => {
   await moves();
 });
 
-test('a recording and a report keep the session until they are stopped and exported; the recording can still be exported after', async () => {
+test('a report keeps the session until it is exported; a recording that ended with the release can still be exported after', async () => {
   const s = await A.call('spaces_create', { name: 'Evidence', url: `${SITE}/` });
   await A.call('browser_report', { action: 'start', tabId: s.tabId, title: 'A bug' });
   await A.call('browser_report', { action: 'step', tabId: s.tabId, step: 'Look at the page' });
@@ -108,9 +108,9 @@ test('a recording and a report keep the session until they are stopped and expor
   for (let i = 0; i < 100 && !(await A.call('browser_record', { action: 'status', tabId: s.tabId })).frames; i++) await sleep(100);
   await A.call('space_release', { spaceId: s.spaceId });
   const was = update();
-  await stays(was, /a recording is running/);
-  const { recording } = await A.call('browser_record', { action: 'stop', tabId: s.tabId });
   await stays(was, /a report is not exported yet/);
+  const { recording, stoppedBy } = await A.call('browser_record', { action: 'stop', tabId: s.tabId });
+  assert.equal(stoppedBy, 'the release of the Space');
   const report = await A.call('browser_report', { action: 'export', tabId: s.tabId });
   assert.ok(existsSync(join(report.dir, 'report.md')));
   await moves();

@@ -149,9 +149,67 @@ function redactJsonValue(v: unknown, depth = 0): unknown {
   return out;
 }
 
+/** A quoted name and the colon after it, as in JSON. */
+const JSON_NAME = /"((?:[^"\\\r\n]|\\.){1,200})"\s*:\s*/g;
+
+/** Where the JSON value at `at` ends: the end of the text when it is cut. Of what is not quoted only
+ *  a number can be a secret (not true, null or a script's own code). */
+function jsonValueEnd(text: string, at: number): number {
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === '\\') i++;
+    } else if (c === '{' || c === '[') depth++;
+    else if (c === '}' || c === ']') depth--;
+    else if (!depth) return i + /^(-?\d[\w.+-]*)?/.exec(text.slice(i, i + 100))![0].length;
+    else continue;
+    if (depth < 0) return i; // the end of what the name is in
+    if (!depth) return Math.min(i + 1, text.length);
+  }
+  return text.length;
+}
+
 /**
- * Masks sensitive fields in a request or response body. Handles JSON and
- * application/x-www-form-urlencoded; anything else is returned unchanged.
+ * Masks the values of sensitive names in text that is not one whole JSON value: a body that was
+ * cut, several values in a row, or JSON inside a script or a page. Everything up to the end of a
+ * value that is an object or an array is masked; one that is cut, up to the end of the text.
+ */
+function redactJsonText(text: string): string {
+  let out = '', from = 0;
+  JSON_NAME.lastIndex = 0;
+  for (let m: RegExpExecArray | null; (m = JSON_NAME.exec(text));) {
+    let name = m[1];
+    if (name.includes('\\')) try { name = JSON.parse(`"${name}"`); } catch { /* as it is written */ }
+    if (!isSensitiveName(name)) {
+      JSON_NAME.lastIndex = m.index + m[1].length + 1; // its closing quote may open the next name
+      continue;
+    }
+    const at = JSON_NAME.lastIndex;
+    const end = jsonValueEnd(text, at);
+    const value = text.slice(at, end);
+    out += text.slice(from, at) + (value && `"${mask(value.replace(/^"|"$/g, ''))}"`);
+    JSON_NAME.lastIndex = from = end;
+  }
+  return out + text.slice(from);
+}
+
+/** Masks the sensitive fields of a multipart/form-data body; its first line is the separator. */
+function redactMultipart(body: string): string {
+  const separator = body.trimStart().split(/\r?\n/, 1)[0];
+  return body.split(separator).map((part) => {
+    const head = /^\r?\n(?:[^\r\n]+\r?\n)+\r?\n/.exec(part)?.[0] ?? '';
+    const name = /\bname="([^"\r\n]*)"/i.exec(head)?.[1];
+    if (!name || !isSensitiveName(name)) return part;
+    const end = /\r?\n$/.exec(part.slice(-2))?.[0] ?? '';
+    return head + mask(part.slice(head.length, part.length - end.length)) + end;
+  }).join(separator);
+}
+
+/**
+ * Masks sensitive fields in a request or response body: JSON (whole, cut, or inside other text)
+ * and form data (URL-encoded or multipart); the rest is returned unchanged. Mask a body before
+ * cutting it.
  */
 export function redactBody(body: string | undefined, contentType?: string): string | undefined {
   if (!body) return body;
@@ -160,12 +218,12 @@ export function redactBody(body: string | undefined, contentType?: string): stri
     try {
       return JSON.stringify(redactJsonValue(JSON.parse(body)));
     } catch {
-      return body;
+      return redactJsonText(body);
     }
   }
-  const looksForm = /x-www-form-urlencoded/i.test(contentType ?? '') || /^[\w.%[\]-]+=[^\s]*(&[\w.%[\]-]+=[^\s]*)*$/.test(body);
+  const looksForm = /x-www-form-urlencoded/i.test(contentType ?? '') || /^[\w.%[\]-]+=\S*$/.test(body);
   if (looksForm) return redactUrl(`?${body}`).slice(1);
-  return body;
+  return redactJsonText(t.startsWith('--') ? redactMultipart(body) : body);
 }
 
 const headerValue = (headers: unknown, name: string): string | undefined => {

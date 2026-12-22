@@ -106,6 +106,14 @@ browser connection goes, and when the agent no longer has control (a pause inclu
 a change of the emulation is on its way, and stops after a reset. The held frame is recorded if no
 better one comes, and no frame is held for more than 1.5 s: the commands can wait behind a long one
 (a script of several seconds), and what the page does meanwhile is recorded as it is.
+The extension keeps which tabs are recorded (`record.state`, sent before the screencast starts), per
+tab, and sends frames of those tabs only; a frame of any other tab ends its screencast. While the
+human has the page it acknowledges frames and drops them, so the recording goes on after a give back
+or a resume; the recorder drops what it still held. When the owner changes or goes away (Stop,
+release, assignment, disconnect) the extension ends the recording and the screencast itself, and the
+recorder keeps the frames so far. A pause leaves the page to the agent, so frames go on. Stopping a
+recording needs no control: it does not wait for the end of a pause. A screenshot checks the
+control again when Chrome has taken it, and is not handed out if the human has the page by then.
 Commands that resolve work the
 queue head is waiting on bypass the FIFO but are still ownership-gated. These are
 `Fetch.continue*/fulfill/fail`, `Debugger.resume/step*/evaluateOnCallFrame`,
@@ -546,7 +554,13 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   keep what those add small, but on such versions they can still carry browser-side events.
 * Network results: `browser_network`, `browser_events` and `browser_cdp` mask credentials before returning them to the agent:
   `Authorization`, `Cookie`, `Set-Cookie` and other auth headers, plus token, password,
-  session and API-key fields in query strings and JSON or form bodies (`mcp/redact.ts`).
+  session and API-key fields in query strings and JSON, form or multipart bodies (`mcp/redact.ts`).
+  A body is masked whole and cut after that. One that does not parse as JSON (cut by Chrome, several
+  values, JSON inside a script) is masked by the quoted names in it. Fields are known by name only.
+  Requests and console lines from while the human had control are in the results by design (requests
+  with `whileUserHadControl`): the agent needs them to go on after a sign-in. Reports and recordings
+  leave those requests out.
+  Text of the page is escaped in `report.md`; what the agent writes there is its own Markdown.
   Tool results land in the model's context and transcripts, so they are treated as logs.
   `browser_evaluate` is deliberately not filtered: page JavaScript can read whatever the page
   can, and an output filter would only give a false sense of safety.

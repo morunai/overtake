@@ -51,6 +51,7 @@ const engine = new Engine(client);
 let running = 0;
 const reports = new Reports(engine, () => client.agentName);
 const recorder = new Recorder(engine, reports, () => client.agentName);
+void recorder.cleanup().catch(() => {});
 // Buttons in the side panel that this server carries out for the human.
 engine.subscribe((e) => {
   if (e.type !== 'panel') return;
@@ -415,7 +416,7 @@ server.registerTool('browser_run', {
 }));
 
 server.registerTool('browser_network', {
-  description: 'Inspect network traffic captured since the tab was first used: list (filters), get (headers, post data, response body), or clear. Credentials (auth headers, cookies, token/password fields) are masked.',
+  description: 'Inspect network traffic captured since the tab was first used: list (filters), get (headers, post data, response body), or clear. Credentials (auth headers, cookies, token/password fields) are masked. Requests made while the user had control are listed too, with whileUserHadControl.',
   inputSchema: { tabId, action: z.enum(['list', 'get', 'clear']).default('list'), requestId: z.string().optional(), urlIncludes: z.string().optional(), type: z.string().optional(), status: z.number().int().optional(), failedOnly: z.boolean().optional(), includeBody: z.boolean().default(true), limit: z.number().int().max(400).default(50) },
 }, wrap(async (a: { tabId: number; action: string; requestId?: string; urlIncludes?: string; type?: string; status?: number; failedOnly?: boolean; includeBody: boolean; limit: number }) => {
   await engine.ensureTab(a.tabId);
@@ -431,7 +432,7 @@ server.registerTool('browser_network', {
 }));
 
 server.registerTool('browser_console', {
-  description: 'Console messages, uncaught exceptions (with stacks) and browser log entries for a tab.',
+  description: 'Console messages, uncaught exceptions (with stacks) and browser log entries for a tab, also from while the user had control.',
   inputSchema: { tabId, level: z.string().optional().describe('Filter, e.g. "error", "exception", "warning".'), sinceSeq: z.number().int().optional(), limit: z.number().int().max(400).default(100) },
 }, wrap(async (a: { tabId: number; level?: string; sinceSeq?: number; limit: number }) => {
   await engine.ensureTab(a.tabId);
@@ -455,7 +456,7 @@ server.registerTool('browser_frames', { description: 'Frame tree of a tab, inclu
 const field = z.object({ name: z.string().max(100), expected: z.string().max(300).optional(), actual: z.string().max(300).optional(), note: z.string().max(300).optional() });
 server.registerTool('browser_report', {
   description: [
-    'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
+    'Build a bug repro report while you reproduce it, for a person (QC, another developer) to follow by hand: the steps, the requests each step caused (captured by Overtake, credentials masked; not those made while the user had control, unless you note one by requestId), a screenshot after each step, and your notes. export writes report.md (for a ticket or chat), report.json and the screenshots.',
     'start: begin on this tab with title (and bugId, environment, preconditions, expected, actual). step: call BEFORE doing each step, with step (a short title) and how (what a person does, in plain words, with the details that matter, e.g. "normal reload, not a hard reload"); without how, the report lists your actions. The previous step is closed with its requests (with requestIds) and a screenshot, and returned.',
     'note: with requestId, say what that API does (purpose), compare fields (expected vs actual; token-like values are shortened in the report) or add a note; it becomes a key request with its body and a cURL to replay it. Without requestId, note adds a line to the current step; with target too, the report shows the page as it is now with a box around that element, the rest dimmed and your note beside it (in a recording: the box on the page, the note in the column). Use target for the one thing the reader has to see (usually once per report), while it is on screen, and keep that note to one short sentence.',
     'update: change the report fields, attempts ({reproduced, total}) or hypothesis (shown as a hypothesis, for a developer to confirm). get: the draft, with requestIds. export: write the files (dir: absolute folder, not inside any "." folder under the home folder, ~/Library or the Overtake state folder; default ~/.overtake/reports).',
@@ -502,7 +503,7 @@ server.registerTool('browser_report', {
 
 server.registerTool('browser_record', {
   description: [
-    'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and in a column beside it the steps and requests of a browser_report on the same tab (start one: without it the column only lists your actions). A browser_report note with target puts a box around that element for up to 4 seconds. Never add captions or banners to the page itself.',
+    'Record the page while you work, for a person to watch how a bug reproduces: the page as it changes, your clicks and typing, and in a column beside it the steps and requests of a browser_report on the same tab (start one: without it the column only lists your actions). A browser_report note with target puts a box around that element for up to 4 seconds. Never add captions or banners to the page itself. Nothing is recorded while the user has control; it goes on when you get it back. Stop, a release or another owner ends the recording: start a new one.',
     'start: begin on this tab. The Overtake dock and visual effects are hidden while recording. live (default true) keeps your real cursor in the recording; live false hides it too and draws a cursor and clicks at export. smoothScroll (default true): an action on an element out of view scrolls there in a short motion (up to 0.5 s) instead of a jump, so a person can follow; set false when the bug depends on timing or on scroll events. maxMinutes: stops by itself after it (default 5, max 15).',
     'stop: end it; returns the recording id. status: frames and size so far.',
     'export (recording id): format html (default) writes recording.html, a player page with the steps beside the video, no extra software; frames up to 60 MB are embedded (one file to share), above that the page reads the frames/ folder next to it (selfContained false: share the whole folder); mp4 or gif need ffmpeg (FFMPEG_MISSING if not installed: never install it without asking the user). skipIdle (default true) shortens waits longer than maxIdleMs. sidebar (default true): the column of steps, and the boxes of notes with target; set false only when the user wants the page alone (a product demo, their own subtitles). It is applied at export, so one recording can be exported both ways. credits (default true, html): a small line at the bottom that says what was captured and what you wrote; set false only when the user asks.',
