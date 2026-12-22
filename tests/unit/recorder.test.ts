@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, markTimes, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
+import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, markTimes, moments, playerHtml, timeMap, withoutMisfits } from '../../mcp/recorder.ts';
 
 test('idle gaps are shortened, and times map both ways', () => {
   const m = timeMap([100, 5100, 5200], 6000, 1000);
@@ -561,6 +561,36 @@ test('frames are held back for 1.5 s at most while the commands wait behind a lo
   await wait(300);
   assert.equal(p.sent.length, sent, 'nothing is sent once it fits');
   assert.equal(p.frames.length, 3, 'no frame twice');
+});
+
+test('a frame of the wrong size is left out when the right one follows soon', () => {
+  const f = (t: number, misfit?: boolean) => ({ t, ...(misfit ? { misfit } : {}) });
+  assert.deepEqual(withoutMisfits([f(0, true), f(100, true), f(1600), f(5000, true), f(9000), f(9100, true)]), [f(1600), f(5000), f(9000), f(9100)]);
+  assert.deepEqual(withoutMisfits([f(0, true)]), [f(0)], 'better than nothing');
+});
+
+test('frames handed on although they do not fit are marked, also a phone shrunk on a HiDPI screen', async () => {
+  const p = await phone();
+  const seen: (boolean | undefined)[] = [];
+  p.engine.onFrame((f) => seen.push(f.misfit));
+  p.answer.on = () => new Promise(() => {}); // nothing is put right
+  p.frame(1280, 717);
+  await wait(1700);
+  p.frame(390, 844);
+  assert.deepEqual(seen, [true, undefined]);
+  p.answer.on = undefined;
+  await p.engine.stopScreencast(1);
+
+  p.answer.on = (m) => (m === 'Runtime.evaluate' ? { result: { value: 2 } } : undefined); // the screen's pixel ratio
+  await p.engine.emulate(1, { reset: true });
+  await p.engine.emulate(1, { width: 390, height: 844, mobile: true });
+  await p.engine.startScreencast(1, { format: 'jpeg', maxWidth: 2560, maxHeight: 2560 });
+  seen.length = 0;
+  p.frame(390, 844, { w: 663, h: 1434 });
+  assert.equal(p.engine.holdsFrame(1), true, 'as high as the window only');
+  p.frame(390, 844, { w: 780, h: 1688 });
+  assert.deepEqual(seen, [undefined]);
+  await p.engine.stopScreencast(1);
 });
 
 test('a screencast that could not be started again is started when the agent has control again', async () => {

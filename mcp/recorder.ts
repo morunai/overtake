@@ -30,6 +30,7 @@ import { agentIdentity } from '../extension/src/ui/identity.ts';
 const MARK_MS = 4000; // a note's box on the page, at most
 const KEEP_MOVED_MS = 3000; // long enough for the frame with the overlay back
 const REDUCE_RETRY_MS = 2000;
+const MISFIT_MS = 3000;
 const MAX_FPS = 10;
 const MOTION_FPS = 25; // while the page scrolls
 const MAX_BYTES = 400 * 1024 * 1024;
@@ -77,7 +78,7 @@ interface Rec {
   dir: string;
   live: boolean;
   startedAt: number;
-  frames: TimelineFrame[];
+  frames: (TimelineFrame & { misfit?: boolean })[];
   actions: TimelineAction[];
   bytes: number;
   lastWritten: number;
@@ -124,6 +125,20 @@ export function moments(tl: Pick<Timeline, 'frames' | 'actions' | 'steps'>): num
   }
   if (!m.length) for (const f of tl.frames) m.push(f.t);
   return m;
+}
+
+/** Frames of the wrong size are recorded when nothing better comes for a while (a slow computer).
+ *  One that the right size follows soon after is left out: the frame before it, or the one after it
+ *  at the start, stands for that time. */
+export function withoutMisfits<F extends { t: number; misfit?: boolean }>(frames: F[]): Omit<F, 'misfit'>[] {
+  let good = Infinity;
+  const kept: Omit<F, 'misfit'>[] = [];
+  for (const { misfit, ...f } of frames.toReversed()) {
+    if (!misfit) good = f.t;
+    else if (good - f.t <= MISFIT_MS) continue;
+    kept.push(f);
+  }
+  return kept.reverse();
 }
 
 /** The size most frames have (the viewport can change while recording, e.g. when Chrome shows
@@ -455,7 +470,7 @@ export class Recorder {
     r.lastWritten = f.receivedAt;
     r.bytes += buf.length;
     const zoom = f.metadata.pageScaleFactor ?? 1;
-    r.frames.push({ file, t: Math.max(r.frames.at(-1)?.t ?? 0, f.receivedAt - r.startedAt), w: f.metadata.deviceWidth, h: f.metadata.deviceHeight, ...(zoom !== 1 ? { zoom } : {}) });
+    r.frames.push({ file, t: Math.max(r.frames.at(-1)?.t ?? 0, f.receivedAt - r.startedAt), w: f.metadata.deviceWidth, h: f.metadata.deviceHeight, ...(zoom !== 1 ? { zoom } : {}), ...(f.misfit ? { misfit: true } : {}) });
     r.writing = r.writing.then(() => writeFile(join(r.dir, file), buf, { mode: 0o600 })).catch(() => {});
     // A page that never stops moving: go on with smaller frames rather than stop early.
     if (r.scale > 1 && !r.reduced && !r.stopping && r.bytes > MAX_BYTES / 2) {
@@ -507,7 +522,7 @@ export class Recorder {
         }));
       const tl: Timeline = {
         version: 1, id: r.id, live: r.live, startedAt: r.startedAt, durationMs: endedAt - r.startedAt, stoppedBy: by, url: r.url, title: rep?.title ?? r.title,
-        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, scale: r.scale, frames: r.frames, actions: r.actions, steps, ...(rep?.report && steps.length ? { report: rep.report } : {}),
+        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, scale: r.scale, frames: withoutMisfits(r.frames) as TimelineFrame[], actions: r.actions, steps, ...(rep?.report && steps.length ? { report: rep.report } : {}),
       };
       await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
       this.#active.delete(tabId);
