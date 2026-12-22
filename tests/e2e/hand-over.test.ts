@@ -349,7 +349,8 @@ for (const action of ['takeover', 'stop']) test(`a navigation that begins in the
 test('a navigation that begins in the same moment is stopped too when Stop has already ended the session', async () => {
   const { spaceId, tabId, page, cdp } = await open();
   await cdp('Runtime.evaluate', { expression: '1' });
-  await hook(tabId, `if (method === 'Page.setInterceptFileChooserDialog') void send.call(chrome.debugger, target, 'Runtime.evaluate', { expression: "setTimeout(() => location.assign('/api/data?delay=1500'), 30)" }); return go();`);
+  await hook(tabId, `if (method === 'Page.setInterceptFileChooserDialog') void send.call(chrome.debugger, target, 'Runtime.evaluate', { expression: "{ const end = Date.now() + 30; while (Date.now() < end); location.assign('/api/data?delay=1500'); }" }); return go();`);
+  // (No timer in the page: Chrome holds those of a covered window back for up to a second.)
   // As on a slow machine: the session ends before Chrome tells of the navigation.
   await h.eval(sw, `globalThis.timer = setTimeout; globalThis.setTimeout = (f, ms, ...a) => timer(f, ms === 100 ? 0 : ms, ...a); void 0`);
   try { await h.humanAction(ext, 'stop', spaceId); } finally { await h.eval(sw, `globalThis.setTimeout = timer; void 0`); }
