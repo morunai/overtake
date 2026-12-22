@@ -531,3 +531,78 @@ test('only Enter, and the focus moves after the last check of the engine: it is 
     await h.eval(sw, 'delete globalThis.gateLog');
   }
 });
+
+/** An editor on an EditContext, as newer code editors are built: it keeps its text in `text`, and
+ *  Enter in it adds a line. `first` runs in its textupdate listener. */
+const EDITOR = (first = '') => `
+  window.text = ''; window.enters = 0;
+  const ed = document.getElementById('ed');
+  ed.editContext = new EditContext();
+  ed.editContext.addEventListener('textupdate', (e) => { text += e.text; ${first} });
+  ed.addEventListener('beforeinput', (e) => { if (/Paragraph|LineBreak/.test(e.inputType)) { enters++; text += '\\n'; } });`;
+const EDITORS = ['<div id="ed" tabindex="0" style="width:300px;height:80px"></div>', '<canvas id="ed" tabindex="0"></canvas>', '<div id="ed" contenteditable style="width:300px;height:80px"></div>'];
+
+test('an editor on an EditContext takes the text, and Enter after it', async () => {
+  for (const html of EDITORS) {
+    for (const slowly of [false, true]) {
+      const page = await open(html, EDITOR());
+      let r = await type('#ed', 'hello', { slowly });
+      const held = await h.eval(page, 'text');
+      assert.deepEqual([r.code, held], [undefined, 'hello'], `${html}: ${r.message}`);
+      if (!html.includes('contenteditable')) assert.equal(r.result!.note, undefined, r.message);
+      r = await type('#ed', ' you', { slowly, submit: true });
+      assert.deepEqual([r.code, await h.eval(page, '[text, enters]')], [undefined, ['hello you\n', 1]], `${html}: ${r.message}`);
+    }
+  }
+});
+
+test('an EditContext that does not tell of the text: no error that nothing was typed, but a note', async () => {
+  for (const slowly of [false, true]) {
+    const page = await open(EDITORS[0], EDITOR('e.stopImmediatePropagation();'));
+    const r = await type('#ed', 'hello', { slowly, submit: true });
+    assert.deepEqual([r.code, await h.eval(page, '[text, enters]')], [undefined, ['hello\n', 1]], r.message);
+    assert.match(r.result!.note, /went in is not known.*check the page/, r.message);
+  }
+});
+
+test('text for a field whose focus moves to an EditContext as it goes out: the error does not say that nothing was typed', async () => {
+  for (const from of ['user', 'pass']) {
+    const page = await open(FORM + EDITORS[0], EDITOR());
+    const r = await heldAt(INSERT, 1, () => type(`#${from}`, 'secret', { submit: true }), () => h.eval(page, `ed.focus()`));
+    await expect(page, r, { code: 'INPUT_INTERRUPTED', message: /moved the focus as the text came.*may be in another field\. Check the page/, values: { user: '', pass: '', other: '' } });
+    assert.doesNotMatch(r.message, /nothing was typed|secret/i);
+    assert.equal(await h.eval(page, 'enters'), 0, 'no Enter');
+    // As keys, it is turned away.
+    const keys = await open(FORM + EDITORS[0], EDITOR());
+    const k = await heldAt(KEY, 1, () => type(`#${from}`, 'secret', { slowly: true }), () => h.eval(keys, `ed.focus()`));
+    assert.deepEqual([k.code, await h.eval(keys, 'text')], ['ELEMENT_NOT_ACTIONABLE', ''], k.message);
+  }
+  // The other way round: text that began in the editor stays there.
+  const page = await open(FORM + EDITORS[0], EDITOR(`if (text.length === 3) setTimeout(() => document.getElementById('pass').focus());`));
+  const r = await type('#ed', 'abcdef', { slowly: true });
+  await expect(page, r, { code: 'INPUT_INTERRUPTED', message: /3 of 6 characters/, values: { user: '', pass: '', other: '' } });
+  assert.equal(await h.eval(page, 'text'), 'abc');
+});
+
+test('keys for a canvas do not follow the focus into a frame, but do within their document', async () => {
+  for (const site of [SITE, REMOTE_SITE]) {
+    for (const field of ['<input id="in">', '<input id="in" type="password">']) {
+      const src = `${site}/frame.html?canvas=${++n}`;
+      const page = await open(`<canvas id="grid" tabindex="0"></canvas><iframe id="f" src="${src}"></iframe>`, `
+        window.keys = '';
+        document.getElementById('grid').addEventListener('keydown', (e) => { keys += e.key; if (keys.length === 3) setTimeout(() => document.getElementById('f').contentWindow.postMessage('focus', '*')); });`);
+      await A.call('browser_wait', { tabId: space.tabId, selector: '#inner', state: 'attached', timeoutMs: 15_000 });
+      const frameId = (await A.call('browser_frames', { tabId: space.tabId })).frames.find((f: { url: string }) => f.url === src).frameId;
+      const inFrame = (expression: string) => A.call('browser_evaluate', { tabId: space.tabId, frameId, expression }).then((r: { value: any }) => r.value);
+      await inFrame(`document.body.innerHTML = ${JSON.stringify(field)}; addEventListener('message', () => document.getElementById('in').focus()); 1`);
+      const r = await type('#grid', 'abcdefghij', { slowly: true, submit: true });
+      const got = await inFrame(`[document.getElementById('in').value, document.activeElement.id]`);
+      assert.deepEqual([r.code, got], ['INPUT_INTERRUPTED', ['', 'in']], `${site} ${field}: ${r.message}`);
+      assert.match(r.message, /went to the page as key presses only.*so the rest was not typed/, r.message);
+      assert.match(await h.eval(page, 'keys'), /^abc/);
+    }
+  }
+  // A grid that opens its cell editor at the first key.
+  const page = await open(`<canvas id="grid" tabindex="0"></canvas>${FORM}`, `document.getElementById('grid').addEventListener('keydown', () => document.getElementById('other').focus());`);
+  await expect(page, await type('#grid', 'abc', { slowly: true }), { code: undefined, values: { other: 'abc', pass: '' } });
+});

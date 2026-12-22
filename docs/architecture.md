@@ -271,14 +271,20 @@ them, so two more rules keep it from changing the agent's click:
   that has the text, or to the submit button of its form. Once the page got that key, the rest of
   it is not turned away, wherever the page's handler put the focus: it submits the form as it does
   for a person. Text that began where no text field had the focus (a canvas, a grid) follows the
-  focus as the page moves it, but not into a password field. When the page moves the focus in its
+  focus as the page moves it, but not into a password field, and not into another document: when
+  the focus goes into or out of a frame, the rest is not typed. When the page moves the focus in its
   own `beforeinput` handler, Chrome puts a text that comes at once in the newly focused field, and
   nothing can stop it there: an `input` event of another field than the text belongs in ends the
   burst with `INPUT_INTERRUPTED`, and the value is not returned.
 * With the revocation of its permit, each typing step says what it led to: an `input` event
   (landed), a key or text the page cancelled (handled), a `beforeinput` with no `input` (refused:
   read-only, full, a letter in a number field), a key with no text field to take it, nothing, or
-  not known (a document that did not answer, or one whose listeners come after the page's). The
+  not known (a document that did not answer, or one whose listeners come after the page's). An
+  element with an `EditContext`, which newer code editors use, counts as a text field: its text
+  comes as `textupdate` events, with no `input` event, and a text that comes at once has no
+  `beforeinput` there either, so the guard cannot turn it away. The guard listens to the
+  `textupdate`, and when it sees none it says not known, or that the text may be in another field
+  when the page moved the focus to such an editor as the text came. The
   burst stops when a whole text was refused or reached no text field, and before Enter when none of
   the text was taken. The error or the result of `browser_type` says how much went in.
 * `clear` selects the field's text, then presses Backspace. Chrome runs the page's `select`
