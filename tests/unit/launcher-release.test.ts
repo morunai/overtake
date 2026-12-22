@@ -55,6 +55,8 @@ interface Space { spaceId: number; owner: string | null; control: string; tabs: 
 class Browser {
   readonly seen: string[] = [];
   spaces: Space[] = [];
+  /** What spaces.list says is kept for the agent; undefined as from an older extension. */
+  reclaimable: number[] | undefined;
   #broker: ChildProcess | null = null;
   readonly home: string;
   constructor(t: TestContext, home: string) {
@@ -70,7 +72,7 @@ class Browser {
       if (m.t !== 'req') return;
       this.seen.push(`${m.op} ${m.agentKey}`);
       const ok = (result: unknown) => broker.stdin!.write(encodeNative({ t: 'res', id: m.id, ok: true, result }));
-      if (m.op === 'spaces.list') ok({ spaces: this.spaces, you: m.agentKey });
+      if (m.op === 'spaces.list') ok({ spaces: this.spaces, you: m.agentKey, reclaimable: this.reclaimable });
       else broker.stdin!.write(encodeNative({ t: 'res', id: m.id, ok: false, error: { code: 'UNSUPPORTED', message: 'not in this test' } }));
     });
     broker.stdout!.on('data', (c: Buffer) => reader.push(c));
@@ -204,9 +206,25 @@ test('a Space held when the connection was lost counts as held: it is kept for t
   s.confirm();
   const r = await s.call('spaces_list');
   assert.equal(JSON.parse(r.text).you, me);
-  assert.match(r.note ?? '', /this agent holds a Space/);
+  assert.match(r.note ?? '', /a Space this agent held before the browser connection was lost is still kept for it \(space_claim it/);
   s.browser.event({ type: 'space-closed', spaceId: 1 });
   s.browser.spaces = [];
+  assert.notEqual(await s.me(), me);
+});
+
+test('a Space that ended while the session was not connected does not keep it: the extension says what is still kept', async (t) => {
+  const s = await session(t);
+  const me = await s.me();
+  s.browser.spaces = [{ spaceId: 1, owner: me, control: 'AGENT_CONTROL', tabs: [] }];
+  await s.me();
+  // Chrome quits; the Space is saved, not open.
+  s.browser.spaces = [];
+  s.browser.reclaimable = [1];
+  await s.update(PROTOCOL_VERSION);
+  s.confirm();
+  assert.equal(await s.me(), me, 'saved, and kept for this session');
+  // The person forgot it, or restored and closed it. No event told this session.
+  s.browser.reclaimable = [];
   assert.notEqual(await s.me(), me);
 });
 

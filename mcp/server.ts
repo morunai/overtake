@@ -637,7 +637,8 @@ server.server.setRequestHandler(z.object({ method: z.literal('overtake/idle') })
   let why = reason();
   if (!why) {
     why = await engine.holdsSpace(4000).then(
-      (held) => (held ? 'this agent holds a Space (spaces_close or space_release ends that)' : null),
+      (space) => (space === 'held' ? 'this agent holds a Space (spaces_close or space_release ends that)'
+        : space === 'kept' ? 'a Space this agent held before the browser connection was lost is still kept for it (space_claim it, then spaces_close or space_release ends that)' : null),
       // Refused for its protocol, this agent has no Space and gets none; other errors say nothing.
       () => (client.protocolRefused ? null : 'the browser did not say whether this agent holds a Space'),
     );

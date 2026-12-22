@@ -1920,8 +1920,14 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       return gated(space, agentKey, 'probing capabilities', () => { takeLocalNotice(tabId); return probeCapabilities(tabId); }, { tabId, needsPage: true });
     }
 
-    case 'spaces.list':
-      return { spaces: [...spaces.values()].map((s) => summary(s)), you: agentKey };
+    case 'spaces.list': {
+      // Spaces that were this agent's before a restart or reload and are still kept for it alone,
+      // open or saved: only their ids, and only to the session that can claim them.
+      const proof = agents.get(agentKey)?.reconnectProof;
+      const mine = (r?: Reclaim) => !!r && mayReclaim(r, agentKey, proof);
+      const reclaimable = [...[...spaces.values()].filter((s) => !s.ctl.owner && mine(s.reclaim)), ...[...dormant.values()].filter((s) => mine(s.reclaim))].map((s) => s.id);
+      return { spaces: [...spaces.values()].map((s) => summary(s)), you: agentKey, reclaimable };
+    }
 
     case 'spaces.create': {
       if (isLocalUrl(args.url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(args.url as string));

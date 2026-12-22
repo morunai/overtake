@@ -139,6 +139,44 @@ test('after a reload of the extension the Space is still kept for this session, 
   await moves();
 });
 
+/** Chrome starts again, the bridge is back, and the overview lists the saved Space `spaceId`. */
+async function restarted(spaceId: number) {
+  await h.launchChrome();
+  ext = await h.extensionPage('overview.html');
+  let ui: any;
+  for (let i = 0; i < 150 && !(ui?.brokerConnected && ui.saved.length); i++) {
+    await sleep(100);
+    ui = await h.eval(ext, `chrome.runtime.sendMessage({ type: 'overtake:ui:get' })`);
+  }
+  assert.deepEqual(ui.saved.map((x: any) => x.spaceId), [spaceId]);
+}
+
+test('after Chrome quits and starts, a Space that is saved for this session keeps it, though its window was seen closing', async () => {
+  const s = await A.call('spaces_create', { name: 'Saved', url: `${SITE}/` });
+  const was = update();
+  await h.quitChrome();
+  await restarted(s.spaceId);
+  await stays(was, /is still kept for it \(space_claim it/);
+  assert.equal((await A.call('space_claim', { spaceId: s.spaceId })).control, 'AGENT_CONTROL');
+  await A.call('spaces_close', { spaceId: s.spaceId });
+  await moves();
+});
+
+test('a saved Space that the person forgets while the session is away does not keep it', async () => {
+  const s = await A.call('spaces_create', { name: 'Forgotten', url: `${SITE}/` });
+  const was = update();
+  const saved = () => h.eval<any>(ext, `chrome.storage.local.get('spaceCheckpoint').then(v => v.spaceCheckpoint)`);
+  for (let i = 0; i < 100 && !(await saved()).spaces.some((x: any) => x.id === s.spaceId && x.tabs[0]?.url.startsWith(SITE)); i++) await sleep(100);
+  // A crash: the session does not see the window close.
+  const gone = new Promise((r) => h.chrome.once('exit', r));
+  h.chrome.kill('SIGKILL');
+  await gone;
+  await restarted(s.spaceId);
+  assert.deepEqual(running(), [was]);
+  assert.equal((await h.humanAction(ext, 'forget', s.spaceId)).ok, true);
+  await moves();
+});
+
 test('when the client goes away no server is left', async () => {
   await A.close();
   for (let i = 0; i < 50 && running().length; i++) await sleep(100);

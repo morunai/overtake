@@ -1468,13 +1468,17 @@ export class Engine {
     return spaces;
   }
 
-  /** Whether this agent holds a Space, whoever controls it now, or held one before the connection
-   *  was lost and may still get it back. Asks the extension; rejects if it does not answer. */
-  async holdsSpace(timeoutMs: number): Promise<boolean> {
-    const { spaces } = await this.client.request<{ spaces: SpaceSummary[] }>('spaces.list', {}, timeoutMs);
-    if (spaces.some((s) => s.owner === this.client.agentKey)) return true;
-    for (const s of spaces) if (s.owner) this.#heldBefore.delete(s.spaceId);
-    return this.#heldBefore.size > 0;
+  /** Whether this agent holds a Space, whoever controls it now ('held'), or held one before the
+   *  connection was lost and may still get it back ('kept'). Asks the extension; rejects if it
+   *  does not answer. */
+  async holdsSpace(timeoutMs: number): Promise<'held' | 'kept' | null> {
+    const { spaces, reclaimable } = await this.client.request<{ spaces: SpaceSummary[]; reclaimable?: number[] }>('spaces.list', {}, timeoutMs);
+    if (spaces.some((s) => s.owner === this.client.agentKey)) return 'held';
+    // The extension knows what became of them, also while this process was not connected. An
+    // older one does not say: then only an owner or a close that was seen settles it.
+    if (Array.isArray(reclaimable)) this.#heldBefore = new Set(reclaimable);
+    else for (const s of spaces) if (s.owner) this.#heldBefore.delete(s.spaceId);
+    return this.#heldBefore.size ? 'kept' : null;
   }
 
   async waitForControl(spaceId: number, timeoutMs: number): Promise<{ inControl: boolean; space: SpaceSummary | null }> {

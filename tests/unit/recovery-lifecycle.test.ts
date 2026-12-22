@@ -18,8 +18,10 @@ test('tab movement and creation during recovery cannot leave agent access outsid
     reclaim: { agentKey: 'original-owner', proof: 'private-proof' },
     tabs: [{ tabId: id * 11, openedBy: 'agent', managed: true, url: `https://${id}.test/`, active: true }],
   }));
+  // One from an earlier Chrome run. It cannot be reopened here (no windows.create), so it stays saved.
+  saved.push({ ...saved[0], id: 3, name: 'Space 3', dormantSince: Date.now() } as typeof saved[0]);
   let dock: any;
-  let checkpoint: any = { version: 1, epoch: 'same-run', nextSpaceId: 3, spaces: saved };
+  let checkpoint: any = { version: 1, epoch: 'same-run', nextSpaceId: 4, spaces: saved };
   let atFinalAwait!: () => void, finishRecovery!: () => void, booted!: () => void;
   const reached = new Promise<void>(resolve => { atFinalAwait = resolve; });
   const held = new Promise<void>(resolve => { finishRecovery = resolve; });
@@ -66,10 +68,20 @@ test('tab movement and creation during recovery cannot leave agent access outsid
     const space = snapshot().spaces.find((s: any) => s.spaceId === 1);
     assert.deepEqual(space.tabs.map((t: any) => [t.tabId, t.openedBy, t.managed]), [[33, 'user', false]]);
     port.onMessage.fire({ t: 'agent', agentKey: 'original-owner', agentName: 'owner', connected: true, reconnectProof: 'private-proof' });
+    // spaces.list tells a session, and no other, which restored Spaces are still kept for it.
+    const reclaimable = async (id: number, agentKey: string) => {
+      port.onMessage.fire({ t: 'req', id, agentKey, op: 'spaces.list', args: {} });
+      for (let i = 0; i < 100 && !replies.some(m => m.t === 'res' && m.id === id); i++) await new Promise(resolve => setTimeout(resolve, 10));
+      return replies.find(m => m.t === 'res' && m.id === id).result.reclaimable;
+    };
+    port.onMessage.fire({ t: 'agent', agentKey: 'other', agentName: 'other', connected: true, reconnectProof: 'other-proof' });
+    assert.deepEqual(await reclaimable(101, 'original-owner'), [1, 2, 3], 'open ones and saved ones');
+    assert.deepEqual(await reclaimable(102, 'other'), []);
     port.onMessage.fire({ t: 'req', id: 1, agentKey: 'original-owner', op: 'space.claim', args: { spaceId: 1 } });
     port.onMessage.fire({ t: 'req', id: 2, agentKey: 'original-owner', op: 'cdp', args: { tabId: 11, method: 'Runtime.evaluate', params: { expression: '1' } } });
     await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal(replies.find(m => m.t === 'res' && m.id === 1).ok, true);
+    assert.deepEqual(await reclaimable(103, 'original-owner'), [2, 3], 'a claimed one has an owner again');
     assert.equal(replies.find(m => m.t === 'res' && m.id === 2).error.code, 'TAB_NOT_IN_SPACE');
     assert.equal(debuggerAttachments, 0);
     assert.ok(!checkpoint.spaces[0].tabs.some((t: any) => t.tabId === 11));
