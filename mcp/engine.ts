@@ -769,6 +769,9 @@ export class Engine {
   #mutex = new KeyedMutex();
   #controlWaiters = new Set<() => void>();
   #tabSpace = new Map<number, number>();
+  /** Spaces this agent held when the browser connection went away, until it is known what became
+   *  of them: the extension keeps them for this process alone (docs/architecture.md). */
+  #heldBefore = new Set<number>();
   /** Why a tab left its Space, from the extension's close events (see rememberGone there). */
   #gone = new Map<number, { code: string; message: string }>();
   /** Tabs whose debugger session ended with reason target_closed, and when (the close event follows
@@ -1097,6 +1100,7 @@ export class Engine {
       case 'control': {
         const before = this.#spaces.get(e.space.spaceId);
         this.#spaces.set(e.space.spaceId, e.space);
+        if (e.space.owner) this.#heldBefore.delete(e.space.spaceId);
         for (const tab of e.space.tabs) this.#joined(tab.tabId, e.space.spaceId);
         if (e.space.control === 'AGENT_CONTROL' && e.space.owner === this.client.agentKey) {
           // Interception and emulation are lifted while the human has control; restore them on return.
@@ -1118,6 +1122,7 @@ export class Engine {
       }
       case 'space-closed':
         this.#spaces.delete(e.spaceId);
+        this.#heldBefore.delete(e.spaceId);
         for (const [tabId, spaceId] of this.#tabSpace) {
           if (spaceId !== e.spaceId) continue;
           this.#tabSpace.delete(tabId);
@@ -1187,6 +1192,7 @@ export class Engine {
           // Chrome can reuse tab ids on the next run. No refs, sessions, captured
           // data or interception rules may carry over to a different page.
           this.#tabs.clear();
+          for (const s of this.#spaces.values()) if (s.owner === this.client.agentKey) this.#heldBefore.add(s.spaceId);
           this.#spaces.clear();
           this.#tabSpace.clear();
           this.#gone.clear();
@@ -1471,6 +1477,19 @@ export class Engine {
       for (const tab of s.tabs) this.#joined(tab.tabId, s.spaceId);
     }
     return spaces;
+  }
+
+  /** Whether this agent holds a Space, whoever controls it now ('held'), or held one before the
+   *  connection was lost and may still get it back ('kept'). Asks the extension; rejects if it
+   *  does not answer. */
+  async holdsSpace(timeoutMs: number): Promise<'held' | 'kept' | null> {
+    const { spaces, reclaimable } = await this.client.request<{ spaces: SpaceSummary[]; reclaimable?: number[] }>('spaces.list', {}, timeoutMs);
+    if (spaces.some((s) => s.owner === this.client.agentKey)) return 'held';
+    // The extension knows what became of them, also while this process was not connected. An
+    // older one does not say: then only an owner or a close that was seen settles it.
+    if (Array.isArray(reclaimable)) this.#heldBefore = new Set(reclaimable);
+    else for (const s of spaces) if (s.owner) this.#heldBefore.delete(s.spaceId);
+    return this.#heldBefore.size ? 'kept' : null;
   }
 
   async waitForControl(spaceId: number, timeoutMs: number): Promise<{ inControl: boolean; space: SpaceSummary | null }> {

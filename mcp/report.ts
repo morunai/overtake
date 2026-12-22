@@ -83,6 +83,8 @@ export interface Report {
   rows: Map<string, ReqRow>; // every request a note or a detail refers to
   details: Map<string, KeyDetail>;
   exported?: { dir: string; at: number };
+  /** Holds something no export has written yet (a new report, step, note or changed field). */
+  unsaved?: boolean;
 }
 
 /** What the side panel shows for a report (no screenshots, bodies or headers). */
@@ -494,6 +496,11 @@ export class Reports {
     return this.#byTab.has(tabId);
   }
 
+  /** A report was started or changed and not exported since: only this process has it. */
+  get unsaved(): boolean {
+    return [...this.#byTab.values()].some((r) => r.unsaved);
+  }
+
   #need(tabId: number): Report {
     const r = this.#byTab.get(tabId);
     if (!r) throw new OvertakeError(ErrorCode.BAD_REQUEST, `No report on tab ${tabId}. Start one with browser_report action "start".`);
@@ -514,7 +521,7 @@ export class Reports {
     const r: Report = {
       tabId, title: o.title, bugId: o.bugId, environment: o.environment, preconditions: o.preconditions ?? [], expected: o.expected, actual: o.actual, attempts: o.attempts, hypothesis: o.hypothesis,
       auto: { url: v && /^https?:/.test(v.url) ? redactUrl(v.url) : undefined, browser: chrome ? `Chrome ${chrome}` : undefined, viewport: v ? `${v.w}×${v.h}` : undefined, date: localDate(), agent: agentIdentity(this.#agent()).label },
-      startedAt: Date.now(), steps: [], notes: new Map(), rows: new Map(), details: new Map(),
+      startedAt: Date.now(), steps: [], notes: new Map(), rows: new Map(), details: new Map(), unsaved: true,
     };
     this.#byTab.set(tabId, r);
     this.#push(tabId);
@@ -526,6 +533,7 @@ export class Reports {
     for (const k of ['title', 'bugId', 'environment', 'preconditions', 'expected', 'actual', 'attempts', 'hypothesis'] as const) {
       if (o[k] !== undefined) (r as unknown as Record<string, unknown>)[k] = o[k];
     }
+    r.unsaved = true;
     this.#push(tabId);
     return { updated: true };
   }
@@ -539,6 +547,7 @@ export class Reports {
     if (this.#open(tabId) !== r) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The report was replaced while the step was pending.');
     const s: Step = { n: r.steps.length + 1, title: o.title, how: o.how, expect: o.expect, notes: [], startedAt: Date.now(), actions: [], requests: [], others: {} };
     r.steps.push(s);
+    r.unsaved = true;
     this.#push(tabId);
     return { step: s.n, ...(closed ? { closed } : {}) };
   }
@@ -639,6 +648,7 @@ export class Reports {
       if (!o.note) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Give note (text), or a requestId to note a request.');
       if (o.target !== undefined) return this.#mark(r, s, o.target, o.note);
       s.notes.push(o.note);
+      r.unsaved = true;
       this.#push(tabId);
       return { noted: `step ${s.n}` };
     }
@@ -658,6 +668,7 @@ export class Reports {
       }
     }
     r.rows.set(q.requestId, q);
+    r.unsaved = true;
     const prev = r.notes.get(q.requestId) ?? { requestId: q.requestId };
     r.notes.set(q.requestId, { ...prev, ...(o.purpose !== undefined ? { purpose: o.purpose } : {}), ...(o.fields !== undefined ? { fields: o.fields } : {}), ...(o.note !== undefined ? { note: o.note } : {}) });
     await this.#detail(r, q);
@@ -676,6 +687,7 @@ export class Reports {
     const m = await this.#engine.markedShot(r.tabId, target, note);
     check();
     s.notes.push(note);
+    r.unsaved = true;
     (s.marks ??= []).push({ note, element: m.element, box: m.box, framed: m.framed, at: m.at, plain: Buffer.from(m.data, 'base64'), ...(m.marked ? { marked: Buffer.from(m.marked, 'base64') } : {}) });
     this.#push(r.tabId);
     return { noted: `step ${s.n}`, pointsAt: m.element, ...(m.marked ? {} : { warning: 'The box could not be drawn on the picture (the extension may be older than this server); the report shows the picture without it.' }) };
@@ -718,6 +730,17 @@ export class Reports {
     const r = this.#need(tabId);
     if (dir && !isAbsolute(dir)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `dir must be an absolute path: ${dir}`);
     if (dir) checkHostPath(dir, 'write');
+    const before = r.unsaved;
+    r.unsaved = false; // a change while the files are written sets it again
+    try {
+      return await this.#write(r, tabId, dir);
+    } catch (e) {
+      r.unsaved ||= before;
+      throw e;
+    }
+  }
+
+  async #write(r: Report, tabId: number, dir?: string) {
     const open = r.steps.at(-1);
     if (open) await this.#close(r, open);
     for (const id of keyRequests(r)) {

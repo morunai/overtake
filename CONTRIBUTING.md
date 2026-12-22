@@ -24,6 +24,7 @@ regressions elsewhere, and CI runs it on every pull request.
    | Space restore after a restart | `restore-spaces.test.ts` |
    | Broker, protocol, native host | `tests/unit/broker.test.ts`, then any end-to-end file above |
    | Auto-update, install layout, release build | `tests/unit/updater.test.ts`, `update-verify.test.ts`, `update-reload.test.ts`, `tar.test.ts`, `install-release.test.ts`, `install.test.ts`, `broker-bundle.test.ts`, `build.test.ts`, `update-lock.test.ts`, `prepare.test.ts`, `release-workflow.test.ts`, then `restore-spaces.test.ts`, `release-smoke.test.ts` |
+   | MCP launcher, what a session does after an update | `tests/unit/launcher.test.ts`, `launcher-release.test.ts`, then `launcher.test.ts` |
    | GNOME focus guard | `tests/unit/focus-guard.test.ts`; `focus-guard.test.ts` needs a GNOME Wayland session |
 
 3. A new test must fail without your change: revert the fix once, run the test, and put it
@@ -79,6 +80,12 @@ Running the full suite locally (`npm run test:e2e`) takes a few minutes and is r
   state machine. If a test fails because of one of these, fix the cause, not the policy.
 - Tests are not skipped, deleted or loosened to get green. A test that cannot run on a platform
   is skipped there with a reason.
+- A release that gives agents sensitive abilities the person has not approved raises
+  `MIN_SESSION_VERSION` in `shared/version.ts` to its own version, so running sessions do not get
+  them without a new session (docs/auto-update.md, "MCP server").
+- The MCP launcher (`mcp/launcher.ts`) stays small and free of dependencies, never repeats a message
+  it sent on, and leaves the old server in place when anything is unclear. The MCP server does not
+  connect to the broker before its first tool call.
 - macOS behaviour does not change unless that is the point of the change.
 
 ## Commits and pull requests

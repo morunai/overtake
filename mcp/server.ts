@@ -47,17 +47,22 @@ Rules:
 
 const client = new BrokerClient();
 const engine = new Engine(client);
+/** Tool calls and panel buttons this server is working on (see overtake/idle below). */
+let running = 0;
 const reports = new Reports(engine, () => client.agentName);
 const recorder = new Recorder(engine, reports, () => client.agentName);
 // Buttons in the side panel that this server carries out for the human.
 engine.subscribe((e) => {
   if (e.type !== 'panel') return;
-  if (e.action === 'save-report' && reports.active(e.tabId)) void reports.export(e.tabId).catch(() => {});
+  const work = (p: Promise<unknown>) => {
+    running++;
+    void p.catch(() => {}).finally(() => running--);
+  };
+  if (e.action === 'save-report' && reports.active(e.tabId)) work(reports.export(e.tabId));
   if (e.action === 'stop-recording' && recorder.active(e.tabId)) {
-    void recorder.stop(e.tabId, 'the user')
+    work(recorder.stop(e.tabId, 'the user')
       .then((r) => recorder.export(r.recording))
-      .then((x) => engine.panelData(e.tabId, { recording: { file: x.file } }))
-      .catch(() => {});
+      .then((x) => engine.panelData(e.tabId, { recording: { file: x.file } })));
   }
 });
 const server = new McpServer({ name: 'overtake', version: OVERTAKE_VERSION }, { instructions: INSTRUCTIONS });
@@ -96,14 +101,17 @@ function wrap<A>(fn: (args: A) => Promise<ToolResult | unknown>) {
   };
 }
 
-const noticeOnce = updateNotice(OVERTAKE_VERSION);
+// Behind the launcher the session moves to a new version by itself, and the launcher says so when
+// it cannot (mcp/launcher.ts).
+const noticeOnce = process.env.OVERTAKE_LAUNCHER ? () => null : updateNotice(OVERTAKE_VERSION);
 
 // Time every tool call by name, and keep its result to a size the client can read.
 const register = server.registerTool.bind(server);
 (server as unknown as { registerTool: typeof register }).registerTool = ((name: string, config: never, cb: (a: unknown) => Promise<ToolResult>) => {
   const timed = async (a: unknown) => {
     const t0 = Date.now();
-    const r = capResult(await cb(a));
+    running++;
+    const r = capResult(await cb(a).finally(() => running--));
     logCall(name, Date.now() - t0, r.isError ? (r.content[0] as { text: string }).text.split(':')[0] : 'ok');
     // After an update the broker is newer than this process: say so once. Tools keep working.
     const notice = noticeOnce(client.brokerVersion);
@@ -618,6 +626,26 @@ server.registerTool('browser_cdp', {
 
 server.registerTool('browser_capabilities', { description: 'Probe which CDP domains work on this tab through the extension-owned debugger, and whether the browser-level input gate is available.', inputSchema: { tabId } },
   wrap(async ({ tabId }: { tabId: number }) => client.request('capabilities', { tabId }, 60_000)));
+
+// The launcher asks this before it ends this server for a newer one: does the agent hold a Space,
+// or is anything going on that only this process has? Anything unclear is a reason.
+server.server.setRequestHandler(z.object({ method: z.literal('overtake/idle') }), async () => {
+  const reason = (): string | null =>
+    running ? 'a call or script is still running'
+      : recorder.running ? 'a recording is running (browser_record stop ends it)'
+        : reports.unsaved ? 'a report is not exported yet (browser_report export)' : null;
+  let why = reason();
+  if (!why) {
+    why = await engine.holdsSpace(4000).then(
+      (space) => (space === 'held' ? 'this agent holds a Space (spaces_close or space_release ends that)'
+        : space === 'kept' ? 'a Space this agent held before the browser connection was lost is still kept for it (space_claim it, then spaces_close or space_release ends that)' : null),
+      // Refused for its protocol, this agent has no Space and gets none; other errors say nothing.
+      () => (client.protocolRefused ? null : 'the browser did not say whether this agent holds a Space'),
+    );
+  }
+  why ??= reason();
+  return { idle: !why, ...(why ? { reason: why } : {}) };
+});
 
 // While this server runs, its release folder is kept (browser_run and recording export load
 // files from it). No-op when it runs from the checkout.

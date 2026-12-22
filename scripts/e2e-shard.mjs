@@ -33,6 +33,7 @@ export const WEIGHTS = {
   'input-blocked.test.ts': 31,
   'input-deadline.test.ts': 39,
   'isolation.test.ts': 10,
+  'launcher.test.ts': 15,
   'local-files.test.ts': 17,
   'navigate-input.test.ts': 16,
   'overview-theme.test.ts': 16,

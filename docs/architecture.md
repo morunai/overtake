@@ -5,7 +5,8 @@ the authority: it validates Space, ownership and control state before any agent 
 reaches a tab. The **MCP server (Node)** is the engine that turns tool calls into CDP commands.
 
 ```
-Claude Code session ──stdio MCP──▶ mcp/server.ts + engine.ts           (one per agent; stable agentKey)
+Claude Code session ──stdio MCP──▶ mcp/server.ts + engine.ts           (one per agent; stable agentKey;
+                                                                        an installed release puts mcp/launcher.ts in between)
 Claude Code session ──stdio MCP──▶ mcp/server.ts + engine.ts
                                         │  unix socket ~/.overtake/run/broker.sock (0600, dir 0700)
                                         │  first message must carry the 256-bit token (~/.overtake/token, 0600)
@@ -444,6 +445,8 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   Spaces become dormant: no window opens on launch. A dormant Space is listed under Saved
   Spaces in the overview (name and tab count only) and reopens in a new dedicated window when
   its original session reconnects with a matching proof, or when the human restores it.
+  `spaces.list` names the ids still kept for the calling session, open, saved or just
+  being reopened (`reclaimable`), to that session only.
   Reopening keeps tab order, active tab, name, `openedBy` and `managed`; a page Chrome refuses
   to open becomes a blank tab. Dormant Spaces expire after 7 days or when forgotten. No URL
   matching or adoption of existing human tabs occurs, so Chrome's own session restore can
