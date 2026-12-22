@@ -273,10 +273,10 @@ them, so two more rules keep it from changing the agent's click:
   for a person. Text that began where no text field had the focus (a canvas, a grid) follows the
   focus as the page moves it, but not into a password field, and not into another document: when
   the focus goes into or out of a frame, the rest is not typed. Chrome puts a text that comes at once
-  where the caret is, which stays in its field when a canvas or nothing takes the focus: such a caret
-  is taken away before the text goes out, so the text lands nowhere, as keys would. When the page
-  moves the focus in its own `beforeinput` handler, Chrome puts a text that comes at once in the newly focused field, and
-  nothing can stop it there: an `input` event of another field than the text belongs in ends the
+  where the caret is, which stays in its field when a canvas, a dialog around the field or nothing
+  takes the focus: such a caret is taken away before the text goes out, so the text lands nowhere, as
+  keys would. When the page moves the focus in its own `beforeinput` handler, Chrome puts a text that
+  comes at once in the newly focused field, and nothing can stop it there: an `input` event of another field than the text belongs in ends the
   burst with `INPUT_INTERRUPTED`, and the value is not returned.
 * With the revocation of its permit, each typing step says what it led to: an `input` event
   (landed), a key or text the page cancelled (handled), a `beforeinput` with no `input` (refused:

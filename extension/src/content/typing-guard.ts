@@ -143,12 +143,18 @@ function selectAll(e: Element) {
 }
 
 /** Chrome puts a text that comes at once where the caret is, and a click on a canvas moves the focus
- *  but leaves the caret in the field that had it, a password field too. Takes such a caret away. */
+ *  but leaves the caret in the field that had it, a password field too. Takes such a caret away, also
+ *  when the focus is on something around the field (a dialog): keys do not go into the field then. */
 function dropCaretOutside(e: Element) {
   const s = getSelection();
   const at = s?.anchorNode;
-  if (!s || !at || (e !== document.body && e.contains(at))) return;
+  if (!s || !at) return;
   const holder = at instanceof Element ? at : at.parentElement;
+  // A caret inside a field or a shadow root shows as one right before that element.
+  const next = at.childNodes[s.anchorOffset];
+  const inField = (!!holder && editable(holder))
+    || (next instanceof Element && (isField(next) || (next instanceof HTMLElement && !!chrome.dom.openOrClosedShadowRoot(next))));
+  if (e !== document.body && e.contains(at) && !inField) return;
   if (s.isCollapsed || (holder && editable(holder))) s.removeAllRanges();
 }
 

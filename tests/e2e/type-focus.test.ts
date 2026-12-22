@@ -608,15 +608,17 @@ test('keys for a canvas do not follow the focus into a frame, but do within thei
 });
 
 test('text for a canvas does not go into the field that had the caret before', async () => {
-  const grid = `<canvas id="grid" tabindex="0"></canvas>${FORM}<div id="ed" contenteditable>old</div><div id="host"></div>`;
+  const grid = `<div id="dlg" tabindex="-1"><canvas id="grid" tabindex="0"></canvas>${FORM}<div id="ed" contenteditable>old</div><div id="host"></div></div>`;
   const values = { user: 'old', pass: 'old', ed: 'old' };
   const fields = {
     user: `user.focus()`, pass: `pass.focus()`, 'pass, selected': `pass.select()`, ed: `ed.focus()`, 'ed, selected': `ed.focus(); getSelection().selectAllChildren(ed)`,
     'a closed shadow root': `inner.focus()`, 'a closed shadow root, selected': `inner.select()`,
   };
   for (const [name, focus] of Object.entries(fields)) {
-    // With the canvas as the target, and with no target after the page dropped the focus.
-    for (const [target, then] of [['#grid', ''], [undefined, 'document.activeElement.blur()']]) {
+    // With the canvas as the target, and with no target after the page dropped the focus or gave it
+    // to what is around the field.
+    const around = [[undefined, 'dlg.focus()'], [undefined, 'document.documentElement.tabIndex = -1; document.documentElement.focus()']];
+    for (const [target, then] of [['#grid', ''], [undefined, 'document.activeElement.blur()'], ...around]) {
       const page = await open(grid, `user.value = pass.value = 'old';
         const root = host.attachShadow({ mode: 'closed' }); root.innerHTML = '<input type="password" value="old">'; window.inner = root.firstChild; ${focus}; ${then}`);
       const r = await type(target, 'secret');
