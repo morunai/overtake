@@ -138,7 +138,7 @@ jobs:
   e2e:
     name: E2E ${{ matrix.label }}${{ matrix.shards && format(' ({0}/{1})', matrix.shard, matrix.shards) || '' }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.shards && 20 || 30 }}
+    timeout-minutes: ${{ matrix.shards && 25 || 40 }}
     env:
       E2E_BROWSER: ${{ matrix.browser || 'chrome' }}
       E2E_SHARD: ${{ matrix.shard || 1 }}
@@ -333,7 +333,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.shards && 20 || 30 }}
+    timeout-minutes: ${{ matrix.shards && 25 || 40 }}
     env:
       E2E_BROWSER: ${{ matrix.browser || 'chrome' }}
       E2E_SHARD: ${{ matrix.shard || 1 }}
@@ -342,12 +342,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: 'Linux x86_64: headful on Xvfb', runner: ubuntu-latest, pass: xvfb }
-          - { label: 'Linux arm64: headless', runner: ubuntu-24.04-arm, pass: headless }
-          - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb }
-          - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox }
-          - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland }
-          - { label: 'Brave Linux x86_64: headful on Xvfb + openbox', runner: ubuntu-latest, pass: openbox, browser: brave }
+          - { label: 'Linux x86_64: headful on Xvfb', runner: ubuntu-latest, pass: xvfb, shard: 1, shards: 2 }
+          - { label: 'Linux x86_64: headful on Xvfb', runner: ubuntu-latest, pass: xvfb, shard: 2, shards: 2 }
+          - { label: 'Linux arm64: headless', runner: ubuntu-24.04-arm, pass: headless, shard: 1, shards: 2 }
+          - { label: 'Linux arm64: headless', runner: ubuntu-24.04-arm, pass: headless, shard: 2, shards: 2 }
+          - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb, shard: 1, shards: 2 }
+          - { label: 'Linux arm64: headful on Xvfb', runner: ubuntu-24.04-arm, pass: xvfb, shard: 2, shards: 2 }
+          - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox, shard: 1, shards: 2 }
+          - { label: 'Linux arm64: headful on Xvfb + openbox', runner: ubuntu-24.04-arm, pass: openbox, shard: 2, shards: 2 }
+          - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland, shard: 1, shards: 2 }
+          - { label: 'Linux arm64: headful on Wayland (GNOME mutter)', runner: ubuntu-24.04-arm, pass: wayland, shard: 2, shards: 2 }
+          - { label: 'Brave Linux x86_64: headful on Xvfb + openbox', runner: ubuntu-latest, pass: openbox, browser: brave, shard: 1, shards: 2 }
+          - { label: 'Brave Linux x86_64: headful on Xvfb + openbox', runner: ubuntu-latest, pass: openbox, browser: brave, shard: 2, shards: 2 }
     steps: *e2e-steps
 
   # Brave on macOS: the nightly schedule, manual runs and pull requests with the label full-ci
@@ -357,7 +363,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.brave_macos == 'true'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.shards && 20 || 30 }}
+    timeout-minutes: ${{ matrix.shards && 25 || 40 }}
     env:
       E2E_BROWSER: ${{ matrix.browser || 'chrome' }}
       E2E_SHARD: ${{ matrix.shard || 1 }}

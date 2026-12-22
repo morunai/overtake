@@ -1669,7 +1669,7 @@ chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url, timeSt
     // Paused, the page is still the agent's: what its last input set off counts too.
     if (!humanHasPage(s)) agentNavigations.add(tabId);
     // It began before the human got the page, or in the same moment: only the event is late.
-    else if (humanTookPage(s) && timeStamp < (s.handedOverAt ?? 0) + SAME_MOMENT_MS) stopNavigation(tabId);
+    else if (humanTookPage(s) && timeStamp < (s.handedOverAt ?? 0) + 3 * SAME_MOMENT_MS) stopNavigation(tabId);
   }
   if (!isLocalUrl(url) || !spaceOfTab(tabId)) return;
   localPending.set(tabId, (localPending.get(tabId) ?? new Set()).add(frameId));
@@ -2032,7 +2032,8 @@ const agentNavigations = new Set<number>();
 /** Each command in flight that leaves the page, with its tab: Chrome reports the navigation only once the
  *  page's beforeunload handler has answered, which a busy page does late. */
 const leavingNow = new Map<symbol, number>();
-/** A navigation this soon after the hand-over is still of what the agent did right before it. */
+/** A navigation this soon after the hand-over is still of what the agent did right before it (three
+ *  times this on a slow machine, which no person's own navigation is as fast as). */
 const SAME_MOMENT_MS = 100;
 
 /** The human took the page from the agent, as against getting it by a hand-off or a disconnect. */
@@ -2042,6 +2043,8 @@ function humanTookPage(s: Space) {
 
 function stopNavigation(tabId: number) {
   if (dbg.isAttached(tabId)) void dbg.sendOwn(tabId, 'Page.stopLoading').catch(() => {});
+  // Stop took the session away: the page itself can still stop what its own script began.
+  else void chrome.scripting.executeScript({ target: { tabId }, injectImmediately: true, func: () => window.stop() }).catch(() => {});
 }
 
 /** The human has the page. Sent at once, whatever a burst, a detach or a lift still waits for:

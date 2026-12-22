@@ -51,6 +51,8 @@ async function open(owner: 'raw' | 'mcp' = 'raw') {
   await h.browser.send('Page.enable', {}, page);
   await h.browser.send('Page.addScriptToEvaluateOnNewDocument', { source: RECORD }, page);
   await h.eval(page, `${RECORD}; ${BUTTON}`);
+  // Chrome drops input for a page that has not painted yet.
+  await h.eval(page, `new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(1))); setTimeout(r, 2000, 0); })`);
   return { raw, spaceId: made.spaceId, tabId, page, cdp: <T = any>(method: string, params: object = {}) => raw.request<T>('cdp', { tabId, method, params }) };
 }
 /** Adds a cross-site iframe to the page, over its button with `over`: the harness's session on it. */
@@ -229,7 +231,12 @@ for (const [name, pressed, busy] of [
     if (busy) await h.eval(frame, `setTimeout(() => { const end = Date.now() + 2500; while (Date.now() < end); })`);
     await h.humanAction(ext, 'takeover', spaceId);
     const mouse = (type: string) => h.browser.send('Input.dispatchMouseEvent', { type, ...AT, button: 'left', clickCount: 1 }, page);
-    if (pressed) await mouse('mousePressed');
+    if (pressed) {
+      // Until the page hears that it is the person's, it takes a press for the agent's: some
+      // milliseconds, less than a hand needs.
+      await until('the shield to go', async () => !await h.overlayElement(page, (n) => (n.attributes || []).some((a: string, i: number, all: string[]) => a === 'class' && all[i + 1]?.startsWith('wrap on agent'))));
+      await mouse('mousePressed');
+    }
     await h.eval(sw, 'answerPress(); globalThis.answerPress = undefined');
     assert.equal(code((await click).error), 'USER_IN_CONTROL');
     assert.equal(await seen(page, 'pointerup'), pressed ? 0 : 1);
@@ -265,14 +272,19 @@ for (const action of ['takeover', 'stop']) for (const method of ['Page.navigate'
     const params = { 'Page.navigate': { url: `${SITE}/?replaced` }, 'Page.reload': {}, 'Page.navigateToHistoryEntry': { entryId: entries[currentIndex - 1]?.id } }[method]!;
     await hook(tabId);
     // Chrome asks the page's handler first, and the page answers only once it is free.
-    await h.eval(page, `window.same = true; addEventListener('beforeunload', () => {}); setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end); }, 50); void 0`);
-    await sleep(100);
+    let busy = false;
+    const heard = (m: any) => { if (m.method === 'Runtime.consoleAPICalled' && m.sessionId === page && m.params.args[0]?.value === 'busy') busy = true; };
+    h.browser.listeners.add(heard);
+    await h.browser.send('Runtime.enable', {}, page);
+    await h.eval(page, `window.same = true; addEventListener('beforeunload', () => {}); setTimeout(() => { console.log('busy'); const end = Date.now() + 2500; while (Date.now() < end); }, 50); void 0`);
+    await until('the page to be busy', async () => busy);
+    h.browser.listeners.delete(heard);
     const going = outcome(cdp(method, params));
     await until('the navigation', () => h.eval(sw, `sent.includes('${method}')`));
     await sleep(200);
     await h.humanAction(ext, action, spaceId);
     if (method === 'Page.navigate') assert.ok((await going).error, 'the agent is not told that it went there');
-    await sleep(2500);
+    await sleep(3500);
     assert.equal(await h.eval(page, 'window.same'), true, 'the page stays');
   });
 }
@@ -330,6 +342,17 @@ for (const action of ['takeover', 'stop']) test(`a navigation that begins in the
   // Sent with what gives the page to the person, so the worker hears of it only afterwards.
   await hook(tabId, `if (method === 'Page.setInterceptFileChooserDialog') void send.call(chrome.debugger, target, 'Runtime.evaluate', { expression: "location.assign('/api/data?delay=1500')" }); return go();`);
   await h.humanAction(ext, action, spaceId);
+  await sleep(2500);
+  assert.match(await h.eval(page, 'location.href'), /hand-over-/);
+});
+
+test('a navigation that begins in the same moment is stopped too when Stop has already ended the session', async () => {
+  const { spaceId, tabId, page, cdp } = await open();
+  await cdp('Runtime.evaluate', { expression: '1' });
+  await hook(tabId, `if (method === 'Page.setInterceptFileChooserDialog') void send.call(chrome.debugger, target, 'Runtime.evaluate', { expression: "setTimeout(() => location.assign('/api/data?delay=1500'), 30)" }); return go();`);
+  // As on a slow machine: the session ends before Chrome tells of the navigation.
+  await h.eval(sw, `globalThis.timer = setTimeout; globalThis.setTimeout = (f, ms, ...a) => timer(f, ms === 100 ? 0 : ms, ...a); void 0`);
+  try { await h.humanAction(ext, 'stop', spaceId); } finally { await h.eval(sw, `globalThis.setTimeout = timer; void 0`); }
   await sleep(2500);
   assert.match(await h.eval(page, 'location.href'), /hand-over-/);
 });
