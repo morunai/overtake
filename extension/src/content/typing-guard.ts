@@ -19,8 +19,6 @@ export interface FieldFacts {
   /** localName and type: a field of the same kind has the same. */
   kind: string;
   password: boolean;
-  /** Tells a replaced copy of a field from another field. */
-  identity: string;
   /** Characters it holds, and the most it takes (0: no limit). */
   length: number;
   max: number;
@@ -32,12 +30,16 @@ export interface FieldFacts {
 export interface Move {
   /** Characters the page got in the field so far. */
   typed: number;
+  /** The clearing key did its work in the field. */
+  cleared: boolean;
   /** The last key was Enter. */
   entered: boolean;
   /** The focus left the field while the page handled the last key or text. */
   handling: boolean;
   /** The field left the page. */
   gone: boolean;
+  /** The page put this one in its place (see TypingGuard.#isCopy). */
+  copy: boolean;
 }
 
 /**
@@ -45,12 +47,15 @@ export interface Move {
  * that on purpose when it reacts to the typing: a one-time code box that is full, a field that
  * hands over while it handles the character, the next line's field after Enter, a field the page
  * replaced by a copy of itself. A focus that moves for any other reason (a timer, a re-render, a
- * dialog) takes no text. Text that did not begin in a password field never goes on in one.
+ * dialog) takes no text. Text never goes on from a password field in another kind of field, where
+ * it could be read, nor the other way.
  */
 export function mayFollow(from: FieldFacts, to: FieldFacts, move: Move): boolean {
-  if (!to.typable || (to.password && !from.password) || !move.typed) return false;
+  if (!to.typable || to.password !== from.password) return false;
+  if (move.copy) return move.typed > 0 || move.cleared;
+  if (!move.typed) return false;
   if (move.entered || move.handling) return true;
-  if (move.gone) return to.identity === from.identity;
+  if (move.gone) return false;
   if (from.max > 0) return from.length >= from.max;
   // Boxes for one character each that do not say so.
   return move.typed === 1 && from.box && to.box && from.length <= 1 && to.length <= 1 && to.kind === from.kind;
@@ -84,12 +89,27 @@ function factsOf(e: Element): FieldFacts {
     typable: isText(e) && !(field && (e.disabled || e.readOnly)),
     kind: `${e.localName} ${field ? e.type : ''}`,
     password: isInput(e) && e.type === 'password',
-    identity: [e.localName, field ? e.type : '', ...['id', 'name', 'aria-label', 'placeholder'].map((a) => e.getAttribute(a) ?? '')].join('\n'),
     length: field ? e.value.length : editableText(e).length,
     // As an attribute: the property ignores it for a number field.
     max: field ? Math.max(0, Number(e.getAttribute('maxlength')) || 0) : 0,
     box: width > 0 && width <= height * 2.5,
   };
+}
+
+const identityOf = (e: Element) => [e.localName, isField(e) ? e.type : '', ...['id', 'name', 'aria-label', 'placeholder'].map((a) => e.getAttribute(a) ?? '')].join('\n');
+
+/** Where a field stands. */
+const placeOf = (e: Element) => ({ parent: e.parentNode, before: e.previousElementSibling, after: e.nextElementSibling });
+
+/** Whether `now` is `was` without one character: what a Backspace with nothing selected leaves. */
+export function oneDeleted(was: string, now: string): boolean {
+  let start = 0;
+  while (start < now.length && was[start] === now[start]) start++;
+  if (/[\ud800-\udbff]/.test(was[start - 1] ?? '')) start--; // not inside a surrogate pair
+  const cut = was.length - now.length;
+  if (cut <= 0) return false;
+  // Of the places where the cut can be, the last: the same letter twice makes no difference.
+  return was.slice(start + cut) === now.slice(start) && [...new Intl.Segmenter().segment(was.slice(start, start + cut))].length === 1;
 }
 
 /** Selects everything in a field, unless it is selected already. */
@@ -113,7 +133,8 @@ interface Seen {
   before?: Event;
   legacy?: Event;
   landed: boolean;
-  /** The clearing key: the field, and what it held when the key came. */
+  /** The clearing key: the field, what it held when the key came, and whether it was empty then or
+   *  once the key was done, before the page's own input handlers ran. */
   clearing?: { field: Element; was: string; empty: boolean };
 }
 
@@ -125,7 +146,11 @@ export class TypingGuard {
    *  outside a text field (a spreadsheet's grid, a canvas), where the page places the keys. */
   #receiver: Element | null = null;
   #bound = false;
-  #move: Omit<Move, 'gone'> = { typed: 0, entered: false, handling: false };
+  #move: Omit<Move, 'gone' | 'copy'> = { typed: 0, cleared: false, entered: false, handling: false };
+  /** Where the receiver stood when the last step was made ready, and the fields around it then. */
+  #place: ReturnType<typeof placeOf> | undefined;
+  #root: Node | undefined;
+  #known = new WeakSet<Element>();
   #took = new WeakSet<Element>();
   #fields = 0;
   #busy = false;
@@ -147,12 +172,34 @@ export class TypingGuard {
   #bind(e: Element | null) {
     this.#unwatch?.();
     this.#receiver = e;
-    this.#move = { typed: 0, entered: false, handling: false };
+    this.#move = { typed: 0, cleared: false, entered: false, handling: false };
+    this.#survey();
     if (!e) return;
     // On the element itself: a move inside one shadow root does not reach window.
     const left = () => { if (this.#busy) this.#move.handling = true; };
     e.addEventListener('focusout', left, true);
     this.#unwatch = () => e.removeEventListener('focusout', left, true);
+  }
+
+  /** Notes what is around the receiver, to tell a copy the page puts in its place later. */
+  #survey() {
+    const e = this.#receiver;
+    if (!e?.isConnected) return;
+    this.#place = placeOf(e);
+    this.#root = e.getRootNode();
+    this.#known = new WeakSet((this.#root as Document | ShadowRoot).querySelectorAll('input, textarea, [contenteditable]'));
+  }
+
+  /** Whether `now` is what the page drew in place of the receiver, which left the page. Looking the
+   *  same is not enough (rows of fields without a name all do): it must be new, and hold the text of
+   *  the old one or stand where that stood. One that lost the text is another field. */
+  #isCopy(from: Element, now: Element): boolean {
+    if (from.isConnected || this.#known.has(now) || now.getRootNode() !== this.#root || identityOf(from) !== identityOf(now)) return false;
+    const held = contentOf(from);
+    const holds = contentOf(now);
+    if (held !== '' && holds === held) return true;
+    const [was, is] = [this.#place, placeOf(now)];
+    return (held === '' || holds !== '') && was?.parent === is.parent && was?.before === is.before && was?.after === is.after;
   }
 
   /** Whether the step may go to what has the focus now; the text then belongs there. */
@@ -168,15 +215,16 @@ export class TypingGuard {
     // An element that left the page still tells what it was.
     const facts = factsOf(from);
     const to = factsOf(now);
+    const copy = this.#isCopy(from, now);
     if (!this.#bound) {
       if (to.password && !facts.password) return false;
     } else {
       if (step.kind === 'clear') return false;
       const submits = step.kind === 'submit' && this.#move.typed > 0 && isField(from) && !!from.form
         && (now instanceof HTMLButtonElement || isInput(now)) && now.form === from.form && (now.type === 'submit' || now.type === 'image');
-      if (!submits && !mayFollow(facts, to, { ...this.#move, gone: !from.isConnected })) return false;
+      if (!submits && !mayFollow(facts, to, { ...this.#move, gone: !from.isConnected, copy })) return false;
       // A copy the page put in the field's place is no other field.
-      if (!from.isConnected && to.identity === facts.identity && this.#took.has(from)) this.#took.add(now);
+      if (copy && this.#took.has(from)) this.#took.add(now);
     }
     this.#bind(now);
     return true;
@@ -195,6 +243,7 @@ export class TypingGuard {
       this.#bind(now);
       this.#bound = step.bound === undefined && !!now && isText(now);
     } else if (this.#burst !== burst || !this.#admits(step)) return false;
+    this.#survey();
     this.#seen = { step, strayed: false, landed: false };
     return true;
   }
@@ -210,33 +259,37 @@ export class TypingGuard {
     if (!seen) return true;
     if (e.type === 'textInput') seen.legacy = e;
     if (e.type !== 'keydown' && e.type !== 'beforeinput') return true;
-    if (!this.#admits(seen.step)) {
+    // The page got the Enter already, and what is left of it puts no text in a field that text may
+    // not follow to (a password field, a button): it submits the form, as it does for a person.
+    const entering = e.type === 'beforeinput' && (seen.key as KeyboardEvent | undefined)?.key === 'Enter';
+    if (!this.#admits(seen.step) && !entering) {
       seen.strayed = true;
       return false;
     }
     if (!this.#busy) {
-      // The page handles the event in this same task.
+      // The page handles the event in this same task. The window ends with a task that goes before
+      // the page's timers, also those that were due already: their focus moves are no reaction to
+      // the typing. What the page itself put ahead of it (a user-blocking task, a frame callback
+      // that runs first) cannot be told from one.
       this.#busy = true;
-      setTimeout(() => { this.#busy = false; });
+      void scheduler.postTask(() => { this.#busy = false; }, { priority: 'user-blocking' });
     }
-    if (e.type === 'beforeinput') {
-      seen.before = e;
-      return true;
-    }
-    seen.key = e;
-    const field = this.#receiver!;
+    if (e.type === 'beforeinput') seen.before = e;
+    else seen.key = e;
     if (seen.step.kind === 'clear') {
-      // A handler of the page may have dropped the selection the engine made. Made again here, in
-      // the agent's own admitted key, so no input of a person can come between it and the delete.
+      // A handler of the page may have dropped the selection the engine made: one for the selection,
+      // or for this very key, so it is looked at with the key and again with the delete. Made again
+      // here, in the agent's own admitted key, so no input of a person can come in between.
+      const field = this.#receiver!;
       if (this.#bound) selectAll(field);
       seen.clearing = { field, was: contentOf(field), empty: isEmpty(field) };
-    } else this.#count((e as KeyboardEvent).key === 'Enter');
+    } else if (e.type === 'keydown') this.#count((e as KeyboardEvent).key === 'Enter');
     return true;
   }
 
   /** The page got a character (or a whole text) in the field. */
   #count(entered: boolean) {
-    this.#move = { typed: this.#move.typed + 1, entered, handling: false };
+    this.#move = { ...this.#move, typed: this.#move.typed + 1, entered, handling: false };
     const field = this.#receiver!;
     if (this.#seen?.step.kind === 'text' && isText(field) && !this.#took.has(field)) {
       this.#took.add(field);
@@ -249,16 +302,21 @@ export class TypingGuard {
     const seen = this.#seen;
     if (!seen) return;
     seen.landed = true;
+    // Looked at now: the page may put something back at once (a mask, a "0"), or draw the field anew.
+    if (seen.clearing && isEmpty(seen.clearing.field)) seen.clearing.empty = true;
     if (!seen.key) this.#count(false);
   }
 
-  /** Whether the clearing key did its work. `was` was all selected when the key came. */
+  /** Whether the clearing key did its work: the field was empty after it, or the page handled the
+   *  key itself and left something else there (a mask). One character less is no clear: that is what
+   *  the key does when the page dropped the selection at the last moment. */
   cleared(): boolean {
     const c = this.#seen?.clearing;
     if (!c) return false;
-    if (c.empty || (c.field.isConnected && isEmpty(c.field))) return true;
-    // The page may put something back at once (a mask, a "0"), or handle the key itself.
-    return this.#seen!.landed || (c.field.isConnected && contentOf(c.field) !== c.was);
+    const now = contentOf(c.field);
+    const done = c.empty || (c.field.isConnected && (isEmpty(c.field) || (now !== c.was && !oneDeleted(c.was, now))));
+    if (done && c.field === this.#receiver) this.#move.cleared = true;
+    return done;
   }
 
   /** What the last step led to, asked once it was dispatched and answered. */

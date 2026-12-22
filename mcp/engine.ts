@@ -3261,7 +3261,8 @@ export class Engine {
       acted(opts.text, !!opts.submit);
       // The element that took the text, when it is not the target itself (a field inside it, the
       // field a label is for, or wherever a custom control put the focus).
-      const note = typed && typingNote(typed, opts.text, value);
+      const readable = !opts.submit && (typed?.fields ?? 0) <= 1 && typeof value === 'string' && !/^\(password, \d+ chars\)$|…\(\+\d+ chars\)$/.test(value);
+      const note = typed && typingNote(typed, opts.text, value, readable);
       return {
         typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value,
         ...(typed && typed.fields > 1 ? { acrossFields: typed.fields } : {}), ...(note ? { note } : {}), ...receipt,

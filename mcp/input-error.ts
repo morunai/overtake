@@ -66,11 +66,15 @@ export function typingFailure(problem: TypingProblem, typed: TypedSoFar, c: Typi
     return touched ? fail('INPUT_INTERRUPTED', `${start}${what}${gone > 1 ? ` after ${progress(typed, c.chars)}` : ''}. Check the page before you retry.`)
       : fail('ELEMENT_NOT_ACTIONABLE', `${start}${what}. Nothing was typed.`);
   }
-  // The text is in, and only Enter is missing.
+  // All of the text went out, and only Enter is missing.
   if (c.chars > 0 && gone >= c.chars) {
+    const text = typed.landed >= c.chars ? 'the text was typed'
+      : c.slowly ? progress(typed, c.chars)
+      : typed.unknown ? 'the text was sent, but whether it went in is not known'
+      : typed.refused ? 'the field took none of the text' : 'the page got the text, but no text input followed';
     return fail('INPUT_INTERRUPTED', problem === 'enter'
-      ? `the text was typed, but the page did not get the Enter after it (${c.now}): Chrome may show a list of suggestions. Check the page before you go on.`
-      : `the text was typed, but then ${c.now}, so Enter was not pressed. Check the page before you go on.`);
+      ? `${text}, but the page did not get the Enter after it (${c.now}): Chrome may show a list of suggestions. Check the page before you go on.`
+      : `${text}, but then ${c.now}, so Enter was not pressed. Check the page before you go on.`);
   }
   if (problem === 'enter') return fail('INPUT_INTERRUPTED', `${start}the page did not get Enter (${c.now}): Chrome may show a list of suggestions. Check the page before you retry.`);
   if (gone > 0) return fail('INPUT_INTERRUPTED', `${progress(typed, c.chars)}, then the page moved the focus (${c.now}), so the rest was not typed. Check the page before you retry.`);
@@ -87,8 +91,13 @@ function progress(typed: TypedSoFar, chars: number): string {
   ].filter(Boolean).join(', ');
 }
 
-/** What a finished browser_type cannot vouch for. Nothing when the field shows the text. */
-export function typingNote(typed: TypedSoFar, text: string, value: unknown): string | undefined {
+/** Letters and digits only: a field may format the text (spaces, dashes, upper case). */
+const bare = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+/** What a finished browser_type cannot vouch for. Nothing when the field shows the text.
+ *  `readable`: `value` is all that the field with the text holds, as far as the engine knows: not
+ *  cut, not a password, not read after Enter, and not the last of several fields. */
+export function typingNote(typed: TypedSoFar, text: string, value: unknown, readable = false): string | undefined {
   if (typeof value === 'string' && text && value.includes(text)) return undefined;
   const total = typed.landed + typed.handled + typed.refused + typed.unknown;
   const of = (n: number) => (total === 1 ? 'the text' : `${n} of ${count(total)}`);
@@ -97,5 +106,8 @@ export function typingNote(typed: TypedSoFar, text: string, value: unknown): str
     typed.handled ? `The page got ${of(typed.handled)}, but no text input followed (the page handled the input itself, or no text field had the focus): check the page.` : '',
     typed.unknown ? `Whether ${of(typed.unknown)} went in is not known (the page did not answer, or cannot tell): check the page.` : '',
   ].filter(Boolean);
+  if (!notes.length && readable && typeof value === 'string' && typed.landed && text.trim() && !(bare(text) && bare(value).includes(bare(text)))) {
+    notes.push('The text went in, but the field that has the focus now does not show the text as it was typed (see value): the page may have changed it, cut it, moved the focus, or keep the text elsewhere.');
+  }
   return notes.length ? notes.join(' ') : undefined;
 }

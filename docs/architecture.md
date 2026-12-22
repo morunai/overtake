@@ -243,8 +243,15 @@ them, so two more rules keep it from changing the agent's click:
   in, and the burst stops. The text goes on in another field only where the page reacts to the
   typing: the field is full (`maxlength`, or a box for one character), the page moved the focus
   while it handled the character, the last key was Enter, or the page replaced the field by a copy
-  of itself. It never goes on into a password field from another kind of field. Enter after the
-  text (`submit`) goes to the field that has the text, or to the submit button of its form. Text
+  of itself. A copy is a new element that looks the same and holds the old one's text, or stands
+  exactly where that stood with some text of its own if the old one had any; an existing field that
+  only looks the same is another field. Text never goes on between a password field and another
+  kind of field, in either direction. "While it handled the character" ends with a task that Chrome
+  runs before the page's timers, so a timer that was already due on a busy page takes no text; a
+  user-blocking task or a frame callback of the page that runs even before it cannot be told from
+  the handling. Enter after the text (`submit`) goes to the field that has the text, or to the
+  submit button of its form. Once the page got that key, the rest of it is not turned away, wherever
+  the page's handler put the focus: it submits the form as it does for a person. Text
   that began where no text field had the focus (a canvas, a grid) follows the focus as the page
   moves it, but not into a password field.
 * With the revocation of its permit, each typing step says what it led to: an `input` event
@@ -257,9 +264,10 @@ them, so two more rules keep it from changing the agent's click:
   handlers with the next frame it draws, not at once, so before the Backspace the worker waits for
   a frame, at most a second, with the control check between its questions. The wait is not in the
   page: a take-over ends it. If a handler dropped the selection, the destination document selects the
-  text again inside the agent's own admitted `keydown`, where no input of a person can come
-  between. The text and Enter are sent only once the field is known to be empty, or to have taken the
-  Backspace with everything selected.
+  text again inside the agent's own admitted `keydown`, and once more at the `beforeinput` of the
+  delete, where no input of a person can come between. The text and Enter are sent only once the
+  field was seen empty (at the `input` event, before the page's handlers can put something back), or
+  the page handled the key itself and left something else there. One character less is no clear.
 * Opening Chrome's gate can stall for longer than a permit lives. The step is then made ready
   again, at most three times, with the gate closed in between: nothing had been dispatched.
 

@@ -978,9 +978,10 @@ async function typingProblem(step: InputStep, routing: FrameInput | undefined, r
     if (seen?.bound || step.method === 'Input.insertText') return 'nowhere';
   }
   if (step.typing === 'submit') return undefined;
-  if (outcome === 'landed' || outcome === 'refused' || outcome === 'unknown') tally[outcome]++;
-  // Enter in the text: that the page got it is all there is to know.
-  else if (step.params.key === 'Enter') tally.landed++;
+  // Enter in the text: that the page got it is all there is to know (a field for one line takes
+  // nothing from it).
+  if (step.params.key === 'Enter' && seen?.reached) tally.landed++;
+  else if (outcome === 'landed' || outcome === 'refused' || outcome === 'unknown') tally[outcome]++;
   else tally.handled++;
   if (step.method !== 'Input.insertText') return undefined;
   return outcome === 'refused' ? 'refused' : undefined;
@@ -1208,7 +1209,10 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           // Typing: the page may have moved the focus since the engine checked it. Checked last,
           // so that as little as possible runs between this and the step. The document that gets
           // the step checks once more, as the event comes (content/typing-guard.ts).
-          if (step.focus && !(await focusStillOn(tabId, step.focus))) throw focusMoved();
+          // After a clear, that document knows the field and has judged this step already, a copy
+          // the page drew in place of the field included.
+          const judged = step.typing === 'text' && !!routing && typedBound === true;
+          if (step.focus && !judged && !(await focusStillOn(tabId, step.focus))) throw focusMoved();
           checkControl();
           ledger.stage = 'Chrome to open the input gate';
           await setNativeIgnore(tabId, false);
