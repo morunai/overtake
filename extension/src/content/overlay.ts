@@ -947,6 +947,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     switch (msg.type) {
       case 'overtake:state':
         apply(msg.state);
+        if (msg.paint && isTop) return ackAfterPaint(sendResponse, 300);
         sendResponse('ack');
         return false;
       case 'overtake:pass':

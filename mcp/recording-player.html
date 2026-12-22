@@ -76,7 +76,9 @@ const D = /*__OVERTAKE_DATA__*/null;
   if (render) document.body.classList.add('render');
   const cv = $('cv'), ctx = cv.getContext('2d');
   const W = (D.canvas || D.viewport).w, H = (D.canvas || D.viewport).h;
-  cv.width = W; cv.height = H;
+  const K = D.scale || 1; // canvas pixels per CSS pixel: the frames' own resolution
+  cv.width = Math.round(W * K); cv.height = Math.round(H * K);
+  if (K !== 1) ctx.scale(K, K);
 
   // ---- time: optional idle skipping (same rule as the exporter) ----
   const moments = D.moments || D.frames.map((f) => f.t);

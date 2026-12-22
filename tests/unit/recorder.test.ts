@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { ffmpegArgs, frameSize, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
+import { captureScale, ffmpegArgs, frameSize, moments, playerHtml, timeMap } from '../../mcp/recorder.ts';
 
 test('idle gaps are shortened, and times map both ways', () => {
   const m = timeMap([100, 5100, 5200], 6000, 1000);
@@ -18,6 +18,16 @@ test('idle gaps are shortened, and times map both ways', () => {
   assert.equal(raw.duration, 6000);
   assert.equal(raw.toOut(3000), 3000);
   assert.equal(raw.toIn(4321), 4321);
+});
+
+test('frames are recorded at the pixels of the screen, within a size limit', () => {
+  assert.equal(captureScale({ w: 1280, h: 800 }, 1), 1);
+  assert.equal(captureScale({ w: 1280, h: 800 }, 2), 2);
+  assert.equal(captureScale({ w: 390, h: 844 }, 3), 2, 'at most 2');
+  const big = captureScale({ w: 1920, h: 1080 }, 2);
+  assert.ok(big > 1.3 && big < 1.5, `a large viewport gets less: ${big}`);
+  assert.equal(captureScale({ w: 3840, h: 2160 }, 2), 1, 'never under CSS pixels');
+  assert.equal(captureScale({ w: 1280, h: 800 }, 0.5), 1, 'a zoomed-out page');
 });
 
 test('ffmpeg reads JPEG frames from stdin and writes MP4 or GIF', () => {
@@ -165,6 +175,64 @@ for (const phase of ['evaluate', 'recordState', 'startScreencast'] as const) {
     }
   });
 }
+
+test('a running screencast gets new settings: Chrome refuses a second start without a stop', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { Engine } = await import('../../mcp/engine.ts');
+  const client = new EventEmitter();
+  let active = false;
+  const sizes: number[] = [];
+  Object.assign(client, { request: async (_op: string, args: any) => {
+    if (args.method === 'Page.stopScreencast') active = false;
+    if (args.method === 'Page.startScreencast') {
+      if (active) throw new Error('Screencast is already active');
+      active = true;
+      sizes.push(args.params.maxWidth);
+    }
+    return {};
+  } });
+  const engine = new Engine(client as any);
+  engine.ensureTab = async () => ({}) as any;
+  await engine.startScreencast(1, { format: 'jpeg', maxWidth: 2880 });
+  await engine.startScreencast(1, { format: 'jpeg', maxWidth: 1440 });
+  assert.deepEqual(sizes, [2880, 1440]);
+  await engine.stopScreencast(1);
+  assert.equal(active, false, 'and it is stopped at the end');
+});
+
+test('a screencast restart that is refused keeps the old screencast known, so it is stopped at the end', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { Engine } = await import('../../mcp/engine.ts');
+  for (const refused of ['Page.stopScreencast', 'Page.startScreencast']) {
+    const client = new EventEmitter();
+    let active = false;
+    let refuse = false;
+    const sizes: number[] = [];
+    Object.assign(client, { request: async (_op: string, args: any) => {
+      if (refuse && args.method === refused) throw new Error('USER_IN_CONTROL');
+      if (args.method === 'Page.stopScreencast') active = false;
+      if (args.method === 'Page.startScreencast') {
+        if (active) throw new Error('Screencast is already active');
+        active = true;
+        sizes.push(args.params.maxWidth);
+      }
+      return {};
+    } });
+    const engine = new Engine(client as any);
+    engine.ensureTab = async () => ({}) as any;
+    await engine.startScreencast(1, { format: 'jpeg', maxWidth: 2880 });
+    refuse = true;
+    await assert.rejects(engine.startScreencast(1, { format: 'jpeg', maxWidth: 1440 }), /USER_IN_CONTROL/);
+    refuse = false;
+    await engine.startScreencast(1, { format: 'jpeg', maxWidth: 1440 });
+    assert.deepEqual(sizes, [2880, 1440], `${refused}: a later try works`);
+    refuse = true;
+    await assert.rejects(engine.startScreencast(1, { format: 'jpeg', maxWidth: 720 }), /USER_IN_CONTROL/);
+    refuse = false;
+    await engine.stopScreencast(1);
+    assert.equal(active, false, `${refused}: stopped at the end`);
+  }
+});
 
 test('screencast setup cannot continue after ensureTab spans a browser disconnect', async () => {
   const { EventEmitter } = await import('node:events');

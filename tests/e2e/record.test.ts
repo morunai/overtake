@@ -8,6 +8,7 @@ import { Harness, SITE, type Agent } from './harness.ts';
 import { findExecutable } from '../../mcp/recorder.ts';
 
 const h = new Harness();
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let A: Agent;
 let tabId: number;
 
@@ -70,6 +71,46 @@ test('a live recording and an MP4 export (when ffmpeg is installed)', async (t) 
   assert.ok(mp4.frames > 0);
 });
 
+test('the first frame of a recording does not show the dock and effects', async () => {
+  const first: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    // Each on a newly loaded page. The start reads the viewport size, then hides the effects. This
+    // page is busy for a moment right after that read, so it paints without them late: a recording
+    // that does not wait for that paint starts with them.
+    await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+    await A.call('browser_evaluate', { tabId, expression: `(() => {
+      document.documentElement.style.background = '#fff';
+      const width = innerWidth;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, get() {
+        setTimeout(() => { const until = performance.now() + 200; while (performance.now() < until); }, 0);
+        return width;
+      } });
+      return true;
+    })()` });
+    await sleep(700); // the effects have faded in
+    await A.call('browser_record', { tabId, action: 'start' });
+    await sleep(300); // a stop right away would replace the screencast's frame with a screenshot
+    const { dir } = await A.call('browser_record', { tabId, action: 'stop' });
+    first.push(readFileSync(join(dir, 'frames', '000001.jpg')).toString('base64'));
+  }
+  // The effects tint the edges of the page red; the page itself is white there.
+  const tints: number[] = [];
+  for (const data of first) {
+    const r = await A.call('browser_evaluate', { tabId, expression: `(async () => {
+      const bytes = Uint8Array.from(atob('${data}'), (c) => c.charCodeAt(0));
+      const img = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+      const ctx = new OffscreenCanvas(img.width, 4).getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const px = ctx.getImageData(0, 0, img.width, 4).data;
+      let red = 0;
+      for (let i = 0; i < px.length; i += 4) red += px[i] - (px[i + 1] + px[i + 2]) / 2;
+      return red / (px.length / 4);
+    })()` });
+    tints.push(Math.round(r.value * 10) / 10);
+  }
+  assert.ok(tints.every((x) => x < 3), `red tint at the top edge per recording: ${tints.join(', ')}`);
+});
+
 test('a removed password field keeps the secret out of the report and recording timeline', async () => {
   await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
   await A.call('browser_evaluate', { tabId, expression: `(() => {
@@ -94,4 +135,18 @@ test('a removed password field keeps the secret out of the report and recording 
   assert.ok(!timeline.includes(secret), 'timeline must not retain a submitted password');
   const typed = JSON.parse(timeline).actions.find((a: { kind: string }) => a.kind === 'type');
   assert.ok(typed?.secret, JSON.stringify(typed));
+});
+
+test('a recording that ends while the person has control leaves no screencast behind', async () => {
+  const { spaceId, tabId } = await A.call('spaces_create', { name: 'Handed off', url: `${SITE}/shop` });
+  await A.call('browser_wait', { tabId, selector: '#add' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  await A.call('space_handoff', { spaceId, reason: 'Sign in' });
+  await A.call('browser_record', { tabId, action: 'stop' });
+  await A.call('space_resume', { spaceId });
+  // Chrome refuses this start while the last screencast still runs.
+  await A.call('browser_record', { tabId, action: 'start' });
+  const stopped = await A.call('browser_record', { tabId, action: 'stop' });
+  assert.ok(stopped.frames > 0, JSON.stringify(stopped));
+  await A.call('spaces_close', { spaceId });
 });
