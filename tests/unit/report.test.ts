@@ -305,3 +305,38 @@ test('a note with a target needs an open step, a text and no requestId, and adds
   assert.equal(calls.length, 20);
   assert.equal((await exported(reports)).json.steps[0].notes.length, 20);
 });
+
+test('a report counts as unsaved until an export has written it, and again after each change', async () => {
+  const { Reports } = await import('../../mcp/report.ts');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const engine = {
+    wantsActionNames: () => false, onAction: () => {}, subscribe: () => {}, requestEntries: () => [], panelData: async () => {}, settle: async () => {},
+    evaluate: async () => ({ ok: true, value: { ua: 'Chrome/140', w: 800, h: 600, url: 'https://shop.test/' } }),
+    screenshot: async () => { throw new Error('no picture'); },
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'report-unsaved-'));
+  try {
+    const reports = new Reports(engine as any, () => 'test');
+    assert.equal(reports.unsaved, false);
+    await reports.start(1, { title: 'A bug' });
+    assert.equal(reports.unsaved, true);
+    writeFileSync(join(dir, 'file'), '');
+    await assert.rejects(reports.export(1, join(dir, 'file')));
+    assert.equal(reports.unsaved, true, 'an export that failed saved nothing');
+    const changes: [string, () => unknown][] = [
+      ['a step', () => reports.step(1, { title: 'Look' })],
+      ['a note', () => reports.note(1, { note: 'seen' })],
+      ['a changed field', () => reports.update(1, { actual: 'broken' })],
+    ];
+    await reports.export(1, join(dir, 'out'));
+    assert.equal(reports.unsaved, false);
+    for (const [what, change] of changes) {
+      await change();
+      assert.equal(reports.unsaved, true, what);
+      await reports.export(1, join(dir, 'out'));
+      assert.equal(reports.unsaved, false, what);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -91,6 +91,7 @@ class Session {
   readonly proc: ChildProcess;
   readonly received: Record<string, any>[] = [];
   readonly raw: string[] = [];
+  /** Its exit code (within 60 s of its start). */
   code: Promise<number | null>;
   #id = 0;
   #waiting = new Set<() => void>();
@@ -98,7 +99,11 @@ class Session {
   constructor(t: TestContext, home: string, file = join(home, 'current', 'mcp', 'server.mjs')) {
     this.home = home;
     this.proc = spawn(process.execPath, [file], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, OVERTAKE_HOME: home } });
-    this.code = new Promise((r) => this.proc.once('exit', (c) => r(c)));
+    this.code = new Promise((r, no) => {
+      const timer = setTimeout(() => no(new Error('the launcher did not end')), 60_000);
+      this.proc.once('exit', (c) => { clearTimeout(timer); r(c); });
+    });
+    this.code.catch(() => {});
     let buf = '';
     this.proc.stdout!.setEncoding('utf8').on('data', (d: string) => {
       buf += d;
@@ -110,7 +115,10 @@ class Session {
       for (const w of this.#waiting) w();
     });
     this.proc.stdin!.on('error', () => {});
-    t.after(() => { this.proc.kill('SIGKILL'); });
+    t.after(() => {
+      this.proc.kill('SIGKILL');
+      for (const pid of this.pids()) if (alive(pid)) process.kill(pid, 'SIGKILL');
+    });
   }
   send(m: Record<string, unknown>) {
     this.proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');

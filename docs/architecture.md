@@ -5,7 +5,8 @@ the authority: it validates Space, ownership and control state before any agent 
 reaches a tab. The **MCP server (Node)** is the engine that turns tool calls into CDP commands.
 
 ```
-Claude Code session ──stdio MCP──▶ mcp/server.ts + engine.ts           (one per agent; stable agentKey)
+Claude Code session ──stdio MCP──▶ mcp/server.ts + engine.ts           (one per agent; stable agentKey;
+                                                                        an installed release puts mcp/launcher.ts in between)
 Claude Code session ──stdio MCP──▶ mcp/server.ts + engine.ts
                                         │  unix socket ~/.overtake/run/broker.sock (0600, dir 0700)
                                         │  first message must carry the 256-bit token (~/.overtake/token, 0600)

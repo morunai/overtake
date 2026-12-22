@@ -212,7 +212,8 @@ Next:
   1. chrome://extensions → Developer mode → "Load unpacked" → select the extension dir above${dev ? '' : ' (once)'}.
   2. In Claude Code (run from ${root}) approve the "overtake" MCP server from .mcp.json,
      or register it globally:  claude mcp add --scope user overtake -- ${shellQuote(node)} ${shellQuote(mcpServer)}${dev ? '' : `
-     Restart running agent sessions so they use this version.`}
+     Running agent sessions move to this version by themselves once the extension runs it; those
+     started with 0.3.1 or earlier need a reconnect (in Claude Code: /mcp, then reconnect overtake).`}
 `);
 
 function autoUpdateOn() {
