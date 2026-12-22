@@ -14,11 +14,10 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installState } from '../bridge/installed.ts';
-import { layout, runsFromRelease } from '../bridge/layout.ts';
+import { installState, serverFile } from '../bridge/installed.ts';
+import { runsFromRelease } from '../bridge/layout.ts';
 import { overtakeHome } from '../bridge/paths.ts';
 import { OVERTAKE_VERSION, RECONNECT_HINT, compareVersions } from '../shared/version.ts';
 
@@ -28,7 +27,7 @@ const IDLE_MS = 5_000;
 
 type Id = string | number;
 interface Message { id?: Id; method?: string; params?: any; result?: any; error?: any }
-interface Held { line: string; msg: Message | null; cancelled?: boolean }
+interface Held { line: string; msg: Message | null; at: number; cancelled?: boolean }
 interface Server {
   version: string;
   proc: ChildProcess;
@@ -52,8 +51,8 @@ const answers = new Map<Id, (m: Message) => void>();
 const queue: Held[] = [];
 const notes = new Map<Id, string>();
 const told = new Set<string>();
-/** Versions whose server did not start: not tried again in this session. */
-const failed = new Set<string>();
+/** Versions this session could not move to, and why: not tried again. */
+const failed = new Map<string, string>();
 let nextId = 1;
 let pumping = false;
 let stopping = false;
@@ -61,6 +60,8 @@ let hello: Message | null = null;
 let ready: string | null = null;
 let protocolVersion: unknown;
 
+// A version folder without the server must not make launchers start each other without end.
+if (process.env.OVERTAKE_LAUNCHER) fail('started as the server of another launcher');
 let server = startFirst();
 /** The version whose tools the person approved for this session. */
 const sessionVersion = server.version;
@@ -69,14 +70,13 @@ function startFirst(): Server {
   const st = installed ? installState(home) : null;
   // A version on trial is not used: until it is confirmed, the one before it serves.
   const version = st?.trialFrom ?? st?.active;
-  const file = version && serverFile(version);
-  return file ? start(version, file) : start(OVERTAKE_VERSION, join(dirname(here), 'server-main.mjs'));
+  if (!version) return start(OVERTAKE_VERSION, join(dirname(here), 'server-main.mjs'));
+  return start(version, serverFile(home, version) ?? fail(`version ${version} has no MCP server`));
 }
 
-function serverFile(version: string): string | null {
-  const dir = join(layout(home).versionDir(version), 'mcp');
-  // Releases before the launcher have the server itself under the name of the launcher.
-  return [join(dir, 'server-main.mjs'), join(dir, 'server.mjs')].find((f) => existsSync(f)) ?? null;
+function fail(why: string): never {
+  console.error(`overtake launcher: ${why}. The install is damaged: install Overtake again (npm run install:host).`);
+  process.exit(1);
 }
 
 function start(version: string, file: string): Server {
@@ -127,7 +127,8 @@ const toServer = (s: Server, line: string) => void s.proc.stdin!.write(line + '\
 
 function fromServer(s: Server, line: string) {
   const m = parse(line);
-  if (m?.id !== undefined && !m.method && answers.has(m.id)) return answers.get(m.id)!(m);
+  // An answer to the launcher itself; one that comes too late is dropped, it is not the client's.
+  if (typeof m?.id === 'string' && m.id.startsWith(PREFIX) && !m.method) return answers.get(m.id)?.(m);
   if (s !== server || stopping) return;
   if (m?.id !== undefined && m.method) s.asked.add(m.id);
   if (m?.id !== undefined && !m.method) {
@@ -156,7 +157,7 @@ function fromClient(line: string) {
     return;
   }
   if (msg?.method === 'ping' && pumping) return toClient(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
-  queue.push({ line, msg });
+  queue.push({ line, msg, at: Date.now() });
   if (!pumping) void pump();
 }
 
@@ -184,7 +185,8 @@ function send({ line, msg }: Held) {
 async function beforeCall(h: Held) {
   if (!installed) return;
   let st = installState(home);
-  for (const until = Date.now() + INSTALL_WAIT_MS; st.installing && Date.now() < until && !h.cancelled && !stopping; st = installState(home)) await sleep(100);
+  // Counted from the call's arrival: calls held one behind the other do not add up their waits.
+  for (const until = h.at + INSTALL_WAIT_MS; st.installing && Date.now() < until && !h.cancelled && !stopping; st = installState(home)) await sleep(100);
   const next = st.installing ? null : st.usable;
   if (!next || h.cancelled || stopping || compareVersions(next.version, server.version) <= 0) return;
   // Calls side by side: this one goes where the others are; a later one finds the server free.
@@ -200,18 +202,20 @@ async function replace(next: { version: string; minSession: string }): Promise<s
   const v = next.version;
   const byHand = `To use the new version, ${RECONNECT_HINT}.`;
   if (compareVersions(sessionVersion, next.minSession) < 0) return `${v} adds abilities that a running session does not get by itself. ${byHand}`;
-  if (failed.has(v)) return `the MCP server of ${v} did not start. ${byHand}`;
+  if (!hello || !ready) return `a session without the MCP handshake cannot move by itself. ${byHand}`;
+  if (failed.has(v)) return `${failed.get(v)}. ${byHand}`;
   const old = server;
   const busy = await busyReason(old);
   if (busy) return `${busy}. It moves to ${v} by itself on a call after that. To move now, ${RECONNECT_HINT}.`;
   // The new server first, so that the old one is still there if it does not start. It does not
   // connect to the broker before its first tool call, and by then the old one has ended.
-  const file = serverFile(v);
+  const file = serverFile(home, v);
   const fresh = file && start(v, file);
-  if (!fresh || !(await greet(fresh))) {
+  const wrong = fresh ? await greet(fresh, hello.params) : `the MCP server of ${v} did not start`;
+  if (!fresh || wrong) {
     if (fresh) await end(fresh);
-    if (!stopping) failed.add(v);
-    return `the MCP server of ${v} did not start. ${byHand}`;
+    if (!stopping) failed.set(v, wrong!);
+    return `${wrong}. ${byHand}`;
   }
   // Looked at again: starting took a moment.
   if (stopping || installState(home).usable?.version !== v || (await busyReason(old))) {
@@ -237,14 +241,15 @@ async function busyReason(s: Server): Promise<string | null> {
   return typeof a?.result?.reason === 'string' ? a.result.reason : 'its server cannot tell whether it still holds a Space';
 }
 
-/** Repeats the client's handshake with a new server. True if it runs, is the expected version
- *  and speaks what was agreed with the client. */
-async function greet(s: Server): Promise<boolean> {
-  if (!hello || !ready) return false;
-  const a = await ask(s, 'initialize', hello.params, START_MS);
-  if (!a?.result || a.result.serverInfo?.version !== s.version || a.result.protocolVersion !== protocolVersion) return false;
-  toServer(s, ready);
-  return true;
+/** Repeats the client's handshake with a new server, asking for the MCP revision that was agreed
+ *  with the client (the client may have asked for a newer one). Null if the server runs, is the
+ *  expected version and speaks that revision; otherwise what is wrong. */
+async function greet(s: Server, params: object): Promise<string | null> {
+  const a = await ask(s, 'initialize', { ...params, protocolVersion }, START_MS);
+  if (!a?.result || a.result.serverInfo?.version !== s.version) return `the MCP server of ${s.version} did not start`;
+  if (a.result.protocolVersion !== protocolVersion) return `the MCP server of ${s.version} does not speak the MCP revision of this session (${protocolVersion})`;
+  toServer(s, ready!);
+  return null;
 }
 
 /** A request of the launcher's own. Null when the server ends or does not answer in time. */

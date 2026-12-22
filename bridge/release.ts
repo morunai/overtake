@@ -16,8 +16,10 @@ export const RELEASE_SOURCE = {
 } as const;
 
 export const MANIFEST_NAME = 'manifest.json';
-/** Files every release must contain, relative to the version folder. */
+/** Files every release must contain, relative to the version folder. A release with the MCP
+ *  launcher (its manifest has `session`) must also contain LAUNCHED_SERVER. */
 export const REQUIRED_FILES = ['broker.mjs', 'mcp/server.mjs', 'mcp/run-worker.mjs', 'extension/manifest.json'] as const;
+export const LAUNCHED_SERVER = 'mcp/server-main.mjs';
 
 export const tarballName = (version: string) => `overtake-${version}.tar.gz`;
 /** The Sigstore bundle of the tarball's build provenance attestation. */
@@ -74,7 +76,7 @@ export function checkRelease(files: Map<string, Buffer>, expectedVersion: string
   for (const path of files.keys()) {
     if (path !== MANIFEST_NAME && !Object.hasOwn(m.files, path)) throw new ManifestError(`file ${path} is not in manifest.json`);
   }
-  for (const path of REQUIRED_FILES) if (!files.has(path)) throw new ManifestError(`missing file ${path}`);
+  for (const path of [...REQUIRED_FILES, ...(m.session ? [LAUNCHED_SERVER] : [])]) if (!files.has(path)) throw new ManifestError(`missing file ${path}`);
   let ext: { version?: unknown };
   try {
     ext = JSON.parse(files.get('extension/manifest.json')!.toString('utf8'));

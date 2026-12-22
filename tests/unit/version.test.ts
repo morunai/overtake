@@ -90,12 +90,22 @@ test('the overview says plainly what the updater does', () => {
 test('a release says which sessions need a new one, and only a sensible value is accepted', () => {
   assert.ok(parseVersion(MIN_SESSION_VERSION) && compareVersions(MIN_SESSION_VERSION, OVERTAKE_VERSION) <= 0);
   const check = (session: unknown) => {
-    const files = releaseFiles('1.2.0');
-    const m = JSON.parse(files.get('manifest.json')!.toString('utf8'));
+    const files = releaseFiles('1.2.0', { minSession: '0.0.0' });
+    const { session: _, ...m } = JSON.parse(files.get('manifest.json')!.toString('utf8'));
     files.set('manifest.json', Buffer.from(JSON.stringify({ ...m, ...(session === undefined ? {} : { session }) })));
     return checkRelease(files, '1.2.0').session;
   };
   assert.equal(check(undefined), undefined, 'releases before the launcher have none');
   assert.deepEqual(check({ min: '1.2.0' }), { min: '1.2.0' });
   for (const bad of [null, {}, { min: 'latest' }, { min: '1.2.1' }]) assert.throws(() => check(bad), /session\.min/, JSON.stringify(bad));
+});
+
+test('a release with the launcher must contain the server behind it; one from before the launcher has none', () => {
+  const files = releaseFiles('1.2.0', { minSession: '0.0.0' });
+  files.delete('mcp/server-main.mjs');
+  const m = JSON.parse(files.get('manifest.json')!.toString('utf8'));
+  delete m.files['mcp/server-main.mjs'];
+  files.set('manifest.json', Buffer.from(JSON.stringify(m)));
+  assert.throws(() => checkRelease(files, '1.2.0'), /missing file mcp\/server-main\.mjs/);
+  assert.equal(checkRelease(releaseFiles('1.2.0'), '1.2.0').version, '1.2.0');
 });

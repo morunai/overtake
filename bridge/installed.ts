@@ -2,7 +2,7 @@
 // which version is active, whether an update is being installed right now, and whether the
 // active version may replace a running MCP server. Reads only; no dependencies.
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { currentVersion, layout, updateLockHeld } from './layout.ts';
 import { compareVersions, parseVersion } from '../shared/version.ts';
@@ -46,9 +46,25 @@ function rejected(s: Record<string, any>, version: string): boolean {
   return (Array.isArray(s.bad) && s.bad.includes(version)) || (s.switch?.phase === 'rolled-back' && s.switch.to === version);
 }
 
+const manifest = (home: string, version: string) => JSON.parse(readFileSync(join(layout(home).versionDir(version), 'manifest.json'), 'utf8'));
+
+/** The MCP server of a version, or null when its folder has none. Releases before the launcher
+ *  have it under the name the launcher has now; their manifest has no `session`. */
+export function serverFile(home: string, version: string): string | null {
+  const dir = join(layout(home).versionDir(version), 'mcp');
+  const main = join(dir, 'server-main.mjs');
+  if (existsSync(main)) return main;
+  const old = join(dir, 'server.mjs');
+  try {
+    return manifest(home, version).session === undefined && existsSync(old) ? old : null;
+  } catch {
+    return null;
+  }
+}
+
 function release(home: string, version: string): InstallState['usable'] {
   try {
-    const m = JSON.parse(readFileSync(join(layout(home).versionDir(version), 'manifest.json'), 'utf8'));
+    const m = manifest(home, version);
     const minSession = m.session?.min ?? '0.0.0';
     if (m.version !== version || !parseVersion(minSession) || compareVersions(minSession, version) > 0) return null;
     return { version, minSession };

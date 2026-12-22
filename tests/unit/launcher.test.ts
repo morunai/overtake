@@ -36,10 +36,12 @@ before(async () => {
 
 /** A stand-in MCP server. It logs `<event> <version> <detail>` to <home>/log, and reads how to
  *  behave from <home>/mode-<version>.json: idle (the answer to overtake/idle; absent: unknown
- *  method), start ('crash', 'hang', 'wrong'), stubborn (stays when its input ends). The tool "die" ends it in the middle of a
- *  call, "slow" answers when <home>/go exists. */
+ *  method), idleAfter (ms before that answer), start ('crash', 'hang', 'wrong'), speaks (the MCP
+ *  revisions it knows, best last; absent: any), onInit (files it writes to <home> when it is
+ *  greeted), stubborn (stays when its input ends). The tool "die" ends it in the middle of a call,
+ *  "slow" answers when <home>/go exists. */
 const SERVER = (version: string) => `
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 const home = process.env.OVERTAKE_HOME, v = ${JSON.stringify(version)};
 const log = (e, d = '') => appendFileSync(home + '/log', e + ' ' + v + ' ' + d + '\\n');
 const mode = () => { try { return JSON.parse(readFileSync(home + '/mode-' + v + '.json', 'utf8')); } catch { return {}; } };
@@ -59,9 +61,16 @@ async function on(m) {
   if (m.method === 'initialize') {
     if (mode().start === 'hang') return;
     log('init', JSON.stringify(m.params));
-    return out({ id: m.id, result: { protocolVersion: m.params.protocolVersion, capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'fake', version: mode().start === 'wrong' ? '0.0.1' : v } } });
+    for (const [f, text] of Object.entries(mode().onInit ?? {})) writeFileSync(home + '/' + f, text);
+    const { speaks } = mode(), asked = m.params.protocolVersion;
+    return out({ id: m.id, result: { protocolVersion: !speaks || speaks.includes(asked) ? asked : speaks.at(-1), capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'fake', version: mode().start === 'wrong' ? '0.0.1' : v } } });
   }
-  if (m.method === 'overtake/idle' && mode().idle) return out({ id: m.id, result: mode().idle });
+  if (m.method === 'overtake/idle' && mode().idle) {
+    const { idle, idleAfter } = mode();
+    if (idleAfter) await new Promise((r) => setTimeout(r, idleAfter));
+    out({ id: m.id, result: idle });
+    return log('idle');
+  }
   if (m.method === 'tools/call') {
     log('call', m.params.name + (m.params.arguments?.n ?? ''));
     if (m.params.name === 'die') process.exit(7);
@@ -91,14 +100,18 @@ class Session {
   readonly proc: ChildProcess;
   readonly received: Record<string, any>[] = [];
   readonly raw: string[] = [];
+  /** When each of `received` came. */
+  readonly times: number[] = [];
+  stderr = '';
   /** Its exit code (within 60 s of its start). */
   code: Promise<number | null>;
   #id = 0;
   #waiting = new Set<() => void>();
 
-  constructor(t: TestContext, home: string, file = join(home, 'current', 'mcp', 'server.mjs')) {
+  constructor(t: TestContext, home: string, file = join(home, 'current', 'mcp', 'server.mjs'), env: Record<string, string> = {}) {
     this.home = home;
-    this.proc = spawn(process.execPath, [file], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, OVERTAKE_HOME: home } });
+    this.proc = spawn(process.execPath, [file], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, OVERTAKE_HOME: home, ...env } });
+    this.proc.stderr!.setEncoding('utf8').on('data', (d: string) => { this.stderr += d; });
     this.code = new Promise((r, no) => {
       const timer = setTimeout(() => no(new Error('the launcher did not end')), 60_000);
       this.proc.once('exit', (c) => { clearTimeout(timer); r(c); });
@@ -110,6 +123,7 @@ class Session {
       for (let nl; (nl = buf.indexOf('\n')) >= 0;) {
         this.raw.push(buf.slice(0, nl));
         this.received.push(JSON.parse(buf.slice(0, nl)));
+        this.times.push(Date.now());
         buf = buf.slice(nl + 1);
       }
       for (const w of this.#waiting) w();
@@ -131,8 +145,8 @@ class Session {
   async answer(id: number, ms = 15_000): Promise<Record<string, any>> {
     return until(() => this.received.find((m) => m.id === id), ms, `an answer to ${id}`);
   }
-  async open() {
-    await this.answer(this.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test client', version: '1' } }));
+  async open(protocolVersion = '2025-06-18') {
+    await this.answer(this.request('initialize', { protocolVersion, capabilities: {}, clientInfo: { name: 'test client', version: '1' } }));
     this.send({ method: 'notifications/initialized' });
     return this;
   }
@@ -299,6 +313,17 @@ test('the wait is bounded: then the call goes to the server in use, once', async
   assert.deepEqual(s.calls(), [`call ${OLD} tool`, `call ${OLD} held`, `call ${NEW} tool`]);
 });
 
+test('calls that wait together wait once: each at most the bound from its own arrival', async (t) => {
+  const home = oldHome();
+  const s = await new Session(t, home).open();
+  switchTo(home);
+  const ids = [s.call('a'), s.call('b'), s.call('c')];
+  for (const id of ids) assert.deepEqual(await s.texts(id), [`${OLD} `]);
+  const [first, , last] = ids.map((id) => s.times[s.received.findIndex((m) => m.id === id)]);
+  assert.ok(last - first < WAIT_MS / 2, `the last one came ${last - first} ms after the first`);
+  assert.deepEqual(s.calls(), [`call ${OLD} a`, `call ${OLD} b`, `call ${OLD} c`]);
+});
+
 test('a held call that the client cancels is never sent on', async (t) => {
   const home = oldHome();
   const s = await new Session(t, home).open();
@@ -333,6 +358,107 @@ for (const start of ['crash', 'hang', 'wrong'] as const) {
     assert.equal(isNew(s), false);
   });
 }
+
+test('a session keeps the MCP revision agreed with the client, also when the new server knows a newer one', async (t) => {
+  const [R, NEWER] = ['2025-06-18', '2099-01-01'];
+  for (const speaks of [[R, NEWER], [NEWER]]) {
+    const home = oldHome();
+    mode(home, OLD, { ...IDLE, speaks: [R] });
+    mode(home, NEW, { speaks });
+    const s = await new Session(t, home).open(NEWER);
+    assert.equal(s.received[0].result.protocolVersion, R);
+    switchTo(home);
+    confirm(home);
+    const [text, note] = await s.texts(s.call());
+    if (speaks.includes(R)) {
+      assert.deepEqual([text, note], [`${NEW} `, undefined]);
+      assert.match(s.log().find((l) => l.startsWith(`init ${NEW}`))!, new RegExp(`"protocolVersion":"${R}"`));
+    } else {
+      assert.equal(text, `${OLD} `);
+      assert.match(note, new RegExp(`the MCP server of ${NEW} does not speak the MCP revision of this session \\(${R}\\).*/mcp, then reconnect overtake`));
+    }
+  }
+});
+
+test('looked at again once the new server runs: if the agent got busy or the version is no longer confirmed, the old server keeps the call', async (t) => {
+  for (const change of ['busy', 'unconfirmed'] as const) {
+    const home = oldHome();
+    mode(home, OLD, IDLE);
+    const s = await new Session(t, home).open();
+    await s.texts(s.call());
+    switchTo(home);
+    confirm(home);
+    const st = loadState(home);
+    mode(home, NEW, { onInit: change === 'busy'
+      ? { [`mode-${OLD}.json`]: JSON.stringify({ idle: { idle: false, reason: 'this agent holds a Space' } }) }
+      : { 'update.json': JSON.stringify({ ...st, confirmed: null }) } });
+    assert.equal((await s.texts(s.call('kept')))[0], `${OLD} `, change);
+    const [old, fresh] = s.pids();
+    assert.ok(alive(old) && !alive(fresh), 'the new server was started and ended again');
+    assert.equal(isNew(s), false);
+    // Nothing is held against that version: once all is well the session moves.
+    mode(home, OLD, IDLE);
+    mode(home, NEW, {});
+    saveState(home, st);
+    assert.deepEqual(await s.texts(s.call('moved')), [`${NEW} `]);
+    assert.deepEqual(s.calls(), [`call ${OLD} tool`, `call ${OLD} kept`, `call ${NEW} moved`]);
+  }
+});
+
+test('an answer to the launcher that comes too late counts as no, and does not reach the client', async (t) => {
+  const home = oldHome();
+  mode(home, OLD, { ...IDLE, idleAfter: 6000 });
+  const s = await new Session(t, home).open();
+  await s.texts(s.call());
+  switchTo(home);
+  confirm(home);
+  const [text, note] = await s.texts(s.call());
+  assert.equal(text, `${OLD} `);
+  assert.match(note, /cannot tell whether it still holds a Space/);
+  await until(() => s.log().includes(`idle ${OLD}`), 10_000, 'late answer');
+  await s.answer(s.request('ping')); // whatever the server said before this has arrived
+  assert.ok(s.received.every((m) => m.method || typeof m.id === 'number'), JSON.stringify(s.received));
+});
+
+/** A version folder that lost its server; the launcher is still there. */
+const damage = (home: string, version: string) => rmSync(join(layout(home).versionDir(version), 'mcp', 'server-main.mjs'));
+
+test('a damaged version without its server: a new session ends with a clear error, and a running one stays where it is', async (t) => {
+  const home = oldHome({ minSession: '0.0.0' });
+  mode(home, OLD, IDLE);
+  const s = await new Session(t, home).open();
+  await s.texts(s.call());
+  switchTo(home, { minSession: '0.0.0' });
+  damage(home, NEW);
+  confirm(home);
+  const [text, note] = await s.texts(s.call());
+  assert.equal(text, `${OLD} `);
+  assert.match(note, new RegExp(`the MCP server of ${NEW} did not start`));
+  assert.equal(s.pids().length, 1);
+
+  const broken = new Session(t, home);
+  assert.equal(await broken.code, 1);
+  assert.match(broken.stderr, new RegExp(`version ${NEW} has no MCP server\\. The install is damaged: install Overtake again`));
+
+  // On trial, with the version before it damaged: the one on trial does not stand in for it.
+  const other = oldHome({ minSession: '0.0.0' });
+  switchTo(other, { minSession: '0.0.0' });
+  damage(other, OLD);
+  const trial = new Session(t, other);
+  assert.equal(await trial.code, 1);
+  assert.match(trial.stderr, new RegExp(`version ${OLD} has no MCP server`));
+  assert.deepEqual(trial.log(), []);
+});
+
+test('a launcher never runs behind another launcher', async (t) => {
+  const home = oldHome();
+  const s = new Session(t, home, undefined, { OVERTAKE_LAUNCHER: OLD });
+  s.request('ping');
+  s.proc.stdin!.end();
+  assert.equal(await s.code, 1);
+  assert.match(s.stderr, /started as the server of another launcher/);
+  assert.deepEqual(s.log(), [], 'it started nothing');
+});
 
 test('after a rollback nothing moves, and a version that was rolled back or marked bad is never used', async (t) => {
   const home = oldHome();
