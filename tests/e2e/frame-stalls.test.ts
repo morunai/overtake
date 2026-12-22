@@ -130,19 +130,14 @@ test('a click into an iframe gets over a stall of Chrome while its document is l
   });
 });
 
-test('a click on an embedded document that moves to another process under the pointer goes on without the lost reply', async () => {
+test('a click on an embedded document that moves to another process under the pointer fails soon, like one in an iframe', async () => {
   await inSpace('lost reply', '?lost-reply=1', 'return send(...args);', async (tabId, page) => {
     await busyFrame(page, 'object');
     const { e, took } = await clickWhile(tabId, page, '#busy', `el.data = '${SITE}/input-blocked-frame.html?in=next';`);
-    assert.equal(e, null, String(e));
-    assert.ok(took >= 3000, `Chrome replied to the move after all (${took} ms): this no longer tests a lost reply`);
+    assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', String(e));
+    assert.match(e!.message, /1 of 3 input steps had been dispatched/);
     assert.ok(took < 15_000, `the click took ${took} ms`);
-    assert.deepEqual(await sent(), ['mouseMoved', 'mousePressed', 'mouseReleased'], 'nothing is sent twice');
-    // The shield of an HTML document in an <object> keeps the press from its page. A PDF viewer has
-    // no shield, but cannot say what it got: so ask this document whether input reached it.
-    const reached = await h.eval(sw, `chrome.webNavigation.getAllFrames({ tabId: ${tabId} }).then((frames) =>
-      chrome.tabs.sendMessage(${tabId}, { type: 'overtake:input-seen', since: 1 }, { frameId: frames.find((f) => f.url.endsWith('in=next')).frameId }))`);
-    assert.equal(reached, true, 'the press reached the embedded document');
+    assert.deepEqual(await sent(), ['mouseMoved'], 'the document that is there now gets no press');
   });
 });
 
@@ -166,7 +161,7 @@ test('a click on an embedded document that is removed under the pointer fails so
     await h.eval(page, `(document.getElementById('btn').style = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:8', 1)`);
     const { e, took } = await clickWhile(tabId, page, '#busy', 'el.remove();');
     assert.equal(code(e), 'ELEMENT_NOT_ACTIONABLE', String(e));
-    assert.match(e!.message, /what was under the pointer changed.*1 of 3 input steps had been dispatched/);
+    assert.match(e!.message, /replaced while the pointer moved over it.*1 of 3 input steps had been dispatched/);
     assert.ok(took < 15_000, `the click took ${took} ms`);
     assert.deepEqual(await sent(), ['mouseMoved']);
     assert.equal(await count(page), '0');

@@ -213,7 +213,9 @@ export class FrameInput {
     return result;
   }
 
-  async #context(end: number, frameId: string, parentSession?: string): Promise<OverlayContext> {
+  async #context(end: number, frameId: string, parentSession?: string): Promise<OverlayContext>;
+  async #context(end: number, frameId: string, parentSession: string | undefined, maybe: true | undefined): Promise<OverlayContext | undefined>;
+  async #context(end: number, frameId: string, parentSession?: string, maybe?: true): Promise<OverlayContext | undefined> {
     const session = () => this.#debugger.childSessions(this.#tabId).find((c) => c.type === 'iframe' && c.targetId === frameId)?.sessionId ?? parentSession;
     const find = () => {
       const sessionId = session();
@@ -223,11 +225,14 @@ export class FrameInput {
     if (known) return known;
     const enabled = await withFrameTimeout(this.#debugger.send(this.#tabId, 'Runtime.enable', {}, session()).then(() => true), Math.max(0, end - Date.now()));
     const discovered = find();
+    if (!discovered && enabled && maybe) return undefined;
     if (!discovered) throw unavailable(enabled ? 'its extension context was not found' : 'Chrome did not tell the extension contexts in time');
     return discovered;
   }
 
-  async #child(end: number, ownerKey: string, parent?: OverlayContext): Promise<OverlayContext> {
+  /** The document in a frame element. Undefined when `maybe` (see childAt) and it holds none that
+   *  this extension runs in. */
+  async #child(end: number, ownerKey: string, parent?: OverlayContext, maybe?: true): Promise<OverlayContext | undefined> {
     if (!parent) {
       if (!this.#topFrameId) {
         const { frameTree } = await this.#lookup<{ frameTree: { frame: { id: string } } }>(end, 'top frame', 'Page.getFrameTree');
@@ -245,13 +250,14 @@ export class FrameInput {
       try {
         const { node } = await this.#lookup<{ node: { frameId?: string } }>(end, 'frame ID', 'DOM.describeNode', { objectId: result.objectId }, parent.sessionId);
         frameId = node.frameId;
+        if (!frameId && maybe) return undefined;
         if (!frameId) throw unavailable('its frame element holds no frame');
         this.#owners.set(cacheKey, frameId);
       } finally {
         void this.#debugger.send(this.#tabId, 'Runtime.releaseObject', { objectId: result.objectId }, parent.sessionId).catch(() => {});
       }
     }
-    return this.#context(end, frameId, parent.sessionId);
+    return this.#context(end, frameId, parent.sessionId, maybe);
   }
 
   async #target(end: number, context: OverlayContext): Promise<Target> {
@@ -281,8 +287,8 @@ export class FrameInput {
    * destination document whether the element the move was aimed at is still under the pointer.
    * While it does not answer, it is busy and the reply may still come. When it says yes, the reply
    * is taken for lost, and the burst goes on: the move is not sent again, and nothing depends on
-   * it. When the element or the whole document is not there any more (an <embed> or <object> has
-   * no route of its own: its parent document is the destination), the press could hit something
+   * it. When the element or the whole document is not there any more (a PDF viewer or a
+   * picture in an <embed> or <object> has no route of its own: its parent document is the destination), the press could hit something
    * else: the burst fails, unless the move only passed over it on the way to another element of the
    * top document that is still there (see `ahead` in arm). `check` is the step's control check: a
    * takeover is told as such.
@@ -366,6 +372,7 @@ export class FrameInput {
       context = await this.#context(end, child.targetId, sessionId);
     }
     let rearmed = false;
+    let leaf = false;
     for (let depth = 0; depth < 32; depth++) {
       const target = context ? await this.#target(end, context) : TOP;
       // The person may have taken over during the lookups: no permit is asked for then.
@@ -381,6 +388,7 @@ export class FrameInput {
       const { reply, armed } = await this.#askRoute<RouteReply>(target, (until) => ({
         type: 'overtake:route-input', location, root: depth === 0, permit, burstId: this.#burstId, until,
         ...(captured ? { captured: captured.owners[depth] ?? true } : {}),
+        ...(leaf ? { leaf: true as const } : {}),
         ...(ahead && target === TOP ? { ahead } : {}),
         ...(typing ? { typing } : {}),
       }), deadline, check, Infinity, permit.cleanup ? CLEANUP_PERMIT_MS : PERMIT_MS);
@@ -392,6 +400,7 @@ export class FrameInput {
       if (!reply || reply === 'unavailable') {
         if (depth === 0 && !context && !rearmed && await this.#rearmTop()) {
           rearmed = true;
+          leaf = false;
           depth--;
           continue;
         }
@@ -400,9 +409,17 @@ export class FrameInput {
       // A late request may have installed a permit here before this one routed on: revoke it now,
       // while native input is still ignored, not only when the step ends.
       if (armed.late) await this.#revokeNow(armed);
-      owners.push(reply.ownerKey);
       end = lookupEnd();
-      context = await this.#child(end, reply.ownerKey, context);
+      const child = await this.#child(end, reply.ownerKey, context, reply.maybe);
+      if (!child) {
+        // The press went to a document in there, and it is gone.
+        if (captured) throw unavailable('the document of the press was replaced');
+        leaf = true;
+        depth--;
+        continue;
+      }
+      owners.push(reply.ownerKey);
+      context = child;
       location = reply.location;
     }
     throw unavailable('too many nested frames');

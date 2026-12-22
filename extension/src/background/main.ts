@@ -5,6 +5,7 @@
 import { reclaimFor, mayReclaim, restorableUrl, reopenableUrl, parseCheckpoint, expired, liveMatch, type Reclaim, type SavedSpace, type SpaceCheckpoint } from './space-recovery.ts';
 import { DebuggerManager, localError, type LocalSignal } from './debugger.ts';
 import { isLocalUrl, refusedPageUrl } from '../../../shared/local-url.ts';
+import { OVERRIDES, overrideOf } from '../../../shared/emulation.ts';
 import { downloadCloseMessage, matchesDownload, type RecentDownload } from './download-close.ts';
 import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
@@ -923,6 +924,18 @@ function forgetInputRoutes(tabId: number) {
  *  network conditions) in the current debugger session. */
 const emulatedTabs = new Set<number>();
 
+/** What agents overrode in the current debugger session (names in OVERRIDES): by tab, then by the
+ *  session it was sent on, undefined for the tab's own. A cross-site iframe has its own. */
+const overrides = new Map<number, Map<string | undefined, Set<string>>>();
+
+function noteOverride(tabId: number, sessionId: string | undefined, method: string) {
+  const name = overrideOf(method)?.name;
+  if (!name) return;
+  const sessions = overrides.get(tabId) ?? new Map<string | undefined, Set<string>>();
+  overrides.set(tabId, sessions);
+  sessions.set(sessionId, (sessions.get(sessionId) ?? new Set()).add(name));
+}
+
 function detachDebugger(tabId: number, now = false) {
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
@@ -933,6 +946,7 @@ function detachDebugger(tabId: number, now = false) {
   // Brave: the page keeps the device's size, in a corner of its window. Clear it first, once the
   // capture is over, as Take over does.
   const emulated = emulatedTabs.delete(tabId);
+  overrides.delete(tabId);
   return dbg.detach(tabId, emulated ? () => dbg.sendOwn(tabId, 'Emulation.clearDeviceMetricsOverride', {}).then(() => {}, () => {}) : undefined, now);
 }
 
@@ -943,8 +957,8 @@ function detachDebugger(tabId: number, now = false) {
 async function overRemoteFrame(tabId: number, x: number, y: number): Promise<boolean> {
   try {
     const hit = (await dbg.send(tabId, 'DOM.getNodeForLocation', { x: Math.round(x), y: Math.round(y) })) as { backendNodeId: number };
-    const d = (await dbg.send(tabId, 'DOM.describeNode', { backendNodeId: hit.backendNodeId })) as { node: { nodeName: string } };
-    return d.node.nodeName === 'IFRAME' || d.node.nodeName === 'FRAME';
+    const d = (await dbg.send(tabId, 'DOM.describeNode', { backendNodeId: hit.backendNodeId })) as { node: { nodeName: string; frameId?: string } };
+    return ['IFRAME', 'FRAME'].includes(d.node.nodeName) || (['OBJECT', 'EMBED'].includes(d.node.nodeName) && !!d.node.frameId);
   } catch {
     return false;
   }
@@ -1904,6 +1918,7 @@ function onDebuggerDetach(tabId: number, reason: string) {
   loseDialog(tabId);
   forgetInputRoutes(tabId);
   emulatedTabs.delete(tabId);
+  overrides.delete(tabId);
   const s = spaceOfTab(tabId);
   if (!s) return;
   if (s.ctl.owner) emit(s.ctl.owner, { type: 'debugger-detached', tabId, reason });
@@ -2022,7 +2037,7 @@ const LEAVE_PAGE = new Set(['Page.navigate', 'Page.navigateToHistoryEntry', 'Pag
  *  returns, when a cross-site frame attaches (its process may not be the one the dialog holds), to
  *  clean up. Refused because of a dialog, they would be lost. */
 function isSetting(method: string, sessionId: string | undefined) {
-  return emulates(method) || ['Fetch.enable', 'Fetch.disable', 'Page.setInterceptFileChooserDialog', 'Page.startScreencast', 'Page.stopScreencast'].includes(method)
+  return emulates(method) || !!overrideOf(method) || ['Fetch.enable', 'Fetch.disable', 'Page.setInterceptFileChooserDialog', 'Page.startScreencast', 'Page.stopScreencast'].includes(method)
     || (!!sessionId && ['Runtime.enable', 'Network.enable', 'Page.enable'].includes(method));
 }
 
@@ -2105,8 +2120,8 @@ async function captureTab<T>(s: Space, agentKey: string, tabId: number, params: 
   return shot;
 }
 
-/** Give the human the real page: no device size, touch, user agent, media or network
- *  emulation. The agent's engine applies its emulation again when it gets control back. */
+/** Give the human the real page, without what the agent overrode in it (see OVERRIDES). The
+ *  agent's engine applies it again when it gets control back. */
 async function liftEmulation(s: Space) {
   for (const tabId of [...s.tabs.keys()]) {
     const lifted = liftTabEmulation(s, tabId);
@@ -2116,28 +2131,25 @@ async function liftEmulation(s: Space) {
   }
 }
 
-const LIFT: [string, Record<string, unknown>][] = [
-  ['Emulation.clearDeviceMetricsOverride', {}],
-  ['Emulation.setTouchEmulationEnabled', { enabled: false }],
-  ['Emulation.setUserAgentOverride', { userAgent: '' }],
-  ['Emulation.setEmulatedMedia', { media: '', features: [] }],
-  ['Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }],
-];
-
 async function liftTabEmulation(s: Space, tabId: number) {
-  if (!emulatedTabs.has(tabId)) return;
+  const sessions = overrides.get(tabId);
+  if (!sessions) return;
   // A capture of an emulated device resizes the page's view and, when it ends, puts back the view
   // size and the emulation it started with. A clear in between is lost for the view: the next one
   // finds no emulated size to undo, and the page stays at the device's size in its window. Clear
   // once the capture is over (it is usually a matter of milliseconds).
   await dbg.capturesSettled(tabId);
-  // Each step checks again that the human still has the page: control may have come back to the
-  // agent meanwhile (Take over then Give back, or a reconnect), and its engine then applies the
-  // emulation again. A late clear would undo that, or leave half of it.
-  for (const [method, params] of LIFT) {
-    if (!humanHasPage(s) || !s.tabs.has(tabId) || !dbg.isAttached(tabId)) return;
-    await dbg.sendOwn(tabId, method, params).catch(() => {});
-  }
+  const live = new Set(dbg.childSessions(tabId).map((c) => c.sessionId));
+  await Promise.all([...sessions].map(async ([sessionId, names]) => {
+    if (sessionId !== undefined && !live.has(sessionId)) return void sessions.delete(sessionId);
+    // Each step checks again that the human still has the page: control may have come back to the
+    // agent meanwhile (Take over then Give back, or a reconnect), and its engine then applies the
+    // emulation again. A late clear would undo that, or leave half of it.
+    for (const name of Object.keys(OVERRIDES).filter((n) => names.has(n))) {
+      if (!humanHasPage(s) || !s.tabs.has(tabId) || !dbg.isAttached(tabId)) return;
+      await dbg.sendOwn(tabId, ...OVERRIDES[name], sessionId).catch(() => {});
+    }
+  }));
 }
 
 /** A screenshot image scaled by `factor` (to CSS pixels), in the same format, at the view's `size`
@@ -2435,6 +2447,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         // liftEmulation) would not cover this command.
         ifHumanHasPage();
         if (!sessionId && emulates(method)) emulatedTabs.add(tabId);
+        noteOverride(tabId, sessionId, method);
         if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, agentKey, tabId, sent, deadline);
         // Before the tab's own: a frame that starts meanwhile gets no patterns.
         if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);

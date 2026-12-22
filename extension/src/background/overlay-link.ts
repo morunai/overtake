@@ -111,15 +111,16 @@ export type OverlayMessage =
   | { type: 'overtake:same-ahead'; burstId: string }
   | { type: 'overtake:renew-permit'; burstId: string; until: number }
   | { type: 'overtake:paint'; since?: number; timeoutMs?: number }
-  // `ahead`: for a move, the point the rest of the action is for (with `root` only).
-  | { type: 'overtake:route-input'; location: InputLocation; ahead?: Point; root?: boolean; captured?: string | true; permit: Permit; burstId: string; until: number; typing?: TypingStep }
+  // `ahead`: for a move, the point the rest of the action is for (with `root` only). `leaf`: the
+  // <embed> or <object> there holds no document that takes a permit, so this document is the destination.
+  | { type: 'overtake:route-input'; location: InputLocation; ahead?: Point; root?: boolean; captured?: string | true; leaf?: true; permit: Permit; burstId: string; until: number; typing?: TypingStep }
   | { type: 'overtake:hidden'; hidden: boolean } // hide visuals for agent screenshots
   | { type: 'overtake:cursor'; x: number; y: number; kind: string; label?: string }
   | { type: 'overtake:busy'; busy: boolean; label?: string }
   | { type: 'overtake:purge' }; // remove foreign extension frames now (acknowledged)
 
 /** 'focus-moved': the focus is not where the text of the typing step belongs; no permit was given. */
-export type RouteReply = 'ack' | 'unavailable' | 'focus-moved' | { ownerKey: string; location: InputLocation };
+export type RouteReply = 'ack' | 'unavailable' | 'focus-moved' | { ownerKey: string; location: InputLocation; maybe?: true };
 
 const FRAME_TIMEOUT_MS = 400;
 

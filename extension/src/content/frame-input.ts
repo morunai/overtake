@@ -94,20 +94,34 @@ function frameTransform(el: HTMLElement): DOMMatrixReadOnly | null {
   return matrix;
 }
 
-export function childAt(location: InputLocation, captured?: string | true): { ownerKey: string; location: InputLocation } | 'unavailable' | null {
+/** Elements that hold a document of their own, always or at times. */
+type Owner = HTMLIFrameElement | HTMLFrameElement | HTMLObjectElement | HTMLEmbedElement;
+
+/** An <object> shows a document, a picture or its fallback content, and only the first has a window.
+ *  An <embed> does not tell: the worker finds out (see `maybe`). */
+function isOwner(node: Element | null | undefined): node is Owner {
+  return node instanceof HTMLIFrameElement || node instanceof HTMLFrameElement || node instanceof HTMLEmbedElement
+    || (node instanceof HTMLObjectElement && !!node.contentWindow);
+}
+
+/** `maybe`: the element may hold no document that takes a permit (a picture or a PDF viewer in an
+ *  <embed> or <object>). The input then belongs to this document. */
+export function childAt(location: InputLocation, captured?: string | true): { ownerKey: string; location: InputLocation; maybe?: true } | 'unavailable' | null {
   if (captured === true) return null; // Chrome will deliver the release in this document.
   const el = captured
     ? owners.get(captured)?.deref()
     : targetAt('points' in location ? location.points[0] : undefined);
   if (captured && !el?.isConnected) return 'unavailable';
-  const isFrame = (node: Element | null | undefined) => node instanceof HTMLIFrameElement || node instanceof HTMLFrameElement;
   if (!captured && 'points' in location && location.points.slice(1).some((point) => {
     const other = targetAt(point);
-    return other !== el && (isFrame(other) || isFrame(el));
+    return other !== el && (isOwner(other) || isOwner(el));
   })) return 'unavailable';
-  if (!(el instanceof HTMLIFrameElement || el instanceof HTMLFrameElement)) return null;
-  if (!el.contentWindow) return captured ? 'unavailable' : null;
-  if ('focus' in location) return { ownerKey: ownerKey(el), location };
+  if (!isOwner(el)) return captured ? 'unavailable' : null;
+  // A PDF is a document around a frame of Chrome's viewer.
+  const embedded = el instanceof HTMLEmbedElement || el instanceof HTMLObjectElement || document.contentType === 'application/pdf';
+  if (!(el instanceof HTMLEmbedElement) && !el.contentWindow) return captured ? 'unavailable' : null;
+  const maybe = embedded ? { maybe: true as const } : {};
+  if ('focus' in location) return { ownerKey: ownerKey(el), location, ...maybe };
 
   const matrix = frameTransform(el);
   if (!matrix) return 'unavailable';
@@ -129,7 +143,7 @@ export function childAt(location: InputLocation, captured?: string | true): { ow
   }
   const paths = location.paths?.map((path) => path.map(translate));
   if (paths?.some((path) => path.includes(null))) return 'unavailable';
-  return { ownerKey: ownerKey(el), location: { points, paths: paths?.map((path) => path.filter((point) => point !== null)) } };
+  return { ownerKey: ownerKey(el), location: { points, paths: paths?.map((path) => path.filter((point) => point !== null)) }, ...maybe };
 }
 
 /** Distance to a swept scroll segment, including the rounded ends. */

@@ -11,6 +11,7 @@ import { BrokerClient, requestScope } from './broker-client.ts';
 import { axName, buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, showsAnotherItem, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
 import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, type SpaceSummary, type TypedSoFar, type TypingKind, type TypingProblem } from '../shared/protocol.ts';
+import { OVERRIDES, overrideOf } from '../shared/emulation.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
 import { inputFailure, shownText, typingFailure, typingNote } from './input-error.ts';
@@ -131,9 +132,11 @@ interface TabState {
   chooserWaiters: Set<(p: { backendNodeId: number; mode: string; sessionId?: string }) => void>;
   tracing: { chunks: string[]; done: ((stream?: string) => void) | null; lost?: boolean } | null;
   /** The emulation browser_emulate (or browser_cdp) set on this tab: the last parameters of each
-   *  EMULATION_METHODS command. The extension lifts it while the human has control; it is applied
+   *  command in OVERRIDES. The extension lifts it while the human has control; it is applied
    *  again when the agent gets control back. */
   emulation: Map<string, Json> | null;
+  /** The same for what browser_cdp set on the session of a cross-site iframe, by session. */
+  childEmulation: Map<string, Map<string, Json>>;
   /** The screen's device pixel ratio, measured before the first metrics were set (see screenshot). */
   screenDpr: number | null;
   /** A re-application of the emulation is queued (one is enough). */
@@ -149,12 +152,7 @@ interface TabState {
   castStopped: boolean;
 }
 
-/** The commands of an emulation the extension lifts while the human has control, in the order
- *  they are applied again. */
 const METRICS = 'Emulation.setDeviceMetricsOverride';
-const EMULATION_METHODS = [METRICS, 'Emulation.setUserAgentOverride', 'Emulation.setTouchEmulationEnabled', 'Emulation.setEmulatedMedia', 'Network.emulateNetworkConditions'];
-/** Other names Chrome has for the same settings. */
-const EMULATION_ALIASES: Record<string, string> = { 'Network.setUserAgentOverride': 'Emulation.setUserAgentOverride' };
 
 /** After wheel input: the page counts as still after this long without a scroll event... */
 const SCROLL_QUIET_MS = 60;
@@ -808,7 +806,7 @@ export class Engine {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
         contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, loaderId: undefined, aim: { loaderId: undefined, resolved: false }, chooserWaiters: new Set(), tracing: null,
-        emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false, emulating: 0, unfit: null, castStopped: false,
+        emulation: null, childEmulation: new Map(), screenDpr: null, reapplying: false, reapplyOnControl: false, emulating: 0, unfit: null, castStopped: false,
       };
       this.#tabs.set(tabId, t);
     }
@@ -1131,7 +1129,7 @@ export class Engine {
           for (const tab of e.space.tabs) {
             const t = this.#tabs.get(tab.tabId);
             if (t?.intercepts.length) void this.#applyFetch(t).catch(() => {});
-            if (t?.emulation && (back || t.reapplyOnControl)) this.#reapplyEmulation(t, e.space.spaceId);
+            if (t && (t.emulation || t.childEmulation.size) && (back || t.reapplyOnControl)) this.#reapplyEmulation(t, e.space.spaceId);
             if (t?.castStopped) {
               t.castStopped = false;
               const cast = this.#screencasts.get(tab.tabId);
@@ -1182,6 +1180,7 @@ export class Engine {
           t.children.clear();
           t.contexts.clear();
           t.childContexts.clear();
+          t.childEmulation.clear();
           if (e.type === 'tab-closed') this.#tabs.delete(e.tabId);
         }
         this.#releaseMisfit(e.tabId);
@@ -1354,6 +1353,7 @@ export class Engine {
       case 'Target.detachedFromTarget':
         t.children.delete(p.sessionId as string);
         t.childContexts.delete(p.sessionId as string);
+        t.childEmulation.delete(p.sessionId as string);
         break;
       case 'Page.frameNavigated': {
         const frame = p.frame as Json;
@@ -4109,7 +4109,11 @@ export class Engine {
   async emulate(tabId: number, opts: { device?: string; width?: number; height?: number; deviceScaleFactor?: number; mobile?: boolean; userAgent?: string; touch?: boolean; colorScheme?: 'light' | 'dark'; offline?: boolean; reset?: boolean }) {
     return this.action(tabId, async (t) => {
       if (opts.reset) {
-        await this.#changingEmulation(t, () => this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride').then(() => { t.emulation = null; }));
+        await this.#changingEmulation(t, () => this.cdp(tabId, 'Emulation.clearDeviceMetricsOverride').then(() => {
+          // What only browser_cdp sets (extra headers, a time zone) stays, on the page and here.
+          for (const name of [METRICS, 'Emulation.setTouchEmulationEnabled', 'Emulation.setUserAgentOverride', 'Emulation.setEmulatedMedia', 'Network.emulateNetworkConditions']) t.emulation?.delete(name);
+          if (!t.emulation?.size) t.emulation = null;
+        }));
         await this.cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
         await this.cdp(tabId, 'Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
@@ -4165,11 +4169,12 @@ export class Engine {
     void this.#mutex.run(spaceId, async () => {
       t.reapplying = false;
       t.reapplyOnControl = false;
-      const e = t.emulation;
-      if (!e || this.#tabs.get(t.tabId) !== t) return;
-      for (const method of EMULATION_METHODS) {
-        const params = e.get(method);
-        if (params) await this.cdp(t.tabId, method, params).catch(() => {});
+      if (this.#tabs.get(t.tabId) !== t) return;
+      for (const [sessionId, set] of [[undefined, t.emulation] as const, ...t.childEmulation]) {
+        for (const method of Object.keys(OVERRIDES)) {
+          const params = set?.get(method);
+          if (params) await this.cdp(t.tabId, method, params, sessionId).catch(() => {});
+        }
       }
     });
   }
@@ -4183,12 +4188,16 @@ export class Engine {
     }
   }
 
-  /** Chrome took `params` for an emulation command on the tab's own session. */
-  #rememberEmulation(t: TabState, method: string, params: Json) {
-    method = EMULATION_ALIASES[method] ?? method;
-    if (method === 'Emulation.clearDeviceMetricsOverride') t.emulation?.delete(METRICS);
-    else if (EMULATION_METHODS.includes(method)) (t.emulation ??= new Map()).set(method, params);
-    if (!t.emulation?.size) t.emulation = null;
+  /** Chrome took `params` for an emulation command, on the tab's own session or an iframe's. */
+  #rememberEmulation(t: TabState, method: string, params: Json, sessionId?: string) {
+    const o = overrideOf(method);
+    if (!o) return;
+    const set = (sessionId ? t.childEmulation.get(sessionId) : t.emulation) ?? new Map<string, Json>();
+    if (o.clears) set.delete(o.name);
+    else set.set(o.name, params);
+    if (!sessionId) t.emulation = set.size ? set : null;
+    else if (set.size) t.childEmulation.set(sessionId, set);
+    else t.childEmulation.delete(sessionId);
   }
 
   /** Before the first metrics: the screen's pixel ratio, which they hide. */
@@ -4203,16 +4212,18 @@ export class Engine {
     const named = method === 'DOM.setFileInputFiles' ? params.files : method === 'Input.dispatchDragEvent' ? (params.data as { files?: unknown } | undefined)?.files : undefined;
     if (Array.isArray(named)) for (const f of named) if (typeof f === 'string') checkHostPath(f, 'read');
     if (method === 'Page.navigate') checkPageUrl(params.url);
-    const own = !sessionId && (method === 'Emulation.clearDeviceMetricsOverride' || EMULATION_METHODS.includes(EMULATION_ALIASES[method] ?? method));
-    const t = own ? this.#tab(tabId) : undefined;
-    if (t && method === METRICS) await this.#measureScreen(t);
+    const override = overrideOf(method);
+    const t = override ? this.#tab(tabId) : undefined;
+    if (t && !sessionId && override?.name === METRICS && !override.clears) await this.#measureScreen(t);
     const send = () => this.client.request('cdp', { tabId, method, params, ...(sessionId ? { sessionId } : {}) });
     if (!t) return send();
-    return this.#changingEmulation(t, async () => {
+    const change = async () => {
       const r = await send();
-      this.#rememberEmulation(t, method, params);
+      this.#rememberEmulation(t, method, params, sessionId);
       return r;
-    });
+    };
+    // Only the tab's own changes its view.
+    return sessionId ? change() : this.#changingEmulation(t, change);
   }
 
   /** The screen's device pixel ratio for a tab that is not emulated: the page's ratio without

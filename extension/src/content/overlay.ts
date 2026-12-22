@@ -1032,7 +1032,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         // Chrome routes input to out-of-process iframes by the hit-test data of the last
         // painted frame, so until a frame without the blocker is painted, agent clicks into a
         // cross-site iframe still land on the blocker. Wait for that frame when there are frames.
-        if (pass && host && (msg.paint || document.querySelector('iframe'))) return ackAfterPaint(sendResponse, 50);
+        if (pass && host && (msg.paint || document.querySelector('iframe, frame, object, embed'))) return ackAfterPaint(sendResponse, 50);
         sendResponse('ack');
         return false;
       case 'overtake:paint':
@@ -1071,7 +1071,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           const element = targetAt(point);
           if (element && element !== targetAt(location.points[0])) ahead = { point, element, burstId: msg.burstId };
         }
-        const child = childAt(location, msg.captured);
+        const child = msg.leaf ? null : childAt(location, msg.captured);
         // The text belongs in a field of this document, and the focus is in a frame now; or it is
         // on another element here, or came here from another document.
         if (msg.typing && (child ? child !== 'unavailable' && typing.holds(msg.burstId) : !typing.arm(msg.burstId, msg.typing, msg.permit.key === undefined))) {

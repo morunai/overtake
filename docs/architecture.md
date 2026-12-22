@@ -111,7 +111,9 @@ its children, then always lets it run (after 2 s at most), so a frame's first re
 intercepted too. A `Fetch.disable` on the tab lifts them from the frames that got them this way
 first: the MCP server may not know of a frame that started while it cleared its rules.
 Take over, hand-off and disconnect also lift device emulation (size, touch,
-user agent, media, network conditions), so the human gets the real page. The lift waits for
+user agent, media, location, time zone, locale, script and CPU settings, network conditions) and the
+agent's extra headers and blocked URLs, also in cross-site iframes (`shared/emulation.ts` lists what is
+lifted), so the human gets the real page. The lift waits for
 a capture in flight (any `Page.captureScreenshot` on the tab's own session, up to 5 s), and a
 capture that ends with the human in control is followed by another lift: Chrome puts back the
 view size and the emulation a capture started with, and a clear made in between leaves the page

@@ -3,7 +3,7 @@
 // that is cut short must not leave the page at the size Chrome gave it for the capture.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { Harness, SITE, pngSize, sleep, type Agent } from './harness.ts';
+import { Harness, REMOTE_SITE, SITE, pngSize, sleep, type Agent } from './harness.ts';
 
 const h = new Harness();
 let A: Agent;
@@ -393,6 +393,54 @@ test('device metrics cleared or set through browser_cdp stay so across a hand-of
   await A.call('space_resume', { spaceId: s.spaceId });
   assert.deepEqual(await agent(), [500, 2], 'the raw metrics are back');
   await A.call('spaces_close', { spaceId: s.spaceId });
+});
+
+test('a time zone, extra headers and the like, also in a cross-site iframe, are lifted for the human and come back', async () => {
+  const s = await open('overrides');
+  const cdp = (method: string, params: object, sessionId?: string) => A.call('browser_cdp', { tabId: s.tabId, method, params, ...(sessionId ? { sessionId } : {}) });
+  // What the page tells of itself, and what one of its requests does. The echo says the header it got.
+  const ZONE = 'Intl.DateTimeFormat().resolvedOptions().timeZone';
+  const LANG = 'Intl.NumberFormat().resolvedOptions().locale';
+  const PAGE = `(async () => ({ zone: ${ZONE}, lang: ${LANG},
+    header: await fetch('/api/echo-header').then((r) => r.text()),
+    blocked: await fetch('/api/data?blocked-url=1').then(() => false, () => true) }))()`;
+  await A.call('browser_evaluate', { tabId: s.tabId, expression: `new Promise((r) => {
+    const f = document.createElement('iframe'); f.src = '${REMOTE_SITE}/?emu-frame=1'; f.onload = () => r(1); document.body.prepend(f); })` });
+  let frame: { targetId: string } | undefined;
+  for (let i = 0; i < 100 && !frame; i++, await sleep(50)) {
+    const { targetInfos } = await h.browser.send<{ targetInfos: { targetId: string; url: string }[] }>('Target.getTargets');
+    frame = targetInfos.find((t) => t.url.includes('emu-frame=1'));
+  }
+  assert.ok(frame, 'the frame has a process of its own');
+  const { sessionId: inFrame } = await h.browser.send<{ sessionId: string }>('Target.attachToTarget', { targetId: frame.targetId, flatten: true });
+  const { frames } = await A.call('browser_frames', { tabId: s.tabId }) as { frames: { url: string; sessionId?: string }[] };
+  const child = frames.find((f) => f.url.includes('emu-frame=1'))?.sessionId;
+  assert.ok(child, JSON.stringify(frames));
+  const look = async () => ({ page: await h.eval(s.human, PAGE), frame: await h.eval(inFrame, ZONE) });
+  const real = await look();
+  assert.deepEqual([real.page.header, real.page.blocked], ['', false]);
+
+  await cdp('Network.enable', {});
+  await cdp('Emulation.setTimezoneOverride', { timezoneId: 'Pacific/Kiritimati' });
+  await cdp('Emulation.setLocaleOverride', { locale: 'de-DE' });
+  await cdp('Network.setExtraHTTPHeaders', { headers: { 'x-from-agent': 'yes' } });
+  await cdp('Network.setBlockedURLs', { urls: ['*blocked-url*'] });
+  await cdp('Emulation.setTimezoneOverride', { timezoneId: 'Asia/Tokyo' }, child);
+  const set = { page: { zone: 'Pacific/Kiritimati', lang: 'de-DE', header: 'yes', blocked: true }, frame: 'Asia/Tokyo' };
+  assert.deepEqual(await look(), set, 'the agent has its overrides');
+
+  await A.call('space_handoff', { spaceId: s.spaceId, reason: 'Check the page' });
+  await sleep(500);
+  assert.deepEqual(await look(), real, 'the human gets the real page');
+  await A.call('space_resume', { spaceId: s.spaceId });
+  await A.call('browser_evaluate', { tabId: s.tabId, expression: '1' });
+  assert.deepEqual(await look(), set, 'they are back with the agent');
+  // Resetting the emulated device takes only what browser_emulate sets.
+  await A.call('browser_emulate', { tabId: s.tabId, reset: true });
+  await h.humanAction(ext, 'takeover', s.spaceId);
+  await sleep(500);
+  assert.deepEqual(await look(), real, 'the human gets the real page after Take over');
+  await h.humanAction(ext, 'close', s.spaceId);
 });
 
 /** Ends the extension's debugger session on the tab, as Chrome does when the page goes to one it
