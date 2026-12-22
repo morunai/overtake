@@ -92,7 +92,7 @@ Paths are relative, with no top-level folder; only regular files and directories
 manifest.json
 broker.mjs
 mcp/server.mjs                   (the launcher; the server itself in releases up to 0.3.1)
-mcp/server-main.mjs              (releases after 0.3.1; not required by the updater)
+mcp/server-main.mjs              (releases after 0.3.1: required when the manifest has `session`)
 mcp/run-worker.mjs
 mcp/recording-player.html
 bin/recover.mjs                  (releases after 0.3.0; not required by the updater)
@@ -123,7 +123,8 @@ extension/background.js ... (the built extension, with source maps)
 - `files` lists every other file in the tarball with its SHA-256. A listed file that is missing,
   a file that does not match its hash, and a file that is not listed all reject the release.
 - `broker.mjs`, `mcp/server.mjs`, `mcp/run-worker.mjs` and `extension/manifest.json` are required,
-  and `extension/manifest.json` must carry the same version.
+  and `extension/manifest.json` must carry the same version. A manifest with `session` is one of a
+  release with the launcher, which also requires `mcp/server-main.mjs`.
 
 ## Update flow (bridge/updater.ts)
 
@@ -279,15 +280,17 @@ registration gets the launcher with the update that brings it.
 Before each tool call (`tools/call`) the launcher reads `update.json` and `current`:
 
 1. **An update is being installed** (the update lock is held by a live process, or a switch waits
-   for its confirmation): the call is held for at most 30 s. It has not been sent anywhere, so it
-   simply goes on afterwards. After 30 s it goes to the server in use.
+   for its confirmation): the call is held, until 30 s after it arrived at most. It has not been
+   sent anywhere, so it simply goes on afterwards. After 30 s it goes to the server in use. Calls
+   that wait together wait at the same time, not one after the other.
 2. **A newer version is active and confirmed**: if the agent has nothing going on, the session
    moves first, then the call runs. Confirmed means that `confirmed` in `update.json` names the
    version `current` points at. The broker writes it when the extension of the same version has
    connected to it while it was the active version: at the end of an update's trial, or after an
-   install by hand. A version on trial, one that was rolled back or marked bad, and any version while
-   the state file is missing or unreadable are never used. A session that starts during a trial
-   runs the version before it.
+   install by hand. An install by hand under the number of the confirmed version takes the
+   confirmation back first, since its files can be others. A version on trial, one that was rolled
+   back or marked bad, and any version while the state file is missing or unreadable are never
+   used. A session that starts during a trial runs the version before it.
 3. Otherwise the call goes to the server in use.
 
 "Nothing going on" is the server's own answer to a private request, `overtake/idle`. It says no
@@ -297,8 +300,11 @@ while
 - a recording runs, or a report has something that was not exported yet;
 - the agent owns a Space, whoever controls it (paused, handed off, taken over). The extension is
   asked each time;
-- the agent held a Space when the browser connection was lost, until that Space is closed or has an
-  owner again: the extension keeps it for this process alone, and a new server could not claim it.
+- the agent held a Space when the browser connection was lost, and the extension still keeps it, open
+  or saved, for this process alone: a new server could not claim it. `spaces.list` answers with the
+  ids of these Spaces (`reclaimable`), so one that the person forgot or closed meanwhile no longer
+  counts. With an extension that does not send them, the Space counts until this process sees it
+  closed or with an owner.
 
 No answer, an error, or a server that does not know the request counts as no, and the session
 stays where it is. Two cases are clear without asking the extension: a server that was never sent
@@ -306,9 +312,10 @@ a tool call, and one that the broker refuses for its protocol (it has no Space a
 
 ### How it moves
 
-1. The new server is started and gets the client's own `initialize` again. It must answer with its
-   version and the MCP protocol version agreed with the client. A server connects to the broker
-   only for its first tool call, so it does not at this point.
+1. The new server is started and gets the client's own `initialize` again, asking for the MCP
+   protocol version that was agreed with the client. It must answer with its own version and that
+   protocol version. A server connects to the broker only for its first tool call, so it does not
+   at this point.
 2. The old server is asked again, then ended: its input closes, and a signal follows if that is not
    enough. The next step waits until the process is gone.
 3. The client gets `notifications/tools/list_changed`, and the call goes to the new server. That
@@ -318,15 +325,18 @@ A message is written to a server once. A call that was sent on is never repeated
 ends in the middle of it, the launcher ends too, and the client sees what it saw without a
 launcher.
 
+The client keeps what it learned from the first server's `initialize`: the instructions and the
+capabilities of the old version, until a reconnect.
+
 What a move drops is what the old server had in memory: `@refs`, captured requests, console and
 events, emulation and interception settings, all of tabs the agent no longer holds, and reports
 that were already exported. Finished recordings are on disk and can still be exported.
 
 ### When it does not move
 
-- **The new server does not start**, or not as the expected version: the old one was not touched and
-  stays in use. The agent is told once, with how to reconnect, and that version is not tried again
-  in this session.
+- **The new server does not start**, not as the expected version, or does not speak the MCP protocol
+  version of the session: the old one was not touched and stays in use. The agent is told once, with
+  how to reconnect, and that version is not tried again in this session.
 - **The release asks for a new session.** The person approved the tools as they were. A release that
   gives agents sensitive new abilities sets `MIN_SESSION_VERSION` (`shared/version.ts`) to its own
   version; it goes into the manifest as `session.min` and stays there in later releases. A session
@@ -348,6 +358,9 @@ that:
 - A running launcher cannot be updated. It is one file without dependencies, holds no secret, and
   loads nothing after its start, so its version folder may be removed. It passes its version to the
   server as `OVERTAKE_LAUNCHER`. A release that needs a newer launcher raises `MIN_SESSION_VERSION`.
+- A version folder without its server is damaged. The launcher then ends with an error that says to
+  install again; it does not start another version in its place, and it refuses to run behind another
+  launcher.
 - When the client goes away (its end of the pipe closes, SIGINT, SIGTERM, SIGHUP), the launcher ends
   its servers and then itself. If it is killed, the server ends because its input closes.
 - Each server marks its version in `run/mcp-<pid>.version`, and pruning keeps every version a live
