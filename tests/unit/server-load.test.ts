@@ -91,10 +91,18 @@ test('the tool list stays small and carries no generated padding', async () => {
     assert.equal(tools.length, 41);
     assert.ok(json.length < 34_000, `${json.length} characters: shorten a description before raising this`);
     assert.doesNotMatch(json, /\$schema|9007199254740991/);
-    const click = tools.find((t) => t.name === 'browser_click')!;
-    assert.deepEqual(click.inputSchema.required, ['tabId', 'target']);
-    assert.equal((click.inputSchema.properties!.clickCount as { maximum: number }).maximum, 3);
-    for (const t of tools) assert.ok(t.description, t.name);
+    const tool = (n: string) => tools.find((t) => t.name === n)!;
+    assert.deepEqual(tool('space_wait_for_control').inputSchema.properties!.timeoutMs, { default: 60_000, type: 'integer', minimum: 0, maximum: 600_000 });
+    assert.deepEqual(tool('spaces_close').inputSchema.properties!.spaceId, { type: 'integer' });
+    for (const t of tools) {
+      assert.ok(t.description, t.name);
+      assert.equal(t.execution, undefined, t.name);
+    }
+    // Rules about the user that a shorter text must keep.
+    for (const [name, rule] of [
+      ['spaces_switch', /only when asked/], ['space_claim', /only when the user asks/], ['space_handoff', /End your turn/],
+      ['browser_record', /without asking the user/], ['browser_report', /only if you note one by requestId.*never type request details yourself/],
+    ] as const) assert.match(tool(name).description!, rule);
     // The full schema still checks the arguments of a call.
     const bad = await client.callTool({ name: 'browser_click', arguments: { tabId: 1.5, target: 'a' } });
     assert.equal(bad.isError, true);

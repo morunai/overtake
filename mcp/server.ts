@@ -27,7 +27,7 @@ import { join } from 'node:path';
 // Every tool definition is sent to the model, in many clients all of them with each session: say
 // what an agent needs to choose and call the tool, once. Edge cases belong in the error or result
 // that reports them. tests/unit/server-load.test.ts keeps the total size.
-const textSelectors = 'text=File: contains it, any case; text="File": the whole text exactly.';
+const textSelectors = 'text=File: contains it, any case (a whole match first); text="File": the whole text exactly.';
 // Keep this under 4,000 characters: Claude Code cuts server instructions at about 4,096 and drops
 // the rest. Control and hand-off come first, so that a client that cuts earlier still passes them on.
 // What a tool description or an error message already says in full does not need repeating here.
@@ -113,15 +113,15 @@ const noticeOnce = process.env.OVERTAKE_LAUNCHER ? () => null : updateNotice(OVE
 /** What tools/list sends for a tool. The SDK's own list adds, to every tool, a $schema line and the
  *  safe-integer limits of each whole number: about 5,000 characters that tell the agent nothing.
  *  The SDK still checks the arguments of a call against the full schema. */
-function toolDefinition(name: string, config: { description: string; inputSchema: z.ZodRawShape }) {
-  const { $schema: _, ...inputSchema } = z.toJSONSchema(z.object(config.inputSchema), {
+function toolDefinition(name: string, { inputSchema: shape, ...rest }: { description: string; inputSchema: z.ZodRawShape }) {
+  const { $schema: _, ...inputSchema } = z.toJSONSchema(z.object(shape), {
     target: 'draft-7', io: 'input',
     override: ({ jsonSchema: j }) => {
       if (j.minimum === Number.MIN_SAFE_INTEGER) delete j.minimum;
       if (j.maximum === Number.MAX_SAFE_INTEGER) delete j.maximum;
     },
   });
-  return { name, description: config.description, inputSchema: inputSchema as { type: 'object' } };
+  return { name, ...rest, inputSchema: inputSchema as { type: 'object' } };
 }
 const toolList: ReturnType<typeof toolDefinition>[] = [];
 
@@ -265,7 +265,7 @@ server.registerTool('spaces_create', {
   return { ...s, tabId: s.tabs[0]?.tabId };
 }));
 
-server.registerTool('spaces_close', { description: 'Close a Space you own and its agent tabs. Refused while the user has it. With user-opened tabs it is released instead. closed: false: the window is still open; note says why.', inputSchema: { spaceId } },
+server.registerTool('spaces_close', { description: 'Close a Space you own and its agent tabs. Refused while the user has taken it over or paused you. With user-opened tabs it is released instead. closed: false: the window is still open; note says why.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('spaces.close', { spaceId })));
 
 server.registerTool('spaces_switch', { description: 'Bring your Space window to the front. It takes focus from the user: only when asked.', inputSchema: { spaceId } },
@@ -274,7 +274,7 @@ server.registerTool('spaces_switch', { description: 'Bring your Space window to 
 server.registerTool('spaces_rename', { description: 'Rename a Space you own.', inputSchema: { spaceId, name: z.string().min(1).max(80) } },
   wrap(async (a: { spaceId: number; name: string }) => client.request('spaces.rename', a)));
 
-server.registerTool('space_claim', { description: 'Claim an existing Space you released, that has no owner, or whose agent disconnected; others only when the user asks. Refused while the user has it.', inputSchema: { spaceId } },
+server.registerTool('space_claim', { description: 'Claim an existing Space you released, that has no owner, or whose agent disconnected; others, or one the user stopped, only when the user asks. Refused while the user has taken it over or paused you, also after a release or reconnect.', inputSchema: { spaceId } },
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.claim', { spaceId })));
 
 server.registerTool('space_release', { description: 'Give up a Space and keep its tabs open for the user.', inputSchema: { spaceId } },
@@ -369,13 +369,13 @@ server.registerTool('browser_snapshot', {
 }));
 
 server.registerTool('browser_screenshot', {
-  description: 'Screenshot of the viewport (default), the full page or one element, for visual checks; read data with browser_evaluate or browser_run. In CSS pixels, the units of click coordinates, unless hiDpi; scale is image pixels per CSS pixel. path: not in "." folders of the home folder, ~/Library or the Overtake state folder.',
+  description: 'Screenshot of the viewport (default), the full page or one element, for visual checks; read data with browser_evaluate or browser_run. Divide image coordinates by the returned scale before you click (1 unless hiDpi or a zoomed page). Images over 4.5 MB are only saved, by default in ~/.overtake/captures. path: not in "." folders of the home folder, ~/Library or the Overtake state folder.',
   inputSchema: {
     tabId, fullPage: z.boolean().default(false), target: target.optional(), format: z.enum(['png', 'jpeg', 'webp']).default('png'), quality: z.number().int().min(1).max(100).optional(),
     path: z.string().optional().describe('Absolute path to save to; the image is then not returned unless inline is true.'),
     overwrite: z.boolean().optional().describe('Replace an existing file.'),
     inline: z.boolean().optional().describe('Return the image. Default: only without path.'), includeOverlay: z.boolean().default(false),
-    hiDpi: z.boolean().default(false).describe('Device pixels (sharper); divide image coordinates by scale before clicking.'),
+    hiDpi: z.boolean().default(false).describe('Device pixels (sharper).'),
   },
 }, wrap(async (a: { tabId: number; fullPage: boolean; target?: string; format: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; inline?: boolean; includeOverlay: boolean; hiDpi: boolean }) => {
   const r = await engine.screenshot(a.tabId, a);
@@ -399,7 +399,7 @@ server.registerTool('browser_evaluate', {
 
 server.registerTool('browser_run', {
   description: [
-    'Run a whole flow as one script in this tab: the preferred way for multi-step tasks, since only what the script returns comes back. Pass script, or file (write it once, re-run it after fixes).',
+    'Run a whole flow as one script in this tab: the preferred way for multi-step tasks, since only its result, logs and a short trail of the calls come back. Pass script, or file (write it once, re-run it after fixes).',
     'The script is the body of an async function. Its calls use the same real input, checks and targets as the tools (a target must be a non-empty string; only type() and scroll() take null for none):',
     'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
     'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
@@ -435,7 +435,7 @@ server.registerTool('browser_run', {
 }));
 
 server.registerTool('browser_network', {
-  description: 'Network traffic since the tab was first used: list (filters), get (headers, post data, body of a requestId), clear. Credentials are masked. whileUserHadControl marks requests from that time.',
+  description: 'Network traffic since the tab was first used: list (filters), get (headers, post data, body of a requestId), clear. Credentials are masked. whileUserHadControl: made while the user had control.',
   inputSchema: { tabId, action: z.enum(['list', 'get', 'clear']).default('list'), requestId: z.string().optional(), urlIncludes: z.string().optional(), type: z.string().optional(), status: z.number().int().optional(), failedOnly: z.boolean().optional(), includeBody: z.boolean().default(true), limit: z.number().int().max(400).default(50) },
 }, wrap(async (a: { tabId: number; action: string; requestId?: string; urlIncludes?: string; type?: string; status?: number; failedOnly?: boolean; includeBody: boolean; limit: number }) => {
   await engine.ensureTab(a.tabId);
@@ -451,7 +451,7 @@ server.registerTool('browser_network', {
 }));
 
 server.registerTool('browser_console', {
-  description: 'Console messages, uncaught exceptions with stacks and browser log entries.',
+  description: 'Console messages, uncaught exceptions with stacks and browser log entries, also from while the user had control.',
   inputSchema: { tabId, level: z.string().optional().describe('Filter, e.g. "error", "exception", "warning".'), sinceSeq: z.number().int().optional(), limit: z.number().int().max(400).default(100) },
 }, wrap(async (a: { tabId: number; level?: string; sinceSeq?: number; limit: number }) => {
   await engine.ensureTab(a.tabId);
@@ -475,7 +475,7 @@ server.registerTool('browser_frames', { description: 'Frame tree, with the CDP s
 const field = z.object({ name: z.string().max(100), expected: z.string().max(300).optional(), actual: z.string().max(300).optional(), note: z.string().max(300).optional() });
 server.registerTool('browser_report', {
   description: [
-    'Build a bug repro report while you reproduce the bug, for a person to follow by hand: steps, the requests each caused (credentials masked), screenshots and your notes.',
+    'Build a bug repro report while you reproduce the bug, for a person to follow by hand: steps, the requests each caused (credentials masked; those made while the user had control only if you note one by requestId), screenshots and your notes.',
     'start: with title. step: BEFORE doing each step, with step (short title) and how (what a person does, in plain words); it closes the previous step and returns its requests. note: with requestId, what that API does (purpose) and compared fields (expected vs actual): it becomes a key request with a cURL. Without requestId, a line in the current step; with target too, a box around that element with your note beside it: for the one thing the reader has to see, in one short sentence. update: change the fields, attempts or hypothesis. get: the draft. export: writes report.md, report.json and the screenshots.',
     'Refer to requests by requestId; never type request details yourself.',
   ].join(' '),
@@ -568,17 +568,17 @@ server.registerTool('browser_select', {
 }, wrap(async (a: { tabId: number; target: string; values: string | string[]; force: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.select(a.tabId, a.target, a.values, a))));
 
 server.registerTool('browser_type', {
-  description: 'Type text with real input. With target, clicks it first. Nothing is typed when the page moves the focus away; the error says where to. clear replaces the existing text; submit presses Enter; slowly sends per-key events, for canvas editors, one-time code boxes, and date or time fields. Returns the field\'s value (null: focus is not on an editable field); receivedBy: another element took the text; note: what could not be confirmed.',
+  description: 'Type text with real input. With target, clicks it first. When the page moves the focus away before typing, nothing is typed; during it, part of the text may be in (INPUT_INTERRUPTED). clear replaces the existing text; submit presses Enter; slowly sends per-key events, for canvas editors, one-time code boxes, and date or time fields. Returns the field\'s value (null: focus is not on an editable field); receivedBy: another element took the text; note: what could not be confirmed.',
   inputSchema: { tabId, text: z.string(), target: target.optional(), clear: z.boolean().default(false), submit: z.boolean().default(false), slowly: z.boolean().default(false), label: z.string().max(60).optional(), ...actionOpts, ...snapshotOpts },
 }, wrap(async (a: { tabId: number; text: string; target?: string; clear: boolean; submit: boolean; slowly: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.type(a.tabId, a))));
 
 server.registerTool('browser_press', {
-  description: 'Press a key or chord: "Enter", "Shift+Tab", "ControlOrMeta+a", "ArrowDown".',
+  description: 'Press a key or chord, Playwright names: "Enter", "Shift+Tab", "ControlOrMeta+a", "ArrowDown".',
   inputSchema: { tabId, keys: z.string(), repeat: z.number().int().min(1).max(50).default(1), ...actionOpts, ...snapshotOpts },
 }, wrap(async (a: { tabId: number; keys: string; repeat: number } & ActionOpts & SnapshotOpts) => act(a, () => engine.press(a.tabId, a.keys, a.repeat))));
 
 server.registerTool('browser_scroll', {
-  description: 'Scroll with the mouse wheel at an element or the viewport center; positive dy is down. moved says what scrolled and where its end is (maxY), or that nothing was seen to scroll.',
+  description: 'Scroll with the mouse wheel at an element or the viewport center; positive dy is down. moved says what scrolled, or that nothing was seen to; maxY is the end (in scroll for the page).',
   inputSchema: { tabId, target: target.optional(), dx: z.number().default(0), dy: z.number().default(600), label: z.string().max(60).optional() },
 }, wrap(async (a: { tabId: number; target?: string; dx: number; dy: number; label?: string }) => engine.scroll(a.tabId, a)));
 
@@ -591,7 +591,7 @@ server.registerTool('browser_upload', {
 }, wrap(async (a: { tabId: number; target: string; files: string[]; label?: string }) => engine.upload(a.tabId, a.target, a.files, a.label)));
 
 server.registerTool('browser_downloads', {
-  description: 'Downloads started from your Space: list; wait (for downloadId, or the newest since sinceMs) until complete; save (copy to an absolute path, not in "." folders of the home folder, ~/Library or the Overtake state folder).',
+  description: 'Downloads started from your Space: list; wait (for downloadId, or the newest since sinceMs) until complete, in the user\'s normal download folder; save (copy to an absolute path, not in "." folders of the home folder, ~/Library or the Overtake state folder).',
   inputSchema: {
     spaceId, action: z.enum(['list', 'wait', 'save']).default('list'), downloadId: z.number().int().optional(),
     sinceMs: z.number().int().optional().describe('wait: epoch ms, default the last 15 s.'),
@@ -612,7 +612,7 @@ server.registerTool('browser_intercept', {
 }, wrap(async (a: { tabId: number; action: 'add' | 'remove' | 'list' | 'clear' } & Record<string, unknown>) => engine.intercept(a.tabId, a as Parameters<Engine['intercept']>[1])));
 
 server.registerTool('browser_emulate', {
-  description: `Emulate a device (${Object.keys(DEVICES).join(', ')}) or single values. reset clears all. Lifted while the user has control.`,
+  description: `Emulate a device (${Object.keys(DEVICES).join(', ')}) or single values; width and height go together, and touch follows mobile. reset clears all. Lifted while the user has control.`,
   inputSchema: { tabId, device: z.string().optional(), width: z.number().int().optional(), height: z.number().int().optional(), deviceScaleFactor: z.number().optional(), mobile: z.boolean().optional(), userAgent: z.string().optional(), touch: z.boolean().optional(), colorScheme: z.enum(['light', 'dark']).optional(), offline: z.boolean().optional(), reset: z.boolean().optional() },
 }, wrap(async (a: { tabId: number } & Record<string, unknown>) => engine.emulate(a.tabId, a as Parameters<Engine['emulate']>[1])));
 
@@ -621,7 +621,7 @@ server.registerTool('browser_trace', {
   inputSchema: {
     tabId, action: z.enum(['start', 'stop']),
     categories: z.array(z.string()).optional().describe('Default: the page timeline. Only categories about the page itself, e.g. devtools.timeline, disabled-by-default-v8.cpu_profiler, v8, blink.user_timing, loading.'),
-    path: z.string().optional(),
+    path: z.string().optional().describe('stop: absolute file, same places as browser_screenshot. If it is refused the trace still runs: stop again.'),
     overwrite: z.boolean().optional().describe('stop: replace an existing file.'),
   },
 }, wrap(async (a: { tabId: number; action: 'start' | 'stop'; categories?: string[]; path?: string; overwrite?: boolean }) => (a.action === 'start' ? engine.traceStart(a.tabId, a.categories) : engine.traceStop(a.tabId, a.path, !!a.overwrite))));
