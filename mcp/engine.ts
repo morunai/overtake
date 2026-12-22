@@ -14,7 +14,7 @@ import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, t
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
 import { inputFailure, typingFailure, typingNote } from './input-error.ts';
-import { dialogOpenText } from '../shared/page-dialog.ts';
+import { dialogOpenText, type PageDialog } from '../shared/page-dialog.ts';
 import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
 type Json = Record<string, unknown>;
@@ -121,6 +121,10 @@ interface TabState {
   downloadAt: number; // a navigation turned into a download
   navFrom: number; // when the latest action started its input: navigations after it are its doing
   mainFrameId: string | null;
+  /** The top document (its CDP loader), and the one the running action is aimed at: its input must not
+   *  land in another. */
+  loaderId: string | undefined;
+  aim: { loaderId: string | undefined; resolved: boolean };
   chooserWaiters: Set<(p: { backendNodeId: number; mode: string; sessionId?: string }) => void>;
   tracing: { chunks: string[]; done: ((stream?: string) => void) | null; lost?: boolean } | null;
   /** The emulation browser_emulate (or browser_cdp) set on this tab: the last parameters of each
@@ -791,7 +795,7 @@ export class Engine {
     if (!t) {
       t = {
         tabId, enabled: false, enabling: null, net: new Map(), console: [], events: [], refs: new Map(), refIds: new Map(), cursor: null, children: new Map(),
-        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, chooserWaiters: new Set(), tracing: null,
+        contexts: new Map(), childContexts: new Map(), shown: { url: '', title: '' }, dialog: null, paused: null, intercepts: [], loadWaiters: new Set(), lastNavAt: 0, navRequestedAt: 0, sameDocAt: 0, lastLoadAt: 0, downloadAt: 0, navFrom: 0, mainFrameId: null, loaderId: undefined, aim: { loaderId: undefined, resolved: false }, chooserWaiters: new Set(), tracing: null,
         emulation: null, screenDpr: null, reapplying: false, reapplyOnControl: false, emulating: 0, unfit: null, castStopped: false,
       };
       this.#tabs.set(tabId, t);
@@ -1146,7 +1150,7 @@ export class Engine {
         const t = this.#tabs.get(e.tabId);
         if (t) {
           t.enabled = false;
-          t.dialog = null; // Chrome dismisses it with the session
+          t.dialog = null; // it may still be open, but a new session cannot answer it: the extension says so
           // A trace lives in the session: a new one has none (browser_trace start works again,
           // and a stop that waits for it fails).
           if (t.tracing) {
@@ -1337,6 +1341,7 @@ export class Engine {
           t.refIds.clear();
           t.lastNavAt = Date.now();
           t.mainFrameId = frame.id as string;
+          t.loaderId = frame.loaderId as string | undefined;
         }
         break;
       }
@@ -1401,8 +1406,11 @@ export class Engine {
   /** One input batch. `earlier` says what this action's previous batch already did. */
   async #input<T = unknown>(args: { tabId: number; steps: InputStep[]; label?: string }, earlier?: string): Promise<T> {
     try {
-      return await this.client.request<T>('input.batch', args);
+      const { loaderId } = this.#tab(args.tabId).aim;
+      return await this.client.request<T>('input.batch', { ...args, ...(loaderId ? { loaderId } : {}) });
     } catch (e) {
+      // Read the document again before the next action: its event may have been missed.
+      if (e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED) this.#tab(args.tabId).enabled = false;
       throw inputFailure(e, earlier);
     }
   }
@@ -1420,8 +1428,9 @@ export class Engine {
         await this.cdp(tabId, 'Page.enable');
         await this.cdp(tabId, 'Page.setLifecycleEventsEnabled', { enabled: true }).catch(() => {});
         // The main frame, also for a page that loaded before we attached (no navigation event).
-        const tree = await this.cdp<{ frameTree: { frame: { id: string } } }>(tabId, 'Page.getFrameTree').catch(() => null);
+        const tree = await this.cdp<{ frameTree: { frame: { id: string; loaderId: string } } }>(tabId, 'Page.getFrameTree').catch(() => null);
         if (tree && !t.mainFrameId) t.mainFrameId = tree.frameTree.frame.id;
+        t.loaderId = tree?.frameTree.frame.loaderId;
         await this.cdp(tabId, 'Runtime.enable');
         await this.cdp(tabId, 'Network.enable', { maxPostDataSize: 65536 });
         await this.cdp(tabId, 'Log.enable').catch(() => {});
@@ -1456,6 +1465,7 @@ export class Engine {
     const spaceId = await this.spaceOf(tabId);
     return this.#mutex.run(spaceId, async () => {
       const t = await this.ensureTab(tabId);
+      t.aim = { loaderId: t.loaderId, resolved: false };
       try {
         return await fn(t);
       } catch (e) {
@@ -1522,9 +1532,11 @@ export class Engine {
     try {
       return await this.#navigate(tabId, url, opts);
     } catch (e) {
-      // The tab shows a local file, so the extension keeps the debugger off it: leave it through
-      // the tabs API (web pages only), then go on as usual on the new page.
-      if (!(e instanceof OvertakeError && e.code === ErrorCode.LOCAL_FILE) || (e as { afterNavigation?: boolean }).afterNavigation || !/^https?:\/\//i.test(url)) throw e;
+      // The tab shows a local file, so the extension keeps the debugger off it, or a dialog that no
+      // debugger session can answer any more: leave it through the tabs API (web pages only), then
+      // go on as usual on the new page.
+      const lost = e instanceof OvertakeError && e.code === ErrorCode.DIALOG_OPEN ? (e.data as { dialog?: PageDialog } | undefined)?.dialog : undefined;
+      if (!(e instanceof OvertakeError && (e.code === ErrorCode.LOCAL_FILE || (lost?.lost && lost.type !== 'beforeunload'))) || (e as { afterNavigation?: boolean }).afterNavigation || !/^https?:\/\//i.test(url)) throw e;
     }
     const spaceId = await this.spaceOf(tabId);
     return this.#mutex.run(spaceId, async () => {
@@ -1540,7 +1552,7 @@ export class Engine {
         if (state && (opts.waitUntil === 'commit' || opts.waitUntil === 'none' || state === 'complete')) break;
         await sleep(150);
       }
-      if (!state) throw new OvertakeError(ErrorCode.TIMEOUT, `The tab did not leave its local file for ${url} within ${timeoutMs} ms.`);
+      if (!state) throw new OvertakeError(ErrorCode.TIMEOUT, `The tab did not get to ${url} within ${timeoutMs} ms.`);
       const t = await this.ensureTab(tabId);
       let found: { found: string; matched?: string } | undefined;
       if (opts.waitFor) {
@@ -2242,6 +2254,11 @@ export class Engine {
 
   async #resolve(t: TabState, target: string, onlyVisible = false): Promise<{ point?: { x: number; y: number }; node?: RefTarget & { objectId?: string }; desc: string }> {
     const tabId = t.tabId;
+    // The input is aimed at the document of its first target.
+    const { aim } = t;
+    const first = !aim.resolved;
+    aim.resolved = true;
+    if (first) aim.loaderId = t.loaderId;
     const coord = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(target);
     if (coord) return { point: { x: Number(coord[1]), y: Number(coord[2]) }, desc: `point ${coord[1]},${coord[2]}` };
     const ref = /^@(\d+)$|^ref=(\d+)$/.exec(target.trim());
@@ -2273,6 +2290,7 @@ export class Engine {
       const r = await find().catch(async (e) => {
         if (!contextGone(e)) throw e;
         await sleep(300);
+        if (first) aim.loaderId = t.loaderId;
         return find();
       });
       if (r.exceptionDetails) throw badSelector(target);

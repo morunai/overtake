@@ -233,3 +233,16 @@ test('a person who takes over while the reply to the move is missing: no press g
     assert.equal(await count(page), '0');
   });
 });
+
+test('a person who takes over while a frame lookup never ends: the agent is told that, not that Chrome was slow', async () => {
+  await inSpace('taken over in a lookup', 'iframe-app.html?taken-lookup=1', `
+    if (String(args[2]?.expression).includes('overtake:document-id')) { hooked.stalled = true; return new Promise(() => {}); }
+    return send(...args);`, async (tabId, page, spaceId) => {
+    await A.call('browser_wait', { tabId, selector: '#run' });
+    const click = A.call('browser_click', { tabId, target: '#run' }).then(() => null, (err: Error) => err);
+    await until(sw, 'hooked.stalled', 'the lookup');
+    await h.humanAction(ext, 'takeover', spaceId);
+    assert.equal(code(await click), 'USER_IN_CONTROL');
+    assert.deepEqual(await sent(), []);
+  });
+});

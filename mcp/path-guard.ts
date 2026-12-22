@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { overtakeHome } from '../bridge/paths.ts';
 import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
-import { isLocalUrl, localPageMessage } from '../shared/local-url.ts';
+import { refusedPageUrl } from '../shared/local-url.ts';
 
 export type PathMode = 'read' | 'write';
 export interface PathGuardOptions {
@@ -194,10 +194,11 @@ export function checkHostPath(path: string, mode: PathMode, opts: PathGuardOptio
   }
 }
 
-/** Throws BAD_REQUEST when url would open a local file as a page (see isLocalUrl). The extension
- *  refuses these too, and also stops a Space tab that gets to one another way. */
+/** Throws BAD_REQUEST when url would open a local file as a page, or is no page (javascript:). The
+ *  extension refuses these too, and also stops a Space tab that gets to one another way. */
 export function checkPageUrl(url: unknown): void {
-  if (isLocalUrl(url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(url as string));
+  const refused = refusedPageUrl(url);
+  if (refused) throw new OvertakeError(ErrorCode.BAD_REQUEST, refused);
 }
 
 const exists = (e: unknown, path: string): never => {

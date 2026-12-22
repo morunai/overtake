@@ -74,6 +74,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   // `reachedDuring`: the permit current when input last arrived; `reachedAt`: when.
   let reachedDuring: object | null = null;
   let reachedAt = 0;
+  // When the last mouse press that came with the shield down was made. One from before the shield
+  // went down can still be the agent's, handled late.
+  let ownPressAt = 0;
   // Native drag events reach the page even while Chrome ignores input: they prove nothing.
   const DRAG_EVENTS = ['dragstart', 'drop'];
   const capturedPointers = new Set<PointerKind>();
@@ -244,6 +247,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (!DRAG_EVENTS.includes(e.type)) {
       reachedDuring = permit;
       reachedAt = Date.now();
+      if (!state?.shield && (e.type === 'mousedown' || (e.type === 'pointerdown' && (e as PointerEvent).pointerType !== 'touch'))) ownPressAt = reachedAt - (performance.now() - e.timeStamp);
     }
     if (host && e.composedPath().includes(host)) {
       // The dock stays usable. A press on the shield between two of the agent's steps still
@@ -1067,7 +1071,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         return false;
       case 'overtake:input-seen':
         // A late document cannot tell that nothing reached it.
-        sendResponse(late || reachedAt >= msg.since);
+        sendResponse(msg.press ? ownPressAt > msg.since : late || reachedAt >= msg.since);
         return false;
       case 'overtake:hidden':
         hidden = !!msg.hidden;

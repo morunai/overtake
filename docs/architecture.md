@@ -74,6 +74,14 @@ Gate (`gate()`), evaluated *when a command reaches the head of the Space's queue
 - owner and AGENT_PAUSED: wait (default 120 s, then `AGENT_PAUSED_TIMEOUT`)
 - anything else: refuse (`USER_IN_CONTROL`, `NOT_OWNER`, `STOPPED`)
 
+The page is the human's at the moment of the transition. `freeTabs` sends, at once and without
+waiting for a burst, a capture or a detach, what gives it to them on every attached tab: native input
+on, file chooser interception off, and `Page.stopLoading` when a navigation the agent asked for has
+not committed yet (one that has goes on loading). The gate is never closed again while the human has
+the page, a burst from before the transition ends at its next check (a step's delay is cut into 50 ms
+parts for that) even if the agent gets control back meanwhile, and a command that was waiting for the
+debugger to attach is refused.
+
 Take over, hand-off, stop and disconnect also reject every queued command and lift
 agent request interception (`Fetch.disable` on the tab and on each of its cross-site iframe
 sessions), so no request hangs while the human drives. Each cross-site iframe or worker
@@ -151,6 +159,13 @@ with the count when something was, and the input's result only when Chrome had c
 `unconfirmed`, which says that Chrome had not answered for the last step. A take-over or a pause
 is reported before the dialog.
 
+A dialog outlives the debugger session that saw it open (Stop, a detach): Chrome does not dismiss it,
+a new session cannot answer it, and most commands get no reply until it is gone. So the extension
+keeps it, marked as lost, and goes on refusing commands with `DIALOG_OPEN`, `Page.handleJavaScriptDialog`
+included, saying that only the user can answer it. Before each refusal it asks the page: once the
+content script answers, or another document commits, the dialog is over. `browser_navigate` leaves
+such a page through the tabs API. An attach waits at most 5 s for the page.
+
 ## Input gate
 
 A native browser could block human input with a view above the page that CDP input bypasses.
@@ -177,6 +192,10 @@ Two layers follow from that:
      Synthesized touch scrolls and pinches admit touch events along their translated paths.
      The worker renews a synthetic gesture's short-lived permit while the gesture is running,
      the agent has control, and the command's deadline has not passed.
+     Chrome runs a synthesized gesture to its end by itself, even without the debugger, so none
+     is let run for long (`gestureSteps`): a tap is sent as its presses and releases, each repeat of
+     a scroll is a step with its own control check, and a scroll or pinch gets at least the speed
+     that ends it in about 0.3 s.
   2. CDP identifies the iframe by its owner element in the extension's isolated world. The
      destination content script supplies Chrome's document ID through extension messaging. The
      worker uses that ID for routing and caches the mapping for the current burst and execution
@@ -187,7 +206,14 @@ Two layers follow from that:
      revokes the permit. At the end of the burst, the worker restores the top hit-test blocker
      and reopens native input. When an interrupted burst must release a pressed button,
      its cleanup permit allows the release events and shields against click activation at
-     the release point even after Take over lowers the ordinary shield.
+     the release point even after Take over lowers the ordinary shield. It is not sent once the
+     human pressed the button themselves: it would end their press.
+  5. A burst belongs to the top document it began in. When another one replaced it, only steps that
+     end what an earlier one began (a release, a key up) and plain moves still go out; a press, a
+     key, text, a wheel step or a gesture fails with `PAGE_NAVIGATED`. The worker asks for the
+     current document with the gate open, right before it sends the step. The engine sends the
+     document it picked the target in with the batch (`loaderId`), so a page that was replaced
+     before the burst began is refused too.
 
 Top-document steps use the same acknowledgement path without CDP frame lookups. A request the
 destination has not answered within 400 ms is sent again with a fresh permit lifetime, after the
@@ -523,7 +549,7 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 * Local documents: no Space tab shows the agent a page from the computer's disk (`file:`, `view-source:`
   of one, `filesystem:file:`, `blob:file:`; `shared/local-url.ts`). The navigation tools and raw
   `Page.navigate`, `tabs.create` and `spaces.create` refuse such URLs, in the MCP server and again in the
-  extension. Other ways there (page script such as `history.back()` into an entry the human opened, a
+  extension (and `javascript:` URLs, which open no page: script goes through `browser_evaluate`). Other ways there (page script such as `history.back()` into an entry the human opened, a
   link, a tab the human opened and the agent adopted) are caught in the extension (`debugger.ts`,
   `onLocalPage` in `main.ts`): every debugger session pauses requests for `file:` URLs (`Fetch.enable`;
   the agent's own interception patterns are added to that one, and its `Fetch.disable` puts it back

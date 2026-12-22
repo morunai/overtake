@@ -35,6 +35,13 @@ export function mayHaveActed(step: InputStep): boolean {
   return (buttons ?? 0) > 0 || (button !== undefined && button !== 'none');
 }
 
+/** Whether a step may still go out when another document replaced the page the burst was for: it
+ *  only ends what an earlier step began (a click or a key whose first half navigated), or moves the
+ *  pointer. Everything else was meant for the page before. */
+export function mayFollowPage(step: InputStep): boolean {
+  return !mayHaveActed(step) || ['mouseReleased', 'keyUp', 'touchEnd', 'touchCancel', 'dragCancel'].includes(String(step.params.type));
+}
+
 /** The point the burst is for, seen from its move `steps[index]`: that of the next step that may
  *  act (the press of a click), or of the last move of a hover. Undefined when there is none, or
  *  when the points are not both in the top page. */

@@ -4,7 +4,7 @@
 
 import { reclaimFor, mayReclaim, restorableUrl, reopenableUrl, parseCheckpoint, expired, liveMatch, type Reclaim, type SavedSpace, type SpaceCheckpoint } from './space-recovery.ts';
 import { DebuggerManager, localError, type LocalSignal } from './debugger.ts';
-import { isLocalUrl, localPageMessage } from '../../../shared/local-url.ts';
+import { isLocalUrl, refusedPageUrl } from '../../../shared/local-url.ts';
 import { downloadCloseMessage, matchesDownload, type RecentDownload } from './download-close.ts';
 import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
@@ -13,13 +13,13 @@ import { captureGrace, captureUnlessReplaced } from './capture.ts';
 import { PanelHub } from './panel-hub.ts';
 import { HandoffNotices, attachNoticeListeners, chromeHost } from './handoff-notice.ts';
 import { FrameInput, focusMoved, type ClickOutcome, type FrameRoute } from './frame-input.ts';
-import { isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
+import { gestureSteps, isSyntheticGesture, locationFor, markDrag, permitFor } from './input-permit.ts';
 import { CommandDeadline, DragDecision, InputLedger } from './input-deadline.ts';
 import { dialogOpenText, type PageDialog } from '../../../shared/page-dialog.ts';
-import { aheadOf, inputBlocked, mayHaveActed, mustReachPage } from './input-blocked.ts';
+import { aheadOf, inputBlocked, mayFollowPage, mayHaveActed, mustReachPage } from './input-blocked.ts';
 import { scaledSize, type Size } from './scaled-size.ts';
 import { drawMark, readMark, type Mark } from './mark-image.ts';
-import { broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
+import { anyFrameSawInput, askFrameOnce, broadcastState, sendAllFramesAcked, sendTop, sendTopAcked, type OverlayState, type Point } from './overlay-link.ts';
 import { initialControl, transition, gate, shieldActive, agentHolds, type ControlSnapshot, type ControlEvent } from '../../../shared/control.ts';
 import { SpaceExecutor } from '../../../shared/executor.ts';
 import { FOCUS_STATE_FN, HELD_FOCUS_STATES, IS_FOCUSED_FN } from '../../../shared/focus.ts';
@@ -52,6 +52,8 @@ interface Space {
   ownerProof?: string;
   /** Every recovered Space requires its original private proof or a human assignment. */
   reclaim?: Reclaim;
+  /** When the page last went from the agent that had it: an input burst from before never goes on. */
+  handedOverAt?: number;
 }
 
 interface PersistedSpace extends Omit<Space, 'tabs'> {
@@ -468,9 +470,11 @@ function applyControl(s: Space, ev: ControlEvent): { ok: true } | { ok: false; c
   if (s.ctl.owner) s.ownerProof = agents.get(s.ctl.owner)?.reconnectProof;
   if (prevOwner !== s.ctl.owner || !s.ctl.ownerConnected) s.recording = null;
   if (s.ctl.owner) s.ownerName = agents.get(s.ctl.owner)?.name || s.ownerName;
+  if (humanHasPage(s)) freeTabs(s);
   if (r.changed || s.reclaim && ev.type === 'HUMAN_TAKEOVER') {
     if (prevOwner !== s.ctl.owner || !shieldActive(s.ctl)) {
       for (const tabId of s.tabs.keys()) forgetInputRoutes(tabId);
+      s.handedOverAt = Date.now();
     }
     s.activityAt = Date.now();
     persist();
@@ -707,6 +711,21 @@ const HELD_SETTING_MS = 300;
 const openDialogs = new Map<number, PageDialog>();
 const dialogStops = new Map<number, (dialog: PageDialog) => void>();
 
+/** A dialog stays open when the debugger session that saw it ends. A new session cannot answer it,
+ *  and is not told when the person does. */
+function loseDialog(tabId: number) {
+  const dialog = openDialogs.get(tabId);
+  if (dialog) openDialogs.set(tabId, { ...dialog, lost: true });
+}
+
+/** The dialog open in the tab. A lost one is over once the page answers again. */
+async function openDialog(tabId: number): Promise<PageDialog | undefined> {
+  const dialog = openDialogs.get(tabId);
+  if (!dialog?.lost || await askFrameOnce(tabId, { frameId: 0 }, { type: 'overtake:input-seen', since: 0 }) === 'late') return dialog;
+  if (openDialogs.get(tabId) === dialog) openDialogs.delete(tabId);
+  return undefined;
+}
+
 function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt: number, deadline: CommandDeadline) => Promise<T>, opts: { tabId?: number; pausedTimeoutMs?: number; deadlineMs?: number; runKey?: string; needsPage?: boolean; leavesPage?: boolean; setting?: boolean } = {}): Promise<T> {
   const runKey = opts.runKey;
   if (runKey !== undefined) runOutstanding.set(runKey, (runOutstanding.get(runKey) ?? 0) + 1);
@@ -728,7 +747,7 @@ function runGated<T>(s: Space, agentKey: string, label: string, fn: (deadlineAt:
         const cur = spaceOfTab(opts.tabId);
         if (!cur) throw notInSpace(opts.tabId);
         if (cur.id !== s.id) throw new OvertakeError(ErrorCode.TAB_CLOSED, `Tab ${opts.tabId} left the Space before the command ran.`);
-        const dialog = opts.needsPage ? openDialogs.get(opts.tabId) : undefined;
+        const dialog = opts.needsPage ? await openDialog(opts.tabId) : undefined;
         if (dialog && opts.setting) held = dialog;
         else if (dialog && !(opts.leavesPage && dialog.type !== 'beforeunload')) throw new OvertakeError(ErrorCode.DIALOG_OPEN, dialogOpenText(dialog), { dialog });
       }
@@ -892,7 +911,7 @@ const emulatedTabs = new Set<number>();
 function detachDebugger(tabId: number, now = false) {
   clickDisturbedAt.delete(tabId);
   activeInputBursts.delete(tabId);
-  openDialogs.delete(tabId); // Chrome dismisses it with the session
+  loseDialog(tabId);
   forgetInputRoutes(tabId);
   // Chrome drops a session's emulation with the session. But a device size dropped that way right
   // after a capture of the emulated page (Stop while a screenshot runs) can stay on the page in
@@ -1022,7 +1041,7 @@ function withTally(e: unknown, typing: boolean, tally: TypedSoFar): unknown {
   return new OvertakeError(e.code, e.message, { ...data, typing: { ...(data.focusMoved ? { problem: 'moved' } : {}), ...tally } });
 }
 
-async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: CommandDeadline, label?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean; typed?: TypedSoFar }> {
+async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: InputStep[], deadline: CommandDeadline, label?: string, loaderId?: string): Promise<{ dispatched: number; nativeDrag?: boolean; crossFrame?: boolean; typed?: TypedSoFar }> {
   if (deadline.passed()) throw new InputLedger(steps).cutOff('deadline');
   const burstId = crypto.randomUUID();
   const burstStartedAt = Date.now();
@@ -1079,6 +1098,9 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
   let routing: FrameInput | undefined;
   let pressed: InputStep | null = null;
   let pressRoute: FrameRoute | undefined;
+  /** The last touch step that left a finger down. */
+  let touching: InputStep | null = null;
+  const { handedOverAt } = s;
   const stillManaged = () => spaceOfTab(tabId) === s && s.tabs.get(tabId)?.managed;
   const ownsGate = () => stillManaged() && activeInputBursts.get(tabId) === burstId;
   // Before every step in full. `relaxed`: no more input follows, so time running out or a reset
@@ -1092,7 +1114,10 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       throw new OvertakeError(decision.wait ? ErrorCode.USER_IN_CONTROL : decision.code,
         decision.wait ? 'The human paused the agent mid-action.' : decision.message);
     }
+    if (s.handedOverAt !== handedOverAt) throw new OvertakeError(ErrorCode.USER_IN_CONTROL, 'The human took over during the action.');
   };
+  // Never once the human has the page: their input goes through from the moment they got it.
+  const closeGate = async () => { if (ownsGate() && !humanHasPage(s)) await setNativeIgnore(tabId, true).catch(() => {}); };
   // Between steps: relaxed once every step on the drag's path went out and was confirmed. A
   // step that does follow (a native drag that started late) is checked in full before it is sent.
   const checkBetween = () => checkControl(ledger.complete());
@@ -1117,7 +1142,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     }
     if (shield) {
       routing = new FrameInput(tabId, dbg, burstId, () => !!ownsGate());
-      await routing.begin(dbg.childSessions(tabId).some((c) => c.type === 'iframe'));
+      await routing.begin(dbg.childSessions(tabId).some((c) => c.type === 'iframe'), loaderId);
     }
     for (let index = 0; index < steps.length; index++) {
       let step = steps[index];
@@ -1151,7 +1176,11 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         }
       }
       if (step.method === 'Input.dispatchDragEvent') step = { ...step, params: markDrag(step.params, secret) };
-      if (step.delayMs) await new Promise((r) => setTimeout(r, Math.min(step.delayMs!, 2000)));
+      // In short parts, so that a take-over or a pause ends the burst soon.
+      for (let left = Math.min(step.delayMs ?? 0, 2000); left > 0; left -= 50) {
+        await new Promise((r) => setTimeout(r, Math.min(left, 50)));
+        if (left > 50) checkControl();
+      }
       if (step.drag === 'pointer' && drag.data) continue; // intercepted during the delay
       checkControl();
       if (step.method === 'Input.dispatchMouseEvent') {
@@ -1231,6 +1260,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
           checkControl();
           ledger.stage = 'Chrome to open the input gate';
           await setNativeIgnore(tabId, false);
+          if (!mayFollowPage(step)) await routing?.sameDocument();
           checkControl();
           // Opening the gate can stall too: the permits must still be live as the step goes out.
           // Nothing was dispatched yet, so close it again and make the step ready anew.
@@ -1294,6 +1324,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             if (ownsGate()) activeMousePresses.delete(tabId);
           }
         }
+        if (step.method === 'Input.dispatchTouchEvent') touching = step.params.type === 'touchEnd' || step.params.type === 'touchCancel' ? null : step;
         if (step.method === 'Input.dispatchTouchEvent' && ownsGate()) {
           if (step.params.type === 'touchEnd' || step.params.type === 'touchCancel') activeTouches.delete(tabId);
           else if (Array.isArray(step.params.touchPoints)) activeTouches.set(tabId, { points: step.params.touchPoints as Point[], sessionId: step.sessionId, route });
@@ -1301,9 +1332,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
       } finally {
         stopRenewing?.();
         ledger.stage = 'Chrome and the page to release the step';
-        // Not when the human got the page meanwhile (Take over lets input through already): the
-        // burst gives the gate back in its end anyway.
-        if (ownsGate() && !humanHasPage(s)) await setNativeIgnore(tabId, true).catch(() => {});
+        await closeGate();
         if (ownsGate()) click = await routing?.clear(answered && mustReachPage(step) ? { since: armedAt } : undefined);
         if (ownsGate() && shield && isDrop) await sendAllFramesAcked(tabId, { type: 'overtake:permit', permit: null, burstId }).catch(() => 0);
       }
@@ -1339,6 +1368,9 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     drag.settle();
     // A failed burst never counts as complete, even if the timer fires during the cleanup below.
     ledger.fail();
+    // Whatever failed, the human's control comes first: a look-up that ran out while they took over
+    // would read as worth a retry.
+    if (s.handedOverAt !== handedOverAt) try { checkControl(true); } catch (taken) { e = taken; }
     // Worded now: what went to the page before this failure, not the cleanup below.
     const reported = ledger.explain(withTally(e, typingBurst, tally), deadline.ms);
     if (reported instanceof OvertakeError) failure = reported;
@@ -1358,6 +1390,8 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         const route = await routing?.arm(locationFor(release), { types: ['pointerup', 'mouseup'], cleanup: true }, {
           sessionId: release.sessionId, captured: pressRoute,
         });
+        // Chrome has one mouse per page: once the human pressed it, the button is theirs to let go.
+        if (humanHasPage(s) && await anyFrameSawInput(tabId, s.handedOverAt ?? 0, true)) return;
         if (!ownsGate()) return;
         await setNativeIgnore(tabId, false);
         routing?.assertLive();
@@ -1365,9 +1399,15 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         await dbg.send(tabId, release.method, dispatch ? { ...release.params, ...dispatch.point } : release.params,
           dispatch?.sessionId ?? release.sessionId);
       })().catch(() => {});
-      if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
+      await closeGate();
       if (ownsGate()) await routing?.clear();
       if (ownsGate()) activeMousePresses.delete(tabId);
+    }
+    if (touching && ownsGate() && !heldByDialog && !openDialogs.has(tabId)) {
+      await setNativeIgnore(tabId, false).catch(() => {});
+      await dbg.send(tabId, 'Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }, touching.sessionId).catch(() => {});
+      await closeGate();
+      if (ownsGate()) activeTouches.delete(tabId);
     }
     throw reported;
   } finally {
@@ -1381,7 +1421,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
     if (drag.late && ownsGate()) {
       await setNativeIgnore(tabId, false).catch(() => {});
       await dbg.send(tabId, 'Input.dispatchDragEvent', { type: 'dragCancel', x: last.x, y: last.y, data: drag.late }).catch(() => {});
-      if (ownsGate()) await setNativeIgnore(tabId, true).catch(() => {});
+      await closeGate();
     }
     if (ownsGate() && shield) await sendTopAcked(tabId, { type: 'overtake:pass', pass: false, burstId });
     if (ownsGate()) await setNativeIgnore(tabId, false).catch(() => {});
@@ -1614,6 +1654,7 @@ const settleLocal = (tabId: number, frameId: number) => {
 };
 chrome.webNavigation.onErrorOccurred.addListener(({ tabId, frameId }) => {
   settleLocal(tabId, frameId);
+  if (frameId === 0) agentNavigations.delete(tabId);
   // A cancelled local navigation leaves the page it started from: unmark the tab once nothing
   // local is loading or shown (a failed one shows an error page under the local URL: kept).
   const mark = dbg.localMark(tabId);
@@ -1646,6 +1687,8 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
     localPending.delete(tabId);
   }
   if (frameId !== 0) return;
+  agentNavigations.delete(tabId);
+  if (openDialogs.get(tabId)?.lost) openDialogs.delete(tabId); // it went with its document
   for (const fn of [...(commitWaiters.get(tabId) ?? [])]) fn();
   freshTabs.delete(tabId);
   forgetInputRoutes(tabId);
@@ -1655,6 +1698,8 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
 
 chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   forgetInputRoutes(tabId);
+  agentNavigations.delete(tabId);
+  openDialogs.delete(tabId);
   dbg.forgetLocal(tabId);
   localNotices.delete(tabId);
   localStops.delete(tabId);
@@ -1822,7 +1867,7 @@ const healing = new Map<number, number>(); // tabId -> recent auto re-attach cou
 
 function onDebuggerDetach(tabId: number, reason: string) {
   activeInputBursts.delete(tabId);
-  openDialogs.delete(tabId);
+  loseDialog(tabId);
   forgetInputRoutes(tabId);
   emulatedTabs.delete(tabId);
   const s = spaceOfTab(tabId);
@@ -1918,6 +1963,22 @@ const LEAVE_PAGE = new Set(['Page.navigate', 'Page.navigateToHistoryEntry', 'Pag
 function isSetting(method: string, sessionId: string | undefined) {
   return emulates(method) || ['Fetch.enable', 'Fetch.disable', 'Page.setInterceptFileChooserDialog', 'Page.startScreencast', 'Page.stopScreencast'].includes(method)
     || (!!sessionId && ['Runtime.enable', 'Network.enable', 'Page.enable'].includes(method));
+}
+
+/** Tabs where a navigation the agent asked for (LEAVE_PAGE) has not come up yet. */
+const agentNavigations = new Set<number>();
+
+/** The human has the page. Sent at once, whatever a burst, a detach or a lift still waits for:
+ *  Chrome takes their input again, the page's file chooser opens for them, and a navigation the
+ *  agent asked for does not replace the page under them. */
+function freeTabs(s: Space) {
+  for (const tabId of s.tabs.keys()) {
+    if (!dbg.isAttached(tabId)) continue;
+    const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) => void dbg.sendOwn(tabId, method, params, sessionId).catch(() => {});
+    send('Input.setIgnoreInputEvents', { ignore: false });
+    if (agentNavigations.delete(tabId)) send('Page.stopLoading');
+    for (const sid of [undefined, ...dbg.childSessions(tabId).map((c) => c.sessionId)]) send('Page.setInterceptFileChooserDialog', { enabled: false }, sid);
+  }
 }
 
 /** Stop agent-installed request interception so no request hangs while the human drives. */
@@ -2046,7 +2107,8 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     }
 
     case 'spaces.create': {
-      if (isLocalUrl(args.url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(args.url as string));
+      const refused = refusedPageUrl(args.url);
+      if (refused) throw new OvertakeError(ErrorCode.BAD_REQUEST, refused);
       const s = await createSpace(String(args.name ?? ''), 'agent', agentKey, typeof args.url === 'string' ? args.url : undefined);
       return summary(s);
     }
@@ -2171,7 +2233,8 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'tabs.create': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
-      if (isLocalUrl(args.url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, localPageMessage(args.url as string));
+      const refused = refusedPageUrl(args.url);
+      if (refused) throw new OvertakeError(ErrorCode.BAD_REQUEST, refused);
       return gated(s, agentKey, 'opening a tab', async () => {
         if (s.windowId === null) throw new OvertakeError(ErrorCode.SPACE_CLOSED, 'Space has no window.');
         const tab = await chrome.tabs.create({ windowId: s.windowId, url: typeof args.url === 'string' ? args.url : 'about:blank', active: args.active !== false });
@@ -2213,6 +2276,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const url = args.url;
       if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'tabs.navigate only accepts http(s) URLs.');
       return gated(space, agentKey, 'navigating', async () => {
+        agentNavigations.add(tabId);
         await chrome.tabs.update(tabId, { url });
         return { navigating: true };
       }, { tabId });
@@ -2250,6 +2314,8 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         const d = gate(space.ctl, agentKey);
         if (!d.run && !d.wait) throw new OvertakeError(d.code, d.message);
         takeLocalNotice(tabId);
+        const dialog = method === 'Page.handleJavaScriptDialog' ? await openDialog(tabId) : undefined;
+        if (dialog?.lost) throw new OvertakeError(ErrorCode.DIALOG_OPEN, dialogOpenText(dialog), { dialog });
         await dbg.ensureAttached(tabId);
         return dbg.send(tabId, method, params, sessionId).catch((e) => {
           // Chrome says none is open: no command is refused for one any longer. After another
@@ -2264,23 +2330,29 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         const sent = policy.scoped ? checkCdpScope(method, params, (await chrome.tabs.get(tabId)).url) : params;
         if (policy.input) {
           deadline.shapeValue(() => ({}));
-          await runInputBurst(space, agentKey, tabId, [{ method: method as InputStep['method'], params, sessionId }], deadline);
+          await runInputBurst(space, agentKey, tabId, gestureSteps({ method: method as InputStep['method'], params, sessionId }), deadline);
           return {};
         }
         await dbg.ensureAttached(tabId);
-        if (!sessionId && emulates(method)) {
-          // The human may have got the page while the debugger attached: the lift found nothing
-          // to lift then, and this emulation would stay on the human's page.
-          if (humanHasPage(space)) {
-            const d = gate(space.ctl, agentKey);
-            throw d.run || d.wait ? new OvertakeError(ErrorCode.USER_IN_CONTROL, 'The human has control of this space.') : new OvertakeError(d.code, d.message);
-          }
-          emulatedTabs.add(tabId);
-        }
+        const ifHumanHasPage = () => {
+          if (!humanHasPage(space)) return;
+          const d = gate(space.ctl, agentKey);
+          throw d.run || d.wait ? new OvertakeError(ErrorCode.USER_IN_CONTROL, 'The human has control of this space.') : new OvertakeError(d.code, d.message);
+        };
+        // They may have got it while the debugger attached: what is lifted then (freeTabs,
+        // liftEmulation) would not cover this command.
+        ifHumanHasPage();
+        if (!sessionId && emulates(method)) emulatedTabs.add(tabId);
         if (!sessionId && method === 'Page.captureScreenshot') return captureTab(space, tabId, sent, deadline);
         // Before the tab's own: a frame that starts meanwhile gets no patterns.
         if (!sessionId && method === 'Fetch.disable') await liftFrameInterception(tabId);
+        const leaves = LEAVE_PAGE.has(method);
+        if (leaves) agentNavigations.add(tabId);
         const result = withoutLocalTitles(method, await dbg.send(tabId, method, sent, sessionId));
+        // Answered once the page came up, or did not. A reload or a step in the history is
+        // answered as it starts: their end is a webNavigation event.
+        if (method === 'Page.navigate') agentNavigations.delete(tabId);
+        if (leaves) ifHumanHasPage(); // the take-over stopped it, if it had not come up yet
         if (!sessionId && method === 'Fetch.enable') framePatterns.set(tabId, (sent as { patterns?: unknown }).patterns ?? [{ urlPattern: '*' }]);
         return result;
       }, {
@@ -2295,9 +2367,10 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
 
     case 'input.batch': {
       const { space, tabId } = managedTab(agentKey, args.tabId);
-      const steps = args.steps as InputStep[];
-      if (!Array.isArray(steps) || steps.length === 0 || steps.length > 2000) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'steps must be a non-empty array (max 2000).');
-      for (const st of steps) {
+      const given = args.steps as InputStep[];
+      const checkCount = (n: InputStep[]) => { if (!Array.isArray(n) || n.length === 0 || n.length > 2000) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'steps must be a non-empty array (max 2000).'); };
+      checkCount(given);
+      for (const st of given) {
         const pol = checkCdpMethod(st?.method, st?.params ?? {});
         if (!pol.input) throw new OvertakeError(ErrorCode.BAD_REQUEST, `${st.method} is not an input method.`);
         if (st.focus !== undefined) {
@@ -2314,10 +2387,13 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           if (!ok || st.sessionId) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'drag steps are mouse events (pointer) or drag events (native) in the top frame.');
         }
       }
+      const steps = given.flatMap(gestureSteps);
+      checkCount(steps);
       const label = typeof args.label === 'string' ? args.label.slice(0, 80) : undefined;
+      const loaderId = typeof args.loaderId === 'string' ? args.loaderId : undefined;
       return gated(space, agentKey, label || 'input', (_deadlineAt, deadline) => {
         takeLocalNotice(tabId);
-        return runInputBurst(space, agentKey, tabId, steps, deadline, label);
+        return runInputBurst(space, agentKey, tabId, steps, deadline, label, loaderId);
       }, { tabId, needsPage: true });
     }
 
@@ -2413,7 +2489,6 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
       const r = applyControl(s, { type: 'HUMAN_TAKEOVER' });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       executorFor(s).cancelQueued(ErrorCode.USER_IN_CONTROL, 'The human took over this space.');
-      for (const tabId of s.tabs.keys()) if (dbg.isAttached(tabId)) await setNativeIgnore(tabId, false).catch(() => {});
       await releaseInterception(s);
       await liftEmulation(s);
       return summary(s);
