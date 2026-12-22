@@ -81,7 +81,14 @@ test('a take-over outlives its agent: a new session gets the Space only after th
   const page = await h.humanSession(s.mark);
   assert.doesNotMatch(await h.overlayClasses(page, 'wrap'), /\bon\b/, 'the page stays open to the person');
   const btn = (await until(() => h.overlayButton(page, 'Give back'), 'Give back in the dock'))!;
+  const wait = watch(D.call('space_wait_for_control', { spaceId: s.spaceId, timeoutMs: 20_000 }));
+  await sleep(1000);
+  assert.equal(wait.done, false, 'waits while the person has it');
   await h.humanClick(page, btn.x, btn.y);
+  await until(async () => wait.done, 'end of the wait', 5000);
+  const ended = await wait.p;
+  assert.equal(ended.inControl, false);
+  assert.match(ended.note, /space_claim/);
   await until(async () => (await look(D, s.spaceId)).userReason === 'released', 'free Space');
   await D.call('space_claim', { spaceId: s.spaceId });
   assert.equal((await D.call('browser_evaluate', { tabId: s.tabId, expression: '1+1' })).value, 2);
@@ -109,6 +116,9 @@ test('a take-over and a pause outlive a restart of the broker; the agent that co
   }
   // Given back while its agent is away: when it comes back it is told to claim the Space, and can.
   await human('giveback', early.spaceId);
+  const asked = Date.now();
+  assert.match((await A.call('space_wait_for_control', { spaceId: early.spaceId, timeoutMs: 20_000 })).note, /space_claim/);
+  assert.ok(Date.now() - asked < 5000, 'no wait for a give back that was');
   const e = await failure(A.call('browser_evaluate', { tabId: early.tabId, expression: '1' }));
   assert.equal(e.code, 'NOT_OWNER');
   assert.match(e.message, /space_claim/);

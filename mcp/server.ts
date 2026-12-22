@@ -268,7 +268,7 @@ server.registerTool('space_resume', { description: 'Take control back after your
   wrap(async ({ spaceId }: { spaceId: number }) => client.request('space.resume', { spaceId })));
 
 server.registerTool('space_wait_for_control', {
-  description: 'Wait (without taking control) until the human gives this Space back to you, or until timeout. Returns inControl.',
+  description: 'Wait (without taking control) until the human gives this Space back to you, or until timeout. Returns inControl. If they gave it back while you were not connected, it is free: the wait ends early with a note, and space_claim takes it.',
   inputSchema: { spaceId, timeoutMs: z.number().int().min(0).max(600_000).default(60_000) },
 }, wrap(async ({ spaceId, timeoutMs }: { spaceId: number; timeoutMs: number }) => engine.waitForControl(spaceId, timeoutMs)));
 

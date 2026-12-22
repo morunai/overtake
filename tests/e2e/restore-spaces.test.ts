@@ -112,7 +112,10 @@ test('after a Chrome quit, Spaces wait until their original session or the human
   assert.deepEqual(result.keptUserTabs.sort(), [recovered.tabs[0].tabId, recovered.tabs[2].tabId].sort());
   // Human assignment is the explicit way to authorize a new session.
   const keyB = (await B.call('spaces_list')).you;
+  const wait = B.call('space_wait_for_control', { spaceId: takeover.spaceId, timeoutMs: 10_000 });
+  await sleep(500);
   assert.equal((await h.humanAction(ext, 'assign', takeover.spaceId, { agentKey: keyB })).ok, true);
+  assert.equal((await wait).inControl, true, 'a Space that only an assignment frees is waited for');
   const assigned = (await B.call('spaces_list')).spaces.find((x: any) => x.spaceId === takeover.spaceId);
   assert.equal((await B.call('browser_evaluate', { tabId: assigned.tabs[0].tabId, expression: '1+1' })).value, 2);
 });

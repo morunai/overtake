@@ -125,6 +125,8 @@ export interface SpaceSummary {
   ownerConnected: boolean;
   control: ControlState;
   userReason: UserControlReason | null;
+  /** Without an owner, but kept after a restart for its old session or an assignment: not free to claim. */
+  reserved?: true;
   statusText: string;
   actionRequired: string | null;
   error: string | null;

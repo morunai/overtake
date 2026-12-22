@@ -1494,13 +1494,18 @@ export class Engine {
     return this.#heldBefore.size ? 'kept' : null;
   }
 
-  async waitForControl(spaceId: number, timeoutMs: number): Promise<{ inControl: boolean; space: SpaceSummary | null }> {
+  /** Ends early when the wait has no end: the person does not hold the Space, and no give back will
+   *  hand it to this agent, which has to claim it. One reserved after a restart waits on, for an assignment. */
+  async waitForControl(spaceId: number, timeoutMs: number): Promise<{ inControl: boolean; space: SpaceSummary | null; note?: string }> {
     const deadline = Date.now() + timeoutMs;
     await this.listSpaces();
     for (;;) {
       const s = this.#spaces.get(spaceId) || null;
       if (!s) return { inControl: false, space: null };
       if (s.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) return { inControl: true, space: s };
+      if (s.userReason === 'released' ? !s.reserved : s.userReason === 'agent-disconnected' && s.owner === this.client.agentKey) {
+        return { inControl: false, space: s, note: 'The user does not hold this Space, and no agent is in control of it. Waiting longer changes nothing: take it with space_claim if your task is in it.' };
+      }
       const left = deadline - Date.now();
       if (left <= 0) return { inControl: false, space: s };
       await new Promise<void>((resolve) => {

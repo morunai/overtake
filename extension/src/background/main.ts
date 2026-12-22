@@ -345,6 +345,7 @@ function summary(s: Space, human = false): SpaceSummary {
     ownerConnected: s.ctl.ownerConnected,
     control: s.ctl.control,
     userReason: s.ctl.userReason,
+    ...(s.reclaim && !s.ctl.owner ? { reserved: true as const } : {}),
     statusText: s.statusText,
     actionRequired: s.ctl.actionRequired,
     error: s.error,
