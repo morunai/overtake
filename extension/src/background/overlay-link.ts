@@ -52,6 +52,9 @@ export interface Permit {
 export interface TypingStep {
   kind: TypingKind;
   bound?: boolean;
+  /** The first step is made ready once more: the document that was asked before knows the field, and
+   *  no other one may take the text. */
+  again?: true;
 }
 
 /** What a typing step led to in its document. */
@@ -61,11 +64,14 @@ export interface TypingEvidence {
    * - handled: the page cancelled the key or the text, and may have used it itself.
    * - refused: the field took nothing (read-only, full, a letter in a number field).
    * - keyed: the page got the key, and no text field was there to take it.
-   * - strayed: the focus was not where the text belongs, and the text was turned away.
+   * - strayed: the focus was not where the text belongs, or `refilled`, and the text or the key was
+   *   turned away.
+   * - elsewhere: the page moved the focus as it got the text, which went into another field, or may
+   *   have.
    * - none: nothing of the step came to this document.
    * - unknown: this document cannot tell.
    */
-  outcome: 'landed' | 'handled' | 'refused' | 'keyed' | 'strayed' | 'none' | 'unknown';
+  outcome: 'landed' | 'handled' | 'refused' | 'keyed' | 'strayed' | 'elsewhere' | 'none' | 'unknown';
   bound: boolean;
   /** The text belongs in one field, and the focus is not on it now. */
   away: boolean;
@@ -75,6 +81,8 @@ export interface TypingEvidence {
   fields: number;
   /** For the clearing key: whether the old text is gone. */
   cleared?: boolean;
+  /** The field was cleared, and holds more than the new text now: the page put something back. */
+  refilled?: boolean;
 }
 
 export type OverlayMessage =

@@ -962,10 +962,15 @@ async function typingProblem(step: InputStep, routing: FrameInput | undefined, r
   const outcome = seen?.outcome ?? 'unknown';
   if (seen) tally.fields = seen.fields;
   if (outcome === 'strayed') {
+    if (seen?.refilled) return 'refilled';
     // The page got the key and moved the focus while it handled it: something may have happened.
     if (seen?.reached && step.typing === 'clear') return 'clear';
     if (seen?.reached && step.typing === 'text') tally.handled++;
     return 'moved';
+  }
+  if (outcome === 'elsewhere' && step.typing === 'text') {
+    tally.handled++;
+    return 'elsewhere';
   }
   if (step.typing === 'clear') {
     if (seen && routing && route && outcome !== 'none') tally.cleared = seen.cleared === true || await routing.cleared(route, check);
@@ -977,6 +982,8 @@ async function typingProblem(step: InputStep, routing: FrameInput | undefined, r
     if (step.typing === 'submit') return 'enter';
     if (seen?.bound || step.method === 'Input.insertText') return 'nowhere';
   }
+  // What the field held before Enter counts, and Enter is not sent when that is more than the text.
+  tally.refilled = step.typing === 'text' && seen?.refilled === true;
   if (step.typing === 'submit') return undefined;
   // Enter in the text: that the page got it is all there is to know (a field for one line takes
   // nothing from it).
@@ -990,8 +997,10 @@ async function typingProblem(step: InputStep, routing: FrameInput | undefined, r
 const TYPING_STOPPED: Record<TypingProblem, string> = {
   moved: 'The page moved the focus off the field, so the rest of the input was not sent.',
   clear: 'Whether the old text was deleted could not be confirmed, so the rest of the input was not sent.',
+  refilled: 'The page put text back in the field after it was cleared, so Enter was not sent.',
   refused: 'The field took none of the text.',
   nowhere: 'The text did not reach a text field.',
+  elsewhere: 'The page moved the focus as the text came, so the text may be in another field.',
   enter: 'Enter did not reach the page.',
 };
 
@@ -1187,7 +1196,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
             }
             route = await routing.arm(locationFor(step, activeTouch?.points, scale), permit, {
               sessionId: step.sessionId, captured, deadline: deadline.at, check: () => checkControl(),
-              ...(step.typing ? { typing: { kind: step.typing, ...(typedBound === undefined ? {} : { bound: typedBound }) } } : {}),
+              ...(step.typing ? { typing: { kind: step.typing, ...(typedBound !== undefined ? { bound: typedBound } : attempt > 1 ? { again: true } : {}) } } : {}),
             });
             if (permit.loose?.includes('dragstart')) {
               const press = activeMousePresses.get(tabId);

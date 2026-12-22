@@ -6,6 +6,7 @@
 // step away when the focus is no longer where the text belongs. It also keeps what each step led
 // to, so the worker can tell text that landed from text that did not, and from what is not known.
 
+import { putBack } from '../../../shared/typed-text.ts';
 import type { TypingEvidence, TypingStep } from '../background/overlay-link.ts';
 
 /** Elements whose input goes to another document, past this one: frames, plugins (a PDF viewer,
@@ -101,6 +102,9 @@ const identityOf = (e: Element) => [e.localName, isField(e) ? e.type : '', ...['
 /** Where a field stands. */
 const placeOf = (e: Element) => ({ parent: e.parentNode, before: e.previousElementSibling, after: e.nextElementSibling });
 
+/** What a masked or formatted field shows with nothing in it: "__/__", "$". */
+const MASK = /^[\p{P}\p{Sc}\p{Sm}\s]*$/u;
+
 /** Whether `now` is `was` without one character: what a Backspace with nothing selected leaves. */
 export function oneDeleted(was: string, now: string): boolean {
   let start = 0;
@@ -129,6 +133,17 @@ function selectAll(e: Element) {
 interface Seen {
   step: TypingStep;
   strayed: boolean;
+  /** Turned away because the field holds more than the text (an Enter would send it). */
+  refilled: boolean;
+  /** An input event came in another field than the text belongs in, or may have: the page moved the
+   *  focus as it got the text. (Or it put something there itself, if the field took the text too.) */
+  elsewhere: boolean;
+  /** The field of the last event let through, the one the text is counted in, and what it held. */
+  field?: Element;
+  counted?: Element;
+  held?: string;
+  /** The text of the step. */
+  text: string;
   key?: Event;
   before?: Event;
   legacy?: Event;
@@ -153,6 +168,12 @@ export class TypingGuard {
   #known = new WeakSet<Element>();
   #took = new WeakSet<Element>();
   #fields = 0;
+  /** The field the burst cleared: what it held, and what the page put in it before the text came. */
+  #old: { field: Element; was: string; back?: string } | undefined;
+  /** The text the page got so far. */
+  #text = '';
+  /** The last step was a text one, so a key released now is that of its character. */
+  #typing = false;
   #busy = false;
   #unwatch: (() => void) | undefined;
   #seen: Seen | undefined;
@@ -225,57 +246,96 @@ export class TypingGuard {
       if (!submits && !mayFollow(facts, to, { ...this.#move, gone: !from.isConnected, copy })) return false;
       // A copy the page put in the field's place is no other field.
       if (copy && this.#took.has(from)) this.#took.add(now);
+      if (copy && this.#old?.field === from) this.#old.field = now;
     }
     this.#bind(now);
     return true;
   }
 
-  /** Before a step is dispatched. The first of a burst takes the focus as it is; the worker's
-   *  own check of the focused element follows it. False: the focus is not where the text
-   *  belongs, and the step must not go out. */
-  arm(burst: string, step: TypingStep): boolean {
+  /** The last step is over. */
+  #close() {
+    const seen = this.#seen;
     this.#seen = undefined;
-    if (step.bound === undefined || (!step.bound && this.#burst !== burst)) {
+    if (!seen) return;
+    this.#typing = seen.step.kind === 'text';
+    this.#text += seen.text;
+    if (seen.clearing) this.#old = { field: seen.clearing.field, was: seen.clearing.was };
+  }
+
+  /** Before a step is dispatched. The first of a burst takes the focus as it is; the worker's
+   *  own check of the focused element follows it. Asked again for that first step (Chrome or this
+   *  document was slow, and nothing went out), the focus must be where it was then. False: the
+   *  focus is not where the text belongs, and the step must not go out. */
+  arm(burst: string, step: TypingStep): boolean {
+    this.#close();
+    this.#typing = false;
+    if (step.bound === undefined && (step.again || this.#burst === burst)) {
+      if (this.#burst !== burst || this.#focused() !== this.#receiver) return false;
+    } else if (step.bound === undefined || (!step.bound && this.#burst !== burst)) {
       this.#burst = burst;
       this.#took = new WeakSet();
       this.#fields = 0;
+      this.#old = undefined;
+      this.#text = '';
       const now = this.#focused();
       this.#bind(now);
       this.#bound = step.bound === undefined && !!now && isText(now);
     } else if (this.#burst !== burst || !this.#admits(step)) return false;
     this.#survey();
-    this.#seen = { step, strayed: false, landed: false };
+    if (this.#old) this.#old.back ??= contentOf(this.#old.field);
+    this.#seen = { step, strayed: false, refilled: false, elsewhere: false, landed: false, text: '' };
     return true;
   }
 
-  /** Another kind of step is made ready: its keys go where the focus is. */
-  rest() {
-    this.#seen = undefined;
+  /** Another kind of step is made ready (a key's release, say): its keys go where the focus is. */
+  rest(burst: string) {
+    this.#close();
+    if (this.#burst !== burst) this.#typing = false;
+  }
+
+  /** Whether the field that was cleared holds more than the text by now (see putBack). */
+  #refilled(): boolean {
+    const old = this.#old;
+    return !!old?.field.isConnected && putBack(contentOf(old.field), this.#text + (this.#seen?.text ?? ''), old.was, old.back ?? '');
+  }
+
+  /** The page handles an event of the typing in this same task. The window ends with a task that
+   *  goes before the page's timers, also those that were due already: their focus moves are no
+   *  reaction to the typing. What the page itself put ahead of it (a user-blocking task, a frame
+   *  callback that runs first) cannot be told from one. */
+  #handle() {
+    if (this.#busy) return;
+    this.#busy = true;
+    void scheduler.postTask(() => { this.#busy = false; }, { priority: 'user-blocking' });
   }
 
   /** A trusted key or text event of the step, before the page gets it. False: turn it away. */
   admit(e: Event): boolean {
+    // Pages hand over to the next field at the key's release too.
+    if (e.type === 'keyup' && this.#typing) this.#handle();
     const seen = this.#seen;
     if (!seen) return true;
     if (e.type === 'textInput') seen.legacy = e;
     if (e.type !== 'keydown' && e.type !== 'beforeinput') return true;
     // The page got the Enter already, and what is left of it puts no text in a field that text may
     // not follow to (a password field, a button): it submits the form, as it does for a person.
+    const key = e.type === 'keydown' ? (e as KeyboardEvent).key : '';
     const entering = e.type === 'beforeinput' && (seen.key as KeyboardEvent | undefined)?.key === 'Enter';
     if (!this.#admits(seen.step) && !entering) {
       seen.strayed = true;
       return false;
     }
-    if (!this.#busy) {
-      // The page handles the event in this same task. The window ends with a task that goes before
-      // the page's timers, also those that were due already: their focus moves are no reaction to
-      // the typing. What the page itself put ahead of it (a user-blocking task, a frame callback
-      // that runs first) cannot be told from one.
-      this.#busy = true;
-      void scheduler.postTask(() => { this.#busy = false; }, { priority: 'user-blocking' });
+    // No Enter while the old text is back in the field: it would send both.
+    if (key === 'Enter' && this.#refilled()) {
+      seen.strayed = seen.refilled = true;
+      return false;
     }
+    this.#handle();
     if (e.type === 'beforeinput') seen.before = e;
     else seen.key = e;
+    seen.field = this.#receiver!;
+    seen.held = contentOf(seen.field);
+    if (seen.step.kind === 'text') seen.text = e.type === 'beforeinput' ? (e as InputEvent).data ?? seen.text : key === 'Enter' ? '' : key;
     if (seen.step.kind === 'clear') {
       // A handler of the page may have dropped the selection the engine made: one for the selection,
       // or for this very key, so it is looked at with the key and again with the delete. Made again
@@ -283,50 +343,85 @@ export class TypingGuard {
       const field = this.#receiver!;
       if (this.#bound) selectAll(field);
       seen.clearing = { field, was: contentOf(field), empty: isEmpty(field) };
-    } else if (e.type === 'keydown') this.#count((e as KeyboardEvent).key === 'Enter');
+    } else if (e.type === 'keydown') this.#count(key === 'Enter');
     return true;
   }
 
-  /** The page got a character (or a whole text) in the field. */
+  /** The page got a character (or a whole text) in the field. Once per step and field: a key whose
+   *  handler moved on is one for the field it came to, and one for the field that got the text. */
   #count(entered: boolean) {
-    this.#move = { ...this.#move, typed: this.#move.typed + 1, entered, handling: false };
-    const field = this.#receiver!;
-    if (this.#seen?.step.kind === 'text' && isText(field) && !this.#took.has(field)) {
-      this.#took.add(field);
-      this.#fields++;
-    }
+    const seen = this.#seen!;
+    if (seen.counted === this.#receiver) return;
+    seen.counted = this.#receiver!;
+    this.#move = { ...this.#move, typed: this.#move.typed + 1, entered };
   }
 
-  /** A trusted input event: the text is in the field. */
-  landed() {
+  /** A trusted input event: the text is in the field, if the event is one of that field. */
+  landed(e: Event) {
     const seen = this.#seen;
     if (!seen) return;
+    // Chrome puts a text that came at once where the focus is after the page's beforeinput handlers.
+    if (this.#bound && !this.#isHere(e, seen)) {
+      seen.elsewhere = true;
+      return;
+    }
     seen.landed = true;
     // Looked at now: the page may put something back at once (a mask, a "0"), or draw the field anew.
     if (seen.clearing && isEmpty(seen.clearing.field)) seen.clearing.empty = true;
-    if (!seen.key) this.#count(false);
+    this.#count(this.#move.entered);
+  }
+
+  /** Whether an input event is one of the receiver. */
+  #isHere(e: Event, seen: Seen): boolean {
+    const [at, field] = [e.composedPath()[0], this.#receiver!];
+    if (at === field || !(at instanceof Element)) return true;
+    // Editable elements nest.
+    if (isText(at)) return at.contains(field) || field.contains(at);
+    // A field in a closed shadow root is not named, only its host.
+    const now = this.#focused();
+    return !now || now === field || !isText(now) || contentOf(field) !== seen.held;
   }
 
   /** Whether the clearing key did its work: the field was empty after it, or the page handled the
-   *  key itself and left something else there (a mask). One character less is no clear: that is what
-   *  the key does when the page dropped the selection at the last moment. */
+   *  key itself and left something else there, or no more than a mask. One character less is no clear
+   *  otherwise: that is what the key does when the page dropped the selection at the last moment. */
   cleared(): boolean {
     const c = this.#seen?.clearing;
-    if (!c) return false;
+    if (!c || (this.#seen!.elsewhere && !this.#seen!.landed)) return false;
     const now = contentOf(c.field);
-    const done = c.empty || (c.field.isConnected && (isEmpty(c.field) || (now !== c.was && !oneDeleted(c.was, now))));
+    const masked = this.#cancelled() && isField(c.field) && MASK.test(now);
+    const done = c.empty || (c.field.isConnected && (isEmpty(c.field) || masked || (now !== c.was && !oneDeleted(c.was, now))));
     if (done && c.field === this.#receiver) this.#move.cleared = true;
     return done;
+  }
+
+  /** The page cancelled the key or the text of the step. */
+  #cancelled(): boolean {
+    const s = this.#seen!;
+    return [s.key, s.before, s.legacy].some((e) => e?.defaultPrevented);
   }
 
   /** What the last step led to, asked once it was dispatched and answered. */
   evidence(): TypingEvidence | undefined {
     const s = this.#seen;
     if (!s) return undefined;
-    const taken = [s.key, s.before, s.legacy].some((e) => e?.defaultPrevented);
     const now = this.#focused();
-    const outcome = s.strayed ? 'strayed' : s.landed ? 'landed' : taken ? 'handled' : s.before ? 'refused' : s.key ? 'keyed'
+    const away = this.#bound && now !== this.#receiver;
+    const text = s.step.kind === 'text';
+    if (text && s.field && isText(s.field) && !this.#took.has(s.field)) {
+      this.#took.add(s.field);
+      this.#fields++;
+    }
+    const cancelled = this.#cancelled();
+    // A text that came at once and left no input event here, with the focus gone: it may be in a
+    // document that this one does not see.
+    if (text && away && !s.strayed && !s.landed && !cancelled && s.before && !s.key) s.elsewhere = true;
+    const outcome = s.strayed ? 'strayed' : s.landed ? 'landed' : cancelled ? 'handled' : s.elsewhere ? 'elsewhere' : s.before ? 'refused' : s.key ? 'keyed'
       : this.#late || (now && EMBEDDED.includes(now.localName)) ? 'unknown' : 'none';
-    return { outcome, bound: this.#bound, away: this.#bound && now !== this.#receiver, reached: !!(s.key || s.before), fields: this.#fields, ...(s.step.kind === 'clear' ? { cleared: this.cleared() } : {}) };
+    return {
+      outcome, bound: this.#bound, away, reached: !!(s.key || s.before), fields: this.#fields,
+      ...(s.step.kind === 'clear' ? { cleared: this.cleared() } : {}),
+      ...(s.refilled || (text && this.#refilled()) ? { refilled: true } : {}),
+    };
   }
 }

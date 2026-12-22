@@ -2,6 +2,7 @@
 // action reached the page, because an agent retries on it, and a retried click is a second click.
 
 import { OvertakeError, ErrorCode, type TypedSoFar, type TypingProblem } from '../shared/protocol.ts';
+import { bare } from '../shared/typed-text.ts';
 import { checkAfter, HELD_BACK, RETRY_AFTER } from '../shared/input-blocked.ts';
 
 /** `earlier` describes input this action already dispatched in a previous batch; without it, the
@@ -66,6 +67,14 @@ export function typingFailure(problem: TypingProblem, typed: TypedSoFar, c: Typi
     return touched ? fail('INPUT_INTERRUPTED', `${start}${what}${gone > 1 ? ` after ${progress(typed, c.chars)}` : ''}. Check the page before you retry.`)
       : fail('ELEMENT_NOT_ACTIONABLE', `${start}${what}. Nothing was typed.`);
   }
+  if (problem === 'refilled') {
+    const what = 'the page put text back in the field after it was cleared, so ';
+    if (!c.chars) return fail('INPUT_INTERRUPTED', `${start}${what}Enter was not pressed. Check the page before you go on.`);
+    return fail('INPUT_INTERRUPTED', `${c.slowly ? progress(typed, c.chars) : 'the text was sent'}, but ${what}it does not hold the new text alone, and Enter was not pressed${gone < c.chars ? ' nor the rest typed' : ''}. Check the field: if it is right, send only what is missing.`);
+  }
+  if (problem === 'elsewhere') {
+    return fail('INPUT_INTERRUPTED', `${gone > 1 ? `${progress(typed, c.chars)}, then` : start.replace(/, but $/, ', but then')} the page moved the focus as the text came (${c.now || 'nothing on the page has the focus any more'}): the text is not in ${c.clicked ? c.desc : 'the field it was meant for'} and may be in another field. Check the page before you go on.`.trim());
+  }
   // All of the text went out, and only Enter is missing.
   if (c.chars > 0 && gone >= c.chars) {
     const text = typed.landed >= c.chars ? 'the text was typed'
@@ -78,8 +87,8 @@ export function typingFailure(problem: TypingProblem, typed: TypedSoFar, c: Typi
   }
   if (problem === 'enter') return fail('INPUT_INTERRUPTED', `${start}the page did not get Enter (${c.now}): Chrome may show a list of suggestions. Check the page before you retry.`);
   if (gone > 0) return fail('INPUT_INTERRUPTED', `${progress(typed, c.chars)}, then the page moved the focus (${c.now}), so the rest was not typed. Check the page before you retry.`);
-  if (typed.cleared) return fail('INPUT_INTERRUPTED', `${c.desc} was ${before}, but then the page moved the focus (${c.now}), so the text was not typed. Check the page before you retry.`);
-  return fail('ELEMENT_NOT_ACTIONABLE', `${start}${c.now}, so nothing was typed. The page moved the focus; check the page before you retry.`);
+  if (typed.cleared) return fail('INPUT_INTERRUPTED', `${c.desc} was ${before}, but then the page moved the focus (${c.now}), so ${c.chars ? 'the text was not typed' : 'Enter was not pressed'}. Check the page before you retry.`);
+  return fail('ELEMENT_NOT_ACTIONABLE', `${start}${c.now}, so ${c.chars ? 'nothing was typed' : 'Enter was not pressed'}. The page moved the focus; check the page before you retry.`);
 }
 
 function progress(typed: TypedSoFar, chars: number): string {
@@ -91,18 +100,16 @@ function progress(typed: TypedSoFar, chars: number): string {
   ].filter(Boolean).join(', ');
 }
 
-/** Letters and digits only: a field may format the text (spaces, dashes, upper case). */
-const bare = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-
 /** What a finished browser_type cannot vouch for. Nothing when the field shows the text.
  *  `readable`: `value` is all that the field with the text holds, as far as the engine knows: not
  *  cut, not a password, not read after Enter, and not the last of several fields. */
 export function typingNote(typed: TypedSoFar, text: string, value: unknown, readable = false): string | undefined {
-  if (typeof value === 'string' && text && value.includes(text)) {
-    // The field was seen empty, so what else it holds came back from the page: the old text, a "0", a mask.
-    return readable && typed.cleared && bare(value) !== bare(text)
-      ? 'The field was cleared and took the text, but it holds more than that now (see value): the page put something back.' : undefined;
+  const shown = typeof value === 'string' && text !== '' && value.includes(text);
+  // The field was seen empty, so what else it holds came back from the page: the old text, a "0", a mask.
+  if (typed.refilled || (shown && readable && typed.cleared && bare(value) !== bare(text))) {
+    return `The field was cleared and took the text, but it holds more than that now${readable ? ' (see value)' : ''}: the page put something back.`;
   }
+  if (shown) return undefined;
   const total = typed.landed + typed.handled + typed.refused + typed.unknown;
   const of = (n: number) => (total === 1 ? 'the text' : `${n} of ${count(total)}`);
   const notes = [

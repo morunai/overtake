@@ -281,7 +281,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   // What the text of the agent's step led to: evidence only, nothing is blocked here.
   const onTextResult = (e: Event) => {
     if (!alive || !e.isTrusted || !permit) return;
-    if (e.type === 'input') typing.landed();
+    if (e.type === 'input') typing.landed(e);
     else typing.admit(e);
   };
   for (const t of ['input', 'textInput']) window.addEventListener(t, onTextResult, true);
@@ -1010,7 +1010,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           sendResponse(child);
           return false;
         }
-        if (!msg.typing) typing.rest();
+        if (!msg.typing) typing.rest(msg.burstId);
         // A cleanup release is dispatched right after it is armed: keep its window short.
         const until = msg.permit.cleanup ? Math.min(msg.until, Date.now() + 500) : msg.until;
         permit = { ...msg.permit, ...('points' in location ? location : {}), until, burstId: msg.burstId };

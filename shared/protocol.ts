@@ -309,6 +309,8 @@ export interface TypedSoFar {
   fields: number;
   /** The old text was deleted. */
   cleared: boolean;
+  /** But the field holds more than the new text: the page put something back. */
+  refilled?: boolean;
 }
 
 /** One step of an agent input burst executed atomically behind the input gate. */
@@ -341,6 +343,7 @@ export interface InputStep {
 export const noneTaken = (t: TypedSoFar): boolean => t.refused > 0 && t.landed + t.handled + t.unknown === 0;
 
 /** Why a burst with typing steps stopped. moved: the focus left the field. clear: the old text did
- *  not go. refused: the field took nothing. nowhere: the text reached no text field. enter: the page
- *  did not get Enter although the focus is where it was. */
-export type TypingProblem = 'moved' | 'clear' | 'refused' | 'nowhere' | 'enter';
+ *  not go. refilled: it went, but was back before Enter. refused: the field took nothing. nowhere: the
+ *  text reached no text field. elsewhere: the page led it into another field, or may have. enter: the
+ *  page did not get Enter although the focus is where it was. */
+export type TypingProblem = 'moved' | 'clear' | 'refilled' | 'refused' | 'nowhere' | 'elsewhere' | 'enter';

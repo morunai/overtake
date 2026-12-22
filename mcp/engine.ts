@@ -3232,17 +3232,17 @@ export class Engine {
       const mark = (list: InputStep[], typing: TypingKind) => list.map((s): InputStep => (s.params.type === 'keyUp' ? s : { ...s, typing }));
       const clearSteps = opts.clear ? mark(chordSteps('Backspace'), 'clear') : [];
       const textSteps = mark(opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [], 'text');
+      const submitSteps = opts.submit ? mark(chordSteps('Enter'), 'submit') : [];
       // The page can still move the focus after the check above (on a timer, in an effect after a
       // re-render, in a select handler): the extension checks again right before the clearing
-      // key and the first text go out. Once the text started in the target, it may follow the
+      // key and the first text go out, or Enter when there is neither. Once the text started in the target, it may follow the
       // page only where the page reacts to the typing (a code field that moves to the next box
       // after each digit).
       if (held && field && focusedNodeId !== null) {
         const focus = { backendNodeId: field.backendNodeId, ...(field.sessionId ? { sessionId: field.sessionId } : {}), state: held, focusedNodeId };
-        for (const list of [clearSteps, textSteps]) if (list[0]) list[0] = { ...list[0], focus };
+        for (const list of clearSteps.length || textSteps.length ? [clearSteps, textSteps] : [submitSteps]) if (list[0]) list[0] = { ...list[0], focus };
       }
-      steps.push(...clearSteps, ...textSteps);
-      if (opts.submit) steps.push(...mark(chordSteps('Enter'), 'submit'));
+      steps.push(...clearSteps, ...textSteps, ...submitSteps);
       let typed: TypedSoFar | undefined;
       const acted = (text: string, submit: boolean) => this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text }), ...(submit ? { submit: true } : {}) });
       const navBefore = t.navFrom = Date.now();
@@ -3255,7 +3255,7 @@ export class Engine {
           // What did go in is part of what the report and a recording show.
           const gone = at.landed + at.handled + at.unknown;
           if (gone) acted(opts.slowly ? [...opts.text].slice(0, gone + at.refused).join('') : opts.text, false);
-          const now = at.problem === 'moved' || at.problem === 'enter' ? await moved('nothing on the page has the focus any more') : '';
+          const now = at.problem === 'moved' || at.problem === 'enter' || at.problem === 'elsewhere' ? await moved('nothing on the page has the focus any more') : '';
           throw typingFailure(at.problem, at, { desc, clicked: !!opts.target, now, slowly: !!opts.slowly, chars: textSteps.filter((s) => s.typing).length, data: (e as OvertakeError).data });
         }
         // Every key went to the field, and it took none of them.

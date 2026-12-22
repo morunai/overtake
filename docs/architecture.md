@@ -236,24 +236,27 @@ them, so two more rules keep it from changing the agent's click:
   that moved the focus in between (on a timer, after a re-render, in a select handler) gets nothing typed:
   `ELEMENT_NOT_ACTIONABLE` naming what has the focus, or `INPUT_INTERRUPTED` once the field was
   cleared.
-* The page can still move the focus between that check and the input, or between two characters.
-  So the document that gets a typing step (`InputStep.typing`) has the last word
+* The page can still move the focus between that check and the input, or between two characters. So
+  the document that gets a typing step (`InputStep.typing`) has the last word
   (`content/typing-guard.ts`): in the shield's capture listeners, before any listener of the page,
   a `keydown` or `beforeinput` is turned away when the focus is not on the field the text belongs
   in, and the burst stops. The text goes on in another field only where the page reacts to the
   typing: the field is full (`maxlength`, or a box for one character), the page moved the focus
-  while it handled the character, the last key was Enter, or the page replaced the field by a copy
-  of itself. A copy is a new element that looks the same and holds the old one's text, or stands
-  exactly where that stood with some text of its own if the old one had any; an existing field that
-  only looks the same is another field. Text never goes on between a password field and another
-  kind of field, in either direction. "While it handled the character" ends with a task that Chrome
-  runs before the page's timers, so a timer that was already due on a busy page takes no text; a
-  user-blocking task or a frame callback of the page that runs even before it cannot be told from
-  the handling. Enter after the text (`submit`) goes to the field that has the text, or to the
-  submit button of its form. Once the page got that key, the rest of it is not turned away, wherever
-  the page's handler put the focus: it submits the form as it does for a person. Text
-  that began where no text field had the focus (a canvas, a grid) follows the focus as the page
-  moves it, but not into a password field.
+  while it handled the character (its key's release included), the last key was Enter, or the page
+  replaced the field by a copy of itself. A copy is a new element that looks the same and holds the
+  old one's text, or stands exactly where that stood with some text of its own if the old one had
+  any; an existing field that only looks the same is another field. Text never goes on between a
+  password field and another kind of field, in either direction. "While it handled the character"
+  ends with a task that Chrome runs before the page's timers, so a timer that was already due on a
+  busy page takes no text; a user-blocking task or a frame callback of the page that runs even
+  before it cannot be told from the handling. Enter after the text (`submit`) goes to the field
+  that has the text, or to the submit button of its form. Once the page got that key, the rest of
+  it is not turned away, wherever the page's handler put the focus: it submits the form as it does
+  for a person. Text that began where no text field had the focus (a canvas, a grid) follows the
+  focus as the page moves it, but not into a password field. When the page moves the focus in its
+  own `beforeinput` handler, Chrome puts a text that comes at once in the newly focused field, and
+  nothing can stop it there: an `input` event of another field than the text belongs in ends the
+  burst with `INPUT_INTERRUPTED`, and the value is not returned.
 * With the revocation of its permit, each typing step says what it led to: an `input` event
   (landed), a key or text the page cancelled (handled), a `beforeinput` with no `input` (refused:
   read-only, full, a letter in a number field), a key with no text field to take it, nothing, or
@@ -267,9 +270,18 @@ them, so two more rules keep it from changing the agent's click:
   text again inside the agent's own admitted `keydown`, and once more at the `beforeinput` of the
   delete, where no input of a person can come between. The text and Enter are sent only once the
   field was seen empty (at the `input` event, before the page's handlers can put something back), or
-  the page handled the key itself and left something else there. One character less is no clear.
+  the page handled the key itself and left something else there, or no more than a mask (`__/__`,
+  `$`). One character less is no clear otherwise.
+* A page may put something in the cleared field: a "0" or a mask that gives way to the new text, or
+  the old text. The text is typed either way, but Enter (as `submit`, or in the text) is turned away
+  while the field holds letters or digits from before the text beside it: it would send both. The
+  error says so. Without Enter the result has a note. The document compares and answers yes or no,
+  so this works for a password field too. A fixed prefix ("+1") that the page puts back cannot be
+  told from old text: the text is in, and Enter is left to a separate step.
 * Opening Chrome's gate can stall for longer than a permit lives. The step is then made ready
-  again, at most three times, with the gate closed in between: nothing had been dispatched.
+  again, at most three times, with the gate closed in between: nothing had been dispatched. The
+  first typing step takes the focus as it is only once: made ready again, it needs the focus to be
+  where it was the first time.
 
 Chrome drops all input to a tab while one of its tab-modal dialogs covers it (the HTTP sign-in
 prompt, the warning that a submitted password appeared in a data breach), and still answers
