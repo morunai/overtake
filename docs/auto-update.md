@@ -264,7 +264,8 @@ it is still valid).
   fails to start never leaves its script behind. A change to the script must keep these
   dependencies, which a unit test checks against a state written the old way.
 
-The overview's details panel (Bridge) shows the version and one line about updates: up to date
+The version in the overview's header opens the details at the updates. It also says when updates
+are off, a release waits to be installed by hand, or the last update failed. The details show the version and one line about updates: up to date
 and when it last checked, an update waiting for agents to finish, "updated to X (from Y). What's
 new" with a link to the release, or why the last update failed or was rolled back.
 

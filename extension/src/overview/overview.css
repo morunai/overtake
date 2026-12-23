@@ -157,6 +157,20 @@ kbd { font-family: var(--mono); font-size: 11px; line-height: 1; padding: 3px 6p
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; }
 .chip.on .dot { background: var(--green); }
 .chip.off .dot { background: var(--red-text); }
+/* The version: quiet while there is nothing to do about updates. */
+#version { color: var(--muted); }
+#version:hover { color: var(--text); }
+#version:not(.new, .warn) .dot { display: none; }
+#version.new { color: var(--text); }
+#version.new .dot { background: var(--green); }
+#version.warn { color: var(--amber-text); border-color: var(--amber-edge); }
+#version.warn .dot { background: var(--amber); }
+/* No room for all of the header: only a dot, and only when it says something. */
+@media (max-width: 1040px) {
+  #version:not(.new, .warn), #version span { display: none; }
+}
+@media (max-width: 860px) { .brand .word { display: none; } }
+@media (max-width: 760px) { #notify { padding: 0 8px; } #notify span { display: none; } }
 .chip:focus-visible { outline-offset: 2px; }
 .primary { display: inline-flex; align-items: center; gap: 10px; height: 36px; padding: 0 8px 0 14px; border-radius: 10px; background: var(--primary-bg); color: var(--primary-fg); font-size: 14px; font-weight: 600; white-space: nowrap; }
 .primary:hover { background: var(--primary-hover); }
@@ -321,7 +335,7 @@ body.entering .list, body.entering .bar { opacity: .25; transition: opacity 200m
 .hint b { color: var(--text); font-weight: 500; }
 .hint kbd { border: 1px solid var(--edge-hover); color: var(--text); }
 
-/* Details drawer: slides in over the cards from the right. Opened from the agents chip, a
+/* Details drawer: slides in over the cards from the right. Opened from the version or agents chip, a
    card's menu or "i"; closed with its X, Esc or "i". */
 .panel { position: fixed; top: 64px; right: 0; bottom: 0; z-index: 4; width: min(380px, 100vw); padding: 0 20px 24px; overflow: auto; font-size: 12.5px;
   background: var(--panel-bg); backdrop-filter: blur(22px); border-left: 1px solid var(--line);

@@ -10,7 +10,7 @@ import { agentHolds, initialControl, transition, type ControlSnapshot } from '..
 import { checkRelease } from '../../bridge/release.ts';
 import { releaseFiles } from './release-fixture.ts';
 import { updateNotice } from '../../mcp/update-notice.ts';
-import { updateControls, updateSummary, oldNode, type UpdateV } from '../../extension/src/overview/ui.ts';
+import { updateControls, updateSummary, oldNode, versionChip, type UpdateV } from '../../extension/src/overview/ui.ts';
 
 const root = join(import.meta.dirname, '..', '..');
 
@@ -129,4 +129,20 @@ test('the update switch and buttons in the overview follow what the broker repor
   assert.deepEqual(both({ status: 'waiting', pending: '0.4.1', approved: true }), ['0.4.1 is ready; it installs once no agent holds a Space', null]);
   assert.deepEqual(both({ message: 'Last check failed: HTTP 500', available: '0.4.1', availableFrom: 0 }), ['Last check failed: HTTP 500 (checked just now)', '0.4.1']);
   assert.equal(updateControls(u({ mode: 'auto', status: 'waiting', pending: '0.4.1' }), now)?.install, null);
+});
+
+test('the version in the header says what there is to do about updates', () => {
+  const now = 1_000_000;
+  const base: UpdateV = { version: '0.4.1', mode: 'auto', status: 'idle', lastCheck: 1, pending: null, previous: null, message: null, controls: true };
+  const chip = (o: Partial<UpdateV>) => { const c = versionChip('0.4.1', { ...base, ...o }, now); return `${c.text}|${c.tone}`; };
+  assert.deepEqual(versionChip('0.4.1', null), { text: 'v0.4.1', tone: '' }, 'no bridge');
+  assert.equal(chip({}), 'v0.4.1|');
+  assert.equal(chip({ status: 'waiting', pending: '0.4.2' }), 'v0.4.1|', 'it installs by itself');
+  assert.equal(chip({ mode: 'dev', controls: false }), 'v0.4.1|');
+  assert.equal(chip({ mode: 'off' }), 'v0.4.1 · updates off|');
+  assert.equal(chip({ mode: 'off', available: '0.4.2', availableFrom: now }), '0.4.2 available|new');
+  assert.equal(chip({ mode: 'off', available: '0.4.2', availableFrom: now + 1 }), 'v0.4.1 · updates off|', 'not while it cannot be installed yet');
+  assert.equal(chip({ mode: 'off', controls: false, oldNode: '22.22.0' }), 'v0.4.1 · updates off|warn');
+  assert.equal(chip({ status: 'failed', message: 'x' }), 'Update failed|warn');
+  assert.equal(chip({ status: 'rolled-back', message: 'x' }), 'Update undone|warn');
 });
