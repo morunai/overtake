@@ -1,6 +1,6 @@
 // The Overtake release version. One value for the broker, the MCP server and the extension;
 // package.json and extension/manifest.json carry the same (tests/unit/version.test.ts checks).
-export const OVERTAKE_VERSION = '0.4.0';
+export const OVERTAKE_VERSION = '0.4.1';
 
 /** Agent sessions that started with an MCP server older than this do not move to this release by
  *  themselves (mcp/launcher.ts): the person has to reconnect or restart the session first. Raise
