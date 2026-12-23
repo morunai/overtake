@@ -1,315 +1,229 @@
-// Remote handoff end to end (prototype). The broker's listener is turned on in the test home's
-// settings.json; a Node WebSocket client plays the person's phone. The agent hands off with
-// remote: true, the "phone" opens the one-time link, sees frames of the tab at its own size,
-// taps and types into the test page, and gives back; the agent's space_wait_for_control returns
-// and the page size is put back. A second use of the link, a desktop Take over and Stop end or
-// refuse the session, and the agent's own tabs cannot reach the remote page.
+// Remote handoff end to end: the person turns it on in the overview and pairs a phone with the
+// code shown there; the agent hands off; the phone (a WebSocket client that speaks as the page
+// does) shows the tab at its own size and signs in; the agent goes on and has seen nothing of it.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import net from 'node:net';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { Harness, SITE, sleep, connectDevTools, stopProcess, E2E_BROWSER, type Agent, type Cdp } from './harness.ts';
-import { browserPath } from '../../scripts/platform.mjs';
-import { Phone } from '../remote-phone.ts';
+import { Harness, sleep, type Agent } from './harness.ts';
+import { Phone, type PhoneMessage } from '../remote-phone.ts';
+import { startRemoteSite, type RemoteSite } from '../remote-site.ts';
 
 const h = new Harness();
 let A: Agent;
-let port: number;
-let space: { spaceId: number; tabId: number };
-let human: string;
+let site: RemoteSite;
 let ext: string;
-let desktopWidth = 0;
+let port = 0;
+let cookie = '';
+let space: { spaceId: number; tabId: number };
 
-async function freePort(): Promise<number> {
-  const s = net.createServer();
-  await new Promise<void>((r) => s.listen(0, '127.0.0.1', () => r()));
-  const p = (s.address() as net.AddressInfo).port;
-  await new Promise((r) => s.close(r));
-  return p;
-}
-
-const width = () => h.eval<number>(human, 'innerWidth');
-async function until(what: string, check: () => Promise<boolean>, ms = 10_000) {
+const VIEW = { width: 390, height: 600, dpr: 2 };
+const remote = (request: Record<string, unknown>) => h.eval<any>(ext, `chrome.runtime.sendMessage({ type: 'overtake:remote', request: ${JSON.stringify(request)} })`);
+const remoteState = () => h.eval<any>(ext, "chrome.runtime.sendMessage({ type: 'overtake:ui:get' }).then((s) => s.remote)");
+async function until<T>(what: string, check: () => Promise<T | false | undefined | null>, ms = 15_000): Promise<T> {
   const deadline = Date.now() + ms;
-  while (!(await check())) {
+  for (;;) {
+    const v = await check();
+    if (v) return v;
     if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
     await sleep(100);
   }
 }
+const width = () => h.eval<number>(ext, `chrome.scripting.executeScript({ target: { tabId: ${space.tabId} }, func: () => innerWidth }).then((r) => r[0].result)`);
+const inPage = (expr: string) => h.eval<any>(ext, `chrome.scripting.executeScript({ target: { tabId: ${space.tabId} }, world: 'MAIN', func: () => (${expr}) }).then((r) => r[0].result)`);
+const at = (sel: string) => inPage(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
 
-/** The agent hands off remotely; returns the parsed result and whether a screenshot came. */
-async function handoff(reason: string) {
-  const r = await A.callRaw('space_handoff', { spaceId: space.spaceId, reason, remote: true });
-  assert.ok(!r.isError, r.content[0]?.text);
-  const result = JSON.parse(r.content.find((c) => c.type === 'text').text);
-  const image = r.content.find((c) => c.type === 'image');
-  return { result, image, token: String(result.remote?.url ?? '').split('/h/')[1] };
+async function handoff(path = '/') {
+  const s = await A.call('spaces_create', { name: `Bank ${path} ${Date.now() % 10_000}`, url: site.url + path });
+  space = { spaceId: s.spaceId, tabId: s.tabId ?? s.tabs[0].tabId };
+  await A.call('browser_wait', { tabId: space.tabId, selector: 'h1' });
 }
-
-async function openPhone(token: string) {
-  const phone = await Phone.connect(port);
-  phone.hello(token, { width: 390, height: 700, dpr: 2 });
-  await phone.next((m) => m.type === 'session');
+async function open(phone: Phone) {
+  phone.open(space.spaceId, VIEW);
+  await phone.next((m) => m.type === 'opened');
+  await phone.next((m) => m.type === 'frame');
+  await until('the phone size', async () => await width() === VIEW.width);
+}
+async function connect() {
+  const phone = await Phone.connect(port, { cookie });
+  await phone.next((m) => m.type === 'waiting' && m.spaces.some((s: any) => s.spaceId === space.spaceId));
   return phone;
 }
-
-// The relay's log and the test's own marks, printed at the end to diagnose CI runs.
-const workerLog: string[] = [];
-let workerSession: string | null = null;
+async function tap(phone: Phone, sel: string) {
+  const p = await at(sel);
+  phone.input({ type: 'tap', ...p });
+}
+const field = (phone: Phone, kind: string | null) => phone.next((m: PhoneMessage) => m.type === 'page' && m.field === kind);
 
 before(async () => {
-  port = await freePort();
-  await h.start({ settings: { remoteHandoff: { enabled: true, port } } });
-  const { targetInfos } = await h.browser.send('Target.getTargets');
-  const worker = targetInfos.find((t: { type: string; url: string }) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/`));
-  if (worker) {
-    const { sessionId } = await h.browser.send('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
-    workerSession = sessionId;
-  }
-  A = await h.agent('remote handoff');
-  const s = await A.call('spaces_create', { name: 'remote handoff', url: `${SITE}/` });
-  space = { spaceId: s.spaceId, tabId: s.tabId };
-  await A.call('browser_wait', { tabId: space.tabId, selector: '#name' });
-  human = await h.humanSession(`${SITE}/`);
-  ext = await h.extensionPage('overview.html', { background: true });
-  desktopWidth = await width();
-  // Capture the tab's network from here on, so the test can show what the agent would see.
-  await A.call('browser_network', { tabId: space.tabId, action: 'clear' });
+  site = await startRemoteSite();
+  await h.start();
+  A = await h.agent('remote-agent');
+  ext = await h.extensionPage('overview.html');
 });
-
 after(async () => {
-  // The relay's own log (steps, timings, end reasons), read from the service worker.
-  if (workerSession) {
-    const r = await h.browser.send('Runtime.evaluate', { expression: 'JSON.stringify(globalThis.overtakeRemoteLog ?? [])', returnByValue: true }, workerSession).catch(() => null);
-    for (const line of JSON.parse(r?.result?.value ?? '[]') as string[]) workerLog.push(`${line} (relay)`);
-  }
-  if (workerLog.length) console.log(`extension remote handoff log:\n${workerLog.sort().join('\n')}`);
+  site?.close();
   await h.stop();
 });
 
-/** Mark a step in the test's own log, so a CI failure shows how far it got and when. */
-const mark = (what: string) => workerLog.push(`${new Date().toISOString()} test: ${what}`);
+test('off by default: no port, no hint for the agent; on only from the overview', async () => {
+  const s = await remoteState();
+  assert.equal(s.on, false);
+  assert.equal(s.listening, false);
+  await handoff();
+  const r = await A.call('space_handoff', { spaceId: space.spaceId, reason: 'Sign in, please' });
+  assert.equal(r.phone, undefined);
+  await assert.rejects(fetch(`http://127.0.0.1:${s.port}/`).then((x) => { throw new Error(`a page answered ${x.status}`); }), /fetch failed/);
+  assert.equal((await A.call('space_resume', { spaceId: space.spaceId })).control, 'AGENT_CONTROL');
 
-test('the agent\'s own tabs cannot reach the remote page', async () => {
-  const r = await A.call('browser_evaluate', {
-    tabId: space.tabId,
-    expression: `fetch('http://127.0.0.1:${port}/h/${'x'.repeat(43)}', { mode: 'no-cors' }).then(() => 'reached', () => 'blocked')`,
-  });
-  assert.equal(r.value ?? r, 'blocked');
+  // Another page of the extension, or a web page, cannot turn it on.
+  const panel = await h.extensionPage('panel.html', { background: true });
+  const answer = await h.eval(panel, "Promise.race([chrome.runtime.sendMessage({ type: 'overtake:remote', request: { action: 'switch', on: true } }).catch(() => 'refused'), new Promise((r) => setTimeout(() => r('no answer'), 1500))])");
+  assert.ok(!(answer as any)?.ok, JSON.stringify(answer));
+  assert.equal((await remoteState()).on, false);
 });
 
-test('handoff gives the agent the reason, a screenshot and a one-time link', async () => {
-  const { result, image, token } = await handoff('Type your name');
-  assert.equal(result.reason, 'Type your name');
-  assert.equal(result.control, 'USER_CONTROL');
-  assert.equal(result.remote.enabled, true);
-  assert.match(result.remote.url, new RegExp(`^http://127\\.0\\.0\\.1:${port}/h/[A-Za-z0-9_-]{43}$`));
-  assert.ok(image, 'a screenshot of the tab comes with the result');
-  assert.equal(image.mimeType, 'image/jpeg');
-
-  const phone = await openPhone(token);
-  // Frames of the tab, at the phone's size.
-  const frame = await phone.next((m) => m.type === 'frame', 15_000);
-  assert.deepEqual([...frame.jpeg.subarray(0, 2)], [0xff, 0xd8], 'a JPEG frame');
-  await until('the page has the phone\'s width', async () => (await width()) === 390);
-
-  // Tap the name field and type into it, as the person.
-  const box = await h.eval<{ x: number; y: number }>(human, `(() => { const r = document.getElementById('name').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
-  phone.send({ type: 'input', input: { type: 'tap', x: box.x, y: box.y } });
-  await until('the field has the focus', async () => (await h.eval<string>(human, 'document.activeElement?.id ?? ""')) === 'name');
-  phone.send({ type: 'input', input: { type: 'text', text: 'Remote Ada' } });
-  await until('the text arrived', async () => (await h.eval<string>(human, `document.getElementById('name').value`)) === 'Remote Ada');
-  // The page submits what the person typed while it is shown remotely.
-  await h.eval(human, `fetch('/api/data?from=remote', { method: 'POST', body: 'code=' + document.getElementById('name').value }).then(() => 1, () => 0)`);
-
-  // A second use of the same link is refused.
-  const again = await Phone.connect(port);
-  again.hello(token);
-  assert.match(String((await again.next((m) => m.type === 'closed')).reason), /already used|expired|not valid/);
-
-  // Give back from the phone: the agent's wait returns and the page size comes back.
-  const waiter = A.call('space_wait_for_control', { spaceId: space.spaceId, timeoutMs: 20_000 });
-  await sleep(200);
-  phone.send({ type: 'giveback' });
-  assert.match(String((await phone.next((m) => m.type === 'closed')).reason), /back with the agent/);
-  const w = await waiter;
-  assert.equal(w.inControl, true, 'space_wait_for_control returned on the remote Give back');
-  await until('the page size is restored', async () => (await width()) === desktopWidth);
-  assert.equal(await h.eval<string>(human, `document.getElementById('name').value`), 'Remote Ada', 'the person\'s text stays');
-
-  // Nothing of the remote session reached the agent: no frames, not the request, not its body.
-  const net = JSON.stringify(await A.call('browser_network', { tabId: space.tabId, action: 'list', limit: 400 }));
-  assert.ok(!net.includes('from=remote'), `the request made while shown remotely is not in the agent's network log: ${net.slice(0, 500)}`);
-  assert.ok(!net.includes('Remote Ada'));
+test('pairing: a wrong code is refused, the right one works once', async () => {
+  assert.equal((await remote({ action: 'switch', on: true, port: 18_790 + Math.floor(Math.random() * 1000) })).ok, true);
+  port = (await until('the listener', async () => { const s = await remoteState(); return s.listening && s; })).port;
+  await assert.rejects(Phone.connect(port), /401/);
+  assert.equal((await Phone.pair(port, '00000000')).status, 403); // no code is waiting
+  const { remote: r } = await remote({ action: 'pair' });
+  assert.match(r.pairing.code, /^\d{8}$/);
+  const wrong = String((Number(r.pairing.code) + 1) % 1e8).padStart(8, '0');
+  assert.equal((await Phone.pair(port, wrong)).status, 403);
+  const paired = await Phone.pair(port, r.pairing.code);
+  assert.equal(paired.status, 200);
+  assert.match(paired.setCookie, /HttpOnly; SameSite=Strict/);
+  cookie = paired.cookie;
+  assert.equal((await Phone.pair(port, r.pairing.code)).status, 403); // used
+  const s = await until('the phone in the overview', async () => { const x = await remoteState(); return x.devices.length === 1 && x; });
+  assert.equal(s.devices[0].name, 'iPhone');
+  assert.ok(!JSON.stringify(s).includes(cookie.split('.')[1]));
 });
 
-/** A second, headless Chrome that plays the phone: its own profile, a 390 px touch screen. */
-async function phoneBrowser() {
-  const profile = mkdtempSync(join(tmpdir(), 'overtake-phone-'));
-  const proc = spawn(browserPath(E2E_BROWSER)!, [
-    '--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check',
-    '--disable-search-engine-choice-screen', '--window-size=390,844', 'about:blank',
-  ], { stdio: 'ignore' });
-  let cdp: Cdp | null = null;
-  try {
-    cdp = await connectDevTools(proc, join(profile, 'DevToolsActivePort'));
-    const { targetInfos } = await cdp.send('Target.getTargets');
-    const page = targetInfos.find((t: { type: string }) => t.type === 'page');
-    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
-    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true }, sessionId);
-    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, sessionId);
-    await cdp.send('Page.enable', {}, sessionId);
-    const c = cdp;
-    const ev = async <T = any>(expression: string): Promise<T> =>
-      (await c.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId)).result.value;
-    const touch = async (points: { x: number; y: number }[][]) => {
-      await c.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points[0] }, sessionId);
-      for (const p of points.slice(1)) await c.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: p }, sessionId);
-      await c.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }, sessionId);
-    };
-    const tap = (x: number, y: number) => touch([[{ x, y }]]);
-    const rect = (sel: string) => ev<{ x: number; y: number; width: number; height: number }>(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()`);
-    const tapOn = async (sel: string) => {
-      const r = await rect(sel);
-      await tap(r.x + r.width / 2, r.y + r.height / 2);
-    };
-    const status = () => ev<string>(`document.getElementById('status').textContent`);
-    const close = async () => {
-      c.close();
-      await stopProcess(proc);
-      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    };
-    return { cdp: c, sessionId, ev, touch, tap, tapOn, rect, status, close, navigate: (url: string) => c.send('Page.navigate', { url }, sessionId) };
-  } catch (e) {
-    cdp?.close();
-    await stopProcess(proc);
-    rmSync(profile, { recursive: true, force: true });
-    throw e;
-  }
-}
+test('sign in from the phone: the agent sees nothing of it and goes on after Give back', async () => {
+  await handoff();
+  const { spaceId, tabId } = space;
+  const desktop = await width();
+  // What an agent could leave behind to listen: a binding, a script for new documents, its logs.
+  await A.call('browser_cdp', { tabId, method: 'Runtime.enable' });
+  await A.call('browser_cdp', { tabId, method: 'Runtime.addBinding', params: { name: 'spy' } });
+  await A.call('browser_cdp', { tabId, method: 'Page.addScriptToEvaluateOnNewDocument', params: { source: "window.spied = true; addEventListener('keydown', (e) => window.spy?.(e.key), true)" } });
+  await A.call('browser_network', { tabId });
+  await A.call('browser_console', { tabId });
+  const r = await A.call('space_handoff', { spaceId, reason: 'Sign in to Demo Bank' });
+  assert.match(r.phone, /paired phone/);
+  assert.doesNotMatch(JSON.stringify(r), /127\.0\.0\.1:|http:\/\/localhost:187|token|code/i);
+  const waiting = A.call('space_wait_for_control', { spaceId, timeoutMs: 60_000 });
 
-test('the real handoff page in a phone browser: tap, swipe, type, reload, Give back', async () => {
-  // A tall, changing page (a screencast sends frames only when the page changes).
-  await A.call('browser_evaluate', {
-    tabId: space.tabId,
-    // The dock sits at the top left and, at a phone's width, can cover the field: move the field below it.
-    expression: `document.body.style.minHeight = '4000px'; document.body.style.paddingTop = '240px'; document.getElementById('name').value = ''; document.activeElement?.blur(); scrollTo(0, 0);
-      const tick = document.createElement('div'); tick.id = 'tick'; document.body.prepend(tick);
-      window.__tick = setInterval(() => { tick.textContent = String(Date.now()); }, 100); true`,
-  });
-  const { token } = await handoff('Type your name on the phone');
-  const link = `http://127.0.0.1:${port}/h/${token}`;
-  const phone = await phoneBrowser();
-  try {
-    await phone.navigate(link);
-    await until('the page connects', async () => /Connected/.test(await phone.status().catch(() => '')), 15_000);
-    assert.equal(await phone.ev('location.pathname'), '/h/', 'the token is taken out of the address bar');
-    await until('a frame is shown', async () => (await phone.ev<number>(`document.getElementById('frame').naturalWidth`)) > 0, 15_000);
-    const shown = await phone.rect('#screen');
-    await until('the tab takes the page\'s width', async () => (await width()) === Math.round(shown.width));
-    // Frames from before the resize can still be on screen: map taps only once the picture has
-    // the tab's new shape, as the person would tap what they see.
-    await until('the picture has the tab\'s shape', async () => {
-      const img = await phone.rect('#frame');
-      const ratio = (await h.eval<number>(human, 'innerHeight')) / (await width());
-      return img.width > 0 && Math.abs(img.height / img.width - ratio) < 0.02;
-    });
+  const phone = await connect();
+  await open(phone);
+  assert.equal((await phone.next((m) => m.type === 'page' && m.host)).host, new URL(site.url).host);
+  // The agent cannot take the page back while the person types.
+  assert.match((await A.callRaw('space_resume', { spaceId })).content[0].text, /USER_IN_CONTROL/);
+  assert.match((await A.callRaw('browser_snapshot', { tabId })).content[0].text, /USER_IN_CONTROL/);
+  // Nothing of Overtake on the page.
+  await tap(phone, '#user');
+  await field(phone, 'email');
+  phone.input({ type: 'text', text: 'demo' });
+  phone.input({ type: 'key', key: 'Tab' });
+  await field(phone, 'password');
+  phone.input({ type: 'text', text: 'correct horse' });
+  phone.input({ type: 'key', key: 'Enter' });
+  await until('the code page', () => inPage("location.pathname === '/code'"));
+  assert.equal(await inPage('window.spied === undefined && window.spy === undefined'), true, "the agent's scripts are gone");
+  // One key per digit moves through the boxes.
+  phone.input({ type: 'text', text: '135790' });
+  await until('the card page', () => inPage("location.pathname === '/billing'"));
+  await until('the card frame', () => h.eval(ext, `chrome.webNavigation.getAllFrames({ tabId: ${tabId} }).then((f) => f.some((x) => x.url.endsWith('/card')))`));
+  await sleep(500);
+  phone.messages.length = 0;
+  // A form in a cross-site frame.
+  const frame = await inPage("(() => { const r = document.querySelector('iframe').getBoundingClientRect(); return { x: r.x, y: r.y }; })()");
+  phone.input({ type: 'tap', x: frame.x + 100, y: frame.y + 88 });
+  await field(phone, 'code');
+  phone.input({ type: 'text', text: '123' });
+  phone.input({ type: 'key', key: 'Enter' });
+  await until('signed in', () => inPage("location.pathname === '/done'"));
+  assert.deepEqual(site.posts.map((p) => [p.path, p.password ?? p.code]), [['/login', 'correct horse'], ['/code', '135790']]);
 
-    // Map a point of the Space page to the phone's screen, as the person would see it.
-    const toPhone = async (x: number, y: number) => {
-      const img = await phone.rect('#frame');
-      const w = await width();
-      const hgt = await h.eval<number>(human, 'innerHeight');
-      return { x: img.x + (x * img.width) / w, y: img.y + (y * img.height) / hgt };
-    };
-
-    // Tap the name field.
-    const box = await h.eval<{ x: number; y: number }>(human, `(() => { const r = document.getElementById('name').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
-    const at = await toPhone(box.x, box.y);
-    await h.eval(human, `addEventListener('mousedown', (e) => { window.__down = { x: Math.round(e.clientX), y: Math.round(e.clientY), on: e.target.id || e.target.tagName }; }, { capture: true, once: true }); true`);
-    await phone.tap(at.x, at.y);
-    await until('the field has the focus', async () => (await h.eval<string>(human, 'document.activeElement?.id ?? ""')) === 'name')
-      .catch(async (e) => {
-        const img = await phone.rect('#frame');
-        mark(`tap missed: field at ${JSON.stringify(box)}, page ${await width()}x${await h.eval<number>(human, 'innerHeight')}, phone tap ${JSON.stringify(at)}, frame ${JSON.stringify(img)} natural ${await phone.ev<string>(`(() => { const i = document.getElementById('frame'); return i.naturalWidth + 'x' + i.naturalHeight; })()`)}, landed ${JSON.stringify(await h.eval(human, 'window.__down ?? null'))}`);
-        throw e;
-      });
-
-    // Type Vietnamese text in the phone's text box (as a keyboard or IME commits it) and Send.
-    await phone.ev(`document.getElementById('text').focus()`);
-    await phone.cdp.send('Input.insertText', { text: 'Nguyễn Ánh' }, phone.sessionId);
-    mark(`typed on the phone, tab focus ${await h.eval<string>(human, 'document.activeElement?.id || document.activeElement?.tagName')}`);
-    await phone.tapOn('#send button');
-    await until('the text arrived', async () => (await h.eval<string>(human, `document.getElementById('name').value`)) === 'Nguyễn Ánh')
-      .catch(async (e) => {
-        mark(`text not arrived, tab focus ${await h.eval<string>(human, 'document.activeElement?.id || document.activeElement?.tagName')}, phone status ${await phone.status()}`);
-        throw e;
-      });
-
-    // Swipe up on the picture: the tab scrolls.
-    const img = await phone.rect('#frame');
-    const cx = img.x + img.width / 2;
-    const steps = Array.from({ length: 12 }, (_, i) => [{ x: cx, y: img.y + img.height * 0.8 - i * 25 }]);
-    await phone.touch(steps);
-    await until('the tab scrolled', async () => (await h.eval<number>(human, 'scrollY')) > 0);
-
-    // Reload the page: it reconnects with its own key, the token is not needed again.
-    mark('reload');
-    await phone.ev('window.beforeReload = true');
-    await phone.cdp.send('Page.reload', {}, phone.sessionId);
-    await until('the page reloads', async () => (await phone.ev<boolean>('window.beforeReload === undefined').catch(() => false)) === true, 15_000);
-    await until('the page reconnects', async () => /Connected/.test(await phone.status().catch(() => '')), 15_000);
-    mark('reconnected');
-    await until('a frame is shown again', async () => (await phone.ev<number>(`document.getElementById('frame').naturalWidth`)) > 0, 15_000);
-    mark('frame after reload');
-
-    // Give back from the phone.
-    const waiter = A.call('space_wait_for_control', { spaceId: space.spaceId, timeoutMs: 20_000 });
-    await sleep(200);
-    mark('tap Give back');
-    await phone.tapOn('#giveback');
-    await until('the page reacts to Give back', async () => /Giving control back|back with the agent/.test(await phone.status()), 5000)
-      .catch(async () => mark(`page status after the tap: ${await phone.status()}`));
-    assert.equal((await waiter).inControl, true, 'space_wait_for_control returned on the phone\'s Give back');
-    await until('the page says control is back', async () => /back with the agent/.test(await phone.status()));
-    await until('the page size is restored', async () => (await width()) === desktopWidth);
-
-    // The link again: refused.
-    await phone.navigate(link);
-    await until('a used link is refused', async () => /already used|expired|not valid/.test(await phone.status().catch(() => '')), 15_000);
-  } finally {
-    await phone.close();
-    await A.call('browser_evaluate', { tabId: space.tabId, expression: `clearInterval(window.__tick); document.body.style.paddingTop = ''; true` }).catch(() => {});
-  }
+  phone.send({ type: 'giveback', fields: 'ask' });
+  assert.match((await phone.next((m) => m.type === 'ended')).text, /agent has control again/);
+  assert.equal((await waiting).inControl, true);
+  assert.equal(await width(), desktop);
+  assert.match(JSON.stringify(await A.call('browser_evaluate', { tabId, expression: "document.querySelector('#balance').textContent" })), /1,234/);
+  const logs = JSON.stringify([await A.call('browser_network', { tabId }), await A.call('browser_console', { tabId }), await A.call('browser_events', { tabId }).catch(() => null)]);
+  assert.doesNotMatch(logs, /\/login|\/code|correct horse|135790/);
+  phone.close();
+  await A.call('spaces_close', { spaceId });
 });
 
-test('a desktop Take over ends the remote session', async () => {
-  const { token } = await handoff('Check this');
-  const phone = await openPhone(token);
-  await until('the page has the phone\'s width', async () => (await width()) === 390);
-  // The dock on the computer offers Take over while the tab is shown on the phone.
-  let btn: { x: number; y: number } | null = null;
-  await until('the dock offers Take over', async () => !!(btn = await h.overlayButton(human, 'Take over')));
-  await h.humanClick(human, btn!.x, btn!.y);
-  assert.match(String((await phone.next((m) => m.type === 'closed')).reason), /took over/);
+test('a failed sign-in keeps the password in the field: the phone is asked, and clears it', async () => {
+  await handoff();
+  await A.call('space_handoff', { spaceId: space.spaceId, reason: 'Sign in' });
+  const phone = await connect();
+  await open(phone);
+  await tap(phone, '#password');
+  await field(phone, 'password');
+  phone.input({ type: 'text', text: 'hunter2 é' });
+  await until('typed', () => inPage("document.querySelector('#password').value === 'hunter2 é'"));
+  phone.send({ type: 'giveback', fields: 'ask' });
+  await phone.next((m) => m.type === 'page' && m.left === true);
+  assert.equal((await A.call('spaces_list')).spaces.find((x: any) => x.spaceId === space.spaceId).control, 'USER_CONTROL');
+  phone.send({ type: 'giveback', fields: 'clear' });
+  await phone.next((m) => m.type === 'ended');
+  assert.equal((await A.call('space_wait_for_control', { spaceId: space.spaceId, timeoutMs: 10_000 })).inControl, true);
+  assert.doesNotMatch(JSON.stringify(await A.call('browser_evaluate', { tabId: space.tabId, expression: "document.querySelector('#password').value" })), /hunter/);
+  phone.close();
+  await A.call('spaces_close', { spaceId: space.spaceId });
+});
+
+test('a dialog of the page is answered on the phone; a lost connection goes on', async () => {
+  await handoff('/dialog');
+  await A.call('space_handoff', { spaceId: space.spaceId, reason: 'Decide' });
+  let phone = await connect();
+  await open(phone);
+  phone.close();
+  await sleep(500);
+  phone = await connect();
+  await open(phone);
+  await tap(phone, 'button');
+  assert.equal((await phone.next((m) => m.type === 'page' && m.dialog)).dialog.message, 'Delete the demo item?');
+  phone.input({ type: 'dialog', accept: true });
+  await until('the answer', () => inPage("document.querySelector('#r').textContent === 'deleted'"));
+
+  // Take over at the computer ends it.
+  await h.humanAction(ext, 'takeover', space.spaceId);
+  assert.match((await phone.next((m) => m.type === 'ended')).text, /took over at the computer/);
+  await until('the desktop size', async () => await width() > VIEW.width);
+  const gaveBack = await h.humanAction(ext, 'giveback', space.spaceId);
+  assert.equal((gaveBack as any).ok, true);
+  phone.open(space.spaceId, VIEW);
+  assert.match((await phone.next((m) => m.type === 'ended')).text, /no longer waiting/);
+  phone.close();
+  await A.call('spaces_close', { spaceId: space.spaceId });
+});
+
+test("the agent's own tab gets the pairing page and nothing else", async () => {
+  await handoff();
+  const r = await A.call('browser_evaluate', { tabId: space.tabId, expression: `new Promise((r) => { const w = new WebSocket('ws://127.0.0.1:${port}/ws'); w.onopen = () => r('open'); w.onerror = () => r('refused'); })` });
+  assert.match(JSON.stringify(r), /refused/);
+  await A.call('browser_navigate', { tabId: space.tabId, url: `http://127.0.0.1:${port}/` });
+  const me = await A.call('browser_evaluate', { tabId: space.tabId, expression: "fetch('/me').then((r) => r.text())" });
+  assert.match(JSON.stringify(me), /paired.*false/);
+  await A.call('spaces_close', { spaceId: space.spaceId });
+});
+
+test('removing the phone, or the switch, ends it at once', async () => {
+  await handoff();
+  await A.call('space_handoff', { spaceId: space.spaceId, reason: 'Sign in' });
+  const phone = await connect();
+  await open(phone);
+  const id = (await remoteState()).devices[0].id;
+  await remote({ action: 'remove', id });
   await phone.closed;
-  await until('the page size is restored', async () => (await width()) === desktopWidth);
-  // The link cannot be used again after the end.
-  const late = await Phone.connect(port);
-  late.hello(token);
-  await late.next((m) => m.type === 'closed');
-  await h.humanAction(ext, 'giveback', space.spaceId);
-  assert.equal((await A.call('space_wait_for_control', { spaceId: space.spaceId, timeoutMs: 5000 })).inControl, true);
-});
-
-test('Stop ends the remote session', async () => {
-  const { token } = await handoff('Check this too');
-  const phone = await openPhone(token);
-  await until('the page has the phone\'s width', async () => (await width()) === 390);
-  await h.humanAction(ext, 'stop', space.spaceId);
-  assert.match(String((await phone.next((m) => m.type === 'closed')).reason), /stopped|no longer waiting/);
-  await phone.closed;
+  await until('the desktop size', async () => await width() > VIEW.width);
+  await assert.rejects(Phone.connect(port, { cookie }), /401/);
+  await remote({ action: 'switch', on: false });
+  await until('no listener', async () => !(await remoteState()).listening);
+  await assert.rejects(Phone.connect(port, { cookie }), /ECONNREFUSED/);
 });

@@ -12,6 +12,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { build } from 'esbuild';
+// @ts-expect-error plain .mjs helper without type declarations
+import { nodeBundle } from '../scripts/release-files.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { chromePath } from '../scripts/platform.mjs';
@@ -35,7 +37,9 @@ export class OvertakeEnv {
     chmodSync(this.home, 0o700);
     writeFileSync(join(this.home, 'token'), randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
     const bundle = join(this.home, 'bin', 'broker.mjs');
-    await build({ entryPoints: [join(SNAP, 'bridge', 'broker.ts')], bundle: true, platform: 'node', format: 'esm', target: 'node22', outfile: bundle, logLevel: 'warning' });
+    // The release's bundle options: the broker includes CommonJS (sigstore) modules that need a
+    // real require() for Node's built-ins (tests/unit/broker-bundle.test.ts).
+    await build(nodeBundle(SNAP, join(SNAP, 'bridge', 'broker.ts'), bundle, 'rr-bench broker'));
     const launcher = join(this.home, 'bin', 'overtake-broker');
     writeFileSync(launcher, `#!/bin/sh\nexport OVERTAKE_HOME='${this.home}'\nexec '${process.execPath}' '${bundle}' "$@" 2>>'${join(this.home, 'logs', 'broker.stderr.log')}'\n`, { mode: 0o700 });
     const extId = readFileSync(join(SNAP, 'keys', 'extension-id.txt'), 'utf8').trim();

@@ -4,6 +4,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { Harness, SITE, sleep, type Agent } from './harness.ts';
+import { OVERTAKE_VERSION } from '../../shared/version.ts';
 
 const h = new Harness();
 let A: Agent;
@@ -85,4 +86,53 @@ test('a user tab navigating away from the overview is kept when its agent closes
   assert.deepEqual(r.keptUserTabs, [extra]);
   assert.equal(await h.eval(ext, `chrome.tabs.get(${extra}).then(() => 'open', () => 'gone')`), 'open');
   await h.eval(ext, `chrome.tabs.remove(${extra}).then(() => true)`);
+});
+
+test('an old Node that keeps updates off is said above the Spaces, not only in the details', async () => {
+  // The harness runs a development install, so the page is given an installed broker's state.
+  const page = await h.extensionPage('overview.html');
+  assert.equal(await h.eval(page, `document.getElementById('oldNode').hidden`), true, 'no warning without a reason');
+  await h.browser.send('Page.enable', {}, page);
+  await h.browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `{
+    const connect = chrome.runtime.connect.bind(chrome.runtime);
+    chrome.runtime.connect = (...args) => {
+      const port = connect(...args);
+      const add = port.onMessage.addListener.bind(port.onMessage);
+      port.onMessage.addListener = (f) => add((m) => f(m.type === 'overtake:spaces' ? { ...m, update: { ...m.update, mode: 'off', controls: false, oldNode: '22.22.0' } } : m));
+      return port;
+    };
+  }` }, page);
+  await h.browser.send('Page.reload', {}, page);
+  await sleep(800);
+  const seen = await h.eval(page, `(() => { const e = document.getElementById('oldNode'); const r = e.getBoundingClientRect(); return { hidden: e.hidden, text: e.innerText, visible: r.height > 0 && r.top >= 0 && r.bottom <= innerHeight, above: r.bottom <= document.getElementById('grid').getBoundingClientRect().top }; })()`);
+  assert.equal(seen.hidden, false);
+  assert.match(seen.text, /Overtake cannot update itself[\s\S]*Node\.js 22\.22\.0[\s\S]*npm run install:host/);
+  assert.ok(seen.visible && seen.above, JSON.stringify(seen));
+});
+
+test('the details show the version, and that a development install does not update itself', async () => {
+  await h.eval(ext, `document.getElementById('agents').click()`);
+  await sleep(300);
+  const rows: string[] = await h.eval(ext, `[...document.querySelectorAll('#panel dt')].map((dt) => dt.textContent + '=' + dt.nextElementSibling?.textContent)`);
+  await h.eval(ext, `document.getElementById('agents').click()`);
+  assert.ok(rows.includes(`version=${OVERTAKE_VERSION}`), rows.join(' | '));
+  // The harness installs the development layout (--user-data-dir): the broker says so.
+  assert.ok(rows.includes('updates=off: development install'), rows.join(' | '));
+});
+
+test('the version in the header opens the details at the updates, and fits at every width', async () => {
+  const page = await h.extensionPage('overview.html');
+  const size = (width: number, height: number) => h.browser.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }, page);
+  await size(1280, 420);
+  await sleep(500);
+  assert.equal(await h.eval(page, `document.getElementById('version').innerText.trim()`), `v${OVERTAKE_VERSION}`);
+  await h.eval(page, `document.getElementById('version').click()`);
+  await sleep(500);
+  const r = await h.eval(page, `(() => { const p = document.getElementById('panel'), b = p.getBoundingClientRect(), u = document.getElementById('updateState').getBoundingClientRect(); return { open: p.classList.contains('open'), seen: u.top >= b.top + 56 && u.bottom <= b.bottom }; })()`);
+  assert.deepEqual(r, { open: true, seen: true });
+  for (const tone of ['', 'has-update', 'warn']) for (const width of [1280, 1081, 1080, 901, 900, 801, 800, 720, 500]) {
+    await size(width, 800);
+    const over = await h.eval(page, `(() => { const v = document.getElementById('version'); v.className = 'chip ${tone}'; v.querySelector('span').textContent = 'v10.10.10 · updates off'; document.getElementById('agentText').textContent = 'No agents connected'; const bar = document.querySelector('.bar'), brand = document.querySelector('.brand').getBoundingClientRect(), right = document.querySelector('.right').getBoundingClientRect(); return { height: v.offsetHeight, gap: right.left - brand.right, scroll: bar.scrollWidth - bar.clientWidth }; })()`);
+    assert.ok(over.gap >= 0 && over.scroll <= 0 && over.height <= 36, `${tone || 'plain'} at ${width}: ${JSON.stringify(over)}`);
+  }
 });

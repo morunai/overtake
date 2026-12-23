@@ -704,7 +704,7 @@ Read INSTALL.md in that repo and follow it step by step.</pre>
     <div class="head reveal">
       <span class="label"><b>07</b> · Install</span>
       <h2>Up and running in a few minutes.</h2>
-      <p>Requirements: macOS or Linux (X11 or Xvfb), Google Chrome 125 or later, Node.js 24 or later.</p>
+      <p>Requirements: macOS or Linux (X11 or Xvfb), Google Chrome 125 or later, Node.js 24 (24.15 or later) or 26.</p>
     </div>
     <div class="tabs reveal" role="tablist" aria-label="How to install">
       <button type="button" role="tab" id="tab-agent" aria-controls="panel-agent" aria-selected="true">Ask your agent</button>
@@ -732,14 +732,15 @@ Read INSTALL.md in that repo and follow it step by step.</pre>
 <span class="p">$ </span>cd overtake
 <span class="p">$ </span>npm install
 <span class="p">$ </span>npm run install:host
-<span class="c"># builds the extension into dist/extension,
+<span class="c"># installs Overtake under ~/.overtake,
 # registers the local broker with Chrome
-# and writes .mcp.json</span></pre>
+# and writes .mcp.json. From then on it
+# updates itself from verified releases.</span></pre>
       </div>
       <div class="reveal">
         <ol class="todo">
-          <li><div>Open <b>chrome://extensions</b>, turn on <b>Developer mode</b>, click <b>Load unpacked</b> and pick <code>dist/extension</code>.</div></li>
-          <li><div>Start <b>Claude Code</b> in the folder and approve the <b>overtake</b> MCP server. Or add it for every folder with <code>claude mcp add --scope user overtake -- node "$PWD/mcp/server.ts"</code>.</div></li>
+          <li><div>Open <b>chrome://extensions</b>, turn on <b>Developer mode</b>, click <b>Load unpacked</b> and pick <code>~/.overtake/extension</code>.</div></li>
+          <li><div>Start <b>Claude Code</b> in the folder and approve the <b>overtake</b> MCP server. Or add it for every folder with <code>claude mcp add --scope user overtake -- node "$HOME/.overtake/current/mcp/server.mjs"</code>.</div></li>
           <li><div>Run <code>npm run doctor</code> to check everything is connected. Every failed check says what to do next.</div></li>
         </ol>
         <div class="prompt">Open a Space, go to localhost:3000, log in with the test account and check the checkout total.</div>

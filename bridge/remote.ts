@@ -1,189 +1,66 @@
-// Remote handoff (prototype, off by default). During a handoff the broker can serve a one-time
-// page that shows only the handed-off tab and sends the person's taps and text back to it, so
-// they can finish a sign-in from their phone. See docs/remote-handoff.md.
+// Remote handoff (experimental, off until the person turns it on in the overview). While a Space
+// waits for the person after an agent's handoff, a phone the person has paired can show the
+// handed-off tab and send taps and text to it. See docs/remote-handoff.md.
 //
 // Security
-//  * Off unless ~/.overtake/settings.json has {"remoteHandoff": {"enabled": true}}.
-//  * The listener binds 127.0.0.1 only. Reaching it from a phone is left to the person, through
-//    Tailscale Serve or an SSH tunnel.
-//  * One random token per handoff, scoped to one Space, used once: the first page to present it
-//    gets the session, and a resume key that only that page holds. It ends on Give back, Stop,
-//    Take over, when the Space leaves the handoff, or after the timeout (default 10 min).
-//  * Requests must name an allowed Host (no DNS rebinding) and WebSocket upgrades must come
-//    from that same origin.
-//  * Only taps, scrolls, text and a short list of keys are accepted, and only for the session's
-//    Space. There is no CDP passthrough, navigation, cookie, storage or file access.
+//  * Nothing listens until the extension says so. The switch, the paired devices and the pairing
+//    code live in the extension; the broker keeps them in memory only.
+//  * The listener binds 127.0.0.1. Reaching it from a phone is left to the person (Tailscale
+//    Serve). Behind Tailscale only requests from a signed-in tailnet user are served, never Funnel.
+//  * A phone pairs once with a short code from the overview, which works once, for two minutes and
+//    five tries. It then holds a random 256-bit key in an HttpOnly cookie; only its hash is kept.
+//    Nothing is served to a device that is not paired, and no link or key ever goes to an agent.
+//  * Requests must name an allowed Host (no DNS rebinding); WebSockets and pairing must come from
+//    that same origin.
+//  * Only taps, scrolls, text and a short list of keys are accepted, and only for a Space that
+//    waits in a handoff. No CDP passthrough, navigation, cookie, storage or file access.
 //  * The log records sessions opening and closing, the Space and the reason. Never frames,
-//    text or keys.
+//    text, keys or codes.
 
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { acceptKey, encodeFrame, FrameReader, OP } from './ws.ts';
 import { PAGE_HTML, PAGE_JS, PAGE_CSS } from './remote-page.ts';
-import type { RemoteInput, RemoteKey, RemoteViewport } from '../shared/protocol.ts';
-export type { RemoteInput, RemoteKey, RemoteViewport };
+import type { RemoteConfig, RemoteDevice, RemoteInput, RemoteKey, RemoteOp, RemotePage, RemoteViewport, RemoteWaiting } from '../shared/protocol.ts';
 
-export const DEFAULT_PORT = 8790;
-export const DEFAULT_TTL_MS = 10 * 60_000;
-const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
-
-export interface RemoteSettings {
-  enabled: boolean;
-  port: number;
-  /** Origin the phone uses, e.g. https://my-mac.tailnet.ts.net (Tailscale Serve). */
-  publicUrl: string | null;
-  ttlMs: number;
-}
-
-/** {"remoteHandoff": {"enabled": true, "port": 8790, "publicUrl": "https://...", "timeoutMinutes": 10}} */
-export function remoteSettings(home: string): RemoteSettings {
-  const off: RemoteSettings = { enabled: false, port: DEFAULT_PORT, publicUrl: null, ttlMs: DEFAULT_TTL_MS };
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(join(home, 'settings.json'), 'utf8'))?.remoteHandoff;
-  } catch {
-    return off;
-  }
-  if (!raw || typeof raw !== 'object') return off;
-  const r = raw as Record<string, unknown>;
-  if (r.enabled !== true) return off;
-  const port = r.port === undefined ? DEFAULT_PORT : Number(r.port);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) return off;
-  let publicUrl: string | null = null;
-  if (typeof r.publicUrl === 'string' && r.publicUrl) {
-    try {
-      const u = new URL(r.publicUrl);
-      if (u.protocol !== 'https:' && u.protocol !== 'http:') return off;
-      publicUrl = u.origin;
-    } catch {
-      return off;
-    }
-  }
-  const minutes = r.timeoutMinutes === undefined ? 10 : Number(r.timeoutMinutes);
-  // Seconds are for tests; minutes are what a person writes.
-  const seconds = r.timeoutSeconds === undefined ? null : Number(r.timeoutSeconds);
-  const ttlMs = seconds !== null && Number.isFinite(seconds) && seconds >= 1
-    ? Math.min(seconds, 3600) * 1000
-    : Number.isFinite(minutes) && minutes > 0 ? Math.min(minutes, 60) * 60_000 : DEFAULT_TTL_MS;
-  return { enabled: true, port, publicUrl, ttlMs };
-}
-
-// ---------------------------------------------------------------------------
-// Sessions
-
-export interface RemoteSession {
-  sid: string;
-  spaceId: number;
-  expiresAt: number;
-  /** Set once a page has presented the token; the token is then gone. */
-  claimed: boolean;
-  /** sha256 of the resume key the claiming page holds. */
-  resumeHash: string | null;
-  ended: string | null;
-}
+export const COOKIE = 'overtake_device';
+const COOKIE_RE = /^([A-Za-z0-9_-]{12})\.([A-Za-z0-9_-]{43})$/;
+const PAIR_TRIES = 5;
+/** How long a session waits for a phone that went away (another app, a locked screen). */
+const AWAY_MS = 5 * 60_000;
+const PING_MS = 15_000;
 
 const sha = (s: string) => createHash('sha256').update(s).digest();
-const sameHash = (a: Buffer, b: Buffer) => a.length === b.length && timingSafeEqual(a, b);
+const same = (a: Buffer, b: Buffer) => a.length === b.length && timingSafeEqual(a, b);
 
-export class RemoteSessions {
-  #byToken = new Map<string, RemoteSession>(); // hex sha256(token) -> session
-  #bySid = new Map<string, RemoteSession>();
-  #ttlMs: number;
-  #now: () => number;
-  #onEnd: (s: RemoteSession, reason: string) => void;
-
-  constructor({ ttlMs, now = Date.now, onEnd = () => {} }: { ttlMs: number; now?: () => number; onEnd?: (s: RemoteSession, reason: string) => void }) {
-    this.#ttlMs = ttlMs;
-    this.#now = now;
-    this.#onEnd = onEnd;
-  }
-
-  /** A new session for a Space. Any earlier session for that Space ends. */
-  create(spaceId: number): { sid: string; token: string; expiresAt: number } {
-    for (const s of [...this.#bySid.values()]) if (s.spaceId === spaceId) this.end(s.sid, 'replaced');
-    const token = randomBytes(32).toString('base64url');
-    const sid = randomBytes(12).toString('base64url');
-    const session: RemoteSession = { sid, spaceId, expiresAt: this.#now() + this.#ttlMs, claimed: false, resumeHash: null, ended: null };
-    this.#byToken.set(sha(token).toString('hex'), session);
-    this.#bySid.set(sid, session);
-    return { sid, token, expiresAt: session.expiresAt };
-  }
-
-  /** Use the token. It works once; the caller gets a resume key for reconnecting. */
-  claim(token: unknown): { session: RemoteSession; resumeKey: string } | null {
-    this.sweep();
-    if (typeof token !== 'string' || !TOKEN_RE.test(token)) return null;
-    const key = sha(token).toString('hex');
-    const s = this.#byToken.get(key);
-    if (!s || s.claimed || s.ended) return null;
-    this.#byToken.delete(key);
-    s.claimed = true;
-    const resumeKey = randomBytes(32).toString('base64url');
-    s.resumeHash = sha(resumeKey).toString('hex');
-    return { session: s, resumeKey };
-  }
-
-  /** Reconnect the page that claimed the session (after the phone locked, for example). */
-  resume(sid: unknown, resumeKey: unknown): RemoteSession | null {
-    this.sweep();
-    if (typeof sid !== 'string' || typeof resumeKey !== 'string' || resumeKey.length > 100) return null;
-    const s = this.#bySid.get(sid);
-    if (!s || s.ended || !s.resumeHash) return null;
-    return sameHash(sha(resumeKey), Buffer.from(s.resumeHash, 'hex')) ? s : null;
-  }
-
-  get(sid: string): RemoteSession | undefined {
-    const s = this.#bySid.get(sid);
-    if (!s || s.ended) return undefined;
-    if (this.#now() >= s.expiresAt) {
-      this.end(sid, 'expired');
-      return undefined;
+/** The extension's word, checked: it came as JSON. */
+export function parseRemoteConfig(v: unknown): RemoteConfig | null {
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.port !== 'number' || !Number.isInteger(o.port) || (o.port !== 0 && o.port < 1024) || o.port > 65535) return null;
+  let publicUrl: string | null = null;
+  if (typeof o.publicUrl === 'string' && o.publicUrl) {
+    try {
+      const u = new URL(o.publicUrl);
+      if (u.protocol !== 'https:') return null;
+      publicUrl = u.origin;
+    } catch {
+      return null;
     }
-    return s;
   }
-
-  forSpace(spaceId: number): RemoteSession | undefined {
-    for (const s of this.#bySid.values()) if (s.spaceId === spaceId && !s.ended) return s;
-    return undefined;
-  }
-
-  end(sid: string, reason: string): boolean {
-    const s = this.#bySid.get(sid);
-    if (!s || s.ended) return false;
-    s.ended = reason;
-    this.#bySid.delete(sid);
-    for (const [k, v] of this.#byToken) if (v === s) this.#byToken.delete(k);
-    this.#onEnd(s, reason);
-    return true;
-  }
-
-  endAll(reason: string) {
-    for (const s of [...this.#bySid.values()]) this.end(s.sid, reason);
-  }
-
-  /** End sessions whose time is up. */
-  sweep() {
-    const now = this.#now();
-    for (const s of [...this.#bySid.values()]) if (now >= s.expiresAt) this.end(s.sid, 'expired');
-  }
-
-  get size() {
-    return this.#bySid.size;
-  }
+  const devices = (Array.isArray(o.devices) ? o.devices : []).filter((d): d is RemoteDevice => typeof d?.id === 'string' && /^[0-9a-f]{64}$/.test(d?.hash)).slice(0, 20);
+  return { port: o.port, publicUrl, devices };
 }
 
 // ---------------------------------------------------------------------------
 // What the page may send
 
 const KEYS: readonly RemoteKey[] = ['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
-
 const num = (v: unknown, min: number, max: number) => (typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : null);
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
-/** Validate one input message from the page. Null means it is refused. */
+/** One input message from the page, checked. Null means it is refused. */
 export function parseRemoteInput(m: unknown): RemoteInput | null {
   if (!m || typeof m !== 'object') return null;
   const o = m as Record<string, unknown>;
@@ -200,6 +77,10 @@ export function parseRemoteInput(m: unknown): RemoteInput | null {
       return typeof o.text === 'string' && o.text.length > 0 && o.text.length <= 2000 ? { type: 'text', text: o.text } : null;
     case 'key':
       return (KEYS as readonly string[]).includes(o.key as string) ? { type: 'key', key: o.key as RemoteKey } : null;
+    case 'dialog':
+      return typeof o.accept === 'boolean' ? { type: 'dialog', accept: o.accept } : null;
+    case 'reload':
+      return { type: 'reload' };
   }
   return null;
 }
@@ -209,217 +90,321 @@ export function parseViewport(v: unknown): RemoteViewport {
   const n = (x: unknown, d: number) => (typeof x === 'number' && Number.isFinite(x) ? x : d);
   return {
     width: Math.round(clamp(n(o.width, 390), 240, 1024)),
-    height: Math.round(clamp(n(o.height, 844), 320, 2000)),
+    height: Math.round(clamp(n(o.height, 700), 200, 2000)),
     dpr: clamp(n(o.dpr, 2), 1, 3),
   };
+}
+
+function deviceName(ua: string | undefined): string {
+  return /iPhone/.test(ua ?? '') ? 'iPhone' : /iPad/.test(ua ?? '') ? 'iPad' : /Android/.test(ua ?? '') ? 'Android' : /Macintosh/.test(ua ?? '') ? 'Mac' : 'Device';
 }
 
 // ---------------------------------------------------------------------------
 // HTTP and WebSocket listener
 
 export interface RemoteHooks {
-  /** A page holds the session: start showing the tab at this viewport. */
-  view(s: RemoteSession, viewport: RemoteViewport): void;
-  /** The page went away (it may come back with its resume key). */
-  unview(s: RemoteSession): void;
-  input(s: RemoteSession, input: RemoteInput): void;
-  giveBack(s: RemoteSession): void;
-  /** The session ended (any reason, including expiry); the tab must stop being shown. */
-  ended(s: RemoteSession, reason: string): void;
+  op(sid: string, op: RemoteOp): void;
+  paired(device: RemoteDevice): void;
+  /** The code is used up: paired, expired, or too many wrong tries. */
+  pairingOver(reason: 'paired' | 'expired' | 'tries'): void;
+  status(s: { listening: boolean; port: number; error?: string }): void;
   log(...args: unknown[]): void;
 }
 
-interface Peer { sock: Duplex; sid: string | null; revoked: boolean; window: number; count: number }
+interface Session { sid: string; spaceId: number; deviceId: string; away: ReturnType<typeof setTimeout> | null }
+interface Peer { sock: Duplex; deviceId: string; sid: string | null; closed: boolean; window: number; count: number; alive: boolean }
 
 const SECURITY_HEADERS = {
   'cache-control': 'no-store',
   'referrer-policy': 'no-referrer',
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-resource-policy': 'same-origin',
   'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
 export class RemoteServer {
-  readonly sessions: RemoteSessions;
-  #settings: RemoteSettings;
   #hooks: RemoteHooks;
+  #config: RemoteConfig | null = null;
   #server: http.Server | null = null;
+  #port = 0;
   #peers = new Set<Peer>();
-  #sweeper: ReturnType<typeof setInterval> | null = null;
+  #sessions = new Map<string, Session>();
+  #waiting: RemoteWaiting[] = [];
+  #pairing: { hash: Buffer; tries: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  #pinger: ReturnType<typeof setInterval> | null = null;
+  /** Changes of the listener run one after another. */
+  #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(settings: RemoteSettings, hooks: RemoteHooks, now: () => number = Date.now) {
-    this.#settings = settings;
+  constructor(hooks: RemoteHooks) {
     this.#hooks = hooks;
-    this.sessions = new RemoteSessions({ ttlMs: settings.ttlMs, now, onEnd: (s, reason) => this.#ended(s, reason) });
   }
 
-  /** Listen on 127.0.0.1 only. */
-  async listen(): Promise<{ host: string; port: number }> {
-    const server = http.createServer((req, res) => this.#request(req, res));
+  get port() {
+    return this.#port;
+  }
+
+  /** Turn the listener on, change it, or (null) turn it off. */
+  configure(config: RemoteConfig | null): Promise<unknown> {
+    const run = this.#queue.then(() => this.#configure(config));
+    this.#queue = run.catch(() => {});
+    return run;
+  }
+
+  async #configure(config: RemoteConfig | null) {
+    const before = this.#config;
+    this.#config = config;
+    // A device the person removed is out at once.
+    for (const p of [...this.#peers]) if (!config?.devices.some((d) => d.id === p.deviceId)) this.#close(p, 'This phone is no longer paired.');
+    for (const s of [...this.#sessions.values()]) if (!config?.devices.some((d) => d.id === s.deviceId)) this.#endSession(s, 'left', true);
+    if (this.#server && config && before?.port === config.port) return this.#hooks.status({ listening: true, port: this.#port });
+    this.#stopListening();
+    if (!config) return this.#hooks.status({ listening: false, port: 0 });
+    const server = http.createServer({ maxHeaderSize: 16_384, headersTimeout: 10_000, requestTimeout: 15_000 }, (req, res) => this.#request(req, res));
+    server.maxConnections = 64;
     server.on('upgrade', (req, sock, head) => this.#upgrade(req, sock, head));
     server.on('clientError', (_e, sock) => sock.destroy());
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen({ host: '127.0.0.1', port: this.#settings.port, exclusive: true }, () => resolve());
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen({ host: '127.0.0.1', port: config.port, exclusive: true }, () => resolve());
+      });
+    } catch (e) {
+      this.#hooks.log('remote handoff could not listen:', (e as NodeJS.ErrnoException).code ?? 'error');
+      return this.#hooks.status({ listening: false, port: config.port, error: (e as NodeJS.ErrnoException).code === 'EADDRINUSE' ? `Port ${config.port} is in use by another program.` : 'The local bridge could not listen.' });
+    }
     this.#server = server;
-    this.#sweeper = setInterval(() => this.sessions.sweep(), 1000);
-    this.#sweeper.unref();
-    const a = server.address() as { address: string; port: number };
-    return { host: a.address, port: a.port };
+    this.#port = (server.address() as { port: number }).port;
+    this.#pinger = setInterval(() => this.#ping(), PING_MS);
+    this.#pinger.unref();
+    this.#hooks.log('remote handoff listening on 127.0.0.1, port', this.#port);
+    this.#hooks.status({ listening: true, port: this.#port });
+  }
+
+  #stopListening() {
+    this.#stopPairing();
+    if (this.#pinger) clearInterval(this.#pinger);
+    this.#pinger = null;
+    for (const s of [...this.#sessions.values()]) this.#endSession(s, 'left', true);
+    for (const p of this.#peers) p.sock.destroy();
+    this.#peers.clear();
+    this.#server?.close();
+    this.#server?.closeAllConnections();
+    this.#server = null;
+    this.#port = 0;
   }
 
   close() {
-    if (this.#sweeper) clearInterval(this.#sweeper);
-    this.sessions.endAll('shutdown');
-    for (const p of this.#peers) p.sock.destroy();
-    this.#server?.close();
-    this.#server = null;
+    this.#config = null;
+    this.#stopListening();
   }
 
-  /** The link for a token: the public origin when one is set, else the loopback one. */
-  link(token: string): string {
-    const port = (this.#server?.address() as { port?: number } | null)?.port ?? this.#settings.port;
-    return `${this.#settings.publicUrl ?? `http://127.0.0.1:${port}`}/h/${token}`;
+  /** Let one device pair with this code (null: no longer). */
+  pair(code: unknown, ttlMs: number) {
+    this.#stopPairing();
+    if (typeof code !== 'string' || !/^\d{8}$/.test(code)) return;
+    const timer = setTimeout(() => {
+      this.#stopPairing();
+      this.#hooks.pairingOver('expired');
+    }, clamp(Number(ttlMs) || 0, 1000, 120_000));
+    timer.unref();
+    this.#pairing = { hash: sha(code), tries: 0, timer };
   }
 
-  /** Origins a browser tab could use to reach this listener. */
-  origins(): string[] {
-    const port = (this.#server?.address() as { port?: number } | null)?.port ?? this.#settings.port;
-    return [`http://127.0.0.1:${port}`, `http://localhost:${port}`, ...(this.#settings.publicUrl ? [this.#settings.publicUrl] : [])];
+  #stopPairing() {
+    if (this.#pairing) clearTimeout(this.#pairing.timer);
+    this.#pairing = null;
   }
 
-  /** A screencast frame for the session's page. Dropped when the page is slow to read. */
+  /** The Spaces that wait for the person. */
+  waiting(spaces: unknown) {
+    this.#waiting = (Array.isArray(spaces) ? spaces : []).filter((s) => Number.isInteger(s?.spaceId))
+      .map((s) => ({ spaceId: s.spaceId, name: String(s.name ?? '').slice(0, 80), reason: String(s.reason ?? '').slice(0, 200), agent: String(s.agent ?? '').slice(0, 64) }));
+    for (const p of this.#peers) this.#send(p, { type: 'waiting', spaces: this.#waiting });
+  }
+
+  /** A picture of the tab. Dropped when the phone is slow to read. */
   frame(sid: string, jpeg: Buffer, meta: { width: number; height: number }) {
     for (const p of this.#peers) {
-      if (p.sid !== sid || p.sock.destroyed) continue;
-      if (p.sock.writableLength > 2_000_000) continue;
-      p.sock.write(encodeFrame(OP.text, JSON.stringify({ type: 'meta', ...meta })));
+      if (p.sid !== sid || p.sock.destroyed || p.sock.writableLength > 1_000_000) continue;
+      this.#send(p, { type: 'meta', ...meta });
       p.sock.write(encodeFrame(OP.binary, jpeg));
     }
   }
 
-  /** A short message for the session's page (no page content). */
-  notice(sid: string, text: string) {
-    for (const p of this.#peers) if (p.sid === sid) this.#send(p, { type: 'notice', text });
+  /** What the phone shows around the picture: the address, the kind of field, a dialog. */
+  page(sid: string, page: RemotePage) {
+    for (const p of this.#peers) if (p.sid === sid) this.#send(p, { type: 'page', ...page });
   }
 
-  #allowedHost(host: string | undefined): boolean {
-    if (!host) return false;
-    const port = (this.#server?.address() as { port?: number } | null)?.port ?? this.#settings.port;
-    const allowed = [`127.0.0.1:${port}`, `localhost:${port}`];
-    if (this.#settings.publicUrl) allowed.push(new URL(this.#settings.publicUrl).host);
-    return allowed.includes(host.toLowerCase());
+  /** The extension ended the session. */
+  ended(sid: string, reason: string) {
+    const s = this.#sessions.get(sid);
+    if (s) this.#endSession(s, reason, false);
+  }
+
+  #endSession(s: Session, reason: string, tellExtension: boolean) {
+    if (this.#sessions.get(s.sid) !== s) return;
+    this.#sessions.delete(s.sid);
+    if (s.away) clearTimeout(s.away);
+    this.#hooks.log('remote session closed, Space', s.spaceId, 'reason', reason);
+    if (tellExtension) this.#hooks.op(s.sid, { op: 'end', reason });
+    for (const p of this.#peers) if (p.sid === s.sid) {
+      p.sid = null;
+      this.#send(p, { type: 'ended', text: REASONS[reason] ?? 'The session has ended.' });
+      this.#send(p, { type: 'waiting', spaces: this.#waiting });
+    }
+  }
+
+  // -- requests
+
+  #publicHost(): string | null {
+    return this.#config?.publicUrl ? new URL(this.#config.publicUrl).host : null;
+  }
+
+  /** The origin a request came to, or null when it may not be served. */
+  #origin(req: http.IncomingMessage): string | null {
+    const host = (req.headers.host ?? '').toLowerCase();
+    if (host === `127.0.0.1:${this.#port}` || host === `localhost:${this.#port}`) return `http://${host}`;
+    if (!host || host !== this.#publicHost()) return null;
+    // Tailscale Serve names the tailnet user it let in; Funnel (the open internet) has none.
+    if (host.endsWith('.ts.net') && (!req.headers['tailscale-user-login'] || req.headers['tailscale-funnel-request'])) return null;
+    return `https://${host}`;
+  }
+
+  #device(req: http.IncomingMessage): RemoteDevice | null {
+    for (const part of (req.headers.cookie ?? '').split(';')) {
+      const [name, value] = part.trim().split('=');
+      const m = name === COOKIE ? COOKIE_RE.exec(value ?? '') : null;
+      const d = m && this.#config?.devices.find((x) => x.id === m[1]);
+      if (d && same(sha(m[2]), Buffer.from(d.hash, 'hex'))) return d;
+    }
+    return null;
   }
 
   #request(req: http.IncomingMessage, res: http.ServerResponse) {
-    const deny = (code: number) => {
-      res.writeHead(code, { ...SECURITY_HEADERS, 'content-type': 'text/plain' });
-      res.end(code === 404 ? 'Not found' : 'Forbidden');
+    const reply = (code: number, body = '', type = 'text/plain; charset=utf-8', extra: Record<string, string> = {}) => {
+      res.writeHead(code, { ...SECURITY_HEADERS, 'content-type': type, ...extra });
+      res.end(body);
     };
-    if (!this.#allowedHost(req.headers.host)) return deny(403);
-    if (req.method !== 'GET') return deny(404);
+    const origin = this.#origin(req);
+    if (!origin) return reply(403, 'Forbidden');
     const path = (req.url ?? '').split('?')[0];
-    // The page itself holds no secret and does not use the token: the script reads it from
-    // the address and presents it over the WebSocket. Any well-formed link gets the same page.
-    if (/^\/h\/[A-Za-z0-9_-]{43}$/.test(path) || path === '/h/') {
-      res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'text/html; charset=utf-8' });
-      return res.end(PAGE_HTML);
-    }
-    if (path === '/r/app.js') {
-      res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'text/javascript; charset=utf-8' });
-      return res.end(PAGE_JS);
-    }
-    if (path === '/r/app.css') {
-      res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'text/css; charset=utf-8' });
-      return res.end(PAGE_CSS);
-    }
-    deny(404);
+    if (req.method === 'POST' && path === '/pair') return this.#pair(req, origin, reply);
+    if (req.method !== 'GET') return reply(404, 'Not found');
+    // The page holds nothing secret: it asks for a code until this device is paired.
+    if (path === '/') return reply(200, PAGE_HTML, 'text/html; charset=utf-8');
+    if (path === '/app.js') return reply(200, PAGE_JS, 'text/javascript; charset=utf-8');
+    if (path === '/app.css') return reply(200, PAGE_CSS, 'text/css; charset=utf-8');
+    if (path === '/me') return reply(200, JSON.stringify({ paired: !!this.#device(req) }), 'application/json');
+    reply(404, 'Not found');
+  }
+
+  #pair(req: http.IncomingMessage, origin: string, reply: (code: number, body?: string, type?: string, extra?: Record<string, string>) => void) {
+    if (req.headers.origin !== origin || !/^application\/json\b/.test(req.headers['content-type'] ?? '')) return reply(403, 'Forbidden');
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c: string) => {
+      body += c;
+      if (body.length > 200) req.destroy();
+    });
+    req.on('end', () => {
+      let code: unknown;
+      try {
+        code = JSON.parse(body)?.code;
+      } catch { /* refused below */ }
+      const p = this.#pairing;
+      if (!p) return reply(403, 'Not pairing');
+      if (typeof code !== 'string' || !same(sha(code), p.hash)) {
+        if (++p.tries >= PAIR_TRIES) {
+          this.#stopPairing();
+          this.#hooks.pairingOver('tries');
+        }
+        return reply(403, 'Wrong code');
+      }
+      this.#stopPairing();
+      const key = randomBytes(32).toString('base64url');
+      const device = { id: randomBytes(9).toString('base64url'), hash: sha(key).toString('hex'), name: deviceName(req.headers['user-agent']) };
+      this.#config!.devices.push(device);
+      this.#hooks.paired(device);
+      this.#hooks.pairingOver('paired');
+      this.#hooks.log('remote handoff paired a device');
+      reply(200, '{}', 'application/json', { 'set-cookie': `${COOKIE}=${device.id}.${key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict${origin.startsWith('https:') ? '; Secure' : ''}` });
+    });
   }
 
   #upgrade(req: http.IncomingMessage, sock: Duplex, head: Buffer) {
-    const refuse = (status: string) => {
-      sock.end(`HTTP/1.1 ${status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
-    };
-    const host = req.headers.host;
-    if ((req.url ?? '').split('?')[0] !== '/ws' || !this.#allowedHost(host)) return refuse('403 Forbidden');
-    // A page on another site must not reach this socket from the person's own browser.
-    const origin = req.headers.origin;
-    if (origin !== `http://${host}` && origin !== `https://${host}`) return refuse('403 Forbidden');
+    const refuse = (status: string) => sock.end(`HTTP/1.1 ${status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
+    sock.on('error', () => sock.destroy());
+    const origin = this.#origin(req);
+    if (!origin || (req.url ?? '').split('?')[0] !== '/ws' || req.headers.origin !== origin) return refuse('403 Forbidden');
+    const device = this.#device(req);
+    if (!device) return refuse('401 Unauthorized');
     const key = req.headers['sec-websocket-key'];
     if (typeof key !== 'string' || req.headers['sec-websocket-version'] !== '13' || !/websocket/i.test(String(req.headers.upgrade))) return refuse('400 Bad Request');
-    // Sockets that have not presented a session yet are capped apart from those that have, so
-    // reconnecting strangers cannot crowd out the person's page.
-    const pending = [...this.#peers].filter((p) => !p.sid).length;
-    if (pending >= 4 || this.#peers.size >= 12) return refuse('503 Service Unavailable');
+    if (this.#peers.size >= 12) return refuse('503 Service Unavailable');
     sock.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${acceptKey(key)}\r\n\r\n`);
-    const peer: Peer = { sock, sid: null, revoked: false, window: 0, count: 0 };
+    const peer: Peer = { sock, deviceId: device.id, sid: null, closed: false, window: 0, count: 0, alive: true };
     this.#peers.add(peer);
     const reader = new FrameReader({ maxPayload: 16_384, requireMask: true });
-    // A socket that presents no session within 5 s is dropped.
-    const authTimer = setTimeout(() => {
-      if (!peer.sid) sock.destroy();
-    }, 5000);
     const onData = (chunk: Buffer) => {
-      let frames;
       try {
-        frames = reader.push(chunk);
+        for (const f of reader.push(chunk)) {
+          peer.alive = true;
+          if (f.opcode >= 0x8 && f.payload.length > 125) throw new Error('control frame too long');
+          if (f.opcode === OP.close) return void sock.end(encodeFrame(OP.close, Buffer.alloc(0)));
+          if (f.opcode === OP.ping) sock.write(encodeFrame(OP.pong, f.payload));
+          else if (f.opcode === OP.text) this.#message(peer, JSON.parse(f.payload.toString('utf8')));
+        }
       } catch {
         sock.destroy();
-        return;
-      }
-      for (const f of frames) {
-        if (f.opcode >= 0x8 && f.payload.length > 125) {
-          sock.destroy(); // control frames are at most 125 bytes
-          return;
-        }
-        if (f.opcode === OP.close) {
-          sock.end(encodeFrame(OP.close, Buffer.alloc(0)));
-          return;
-        }
-        if (f.opcode === OP.ping) {
-          sock.write(encodeFrame(OP.pong, f.payload));
-          continue;
-        }
-        if (f.opcode !== OP.text) continue;
-        let msg: unknown;
-        try {
-          msg = JSON.parse(f.payload.toString('utf8'));
-        } catch {
-          sock.destroy();
-          return;
-        }
-        this.#message(peer, msg);
       }
     };
     sock.on('data', onData);
-    if (head?.length) onData(head);
-    const gone = () => {
-      clearTimeout(authTimer);
-      if (!this.#peers.delete(peer)) return;
-      const s = peer.sid ? this.sessions.get(peer.sid) : undefined;
-      if (s && ![...this.#peers].some((p) => p.sid === s.sid)) this.#hooks.unview(s);
-    };
     // The HTTP server keeps upgraded sockets half-open: close ours when the page closes its side.
     sock.on('end', () => sock.destroy());
-    sock.on('close', gone);
-    sock.on('error', gone);
+    sock.on('close', () => {
+      this.#peers.delete(peer);
+      if (peer.sid) this.#away(peer.sid);
+    });
+    this.#send(peer, { type: 'waiting', spaces: this.#waiting });
+    if (head?.length) onData(head);
+  }
+
+  /** The phone went away: stop the picture, and keep the session for a while. */
+  #away(sid: string) {
+    const s = this.#sessions.get(sid);
+    if (!s || [...this.#peers].some((p) => p.sid === sid)) return;
+    this.#hooks.op(sid, { op: 'unview' });
+    if (s.away) clearTimeout(s.away);
+    s.away = setTimeout(() => this.#endSession(s, 'away', true), AWAY_MS);
+    s.away.unref();
+  }
+
+  #ping() {
+    for (const p of this.#peers) {
+      if (!p.alive) p.sock.destroy();
+      else {
+        p.alive = false;
+        p.sock.write(encodeFrame(OP.ping, Buffer.alloc(0)));
+      }
+    }
   }
 
   #send(p: Peer, msg: unknown) {
-    if (!p.sock.destroyed) p.sock.write(encodeFrame(OP.text, JSON.stringify(msg)));
+    if (!p.closed && !p.sock.destroyed) p.sock.write(encodeFrame(OP.text, JSON.stringify(msg)));
   }
 
-  /** Revoke at once, then close; a page that does not finish the close is dropped. */
-  #close(p: Peer, reason: string) {
-    p.revoked = true;
-    this.#send(p, { type: 'closed', reason });
+  #close(p: Peer, text: string) {
+    this.#send(p, { type: 'closed', text });
+    p.closed = true;
     p.sock.end(encodeFrame(OP.close, Buffer.alloc(0)));
     setTimeout(() => p.sock.destroy(), 2000).unref();
   }
 
   #message(p: Peer, msg: unknown) {
-    if (p.revoked) return;
+    if (p.closed) return;
     // At most 60 messages a second from one page; the rest are dropped.
     const now = Date.now();
     if (now - p.window >= 1000) {
@@ -428,57 +413,53 @@ export class RemoteServer {
     }
     if (++p.count > 60) return;
     const m = (msg && typeof msg === 'object' ? msg : {}) as Record<string, unknown>;
-    if (!p.sid) {
-      let session: RemoteSession | null = null;
-      if (m.type === 'hello') {
-        const claimed = this.sessions.claim(m.token);
-        if (claimed) {
-          session = claimed.session;
-          this.#send(p, { type: 'session', sid: session.sid, resumeKey: claimed.resumeKey, expiresAt: session.expiresAt });
-          this.#hooks.log('remote session opened, Space', session.spaceId);
-        }
-      } else if (m.type === 'resume') {
-        session = this.sessions.resume(m.sid, m.resumeKey);
-        if (session) this.#send(p, { type: 'session', sid: session.sid, expiresAt: session.expiresAt });
-      }
-      if (!session) return this.#close(p, 'This link was already used, has expired, or is not valid.');
-      // One page at a time: a resumed page replaces the one before it.
-      for (const other of this.#peers) if (other !== p && other.sid === session.sid) this.#close(other, 'Opened elsewhere.');
-      p.sid = session.sid;
-      this.#hooks.view(session, parseViewport(m.viewport));
-      return;
-    }
-    const s = this.sessions.get(p.sid);
-    if (!s) return this.#close(p, 'The session has ended.');
+    if (m.type === 'open') return this.#open(p, m);
+    if (!p.sid) return;
     if (m.type === 'input') {
       const input = parseRemoteInput(m.input);
-      if (input) this.#hooks.input(s, input);
+      if (input) this.#hooks.op(p.sid, { op: 'input', input });
     } else if (m.type === 'giveback') {
-      this.#hooks.giveBack(s);
+      this.#hooks.op(p.sid, { op: 'giveback', fields: m.fields === 'clear' || m.fields === 'keep' ? m.fields : 'ask' });
     } else if (m.type === 'viewport') {
-      this.#hooks.view(s, parseViewport(m.viewport)); // the phone turned
+      this.#hooks.op(p.sid, { op: 'view', viewport: parseViewport(m.viewport) }); // the phone turned
     }
   }
 
-  #ended(s: RemoteSession, reason: string) {
-    this.#hooks.log('remote session closed, Space', s.spaceId, 'reason', reason);
-    const text = REASONS[reason] ?? 'The session has ended.';
-    for (const p of [...this.#peers]) if (p.sid === s.sid) this.#close(p, text);
-    this.#hooks.ended(s, reason);
+  #open(p: Peer, m: Record<string, unknown>) {
+    const spaceId = Number(m.spaceId);
+    if (!this.#waiting.some((w) => w.spaceId === spaceId)) return this.#send(p, { type: 'ended', text: REASONS.left });
+    const viewport = parseViewport(m.viewport);
+    const old = [...this.#sessions.values()].find((s) => s.spaceId === spaceId);
+    if (old && old.deviceId === p.deviceId) {
+      // Back from another app, or the page was loaded again: go on where it was.
+      if (old.away) clearTimeout(old.away);
+      old.away = null;
+      for (const other of this.#peers) if (other !== p && other.sid === old.sid) {
+        other.sid = null;
+        this.#close(other, 'Opened in another tab.');
+      }
+      p.sid = old.sid;
+      this.#send(p, { type: 'opened', spaceId });
+      return this.#hooks.op(old.sid, { op: 'view', viewport });
+    }
+    if (old) this.#endSession(old, 'replaced', true);
+    const s: Session = { sid: randomBytes(12).toString('base64url'), spaceId, deviceId: p.deviceId, away: null };
+    this.#sessions.set(s.sid, s);
+    p.sid = s.sid;
+    this.#hooks.log('remote session opened, Space', spaceId);
+    this.#send(p, { type: 'opened', spaceId });
+    this.#hooks.op(s.sid, { op: 'open', spaceId, viewport });
   }
 }
 
 const REASONS: Record<string, string> = {
-  expired: 'The link expired. Ask the agent for a new one.',
-  'given-back': 'Control is back with the agent. You can close this page.',
+  'given-back': 'Done. The agent has control again.',
   takeover: 'Someone took over at the computer.',
   stopped: 'The agent was stopped at the computer.',
-  closed: 'The Space was closed.',
   resumed: 'The agent took control back.',
-  left: 'The Space is no longer waiting for you.',
-  replaced: 'A newer link replaced this one.',
+  left: 'This Space is no longer waiting for you.',
+  away: 'You were away for a while. Open it again if it still waits.',
+  replaced: 'Opened on another device.',
   detached: 'The tab can no longer be shown.',
-  recording: 'The agent is recording this tab, so it cannot be shown remotely.',
   'no-tab': 'The Space has no tab to show.',
-  shutdown: 'Overtake stopped.',
 };

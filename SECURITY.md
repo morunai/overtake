@@ -21,6 +21,15 @@ credited in the release notes unless you prefer otherwise.
 
 Overtake is an early preview. Only the latest commit on `main` receives security fixes.
 
+Installs update themselves, and from the first release after 0.3.1 a running agent session moves
+to the new MCP server on its next tool call, once it holds no Space and has no script, recording or
+unexported report open. A session started with an older release keeps the code it started with until
+it is reconnected (in Claude Code: `/mcp`, then reconnect `overtake`) or restarted. A release with
+fixes in the MCP server can make the broker refuse servers of older releases; 0.3.0 does (protocol
+2). Until a session that uses such a server has moved or reconnected, its browser tools fail with a
+message that says so.
+See [docs/auto-update.md](docs/auto-update.md#mcp-server).
+
 ## In scope
 
 Problems in Overtake's own protections, for example:
@@ -34,11 +43,17 @@ Problems in Overtake's own protections, for example:
 - bypassing the CDP policy (for example profile-wide cookie access or browser shutdown);
 - web page content being able to send commands to the extension, broker or MCP server;
 - the token or other secrets appearing in logs, screenshots or tool results;
-- the remote handoff page (when turned on): reaching it from anywhere but 127.0.0.1, using a
-  link twice or after it ended, acting on another Space or outside the handoff, or the person's
-  input reaching the agent. An agent that runs code on the computer (a shell, or `browser_run`,
-  which is not a sandbox) opening its own link is a known limit
-  ([docs/remote-handoff.md](docs/remote-handoff.md)), not a vulnerability.
+- a `browser_run` script reaching files, processes or the environment of the MCP server. Each
+  script runs in its own child Node process started with the Node permission model: no file
+  access, no child processes or workers, no `node:sqlite` (it opens files without asking the
+  permission model), no signals to other processes, no changes to V8 flags or diagnostic report
+  settings (both can make Node write files), an empty environment, and the process refuses to
+  start without those limits. It talks to the server over plain pipes, not a Node IPC
+  channel, and it is killed when the server exits, even by SIGKILL. On Node 25 or later network
+  access is blocked too. On Node 24 the permission model has no network scope, so a script that
+  escapes the vm can still open network connections and local sockets from that process; use
+  Node 26 if that matters to you. Inside its Space a script can do whatever the `browser_*` API
+  allows, which is the point of the tool.
 
 ## Out of scope
 

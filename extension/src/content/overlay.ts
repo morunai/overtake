@@ -27,17 +27,27 @@ interface OverlayState {
   suppressForeignFrames: boolean;
   recording?: 'live' | 'clean' | null;
   remote?: boolean;
+  cursor?: { x: number; y: number };
 }
 
-import { childAt, installFrameOwnerLookup, nearPath } from './frame-input.ts';
+import { childAt, innerTargetAt, installFrameOwnerLookup, nearPath, pressLands, targetAt } from './frame-input.ts';
 import type { OverlayMessage, Permit, PointerKind } from '../background/overlay-link.ts';
+import { EMBEDDED, TypingGuard } from './typing-guard.ts';
 import { AgentField } from './agent-field.ts';
 import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
 (() => {
-  const w = window as unknown as { __overtakeOverlay?: boolean };
+  const w = window as unknown as { __overtakeOverlay?: boolean; __overtakeLate?: boolean };
   if (w.__overtakeOverlay) return;
   w.__overtakeOverlay = true;
+  // Run into a document that was already loaded (after an extension reload or update, see
+  // reinjectOverlay in the worker, which marks it first), not at document_start before any page
+  // script. The page's own capture listeners on window may then come first and stop an event
+  // (stopImmediatePropagation), so input can reach the page without this document seeing it:
+  // what it saw is then checked against Chrome's own count (see 'missed').
+  const injected = !!w.__overtakeLate;
+  // A document that the page rewrote is late too (see restore).
+  let late = injected;
   installFrameOwnerLookup();
 
   const isTop = window === window.top;
@@ -58,7 +68,21 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   let host: HTMLElement | null = null;
 
   // Every document filters trusted input against its own current step.
-  let permit: (Permit & { until: number; burstId: string }) | null = null;
+  // `aimed`: the element at the step's point when the permit came (see 'overtake:same-target').
+  let permit: (Permit & { until: number; burstId: string; aimed?: Element | null }) | null = null;
+  // What was at the point the rest of the action is for when a move was routed, unless the move was
+  // at that element itself (see 'overtake:same-ahead').
+  let ahead: { point: { x: number; y: number }; element: Element; burstId: string } | null = null;
+  // Trusted input reaching this document, whether it was let through or not: tells a press or
+  // key that reached the tab from one Chrome held back (see 'overtake:permit').
+  // `reachedDuring`: the permit current when input last arrived; `reachedAt`: when.
+  let reachedDuring: object | null = null;
+  let reachedAt = 0;
+  // When the last mouse press that came with the shield down was made. One from before the shield
+  // went down can still be the agent's, handled late.
+  let ownPressAt = 0;
+  // Native drag events reach the page even while Chrome ignores input: they prove nothing.
+  const DRAG_EVENTS = ['dragstart', 'drop'];
   const capturedPointers = new Set<PointerKind>();
 
   const onMouseCapture = (event: PointerEvent) => {
@@ -66,8 +90,6 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (event.type === 'gotpointercapture') capturedPointers.add(event.pointerType);
     else capturedPointers.delete(event.pointerType);
   };
-  window.addEventListener('gotpointercapture', onMouseCapture, true);
-  window.addEventListener('lostpointercapture', onMouseCapture, true);
 
   function matchesPoint(e: Event, scope: Permit): boolean {
     // Native drops still carry top-level coordinates. Every ordinary permit uses local points.
@@ -96,6 +118,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       if (!source?.firesTouchEvents) return false;
     }
     if (!matchesPoint(e, permit)) return false;
+    if (permit.wheel && e instanceof WheelEvent && (Math.sign(e.deltaX) !== permit.wheel.x || Math.sign(e.deltaY) !== permit.wheel.y)) return false;
     if (permit.key !== undefined && e instanceof KeyboardEvent && e.key !== permit.key && e.key.toLowerCase() !== permit.key.toLowerCase()) return false;
     if (e.type === 'drop') {
       // Native drag events reach the page even while Chrome ignores input: a drop passes
@@ -108,6 +131,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       }
       permit = { ...permit, types: permit.types.filter((t) => t !== 'drop'), drop: undefined }; // one drop per permit
     }
+    // In place: the permit stays the same one for what it tells about input that reached here.
+    if (permit.once) permit.types = permit.types.filter((t) => t !== e.type);
     return true;
   }
 
@@ -125,10 +150,28 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   // the agent's press and release ends the agent's click, although both were let through. Follow
   // the agent's left button from press to click, to tell the worker what the page saw.
   // `burst`: the burst whose permit admitted the release; only its revocation reads the outcome.
-  let agentPress: { down: EventTarget; up?: EventTarget; burst?: string; disturbed: boolean; clicked: boolean } | null = null;
+  // A page may cancel the agent's pointerdown, which makes Chrome drop the compatibility mousedown
+  // and mouseup of that press. The press is therefore followed through the pointer events too (mouse
+  // and pen, left button); the mouse events of the same press add nothing to it: `pointer` marks a
+  // press begun by its pointerdown, `mouse` one begun by its mousedown.
+  let agentPress: { down: EventTarget; up?: EventTarget; downIn: EventTarget; upIn?: EventTarget; burst?: string; disturbed: boolean; clicked: boolean; pointer?: boolean; mouse?: boolean } | null = null;
+
+  /** The element a press or release hit, going into shadow roots, closed ones too, as far as the
+   *  element at the event's point surely is below the event's own target. Only the outcome uses it
+   *  (same host, different elements inside: not sure the page lost the click); what Chrome pairs
+   *  stays on the event's target, which a page cannot move by changing what is inside a host. */
+  function innerTarget(e: Event, target: EventTarget): EventTarget {
+    if (!(target instanceof Element) || !(e instanceof MouseEvent)) return target;
+    // Recording the press never depends on the lookup: if it fails, the event's own target stands.
+    try {
+      return innerTargetAt(target, { x: e.clientX, y: e.clientY });
+    } catch {
+      return target;
+    }
+  }
 
   function followClick(e: Event, admitted: boolean) {
-    if (!agentPress && e.type !== 'mousedown') return;
+    if (!agentPress && e.type !== 'mousedown' && e.type !== 'pointerdown') return;
     if (e.type === 'dragstart') {
       // The press became a native drag: its release is not a click any more.
       if (admitted) agentPress = null;
@@ -136,11 +179,20 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     }
     if (e.type === 'click') {
       // Any click the page saw after the agent's release counts, wherever it went.
-      if (admitted && agentPress?.up) agentPress.clicked = true;
+      // Not one on the host of a press and release that ended on different elements inside it,
+      // after a human button event: Chrome may have made it of the human's press and the agent's
+      // release (their common ancestor in there), and it is not known to be the agent's.
+      if (admitted && agentPress?.up && !(agentPress.disturbed && agentPress.down === agentPress.up && agentPress.downIn !== agentPress.upIn)) agentPress.clicked = true;
       return;
     }
-    if ((e.type !== 'mousedown' && e.type !== 'mouseup') || (e as MouseEvent).button !== 0) return;
+    const pointerEvent = e.type === 'pointerdown' || e.type === 'pointerup';
+    if (!pointerEvent && e.type !== 'mousedown' && e.type !== 'mouseup') return;
+    if ((e as MouseEvent).button !== 0) return;
+    // A touch press is followed by its compatibility mouse events only.
+    if (pointerEvent && (e as PointerEvent).pointerType !== 'mouse' && (e as PointerEvent).pointerType !== 'pen') return;
     const target = e.composedPath()[0];
+    // Looked up only for a press or release that is recorded: blocking human input never waits on it.
+    const inner = () => innerTarget(e, target);
     if (!admitted) {
       if (agentPress && !agentPress.up && !agentPress.disturbed) {
         agentPress.disturbed = true;
@@ -148,9 +200,13 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         // the human was in the way, and that the click is in doubt.
         void chrome.runtime.sendMessage({ type: 'overtake:click-disturbed' }).catch(() => {});
       }
-    } else if (e.type === 'mousedown') agentPress = { down: target, disturbed: false, clicked: false };
-    else if (agentPress) {
+    } else if (e.type === 'pointerdown') agentPress = { down: target, downIn: inner(), disturbed: false, clicked: false, pointer: true };
+    else if (e.type === 'mousedown') {
+      if (agentPress?.pointer && !agentPress.mouse && !agentPress.up) agentPress.mouse = true; // the same press
+      else agentPress = { down: target, downIn: inner(), disturbed: false, clicked: false, mouse: true };
+    } else if (agentPress && !agentPress.up) {
       agentPress.up = target;
+      agentPress.upIn = inner();
       agentPress.burst = permit?.burstId;
     }
   }
@@ -178,16 +234,39 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (!agentPress?.up || agentPress.burst !== burstId) return undefined;
     const p = agentPress;
     agentPress = null;
-    return !p.disturbed || p.clicked ? undefined : p.down === p.up ? 'lost' : 'unclear';
+    return !p.disturbed || p.clicked ? undefined : p.down === p.up && p.downIn === p.upIn ? 'lost' : 'unclear';
   }
+
+  // How many presses, keys and texts came to this document. Chrome counts them whatever a listener
+  // stops, so a late document knows too whether the step's input came.
+  const COUNTED = ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'beforeinput', 'input'];
+  const counted = () => COUNTED.reduce((n, t) => n + (performance.eventCounts.get(t) ?? 0), 0);
+  let countedBefore = 0; // when the current permit came
+  const missed = () => late && counted() !== countedBefore;
+  const typing = new TypingGuard(() => targetAt(), missed);
 
   const ACTIVATION = ['click', 'dblclick', 'auxclick', 'contextmenu'];
   // When this document last let a permitted event through, for steps that must see it arrive.
   let permittedAt = 0;
   const permittedWaiters = new Set<() => void>();
 
+  // The last pointer move that came to this document. Moves are never blocked: one shows that Chrome
+  // routes the pointer here (see 'overtake:pointer-here').
+  let moved: { event: PointerEvent; at: number } | null = null;
+  const moveWaiters = new Set<() => void>();
+  const onMove = (event: PointerEvent) => {
+    if (!alive || !event.isTrusted) return;
+    moved = { event, at: Date.now() };
+    for (const wake of moveWaiters) wake();
+  };
+
   function onInput(e: Event) {
     if (!alive || !e.isTrusted) return;
+    if (!DRAG_EVENTS.includes(e.type)) {
+      reachedDuring = permit;
+      reachedAt = Date.now();
+      if (!state?.shield && (e.type === 'mousedown' || (e.type === 'pointerdown' && (e as PointerEvent).pointerType !== 'touch'))) ownPressAt = reachedAt - (performance.now() - e.timeStamp);
+    }
     if (host && e.composedPath().includes(host)) {
       // The dock stays usable. A press on the shield between two of the agent's steps still
       // counts: Chrome pairs it with the agent's next release like any other.
@@ -213,7 +292,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       setTimeout(() => { if (permit === cleanup) permit = null; }, abortedClick ? 0 : 100);
     }
     if (!abortedClick && !state?.shield) return;
-    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e) && !strayClick(e)) {
+    // Last: a key or a text of browser_type is turned away here when the page moved the focus.
+    if (!abortedClick && (!isTop || pass || e.type === 'drop') && permitted(e) && !strayClick(e) && typing.admit(e)) {
       followClick(e, true);
       permittedAt = Date.now();
       for (const wake of permittedWaiters) wake();
@@ -223,7 +303,47 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     cancel(e);
     e.stopImmediatePropagation();
   }
-  for (const t of BLOCKED) window.addEventListener(t, onInput, { capture: true, passive: false });
+  // What the text of the agent's step led to: evidence only, nothing is blocked here.
+  const onTextResult = (e: Event) => {
+    if (!alive || !e.isTrusted || !permit) return;
+    if (e.type === 'input') typing.landed(e);
+    else typing.admit(e);
+  };
+
+  // document.open() keeps the document and this script, but erases every listener on the window and
+  // on all nodes, this script's and the dock's included. A handler property set here goes with them,
+  // and the page cannot see it: each script world has its own.
+  const mark = () => {};
+  function listen() {
+    window.oninvalid = mark;
+    for (const t of BLOCKED) window.addEventListener(t, onInput, { capture: true, passive: false });
+    for (const t of ['input', 'textInput']) window.addEventListener(t, onTextResult, true);
+    window.addEventListener('pointermove', onMove, { capture: true, passive: true });
+    window.addEventListener('gotpointercapture', onMouseCapture, true);
+    window.addEventListener('lostpointercapture', onMouseCapture, true);
+    if (!isTop) return;
+    document.addEventListener('DOMContentLoaded', redraw);
+    // New top-layer content (modal dialogs, fullscreen) would cover the dock: raise again.
+    document.addEventListener('fullscreenchange', raise, true);
+    document.addEventListener('toggle', onToggle, true);
+    window.addEventListener('resize', onResize);
+  }
+  listen();
+
+  /** Puts the listeners back once the page rewrote the document. The script that did so may have
+   *  added its own first, so the document counts as late from then on. */
+  function restore() {
+    if (!alive || window.oninvalid === mark) return;
+    late = true;
+    listen();
+    bindUi();
+  }
+  // Runs as soon as the script that rewrote the document is done, before any input or timer. An
+  // observer is no listener: it stays.
+  new MutationObserver(() => {
+    restore();
+    if (isTop) redraw();
+  }).observe(document, { childList: true });
 
   // ---------------------------------------------------------------------------
   // Top-frame UI
@@ -275,6 +395,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   .rec-hide .edge, .rec-hide .field { visibility: hidden !important; }
   .rec-hide:not(.peek) .dock, .rec-hide:not(.peek) .stash { visibility: hidden !important; }
   .clean .cursor { visibility: hidden !important; }
+  .remote, .remote * { visibility: hidden !important; }
+  /* The label says what the agent targets (a selector, say): noise in a recording. */
+  .rec-hide .label { visibility: hidden !important; }
   /* No idle motion while recording: every repaint becomes a frame. */
   .rec-hide .cursor.idle .arrow, .rec-hide .cursor.idle .label { animation: none !important; }
   .rec { display: none; flex: none; align-items: center; gap: 5px; margin-right: 2px; font-size: 11px; font-weight: 600; letter-spacing: .04em; color: rgb(var(--red-text)); }
@@ -376,6 +499,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   const ICON_PANEL = `<svg viewBox="0 0 14 14" aria-hidden="true"><rect x="1.8" y="2.5" width="10.4" height="9" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8.6 2.8v8.4" stroke="currentColor" stroke-width="1.4"/></svg>`;
   const ICON_STOP = `<svg viewBox="0 0 14 14"><rect x="3" y="3" width="8" height="8" rx="1.8" fill="currentColor"/></svg>`;
 
+  let dockActions = new Map<Element, string>();
+
   function buildUi() {
     if (!isTop || host) return;
     host = document.createElement('overtake-overlay');
@@ -407,19 +532,30 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       </div>`;
     for (const k of ['wrap', 'edge', 'blocker', 'cursor', 'dock', 'stash', 'mark', 't1', 't2', 'label']) el[k] = root.querySelector('.' + k) as HTMLElement;
     el.labelText = el.label.querySelector('span') as HTMLElement;
+    // Read once here: an agent can edit the attribute later, so that a click would do another thing.
+    dockActions = new Map([...root.querySelectorAll('button')].map((b) => [b, b.dataset.a!]));
     // The field canvas sits between the blocker and the cursor.
     field = new AgentField(el.wrap);
     el.wrap.insertBefore(field.canvas, el.cursor);
     field.bindCursor(el.cursor);
+    bindUi();
+    attachHost();
+  }
+
+  /** The dock's own listeners, put back like the others when the page rewrote the document with the
+   *  dock in it. */
+  function bindUi() {
+    if (!root || el.wrap.oninvalid === mark) return;
+    el.wrap.oninvalid = mark;
     root.querySelector('.btns')!.addEventListener('click', (e) => {
       if (!e.isTrusted) return; // page script cannot press the dock
       const b = (e.target as HTMLElement).closest('button');
       if (!b) return;
-      if (b.dataset.a === 'panel') {
+      if (dockActions.get(b) === 'panel') {
         void chrome.runtime.sendMessage({ type: 'overtake:panel:open' }).catch(() => {});
         return;
       }
-      void chrome.runtime.sendMessage({ type: 'overtake:human', action: b.dataset.a! }).catch(() => teardown());
+      void chrome.runtime.sendMessage({ type: 'overtake:human', action: dockActions.get(b) }).catch(() => teardown());
     });
     bindDrag(root.querySelector('.grip') as HTMLElement);
     el.stash.addEventListener('click', (e) => {
@@ -457,7 +593,6 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         e.stopPropagation();
       }, { passive: false });
     }
-    attachHost();
   }
 
   // ---------------------------------------------------------------------------
@@ -555,14 +690,17 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       grip.addEventListener('pointerup', end);
       grip.addEventListener('pointercancel', end);
     });
-    // Keep the dock reachable when the window shrinks or the dock grows with longer text.
-    addEventListener('resize', () => {
-      if (stashSide) stash(stashSide);
-      else if (dockPos) placeDock(dockPos.x, dockPos.y);
-    });
     el.dock.addEventListener('transitionend', (e) => {
       if (e.propertyName === 'width' && dockPos) placeDock(dockPos.x, dockPos.y);
     });
+  }
+
+  // Keep the dock reachable when the window shrinks or the dock grows with longer text.
+  function onResize() {
+    if (!host) return;
+    if (stashSide) stash(stashSide);
+    else if (dockPos) placeDock(dockPos.x, dockPos.y);
+    field?.resize();
   }
 
   function attachHost() {
@@ -632,6 +770,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     wrap.classList.toggle('user', s.control === 'USER_CONTROL' || s.control === 'STOPPED');
     wrap.classList.toggle('need', s.control === 'USER_CONTROL' && s.userReason === 'handoff');
     wrap.classList.toggle('recording', !!s.recording);
+    wrap.classList.toggle('remote', !!s.remote);
     wrap.classList.toggle('rec-hide', !!s.recording && s.shield);
     wrap.classList.toggle('clean', s.recording === 'clean' && s.shield);
     if (!(s.recording && s.shield)) wrap.classList.remove('peek');
@@ -657,15 +796,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
           t1 = 'Your turn';
           t2 = s.actionRequired || `${who.label} needs your help`;
           show.giveback = s.ownerConnected;
-          // Shown on the person's phone: Take over here ends that.
-          if (s.remote) {
-            t2 = `On your phone: ${t2}`;
-            show.takeover = true;
-          }
         } else if (s.userReason === 'takeover') {
           t1 = "You're in control";
-          t2 = s.ownerConnected ? `${who.label} is waiting` : `${who.label} disconnected`;
-          show.giveback = s.ownerConnected;
+          t2 = s.ownerConnected ? `${who.label} is waiting` : 'Give it back to let agents use it';
+          show.giveback = true;
         } else if (s.userReason === 'agent-disconnected') {
           t1 = "You're in control";
           t2 = `${who.label} disconnected`;
@@ -693,7 +827,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     el.t1.textContent = t1;
     el.t2.textContent = t2;
     el.t2.title = t2;
-    for (const b of root!.querySelectorAll('button')) (b as HTMLButtonElement).hidden = !show[(b as HTMLElement).dataset.a!];
+    for (const b of root!.querySelectorAll('button')) (b as HTMLButtonElement).hidden = !show[dockActions.get(b) ?? ''];
     // A stop is acknowledged briefly, then the dock gets out of the way.
     if (stoppedTimer) clearTimeout(stoppedTimer);
     el.dock.classList.toggle('show', !!t1);
@@ -707,7 +841,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (!s.shield) {
       el.cursor.classList.remove('show', 'idle');
       el.label.classList.remove('show');
-    }
+    } else if (s.recording === 'live' && !el.cursor.classList.contains('show')) showCursor(s.cursor);
     syncPopover();
   }
 
@@ -716,6 +850,17 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let labelTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** The recording has the cursor from its first frame, and on a new page before the agent acts:
+   *  where it was last, or in the middle. Without the fade, which would be in the frames. */
+  function showCursor(at?: { x: number; y: number }) {
+    const inside = (v: number, max: number) => Math.min(Math.max(v, 0), Math.max(0, max - 24));
+    el.cursor.style.transition = 'none';
+    field!.pointer(inside(at?.x ?? innerWidth / 2, innerWidth), inside(at?.y ?? innerHeight / 2, innerHeight), 'mouseMoved');
+    el.cursor.classList.add('show', 'idle');
+    void el.cursor.offsetWidth;
+    el.cursor.style.transition = '';
+  }
 
   function moveCursor(x: number, y: number, kind: string, label?: string) {
     if (!isTop || !state?.shield) return;
@@ -846,6 +991,22 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     render();
   }
 
+  // Controls that open a page popup (the list of a select on Linux and Windows, the date, time
+  // and color pickers): while it is open, keys go to the popup and not to this document.
+  const POPUP_INPUTS = ['date', 'datetime-local', 'month', 'week', 'time', 'color'];
+
+  /** Whether the event a dispatched press or key down must cause (see mustReachPage in the
+   *  worker) is sure to come to this document, given where the permit points or the focus is.
+   *  When it is not sure, the step is not judged here. */
+  function judgeable(p: Permit): boolean {
+    const point = p.points?.[0];
+    const el = targetAt(point);
+    if (!el) return false;
+    if (EMBEDDED.includes(el.localName)) return false;
+    if (!point) return el.localName !== 'select' && !(el instanceof HTMLInputElement && (POPUP_INPUTS.includes(el.type) || el.list));
+    return pressLands(el, point);
+  }
+
   function ackAfterPermitted(sendResponse: (response: string) => void, since: number, timeout: number): true {
     let done = false;
     const finish = () => {
@@ -855,7 +1016,9 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       clearTimeout(timer);
       sendResponse('ack');
     };
-    const check = () => { if (permittedAt >= since) finish(); };
+    // Answered once the event's dispatch is over: Chrome takes the page's answer for the event
+    // (whether it was cancelled) at its end, and acts on it (a scroll for a wheel) then.
+    const check = () => { if (permittedAt >= since) setTimeout(finish, 0); };
     const timer = setTimeout(finish, timeout);
     permittedWaiters.add(check);
     check();
@@ -878,9 +1041,12 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   chrome.runtime.onMessage.addListener((msg: OverlayMessage, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id || sender.tab) return false;
     if (!msg || typeof msg.type !== 'string') return false;
+    // A document rewritten while it was empty tells the observer nothing.
+    restore();
     switch (msg.type) {
       case 'overtake:state':
         apply(msg.state);
+        if (msg.paint && isTop) return ackAfterPaint(sendResponse, 300);
         sendResponse('ack');
         return false;
       case 'overtake:pass':
@@ -891,18 +1057,41 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         pass = !!msg.pass;
         passBurst = pass ? msg.burstId : undefined;
         if (!pass && permit?.burstId === msg.burstId) permit = null;
+        if (!pass) ahead = null;
         if (host) host.inert = pass;
         // Chrome routes input to out-of-process iframes by the hit-test data of the last
         // painted frame, so until a frame without the blocker is painted, agent clicks into a
         // cross-site iframe still land on the blocker. Wait for that frame when there are frames.
-        if (pass && host && (msg.paint || document.querySelector('iframe'))) return ackAfterPaint(sendResponse, 50);
+        if (pass && host && (msg.paint || document.querySelector('iframe, frame, object, embed'))) return ackAfterPaint(sendResponse, 50);
         sendResponse('ack');
         return false;
       case 'overtake:paint':
-        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, 350);
+        if (typeof msg.since === 'number') return ackAfterPermitted(sendResponse, msg.since, typeof msg.timeoutMs === 'number' ? Math.min(Math.max(msg.timeoutMs, 0), 2000) : 350);
         return ackAfterPaint(sendResponse, 50);
+      case 'overtake:pointer-here': {
+        const here = () => !!moved && moved.at >= msg.since && (!!msg.anywhere || (permit?.burstId === msg.burstId && matchesPoint(moved.event, permit)));
+        if (msg.anywhere || here()) {
+          sendResponse(here());
+          return false;
+        }
+        const answer = () => {
+          moveWaiters.delete(wake);
+          clearTimeout(timer);
+          sendResponse(here());
+        };
+        const wake = () => { if (here()) answer(); };
+        const timer = setTimeout(answer, 60);
+        moveWaiters.add(wake);
+        return true;
+      }
       case 'overtake:mouse-capture':
         sendResponse(capturedPointers.has(msg.pointerType));
+        return false;
+      case 'overtake:same-target':
+        sendResponse(permit?.burstId === msg.burstId && !!permit.points && targetAt(permit.points[0]) === permit.aimed);
+        return false;
+      case 'overtake:same-ahead':
+        sendResponse(ahead?.burstId === msg.burstId && targetAt(ahead.point) === ahead.element);
         return false;
       case 'overtake:renew-permit':
         if (state?.control === 'AGENT_CONTROL' && permit?.burstId === msg.burstId && Date.now() <= permit.until) {
@@ -922,22 +1111,69 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
         const location = viewport && 'points' in msg.location
           ? { points: msg.location.points.map(offset), paths: msg.location.paths?.map((path) => path.map(offset)) }
           : msg.location;
-        const child = childAt(location, msg.captured);
+        ahead = null;
+        if (viewport && msg.ahead && 'points' in location) {
+          const point = offset(msg.ahead);
+          const element = targetAt(point);
+          if (element && element !== targetAt(location.points[0])) ahead = { point, element, burstId: msg.burstId };
+        }
+        const child = msg.leaf ? null : childAt(location, msg.captured);
+        // The text belongs in a field of this document, and the focus is in a frame now; or it is
+        // on another element here, or came here from another document.
+        if (msg.typing && (child ? child !== 'unavailable' && typing.holds(msg.burstId) : !typing.arm(msg.burstId, msg.typing, msg.permit.key === undefined))) {
+          sendResponse('focus-moved');
+          return false;
+        }
         if (child) {
           sendResponse(child);
           return false;
         }
+        if (!msg.typing) typing.rest(msg.burstId);
         // A cleanup release is dispatched right after it is armed: keep its window short.
         const until = msg.permit.cleanup ? Math.min(msg.until, Date.now() + 500) : msg.until;
-        permit = { ...msg.permit, ...('points' in location ? location : {}), until, burstId: msg.burstId };
+        countedBefore = counted();
+        permit = { ...msg.permit, ...('points' in location ? { ...location, aimed: targetAt(location.points[0]) } : {}), until, burstId: msg.burstId };
         sendResponse('ack');
         return false;
       }
-      case 'overtake:permit':
-        if (msg.permit) permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
-        else if (permit?.burstId === msg.burstId) permit = null;
+      case 'overtake:permit': {
+        let blocked = false;
+        if (msg.permit) {
+          countedBefore = counted();
+          permit = { ...msg.permit, until: Date.now() + 1500, burstId: msg.burstId };
+        } else if (permit?.burstId === msg.burstId) {
+          // Chrome answers a dispatched press or key only once the page has handled it, so by now
+          // this document has seen its events, unless Chrome held them back (a browser dialog
+          // over the tab drops all input for it, and still answers). Any input that arrived
+          // counts, let through or not (late, after a long task, say): it shows the tab takes
+          // input. The worker then asks every document of the tab (see 'overtake:input-seen').
+          blocked = !!msg.expect && !!state?.shield && reachedDuring !== permit && !missed() && judgeable(permit);
+          permit = null;
+        }
         const outcome = msg.permit ? undefined : clickOutcome(msg.burstId);
-        sendResponse(outcome ? `click-${outcome}` : 'ack');
+        const reply = blocked ? 'blocked' : outcome ? `click-${outcome}` : 'ack';
+        sendResponse(msg.typing ? { reply, typing: typing.evidence() } : reply);
+        return false;
+      }
+      case 'overtake:frame': {
+        // The page's handlers for a selection run with the next frame. A hidden page draws none, so
+        // there is nothing to wait for.
+        if (document.visibilityState === 'hidden') {
+          sendResponse(true);
+          return false;
+        }
+        const none = setTimeout(() => sendResponse(false), 100);
+        requestAnimationFrame(() => setTimeout(() => { clearTimeout(none); sendResponse(true); }));
+        return true;
+      }
+      case 'overtake:cleared':
+        sendResponse(typing.cleared());
+        return false;
+      case 'overtake:input-seen':
+        // A document this script came late to cannot tell that nothing reached it. A rewritten one is
+        // not left out: many pages have such a frame (an ad, an editor), and none could then say
+        // that Chrome held the input back.
+        sendResponse(msg.press ? ownPressAt > msg.since : injected || reachedAt >= msg.since);
         return false;
       case 'overtake:hidden':
         hidden = !!msg.hidden;
@@ -975,6 +1211,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     frameObserver = null;
     if (sweepTimer) clearInterval(sweepTimer);
     for (const t of BLOCKED) window.removeEventListener(t, onInput, { capture: true });
+    for (const t of ['input', 'textInput']) window.removeEventListener(t, onTextResult, true);
     window.removeEventListener('gotpointercapture', onMouseCapture, true);
     window.removeEventListener('lostpointercapture', onMouseCapture, true);
     try {
@@ -986,6 +1223,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   }
 
   function hello() {
+    restore();
     try {
       if (!chrome.runtime?.id) return teardown();
       chrome.runtime.sendMessage({ type: 'overtake:hello' }).then(
@@ -1007,21 +1245,16 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (alive && state?.inSpace) hello();
   }, 2000);
 
-  if (isTop) {
-    // Pages that rewrite the document (document.open, framework hydration) can drop the host.
-    const mo = new MutationObserver(() => {
-      if (host && state?.inSpace && host.parentNode !== document.documentElement) attachHost();
-    });
-    const watch = () => document.documentElement && mo.observe(document.documentElement, { childList: true });
-    watch();
-    document.addEventListener('DOMContentLoaded', () => {
-      watch();
-      if (state?.inSpace) render();
-    });
-    // New top-layer content (modal dialogs, fullscreen) would cover the dock: raise again.
-    document.addEventListener('fullscreenchange', raise, true);
-    document.addEventListener('toggle', (e) => {
-      if (e.target !== host && (e as ToggleEvent).newState === 'open') setTimeout(raise, 0);
-    }, true);
+  // Pages that rewrite the document (document.open, framework hydration) can drop the host.
+  const mo = new MutationObserver(() => {
+    if (host && state?.inSpace && host.parentNode !== document.documentElement) attachHost();
+  });
+  function redraw() {
+    if (document.documentElement) mo.observe(document.documentElement, { childList: true });
+    if (state?.inSpace) render();
+  }
+  if (isTop) redraw();
+  function onToggle(e: Event) {
+    if (e.target !== host && (e as ToggleEvent).newState === 'open') setTimeout(raise, 0);
   }
 })();

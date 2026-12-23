@@ -10,12 +10,14 @@
 //    connection: they behave like a person clicking the page or the dock.
 
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { BrokerClient } from '../../mcp/broker-client.ts';
+import { ErrorCode, OvertakeError } from '../../shared/protocol.ts';
 import { startTestServer } from '../../test-site/server.mjs';
 import { browserInfo, browserPath, userDataDirLaunch } from '../../scripts/platform.mjs';
 
@@ -52,6 +54,9 @@ export function envInt(name: string, fallback: number, min: number, max: number)
   return n;
 }
 
+/** How long one DevTools request may wait for its answer. */
+const CDP_TIMEOUT_MS = envInt('E2E_CDP_MS', 120_000, 1000, 3_600_000);
+
 export const SITE_PORT = envPort('E2E_SITE_PORT', 8765);
 export const SITE = `http://127.0.0.1:${SITE_PORT}`;
 /** The test site under another host name: another site to the browser, same server. */
@@ -83,7 +88,9 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export class Cdp {
   ws: WebSocket;
   #id = 0;
-  #pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  /** Why and when the connection closed, for the errors of requests that needed it. */
+  #closed = '';
+  #pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   listeners = new Set<(m: any) => void>();
   constructor(ws: WebSocket) {
     this.ws = ws;
@@ -92,9 +99,15 @@ export class Cdp {
       if (m.id && this.#pending.has(m.id)) {
         const p = this.#pending.get(m.id)!;
         this.#pending.delete(m.id);
+        clearTimeout(p.timer);
         if (m.error) p.reject(new Error(`${m.error.message} ${m.error.data || ''}`));
         else p.resolve(m.result);
       } else for (const l of this.listeners) l(m);
+    };
+    // A request nobody can answer any more must fail, not wait for the job's timeout.
+    ws.onclose = (ev) => {
+      this.#closed = `code ${ev.code}${ev.reason ? `, ${ev.reason}` : ''}, at ${new Date().toISOString()}`;
+      for (const [id, p] of this.#pending) (clearTimeout(p.timer), this.#pending.delete(id), p.reject(new Error(`the DevTools connection closed with a request unanswered (${this.#closed})`)));
     };
   }
   static async connect(url: string, timeoutMs = 10_000) {
@@ -111,10 +124,18 @@ export class Cdp {
     }
     return new Cdp(ws);
   }
-  send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+  /** `timeoutMs` bounds the answer (E2E_CDP_MS, 2 minutes by default: longer than any wait the
+   *  suite makes in one request); the error names the method. */
+  send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = CDP_TIMEOUT_MS): Promise<T> {
+    // A closed socket drops what is sent on it without an error.
+    if (this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error(`${method} was not sent: the DevTools connection is closed (${this.#closed || 'closing'})`));
     const id = ++this.#id;
     return new Promise<T>((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new Error(`no answer to ${method} within ${timeoutMs} ms (set E2E_CDP_MS to wait longer)`));
+      }, timeoutMs);
+      this.#pending.set(id, { resolve, reject, timer });
       this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     });
   }
@@ -147,8 +168,7 @@ export class Harness {
     this.softwareWebGL = softwareWebGL;
   }
 
-  /** settings: written to the test home's settings.json before Chrome starts the broker. */
-  async start({ headful = process.env.E2E_HEADFUL === '1', settings }: { headful?: boolean; settings?: Record<string, unknown> } = {}) {
+  async start({ headful = process.env.E2E_HEADFUL === '1' } = {}) {
     requireBrowser();
     // Reuse a test site that is already running (e.g. `npm run test-site`), if it serves these
     // pages with their cross-site frames on this port (an older copy leaves the placeholder).
@@ -163,12 +183,28 @@ export class Harness {
     this.profile = mkdtempSync(join(tmpdir(), 'overtake-chrome-'));
     this.home = mkdtempSync(join(tmpdir(), 'overtake-home-'));
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'install.mjs'), '--browser', E2E_BROWSER, '--user-data-dir', this.profile, '--home', this.home, '--test-profile-without-keychain'], { stdio: 'pipe' });
-    if (settings) writeFileSync(join(this.home, 'settings.json'), JSON.stringify(settings));
     await this.launchChrome(headful);
     const sock = join(this.home, 'run', 'broker.sock');
-    for (let i = 0; i < 100 && !existsSync(sock); i++) await sleep(100);
+    // The broker can accept clients before the worker is ready. Only the worker answers hello.
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(sock) && Date.now() < deadline) await sleep(100);
     if (!existsSync(sock)) {
       throw new Error(`broker did not start (native messaging; the host for ${BROWSER.displayName} was registered in ${userDataDirLaunch(E2E_BROWSER, this.profile).hostDir})`);
+    }
+    const probe = new BrokerClient({ socketPath: sock, token: readFileSync(join(this.home, 'token'), 'utf8').trim() });
+    try {
+      while (Date.now() < deadline) {
+        try {
+          await probe.request('hello', {}, Math.max(1, deadline - Date.now()));
+          return;
+        } catch (err) {
+          if (!(err instanceof OvertakeError && err.code === ErrorCode.EXTENSION_NOT_CONNECTED)) throw err;
+          await sleep(100);
+        }
+      }
+      throw new Error('Overtake extension did not answer hello during startup');
+    } finally {
+      probe.close();
     }
   }
 
@@ -214,19 +250,34 @@ export class Harness {
     }
   }
 
-  async quitChrome() {
-    const exited = new Promise<void>((resolve) => this.chrome.once('exit', () => resolve()));
-    await this.browser.send('Browser.close');
-    await exited;
+  /** Close Chrome through DevTools and wait, within a bound, for it to exit. Browser.close can
+   *  fail because Chrome went before it answered; its error is reported if Chrome is still
+   *  running a moment later. */
+  async quitChrome(timeoutMs = 20_000) {
+    const chrome = this.chrome;
+    const gone = () => chrome.exitCode !== null || chrome.signalCode !== null;
+    const exited = new Promise<void>((resolve) => { if (gone()) resolve(); else chrome.once('exit', () => resolve()); });
+    let closeError: Error | null = null;
+    if (!gone()) await this.browser.send('Browser.close', {}, undefined, timeoutMs).catch((e: Error) => { closeError = e; });
+    // After a failed Browser.close, only the moment Chrome takes to go.
+    const bound = closeError ? Math.min(5000, timeoutMs) : timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const inTime = await Promise.race([exited.then(() => true), new Promise<boolean>((r) => { timer = setTimeout(() => r(gone()), bound); })]);
+    clearTimeout(timer);
+    if (!inTime) {
+      const why = closeError ? `; Browser.close failed: ${(closeError as Error).message}` : '';
+      throw new Error(`Chrome (pid ${chrome.pid}) did not exit within ${bound} ms of Browser.close${why}`);
+    }
     this.browser.close();
     await sleep(300);
   }
 
-  async agent(name: string, home = this.home): Promise<Agent> {
+  /** `script`: what the client starts, by default the MCP server of this checkout. */
+  async agent(name: string, home = this.home, env: Record<string, string> = {}, script = join(ROOT, 'mcp', 'server.ts')): Promise<Agent> {
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [join(ROOT, 'mcp', 'server.ts')],
-      env: { ...(process.env as Record<string, string>), OVERTAKE_HOME: home, OVERTAKE_AGENT_NAME: name, OVERTAKE_TIMING: '1' },
+      args: [script],
+      env: { ...(process.env as Record<string, string>), OVERTAKE_HOME: home, OVERTAKE_AGENT_NAME: name, OVERTAKE_TIMING: '1', ...env },
       stderr: 'inherit',
     });
     const client = new Client({ name: `e2e-${name}`, version: '1.0.0' });

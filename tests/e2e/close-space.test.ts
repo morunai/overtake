@@ -65,11 +65,15 @@ test('a tab the person opens while the Space closes is kept, and the agent is to
   assert.ok((await tabsOf(s.windowId))?.includes(mine), 'the tab of the person is still open');
 });
 
-test('after a take-over, unsaved work in the Space is not thrown away by the agent, even on retry', async () => {
-  const s = await space('taken over', 2);
+test('after a hand-off, unsaved work in the Space is not thrown away by the agent, even on retry; after a take-over nothing closes', async () => {
+  const s = await space('handed off', 2);
   const [dirty, clean] = s.ids;
   await makeUnsaved(dirty);
-  await h.eval(ext, `chrome.runtime.sendMessage({ type: 'overtake:human', action: 'takeover', spaceId: ${s.spaceId} })`);
+  await h.humanAction(ext, 'takeover', s.spaceId);
+  await assert.rejects(A.call('spaces_close', { spaceId: s.spaceId }), (e: Error & { code?: string }) => e.code === 'USER_IN_CONTROL');
+  assert.deepEqual(await tabsOf(s.windowId), [dirty, clean]);
+  await h.humanAction(ext, 'giveback', s.spaceId);
+  await A.call('space_handoff', { spaceId: s.spaceId, reason: 'test' });
   const r = await A.call('spaces_close', { spaceId: s.spaceId });
   assert.equal(r.closed, false, JSON.stringify(r));
   assert.deepEqual(r.openTabs, [dirty]);

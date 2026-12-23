@@ -25,13 +25,13 @@ before(async () => {
   // Note each preview capture, by either API, as it starts, and the input and emulation
   // commands sent for the tab while a CDP capture runs.
   await h.eval(sw, `(() => {
-    globalThis.shots = { running: 0, started: 0, beside: [], tabs: new Set([${tabId}]) };
+    globalThis.shots = { running: 0, beside: [], tabs: new Set([${tabId}]) };
     globalThis.LATE_COPY = 'data:image/jpeg;base64,late-copy-from-the-test';
     const send = chrome.debugger.sendCommand;
     chrome.debugger.sendCommand = async (...args) => {
       const [target, method] = args;
       if (shots.tabs.has(target.tabId) && method === 'Page.captureScreenshot') {
-        shots.running++; shots.started++; (shots.cdp ??= []).push(target.tabId);
+        shots.running++; shots.onStart?.(); (shots.cdp ??= []).push(target.tabId);
         try { return await send.apply(chrome.debugger, args); } finally { shots.running--; }
       }
       if (shots.tabs.has(target.tabId) && shots.running && /^(Input|Emulation)\\./.test(method)) shots.beside.push(method);
@@ -48,7 +48,7 @@ before(async () => {
     chrome.debugger.attach = (...args) => shots.noAttach.has(args[0].tabId) ? Promise.reject(new Error('attach held by the test')) : attach.apply(chrome.debugger, args);
     shots.copies = {};
     chrome.tabs.captureVisibleTab = (...args) => {
-      shots.started++;
+      shots.onStart?.();
       // shots.stub: windows whose copies the test makes up: the first answers after 3 s with
       // a known image, later ones never. No real copy of such a window is asked for.
       if (shots.stub?.has(args[0])) {
@@ -69,12 +69,18 @@ after(() => h.stop());
 
 /** Wait until the next preview capture has just started. */
 async function captureStarts() {
-  const from = await h.eval<number>(sw, 'shots.started');
-  for (let i = 0; i < 1000; i++) {
-    if (await h.eval(sw, `shots.started > ${from}`)) return;
-    await sleep(2);
-  }
-  assert.fail('the overview captured no preview');
+  // A copy that never answers can make the loop skip a tick. Wake on either capture API.
+  // Bound a stalled loop by the in-flight capture, the per-Space pause and one more tick.
+  const started = await h.eval<boolean>(sw, `new Promise((resolve) => {
+    const finish = (started) => {
+      clearTimeout(timer);
+      delete shots.onStart;
+      resolve(started);
+    };
+    const timer = setTimeout(() => finish(false), 2500 + 500 + 2500);
+    shots.onStart = () => finish(true);
+  })`);
+  assert.ok(started, 'the overview captured no preview');
 }
 
 const evaluate = (expression: string) => A.call('browser_evaluate', { tabId, expression }).then((r: { value: unknown }) => r.value);
@@ -131,10 +137,23 @@ test('a new Space\'s first preview shows even when the copy is slow, and its car
     new MutationObserver((ms) => { for (const m of ms) for (const n of m.removedNodes) if (n.classList?.contains('card')) window.__removed++; })
       .observe(document.getElementById('grid'), { childList: true });
   })()`);
-  const s = await A.call('spaces_create', { name: 'slow copy', url: `${SITE}/?slow-copy=1` });
+  // Mark the window before createSpace can publish it to the preview loop.
+  await h.eval(sw, `(() => {
+    shots.beside.length = 0;
+    shots.createWindow = chrome.windows.create;
+    chrome.windows.create = async (opts) => {
+      const win = await shots.createWindow.call(chrome.windows, opts);
+      if (opts.url?.includes('slow-copy=1')) {
+        shots.slow.add(win.id);
+        shots.tabs.add(win.tabs[0].id);
+      }
+      return win;
+    };
+  })()`);
+  const s = await A.call('spaces_create', { name: 'slow copy', url: `${SITE}/?slow-copy=1` })
+    .finally(() => h.eval(sw, 'chrome.windows.create = shots.createWindow; delete shots.createWindow'));
   try {
     const windowId = await h.eval<number>(sw, `chrome.tabs.get(${s.tabId}).then((t) => t.windowId)`);
-    await h.eval(sw, `shots.slow.add(${windowId}); shots.tabs.add(${s.tabId}); shots.beside.length = 0`);
     const start = Date.now();
     const card = `document.querySelector('.card[data-space="${s.spaceId}"]')`;
     for (let i = 0; i < 100 && !(await h.eval(ext, `!!${card}`)); i++) await sleep(50);

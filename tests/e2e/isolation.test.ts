@@ -7,7 +7,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { E2E_BROWSER, Harness, SITE, type Agent } from './harness.ts';
+import { E2E_BROWSER, Harness, SITE, stopProcess, type Agent } from './harness.ts';
 import { isolatedProfileRefusal } from '../../scripts/platform.mjs';
 
 const ROOT = join(import.meta.dirname, '..', '..');
@@ -18,7 +18,11 @@ let isoInfo: { ready: boolean; overtakeHome: string; pid: number };
 let M: Agent;
 let I: Agent;
 
-const readStore = (a: Agent, tabId: number) => a.call('browser_evaluate', { tabId, expression: `({ ls: localStorage.getItem('who'), cookie: document.cookie })` }).then((r) => r.value);
+const readStore = (a: Agent, tabId: number) => a.call('browser_evaluate', { tabId, expression: `({ ls: localStorage.getItem('who'), cookie: document.cookie })` }).then((r) => {
+  // A page that threw comes back as ok:false with no value: say so instead of failing on undefined.
+  if (!r.ok) throw new Error(`evaluate failed in tab ${tabId}: ${r.exception}`);
+  return r.value;
+});
 
 // Isolated mode refuses Brave on macOS (its profile would lose Keychain protection); then
 // only the refusal is checked here.
@@ -44,9 +48,10 @@ before(async () => {
 });
 
 after(async () => {
-  iso?.kill();
+  // The launcher forwards SIGTERM to Chrome and exits when Chrome does.
+  if (iso) await stopProcess(iso);
   await h.stop();
-  rmSync(isoRoot, { recursive: true, force: true });
+  rmSync(isoRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('isolated launcher refuses a browser it cannot isolate safely', { skip: refusal ? false : `isolated mode supports ${E2E_BROWSER} on ${process.platform}` }, () => {

@@ -9,6 +9,7 @@
   <div class="row"><input id="hidden" type="file" multiple hidden>
     <button id="choose">Choose files…</button> <span id="hidden-out"></span></div>
   <div class="row"><a id="download" href="/download?name=agent">Download report</a></div>
+  <div class="row"><a id="download-tab" href="/download?name=tab&amp;delay=1500" target="_blank">Download in new tab</a></div>
   <div class="row"><a id="popup" href="/files.html?popup=1" target="_blank">Open in new tab</a></div>
   <script>
     const show = (input, out) => input.addEventListener('change', async () => {

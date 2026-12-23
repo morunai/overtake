@@ -1,7 +1,9 @@
 // Spaces overview: one bordered card per Space in a stable order (preview, who and what,
 // the actions that fit its state), filters for the Spaces that need the user, a New Space
 // tile, and an empty state that walks through setup.
-import { human, identityOf, el, activeTab, type Snapshot, type SpaceV } from './ui.ts';
+import { apply, loadChoice, parseChoice, readMirror, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
+import { NOTIFY_KEY } from '../background/handoff-notice.ts';
+import { canGiveBack, human, identityOf, el, activeTab, oldNode, requestRemote, requestUpdates, updateControls, updateSummary, versionChip, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
 type Filter = 'all' | 'needs' | 'paused';
@@ -15,6 +17,8 @@ let confirming: number | null = null;
 let renaming: number | null = null;
 let menuFor: number | null = null;
 let detailsOpen = false;
+/** A request to the updater is on its way: its controls keep what the user chose until the answer. */
+let askingUpdates = false;
 let filter: Filter = 'all';
 let newTileNode: HTMLElement | null = null;
 let firstSnapshot = true;
@@ -24,6 +28,7 @@ const grid = $('grid');
 const panel = $('panel');
 const toast = $('toast');
 const agentsBtn = $('agents');
+const versionBtn = $('version');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
 const svg = (body: string, vb = '0 0 24 24') => `<svg viewBox="${vb}" aria-hidden="true">${body}</svg>`;
@@ -92,7 +97,7 @@ function lastLine(s: SpaceV): string {
   if (s.control === 'AGENT_PAUSED') return 'paused by you';
   if (s.control === 'STOPPED') return 'stopped';
   if (s.userReason === 'handoff') return 'waiting for you';
-  if (s.userReason === 'takeover') return s.ownerConnected ? 'you took over · agent waiting' : 'you took over';
+  if (s.userReason === 'takeover') return s.ownerConnected ? 'you took over · agent waiting' : 'yours until you give it back';
   if (s.userReason === 'agent-disconnected') return 'agent disconnected';
   const title = activeTab(s)?.title;
   return title && title !== 'New Tab' ? title : 'idle';
@@ -124,12 +129,11 @@ function where(s: SpaceV): { text: string; secure: boolean } {
 /** Contextual actions only: one primary button and the icons that make sense in this state. */
 function actions(s: SpaceV): { primary: Act; icons: Act[] } {
   const k = kind(s).key;
-  const canGiveBack = !!s.owner && s.ownerConnected;
   if (k === 'failed') return { primary: { action: 'dismissError', label: 'Dismiss' }, icons: [] };
   if (k === 'agent') return { primary: { action: 'takeover', label: 'Take over' }, icons: [{ action: 'pause', label: 'Pause', icon: ICONS.pause }] };
   if (k === 'paused') return { primary: { action: 'resume', label: 'Resume' }, icons: [] };
-  if (k === 'needs') return { primary: { action: 'switch', label: 'Open Space' }, icons: canGiveBack ? [{ action: 'giveback', label: 'Hand back to agent', icon: ICONS.giveback }] : [] };
-  if (k === 'human' && canGiveBack) return { primary: { action: 'giveback', label: 'Hand back to agent' }, icons: [] };
+  if (k === 'needs') return { primary: { action: 'switch', label: 'Open Space' }, icons: canGiveBack(s) ? [{ action: 'giveback', label: 'Hand back to agent', icon: ICONS.giveback }] : [] };
+  if (k === 'human' && canGiveBack(s)) return { primary: { action: 'giveback', label: s.ownerConnected ? 'Hand back to agent' : 'Give back to agents' }, icons: [] };
   return { primary: { action: 'switch', label: 'Open Space' }, icons: [] };
 }
 
@@ -285,7 +289,7 @@ function renameInput(s: SpaceV): HTMLElement {
  *  classes are patched in place (patchCard), so frequent agent updates never rebuild it. */
 function cardKey(s: SpaceV): string {
   const a = actions(s);
-  return [kind(s).key, a.primary.action, a.icons.map((x) => x.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId].join('|');
+  return [kind(s).key, a.primary.label, a.icons.map((x) => x.action).join(','), confirming === s.spaceId, renaming === s.spaceId, menuFor === s.spaceId].join('|');
 }
 
 function setText(root: Element, sel: string, text: string, title = false) {
@@ -352,19 +356,138 @@ async function newSpace() {
   await act('create', undefined, { name: `Space ${snap.spaces.length + 1}` });
 }
 
+// The details are rebuilt with every change of a Space; the updates part stays in place, so a
+// click or the focus on its controls is not lost meanwhile.
+const panelHead = el('div', { class: 'head' }, el('b', {}, 'Details'));
+const panelInfo = el('div');
+const phoneBox = el('section', { id: 'phone', 'aria-label': 'Phone' });
+const updatesBox = el('section', { id: 'updates', 'aria-label': 'Updates' });
+const autoBox = el('input', { type: 'checkbox', id: 'updatesAuto' });
+const updatesText = el('p', { id: 'updatesText', role: 'status' });
+const checkBtn = el('button', { id: 'updatesCheck' }, 'Check for updates');
+const installBtn = el('button', { id: 'updatesInstall', class: 'primary' });
+{
+  const close = el('button', { class: 'close', title: 'Close (Esc)', 'aria-label': 'Close details' });
+  close.innerHTML = ICONS.close;
+  close.addEventListener('click', () => toggleDetails(false));
+  panelHead.append(close);
+  updatesBox.append(el('h3', {}, 'Updates'), el('label', {}, autoBox, 'Install updates automatically'), updatesText,
+    el('div', { class: 'buttons' }, checkBtn, installBtn),
+    el('p', { class: 'note', id: 'updatesNote' }, 'Security fixes do not install by themselves while this is off.'));
+  panel.append(panelHead, panelInfo, phoneBox, updatesBox);
+  const once = (request: () => Parameters<typeof requestUpdates>[0]) => async () => {
+    if (askingUpdates) return;
+    askingUpdates = true;
+    const r = request();
+    for (const c of [autoBox, checkBtn, installBtn]) c.disabled = true;
+    try {
+      // The state with the answer: the next snapshot comes a moment later.
+      snap.update = (await requestUpdates(r)) ?? snap.update;
+    } catch (e) {
+      flash((e as Error).message);
+    }
+    askingUpdates = false;
+    renderVersion();
+    renderUpdates();
+  };
+  autoBox.addEventListener('change', once(() => ({ action: 'auto', on: autoBox.checked })));
+  checkBtn.addEventListener('click', once(() => ({ action: 'check' })));
+  installBtn.addEventListener('click', once(() => ({ action: 'install', version: installBtn.dataset.version! })));
+}
+
+// Remote handoff (docs/remote-handoff.md): the switch, the phone's address, pairing and the phones.
+const phoneOn = el('input', { type: 'checkbox', id: 'phoneOn' });
+const phoneText = el('p', { id: 'phoneText', role: 'status' });
+const phoneMore = el('div');
+const phoneUrl = el('input', { id: 'phoneUrl', placeholder: 'https://your-computer.your-tailnet.ts.net', 'aria-label': 'Address for the phone', spellcheck: 'false' });
+const phonePair = el('button', { id: 'phonePair', class: 'primary' });
+const phoneCode = el('p', { id: 'phoneCode', 'aria-live': 'polite' });
+const phoneList = el('div', { id: 'phoneList' });
+async function askPhone(request: Record<string, unknown>) {
+  try {
+    snap.remote = await requestRemote(request);
+  } catch (e) {
+    flash((e as Error).message);
+  }
+  renderPhone();
+}
+{
+  phoneBox.append(el('h3', {}, 'Phone (experimental)'), el('label', {}, phoneOn, 'Do handoffs from my phone'), phoneText, phoneMore);
+  phoneMore.append(el('p', { class: 'note' }, 'The phone reaches this computer through Tailscale. Run this once, then enter the https address it prints:'),
+    el('code', { id: 'phoneCommand' }), phoneUrl, el('div', { class: 'buttons' }, phonePair), phoneCode, phoneList);
+  phoneOn.addEventListener('change', () => void askPhone({ action: 'switch', on: phoneOn.checked }));
+  phoneUrl.addEventListener('change', () => void askPhone({ action: 'address', url: phoneUrl.value }));
+  phonePair.addEventListener('click', () => void askPhone({ action: snap.remote?.pairing ? 'cancel' : 'pair' }));
+}
+
+function renderPhone() {
+  const r = snap.brokerConnected ? snap.remote ?? null : null;
+  phoneBox.hidden = !r;
+  if (!r) return;
+  phoneOn.checked = r.on;
+  phoneMore.hidden = !r.on;
+  setTextOf(phoneText, !r.on ? 'When an agent needs you (a sign-in, a code), fill it in from your phone. Off: nothing listens.'
+    : r.error ?? (r.listening ? 'On. Your phone shows a Space only while it waits for you.' : 'Starting...'));
+  setTextOf($in(phoneMore, '#phoneCommand'), `tailscale serve --bg ${r.port}`);
+  if (document.activeElement !== phoneUrl && phoneUrl.value !== (r.publicUrl ?? '')) phoneUrl.value = r.publicUrl ?? '';
+  setTextOf(phonePair, r.pairing ? 'Cancel' : 'Pair a phone');
+  phonePair.toggleAttribute('disabled', !r.listening);
+  setTextOf(phoneCode, r.pairing ? `Open ${r.publicUrl ?? `http://127.0.0.1:${r.port}`} on the phone and enter ${r.pairing.code.slice(0, 4)} ${r.pairing.code.slice(4)}. The code works once, for ${Math.max(0, Math.ceil((r.pairing.until - Date.now()) / 1000))} s.`
+    : r.paired === 'paired' ? 'Paired.' : r.paired === 'tries' ? 'Too many wrong codes. Press Pair a phone for a new one.' : r.paired === 'expired' ? 'The code has expired.' : '');
+  const key = r.devices.map((d) => d.id).join();
+  if (phoneList.dataset.key === key) return;
+  phoneList.dataset.key = key;
+  phoneList.replaceChildren(...r.devices.map((d) => {
+    const remove = el('button', { 'data-remove': d.id }, 'Remove');
+    remove.addEventListener('click', () => void askPhone({ action: 'remove', id: d.id }));
+    return el('div', { class: 'tab device' }, d.name, remove);
+  }));
+}
+const $in = (root: HTMLElement, sel: string) => root.querySelector<HTMLElement>(sel)!;
+/** Only when it changed: a status line is read out again otherwise. */
+function setTextOf(node: HTMLElement, text: string) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function renderVersion() {
+  const u = snap.brokerConnected ? snap.update : null;
+  const c = versionChip(snap.version, u);
+  const cls = `chip${c.tone ? ` ${c.tone}` : ''}`;
+  if (versionBtn.className !== cls) versionBtn.className = cls;
+  const label = versionBtn.querySelector('span')!;
+  if (label.textContent !== c.text) label.textContent = c.text;
+  const title = `Updates: ${updateSummary(u, (t) => ago(t)).text}`;
+  if (versionBtn.title !== title) versionBtn.title = title;
+  versionBtn.hidden = !snap.version;
+}
+
+function renderUpdates() {
+  const c = snap.brokerConnected ? updateControls(snap.update) : null;
+  updatesBox.hidden = !c;
+  if (!c || askingUpdates) return;
+  const s = updateSummary(snap.update, (t) => ago(t));
+  if (updatesText.textContent !== s.text) updatesText.replaceChildren(s.release ? el('a', { href: s.release, target: '_blank', rel: 'noreferrer' }, s.text) : s.text);
+  autoBox.checked = c.auto;
+  autoBox.disabled = false;
+  checkBtn.disabled = installBtn.disabled = c.busy;
+  installBtn.hidden = !c.install;
+  installBtn.dataset.version = c.install ?? '';
+  const label = `Install ${c.install ?? ''}`;
+  if (installBtn.textContent !== label) installBtn.textContent = label;
+  $('updatesNote').hidden = c.auto;
+}
+
 function renderPanel() {
   panel.classList.toggle('open', detailsOpen);
   panel.setAttribute('aria-hidden', String(!detailsOpen));
   panel.inert = !detailsOpen;
   if (!detailsOpen) return;
   const s = snap.spaces.find((x) => x.spaceId === selected) || ordered()[0];
-  panel.replaceChildren();
-  const close = el('button', { class: 'close', title: 'Close (Esc)', 'aria-label': 'Close details' });
-  close.innerHTML = ICONS.close;
-  close.addEventListener('click', () => toggleDetails(false));
-  panel.append(el('div', { class: 'head' }, el('b', {}, 'Details'), close));
+  renderUpdates();
+  renderPhone();
+  panelInfo.replaceChildren();
   if (s) {
-    panel.append(el('h2', {}, s.name));
+    panelInfo.append(el('h2', {}, s.name));
     const dl = el('dl');
     const row = (k: string, v: string) => dl.append(el('dt', {}, k), el('dd', {}, v));
     row('space id', String(s.spaceId));
@@ -376,24 +499,30 @@ function renderPanel() {
     row('owner key', s.owner ?? '-');
     row('connected', String(s.ownerConnected));
     row('status', s.statusText || '-');
-    panel.append(el('h3', {}, 'Space'), dl);
-    panel.append(el('h3', {}, `Tabs (${s.tabs.length})`));
-    for (const t of s.tabs) panel.append(el('div', { class: 'tab' }, `#${t.tabId} · ${t.openedBy}${t.managed ? ' · managed' : ''}${t.active ? ' · active' : ''}\n${t.url || ''}`));
+    panelInfo.append(el('h3', {}, 'Space'), dl);
+    panelInfo.append(el('h3', {}, `Tabs (${s.tabs.length})`));
+    for (const t of s.tabs) panelInfo.append(el('div', { class: 'tab' }, `#${t.tabId} · ${t.openedBy}${t.managed ? ' · managed' : ''}${t.active ? ' · active' : ''}\n${t.url || ''}`));
     const free = snap.agents.filter((a) => a.connected);
     if (free.length && (!s.owner || !s.ownerConnected)) {
       const sel = el('select', { 'aria-label': 'Assign agent' }, el('option', { value: '' }, 'Assign to agent…'));
       for (const a of free) sel.append(el('option', { value: a.agentKey }, a.name));
       sel.addEventListener('change', () => sel.value && act('assign', s.spaceId, { agentKey: sel.value }));
-      panel.append(el('h3', {}, 'Assign'), sel);
+      panelInfo.append(el('h3', {}, 'Assign'), sel);
     }
-    panel.append(el('p', { class: 'note' }, 'Spaces on this profile share cookies and storage. For a separate identity use the isolated Chrome mode.'));
+    panelInfo.append(el('p', { class: 'note' }, 'Spaces on this profile share cookies and storage. For a separate identity use the isolated Chrome mode.'));
   }
-  panel.append(el('h3', {}, 'Bridge'));
+  panelInfo.append(el('h3', {}, 'Bridge'));
   const dl = el('dl');
   dl.append(el('dt', {}, 'broker'), el('dd', {}, snap.brokerConnected ? 'connected' : 'offline'));
   dl.append(el('dt', {}, 'input gate'), el('dd', {}, snap.strictInputGate === false ? 'page-level only' : 'browser-level'));
-  panel.append(dl, el('h3', {}, `Agents (${snap.agents.length})`));
-  for (const a of snap.agents) panel.append(el('div', { class: 'tab' }, `${a.name}${a.connected ? '' : ' (disconnected)'}\n${a.agentKey}`));
+  const brokerVersion = snap.update?.version;
+  dl.append(el('dt', {}, 'version'), el('dd', {}, `${snap.version ?? '?'}${brokerVersion && brokerVersion !== snap.version ? ` (broker ${brokerVersion})` : ''}`));
+  if (updatesBox.hidden) {
+    const upd = updateSummary(snap.update, (t) => ago(t));
+    dl.append(el('dt', {}, 'updates'), el('dd', { id: 'updateState' }, upd.release ? el('a', { href: upd.release, target: '_blank', rel: 'noreferrer' }, upd.text) : upd.text));
+  }
+  panelInfo.append(dl, el('h3', {}, `Agents (${snap.agents.length})`));
+  for (const a of snap.agents) panelInfo.append(el('div', { class: 'tab' }, `${a.name}${a.connected ? '' : ' (disconnected)'}\n${a.agentKey}`));
 }
 
 function toggleDetails(open = !detailsOpen) {
@@ -428,6 +557,80 @@ for (const b of $('filters').querySelectorAll<HTMLElement>('[data-filter]')) {
   });
 }
 agentsBtn.addEventListener('click', () => toggleDetails());
+// The version opens the details at the updates, wherever they were scrolled to.
+versionBtn.addEventListener('click', () => {
+  toggleDetails(true);
+  const target = updatesBox.hidden ? document.getElementById('updateState') : updatesBox;
+  if (target) panel.scrollTop = target.offsetTop - panelHead.offsetHeight - 16;
+});
+
+// Theme: Auto follows the system; the choice is kept in chrome.storage.local (theme-init.ts has
+// already applied it before first paint).
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+let themeChoice: Choice = 'auto';
+function showTheme(c: Choice) {
+  themeChoice = c;
+  apply(document.documentElement, c, systemDark.matches);
+  for (const b of $('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')) {
+    const on = b.dataset.themeChoice === c;
+    b.setAttribute('aria-checked', String(on));
+    b.tabIndex = on ? 0 : -1;
+  }
+}
+function pickTheme(c: Choice) {
+  const before = themeChoice;
+  showTheme(c);
+  writeMirror(c);
+  // A failed save puts the previous choice (and its local copy) back, so the page never
+  // shows a choice that will not survive a reload.
+  chrome.storage.local.set({ [STORAGE_KEY]: c }).catch((e) => {
+    showTheme(before);
+    writeMirror(before);
+    flash((e as Error).message);
+  });
+}
+const themeButtons = [...$('theme').querySelectorAll<HTMLElement>('[data-theme-choice]')];
+for (const b of themeButtons) b.addEventListener('click', () => pickTheme(parseChoice(b.dataset.themeChoice)));
+$('theme').addEventListener('keydown', (e) => {
+  const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+  if (!step) return;
+  e.preventDefault();
+  const next = themeButtons[(themeButtons.findIndex((b) => b.dataset.themeChoice === themeChoice) + step + themeButtons.length) % themeButtons.length];
+  pickTheme(parseChoice(next.dataset.themeChoice));
+  next.focus();
+});
+systemDark.addEventListener('change', () => showTheme(themeChoice));
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area === 'local' && ch[STORAGE_KEY]) {
+    const c = parseChoice(ch[STORAGE_KEY].newValue);
+    writeMirror(c);
+    showTheme(c);
+  }
+});
+void loadChoice().then((c) => { if (c) showTheme(c); });
+showTheme(readMirror() ?? 'auto');
+// Hand-off notifications: off until switched on here. The permission is optional and asked
+// for from this click; the switch shows the setting only while the permission is granted.
+const notifyBtn = $('notify');
+const hasNotifyPermission = () => chrome.permissions.contains({ permissions: ['notifications'] }).catch(() => false);
+async function showNotify() {
+  const on = (await chrome.storage.local.get(NOTIFY_KEY).catch(() => ({} as Record<string, unknown>)))[NOTIFY_KEY] === true && await hasNotifyPermission();
+  notifyBtn.setAttribute('aria-checked', String(on));
+}
+notifyBtn.addEventListener('click', () => {
+  const turnOn = notifyBtn.getAttribute('aria-checked') !== 'true';
+  // permissions.request needs the click's user gesture: nothing may be awaited before it.
+  const asked = turnOn ? chrome.permissions.request({ permissions: ['notifications'] }) : Promise.resolve(true);
+  void asked.then(async (granted) => {
+    if (turnOn && !granted) { flash('Notifications were not allowed.'); return; }
+    await chrome.storage.local.set({ [NOTIFY_KEY]: turnOn });
+    if (!turnOn) await chrome.permissions.remove({ permissions: ['notifications'] }).catch(() => false);
+  }).catch((e) => flash((e as Error).message)).finally(() => void showNotify());
+});
+chrome.storage.onChanged.addListener((ch, area) => { if (area === 'local' && ch[NOTIFY_KEY]) void showNotify(); });
+chrome.permissions.onRemoved.addListener(() => void showNotify());
+chrome.permissions.onAdded.addListener(() => void showNotify());
+void showNotify();
 $('newTop').addEventListener('click', () => void newSpace());
 $('newEmpty').addEventListener('click', () => void newSpace());
 document.addEventListener('click', (e) => {
@@ -463,6 +666,12 @@ function render() {
   $('agentText').textContent = !snap.brokerConnected ? 'Bridge offline' : connected ? `${connected} agent${connected === 1 ? '' : 's'} connected` : 'No agents connected';
   agentsBtn.title = snap.brokerConnected ? 'Show details' : 'Bridge offline: agents cannot reach Chrome. Show details';
   document.title = `${all.length} Space${all.length === 1 ? '' : 's'} · Overtake`;
+
+  renderVersion();
+  // Not only in the details: nobody looks there while everything seems to work.
+  const node = snap.brokerConnected ? oldNode(snap.update) : null;
+  $('oldNode').hidden = !node;
+  if (node && $('oldNodeVersion').textContent !== node) $('oldNodeVersion').textContent = node;
 
   const has = all.length > 0;
   $('list').hidden = !has;
@@ -543,6 +752,12 @@ setInterval(() => {
     const s = snap.spaces.find((x) => x.spaceId === Number(c.dataset.space));
     if (s) setText(c, '.meta .ago', ago(s.activityAt ?? s.createdAt));
   }
+  // A release can be installed once its cool-down is over, also while nothing else changes.
+  renderVersion();
+  if (detailsOpen) {
+    renderUpdates();
+    renderPhone();
+  }
 }, 1000);
 
 function columns(): number {
@@ -551,7 +766,7 @@ function columns(): number {
 
 document.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement;
-  if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.closest('[role="tablist"]')) return;
+  if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.closest('[role="tablist"], [role="radiogroup"]')) return;
   const list = ordered().filter((s) => matches(s, filter));
   const i = list.findIndex((s) => s.spaceId === selected);
   const move = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: columns(), ArrowUp: -columns() }[e.key];

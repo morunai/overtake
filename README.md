@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0d1117"></a>
-  <img alt="Node 24+" src="https://img.shields.io/badge/node-%3E%3D24-0d1117">
+  <img alt="Node 24.15+" src="https://img.shields.io/badge/node-%3E%3D24.15-0d1117">
   <img alt="Chrome 125+" src="https://img.shields.io/badge/chrome-%3E%3D125-0d1117">
   <img alt="Manifest V3" src="https://img.shields.io/badge/extension-MV3-0d1117">
   <img alt="MCP" src="https://img.shields.io/badge/protocol-MCP-0d1117">
@@ -65,7 +65,10 @@ remote debugging port.
   the toolbar icon or a hotkey. Human input is blocked while the agent drives, and agent
   commands are refused while you drive.
 - **Hand-off.** The agent can ask you to step in for logins, CAPTCHAs and 2FA, then continue
-  where it left off.
+  where it left off. An optional **Notify me** switch in the overview shows a desktop
+  notification (the reason only) when an agent hands off; Chrome asks for the notifications
+  permission when you turn it on, and it is off until then. Clicking the notification brings
+  that Space's window to the front.
 - **Full automation.** Accessibility snapshots with `@refs`, trusted input, screenshots,
   network, console, request interception, emulation, tracing, a JS debugger, file upload,
   downloads, popups and validated raw CDP.
@@ -73,7 +76,7 @@ remote debugging port.
   steps a person can follow, the requests each step caused, a screenshot after each step, what
   each key API does with expected vs actual values, and a cURL to replay it.
 - **Recordings.** The agent records the page while it reproduces the bug: a player page with the
-  steps and requests as captions, or MP4 and GIF when ffmpeg is installed.
+  steps and requests beside the page, or MP4 and GIF when ffmpeg is installed.
 - **Side panel.** Beside the agent's tab: the repro steps as they happen, what each API does, the
   tab's network and console, and controls that stay out of recordings.
 - **Multiple agents.** Several agents can work at once, each in its own Space.
@@ -95,7 +98,7 @@ remote debugging port.
 
 Requirements: macOS, or Linux with an X11 or Wayland session or Xvfb ([experimental](#linux-experimental)),
 Google Chrome 125 or later (stable channel), or current Brave stable,
-Node.js 24 or later.
+Node.js 24 (24.15 or later) or 26.
 Other Chromium browsers need Chromium 125 or later and `chrome.debugger`; see
 [Other Chromium browsers](#other-chromium-browsers).
 
@@ -122,15 +125,19 @@ npm install
 npm run install:host
 ```
 
-`install:host` builds the extension into `dist/extension`, registers the local broker with
-Chrome and writes `.mcp.json`.
+`install:host` installs this checkout as a release under `~/.overtake`, registers the local
+broker with Chrome and writes `.mcp.json`. From then on Overtake updates itself from verified
+GitHub releases, or, with updates turned off in the Spaces overview's details, only when you
+say so ([docs/auto-update.md](docs/auto-update.md)); `npm run install:host -- --dev`
+keeps everything in this folder instead, for work on Overtake itself.
 
 1. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and select
-   `dist/extension`.
+   `~/.overtake/extension` (in the folder picker, Cmd+Shift+G on macOS or Ctrl+L on Linux lets
+   you paste the path).
 2. Start Claude Code in this folder and approve the **overtake** MCP server. To use it from any
    folder:
    ```bash
-   claude mcp add --scope user overtake -- node "$PWD/mcp/server.ts"
+   claude mcp add --scope user overtake -- node "$HOME/.overtake/current/mcp/server.mjs"
    ```
 3. Click the Overtake toolbar icon to open the Spaces overview. The header shows whether the
    bridge is connected.
@@ -145,7 +152,8 @@ are in [docs/examples.md](docs/examples.md).
 
 ### What the installer changes
 
-- `~/.overtake/`: the access token (mode 0600), the bundled broker, the socket directory and logs.
+- `~/.overtake/`: the access token (mode 0600), the installed versions (`versions/`, `current`),
+  the extension folder Chrome loads, the socket directory and logs. Everything is owner-only.
 - `dev.overtake.broker.json` in Chrome's native messaging folder:
   `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/` on macOS,
   `~/.config/google-chrome/NativeMessagingHosts/` on Linux.
@@ -163,7 +171,7 @@ with Xvfb and openbox and on macOS arm64 in the nightly/full CI tier. Install fo
 npm run install:host -- --browser brave
 ```
 
-Load `dist/extension` in `brave://extensions` with Developer mode and **Load unpacked**.
+Load `~/.overtake/extension` in `brave://extensions` with Developer mode and **Load unpacked**.
 On macOS Brave reads native hosts from Google Chrome's folder, so the Brave and Chrome
 registrations there are one file; on Linux Brave has its own folder.
 **Edge and Chromium should work**, but are not tested in CI: use `--browser edge` or
@@ -222,20 +230,34 @@ profile's cookies and saved passwords out of the Keychain, so isolated mode refu
 `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_drag`,
 `browser_navigate`, `browser_wait` and `browser_run` take `snapshot: true` to also return a
 snapshot of the page after the action, so the agent does not need a separate `browser_snapshot`
-call. An element keeps its `@ref` across snapshots until the page navigates. `browser_snapshot`
+call. An element keeps its `@ref` across snapshots until the page navigates. When a list reuses its
+elements for other items (a virtual list that scrolled, rows that were sorted or deleted), a click,
+type, select, drag or upload on an old `@ref` is refused before any input, also with `force`, and asks
+for a new snapshot. The proof is the item's name and its neighbours' names, so rows whose buttons all
+have the same name ("Delete") are not told apart. `browser_snapshot`
 takes `root` (an element or an iframe, by `@ref` or selector) to show only that part of a big
 page; `browser_frames` gives each frame's `<iframe>` as an `@ref` (`owner`) for that. Links to the page itself print short (a path, or just the `#fragment`), and a snapshot
 after an action repeats the URL and title only when they changed.
 
+`browser_scroll` says what it scrolled (`moved`): the page, or an element under the pointer with
+its new position and its end (`y`, `maxY`). When no scroll was seen it says so: the element is at
+its end, or it moved in a way the page does not report (inside an iframe, or an editor or map that
+handles the wheel itself). When the page opens a JavaScript dialog as it scrolls, the result has
+`dialog` in place of the position: the scroll was done, so do not repeat it.
+
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
 A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
 and a click on a disabled control returns `disabled: true`, since the page most likely ignored it.
+When something covers the target (a sticky header, a cookie bar), a click, type or select scrolls it to
+the middle of the view once and checks again; what is still covered, or still moving, is refused unless
+a click or select has `force`. A link wrapped over several lines is clicked on a line that is on top.
 In a repro report, identical reads (GET or HEAD) in one step, such as a page polling for news, show as one row with
 a count.
 
 To check that an action worked, the input tools take `waitForText` (for example `"Saved"`): it
 waits for that text to appear because of the action, so a "Saved" left over from an earlier save
-does not count. Their results also list the requests the page made (method, URL, status), and
+does not count. Line breaks and non-breaking spaces compare as plain spaces, as in
+`browser_wait`. Their results also list the requests the page made (method, URL, status), and
 include the page URL and title only when they changed, so apps that keep long state in the URL
 do not repeat it after every click. Snapshots mark native drag sources `[draggable]` and give
 them `@refs`.
@@ -244,12 +266,21 @@ Apps that put their UI in iframes (cloud consoles, embedded editors) work like a
 Selectors (CSS, `text=`, `xpath=`) search the top document first, then same-origin iframes, then
 cross-site ones. `browser_wait` checks every frame, and snapshots follow nested iframes.
 `browser_type` clears and reads the focused field wherever it is. It returns that field's value,
-capped in length, or `null` when focus is not on a text field.
+capped in length, or `null` when focus is not on a text field. When the page moves the focus while
+the text goes in, the rest is not typed and the error says how much was; one-time code boxes are
+followed from box to box (`acrossFields` says how many fields took the text), and `note` says what
+could not be confirmed, or that the field does not show the text as it was typed. With `clear`,
+`submit` does not press Enter while the page has put text back in the field beside the new one. A
+target that typed text does not fill (a date, color, range, file, checkbox or `<select>`, for
+example) is refused before the click, and the error says what to use instead.
 
 Screenshots are in CSS pixels, the same units as click coordinates, also on HiDPI screens
 (`hiDpi: true` gives device pixels). A viewport capture of a pinch-zoomed page is left as it is,
 so the zoom is not reset, and its `scale` says how to convert. `browser_evaluate` awaits a returned Promise, so an async
 IIFE returns its value.
+
+A tool result over 8 MB is not returned, since it could end the agent's session: the agent gets
+`RESULT_TOO_LARGE`, which tells it to check what the call already did and to ask for less.
 
 ### Repro reports
 
@@ -260,17 +291,20 @@ make a repro report for QC"*. It calls `browser_report` as it goes:
 2. `step` before each step, with what a person does in plain words. Overtake groups the requests
    the step caused under it (pages, API calls, anything that writes or fails; images, scripts and
    styles are only counted) and takes a screenshot when the step ends. Inside `browser_run`,
-   scripts mark steps with `step(title, { how })`.
+   scripts mark steps with `step(title, { how })` and add notes with `note(text, { target })`.
 3. `note` on the key requests, by `requestId`: what the API does, and fields compared as
-   expected vs actual.
+   expected vs actual. A `note` with a `target` points at an element of the page: the report gets
+   a picture with a box around it, the rest dimmed and the note beside it.
 4. `export` writes `report.md`, `report.json` and one PNG per step to
-   `~/.overtake/reports/<time>-<title>/` (or a folder you choose).
+   `~/.overtake/reports/<time>-<title>/` (or a folder you choose). A picture with a box is a file
+   of its own (`step-2-mark-1.png`); the original is kept next to it.
 
 The report keeps facts and claims apart. Requests, statuses, timings and screenshots come from
 Overtake's capture; the agent refers to requests by id and never types them. The step text, API
 notes, expected values and the likely cause are labelled as the agent's, and the cause is shown
 as a hypothesis for a developer to confirm. Each key request comes with its body and a cURL
-command, with a placeholder for the developer's own session cookies. Credentials are masked as
+command, with a placeholder for the developer's own session cookies. Requests made while you had
+control are left out, unless the agent notes one by its id. Credentials are masked as
 in `browser_network`, and long token-like values in compared fields are shortened. Page content
 in screenshots is not masked, so use a test account when the report will be shared.
 
@@ -283,12 +317,32 @@ To show the bug instead of describing it, the agent records the page with `brows
   (the input shield still works). Move your mouse over the page to show the dock for a moment,
   with a REC mark; the toolbar icon shows REC too. When the agent hands off to you, the dock
   shows as usual.
-- **Two modes.** `live: true` (the default) keeps the agent's real cursor and its labels in the
-  recording. `live: false` hides the cursor too and draws one, with click rings, from the
-  recorded actions at export.
-- **Steps as captions.** With a `browser_report` on the same tab, each step's title and the
-  agent's action are shown at the bottom, and the step's requests (with what each API does) at
-  the top right.
+- **Not while you have the page.** After a hand-off or when you take over, no frames are kept
+  until the agent gets control back; the recording then goes on. Stop, a release, another agent or
+  a lost connection ends it for good, with what it had so far. Each recorded tab has its own REC
+  mark, and a tab without one is not recorded.
+- **Two modes.** `live: true` (the default) keeps the agent's real cursor in the recording, without
+  its label, from the first frame on. `live: false` hides the cursor too and draws one, with click
+  rings, from the recorded actions at export.
+- **Scrolling you can follow.** While recording, an action on an element out of view scrolls there
+  in a short motion instead of a jump. `smoothScroll: false` turns it off, for bugs that depend
+  on timing. Without a recording nothing changes.
+- **Phones too.** Under `browser_emulate` the recording is the device's screen, whole and at your
+  screen's density, not the browser window around it.
+- **Steps beside the page.** With a `browser_report` on the same tab, a column to the right shows
+  the bug, the numbered steps with the current one marked, and that step's requests with their
+  status and what each API does. Without a report, the column lists the agent's actions.
+- **A box on what matters.** A `note` with a `target` (see [Repro reports](#repro-reports)) puts a
+  box around that element and dims the rest of the page, for up to 4 seconds: it ends earlier when
+  the step ends, the page scrolls or navigates, or the agent acts elsewhere. For an element in a
+  frame it also ends when a frame navigates. The note itself is highlighted in the column. Nothing
+  else is drawn over the page, and the frames are recorded without the box; it is added at export.
+  In a `browser_run` script, `note(text, { target })` then waits 2.5 seconds (`holdMs` changes it)
+  while the tab is recorded, so that the box stays long enough to read.
+- **The page alone.** `sidebar: false` at export leaves out the column and the boxes, and
+  `requests: false` only the requests, for a product demo.
+- **Checked before you see it.** `stop` tells the agent how many boxes the recording has, and which
+  steps or boxes were shown for less than a second.
 - **Export.** `html` (the default) writes `recording.html`, a player with the steps beside the
   video, a scrubber with step marks, speeds, a "skip idle time" switch that shortens long waits,
   and a button that saves a WebM. It needs nothing installed. `mp4` and `gif` need
@@ -296,9 +350,10 @@ To show the bug instead of describing it, the agent records the page with `brows
   `FFMPEG_MISSING` and asks you first. Video frames are rendered by the same player in a headless
   Chrome with a temporary profile.
 
-Recordings are kept for 7 days in `~/.overtake/recordings/` (owner-only files) and stop by
-themselves after 5 minutes (up to 15) or 400 MB. As with screenshots, page content in the frames
-is not masked.
+Recordings are kept for 7 days in `~/.overtake/recordings/` (owner-only files; older ones are
+deleted when the agent's server starts and with each new recording) and stop by themselves after
+5 minutes (up to 15) or 400 MB. As with screenshots, page content in the frames is not masked.
+What the agent types or presses into a password or code field is listed without its value.
 
 ### Side panel
 
@@ -327,13 +382,9 @@ needed.
 | Tuck the dock away | Drag it against the left or right edge; it becomes a small tab there. Click the tab to bring it back |
 | Open the side panel | The panel button on the dock, `Alt+Shift+R`, or **Open side panel** in a Space's menu on the overview |
 | Open the Spaces overview | Toolbar icon, or `Alt+Shift+S` |
+| Get a desktop notification when an agent hands off | **Notify me** switch in the overview header (off by default) |
 | Take over or give back | `Alt+Shift+E` |
 | New Space | `N` on the Spaces overview, or the **New Space** card |
-
-Away from the computer when the agent needs you? With remote handoff turned on, the agent can
-send you a one-time link that shows only the handed-off tab on your phone, through your own
-private network (Tailscale or an SSH tunnel). It is off by default and a prototype; see
-[docs/remote-handoff.md](docs/remote-handoff.md).
 
 ## How it works
 
@@ -369,10 +420,7 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
 
 ## Security
 
-- **No network listener by default.** The broker listens on a unix socket in an owner-only
-  directory. The one exception is remote handoff, which you turn on yourself: it binds
-  `127.0.0.1` only and serves a one-time page for one handed-off Space
-  ([docs/remote-handoff.md](docs/remote-handoff.md)).
+- **No network listener.** The broker listens on a unix socket in an owner-only directory.
 - **Token authentication.** Every connection must present a 256-bit token stored with mode 0600.
   It is compared in constant time and redacted from logs.
 - **Origin restriction.** Chrome starts the broker only for the extension's fixed origin.
@@ -381,13 +429,48 @@ results and the harness are in [`bench/REPORT.md`](bench/REPORT.md).
   `focus-new-windows` for about a second while a Space window opens
   ([Linux](#linux-experimental)). Only the extension can ask for it, agents cannot, and nothing in
   the request reaches the command line.
+- **Host file rules.** The file tools (upload, saving downloads, screenshot and trace paths,
+  report export, script files) refuse home folders that start with `.` (`~/.ssh`, `~/.config`),
+  `~/Library` (except iCloud Drive and `CloudStorage`), and the Overtake state folder
+  (`~/.overtake`: nothing can be written there, and only `reports`, `recordings` and `captures`
+  can be read). Writing is also refused into any file or folder whose name starts with `.` deeper
+  under the home folder (a project's `.git/config`, `.envrc`, `.vscode/tasks.json`,
+  `.mcp.json`): tools load and run those. Saving a download, a screenshot or a trace never
+  replaces an existing file unless `overwrite` is true. Screenshots and traces without a path go to `~/.overtake/captures`, owner-only. The same
+  rule applies to file paths in raw `DOM.setFileInputFiles` and `Input.dispatchDragEvent`
+  commands, and a folder there may not hold the home or state folder (the page would get every
+  file below it). Paths are compared after symlinks, and also by file identity, so another name
+  for the same folder (such as `/System/Volumes/Data/Users/...` on macOS) is held to the same
+  rule. `browser_navigate`, `browser_tabs` new, `spaces_create` and raw `Page.navigate` refuse
+  `file:` URLs (and `view-source:` of them): a local file opened as a page can open any other
+  file, so serve a local folder over http instead. They refuse `javascript:` URLs too; use
+  `browser_evaluate`. To allow a project that lives under a
+  dot-folder, or writes into one, set `OVERTAKE_ALLOW_PATHS` in the MCP server's environment (absolute folders
+  separated by `:`, `;` on Windows). No tool parameter can lift the rule, and the state folder
+  stays protected even then.
+- **No local pages for agents.** Whatever opens it (page script, a link, history, the human), a
+  Space tab that shows a local file (`file:`, and `filesystem:` or `blob:` of one) gives the
+  agent nothing: its commands on that tab fail with `LOCAL_FILE`, no event from it is passed on,
+  and nothing the agent set up on the tab's debugger session runs in it. While the agent
+  drives, the navigation is stopped and the tab goes to `about:blank`. While the human has
+  control they may open local files; the agent gets the tab back once it shows a web page again
+  (`browser_navigate` can take it there).
 - **CDP policy.** Profile-wide cookie access, cache clearing, background service data, web app
   and extension management, and browser shutdown are denied. Raw commands that name a site
   (cookies, storage, IndexedDB, Cache Storage, service workers, permissions, credentialed
-  resource loads) may only name the site of the tab the agent controls.
+  resource loads) may only name the site of the tab the agent controls. `Tracing.start` accepts
+  only the page's own trace categories (what `browser_trace` records by default and the rest of
+  DevTools' page timeline) and no option that records more: other processes or the system,
+  memory dumps, or a raw Perfetto config. Older Chrome versions record the browser process too
+  when a tab starts a trace, so a wider trace could hold other tabs' addresses.
 - **Secrets masked in network results.** `browser_network`, `browser_events` and raw
   `browser_cdp` results mask auth headers, cookie values, and token, password and API-key
-  fields in URLs and bodies before they reach the agent.
+  fields in URLs and bodies before they reach the agent. In bodies it knows JSON (also cut, or
+  inside other text), form data, XML, and `name=value` lines of plain text. This goes by the names
+  of the fields: a secret under another name or in another format is not recognized.
+- **Network and console go on while you have control.** `browser_network` and `browser_console`
+  also hold what the page did in that time, so the agent can see how a sign-in ended. Those
+  requests are masked like all others and marked `whileUserHadControl`.
 - **`browser_evaluate` is not filtered.** It runs JavaScript with the page's own access, so it
   can read anything the page can (including non-HttpOnly cookies and local storage). Output
   filtering cannot make that safe; use the isolated profile for sites you do not trust.
@@ -418,6 +501,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 ## Development
 
 ```bash
+npm run install:host -- --dev   # run the broker, extension (dist/extension) and MCP server from this checkout
 npm run build          # build the extension into dist/extension
 npm run typecheck
 npm test               # unit tests
@@ -526,6 +610,8 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   drags there work.
 - A cross-site iframe inside another cross-site iframe is not searched by selectors or followed
   by snapshots.
+- Gestures sent with `browser_cdp` are kept short, so that none goes on after you take over: scrolls
+  and pinches run at least as fast as needed to end in about 0.3 s, and a tap holds for 500 ms at most.
 - Input permits are scoped to the destination document, including for cross-origin frames. If
   Chrome cannot identify or reach the document in time, the input step fails. Pointer input
   through iframes with 3D or perspective transforms is unsupported.
@@ -540,6 +626,9 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   reclaim an eligible Space when it reconnects; a new process, even with the same agent name,
   needs a human assignment in the overview. A prior takeover, pause or stop also needs human
   assignment.
+- A take-over or a pause holds for every agent, also after its own agent released the Space, was
+  restarted or lost the connection. If that agent is gone, press Give back: the Space is then free
+  for any agent to claim. Or assign an agent in the overview's details.
 - A service worker restart or an extension reload also hands every Space back to you: the agent
   gets `NOT_OWNER` and must call `space_claim` again. Reports and recordings in progress end
   whenever the browser connection is lost, including on a service worker restart.
@@ -558,6 +647,15 @@ sign-ins. Chrome and Brave stable are the browsers covered by CI.
   local dev server) the agent gets `CERT_ERROR` and hands off; click **Advanced**, then **Proceed**
   once and Chrome remembers it for that site until it restarts. A trusted local certificate
   ([mkcert](https://github.com/FiloSottile/mkcert)) avoids the warning entirely.
+- Chrome holds back all input to a tab while one of its own dialogs covers the page (an HTTP
+  sign-in prompt, a warning that a submitted password appeared in a data breach). The agent then
+  gets `INPUT_BLOCKED` instead of a click or a typed character that did nothing, and hands off so
+  you close the dialog.
+- While a page shows a JavaScript dialog (`alert`, `confirm`, `prompt`, "Leave site?"), it answers
+  nothing else. The agent gets the dialog in the click's result, or `DIALOG_OPEN`, and answers it with
+  `browser_dialog`. Input the dialog cut short is not finished afterwards. After Stop, or anything
+  else that ends the debugger session, only you can answer a dialog that is still open. A dialog that was open
+  before the agent's first command on the tab is not seen.
 - Other extensions' in-page frames (for example password manager menus) are removed from agent
   Spaces, because Chrome refuses to debug tabs that contain them. Your other tabs are unaffected.
 - macOS and Linux only; no Windows yet. The Linux targets are Debian 13 (arm64) and Ubuntu (x86_64)

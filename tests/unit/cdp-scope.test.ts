@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkCdpMethod, checkCdpScope } from '../../extension/src/background/cdp-policy.ts';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { checkCdpMethod, checkCdpScope, DENIED_METHODS, DENIED_DOMAINS, SITE_CHECKED_METHODS } from '../../extension/src/background/cdp-policy.ts';
+import { KNOWN_CDP_METHODS } from '../../extension/src/background/cdp-known-methods.ts';
 
 const TAB = 'http://localhost:8790/checkout?x=1';
 const OTHER = 'http://127.0.0.1:8790';
@@ -171,4 +174,133 @@ test('cdp scope: Network.loadNetworkResource may only load the tab\'s own origin
   assert.throws(() => checkCdpScope('Network.loadNetworkResource', { url: 'http://localhost:8790/a', options: opts }, 'chrome://newtab/'), denied, 'a non-web tab has no site');
   assert.doesNotThrow(() => run('Network.loadNetworkResource', { url: 'http://localhost:8790/app.js.map', options: opts }));
   assert.doesNotThrow(() => run('Network.loadNetworkResource', { frameId: 'F', url: 'http://localhost:8790/?q=1#h', options: opts }));
+});
+
+test('cdp known methods: a method this version has not reviewed is denied', () => {
+  assert.throws(() => run('Network.futureProfileWipe', {}), denied);
+  assert.throws(() => run('Browser.futureThing', {}), denied);
+  assert.throws(() => run('Runtime.futureThing', {}), (e: Error & { code: string }) => denied(e) && /not known to this Overtake version/.test(e.message));
+  for (const m of ['Runtime.evaluate', 'Debugger.enable', 'Network.getResponseBody', 'Emulation.setDeviceMetricsOverride', 'Profiler.start', 'HeapProfiler.enable', 'Page.captureScreenshot']) {
+    assert.doesNotThrow(() => run(m, {}), m);
+  }
+});
+
+test('cdp known methods: every denied method stays denied', () => {
+  assert.ok(DENIED_METHODS.length > 20);
+  for (const m of DENIED_METHODS) assert.throws(() => run(m, {}), denied, m);
+  for (const d of DENIED_DOMAINS) assert.throws(() => run(`${d}.anything`, {}), denied, d);
+  // Each one reaches beyond the tab: taking one out of the deny list must fail here.
+  for (const m of ['Browser.executeBrowserCommand', 'Browser.getBrowserCommandLine', 'Target.createBrowserContext', 'Target.disposeBrowserContext',
+    'Target.getBrowserContexts', 'Target.sendMessageToTarget', 'Target.setRemoteLocations', 'Network.enableDeviceBoundSessions',
+    'Network.deleteDeviceBoundSession', 'Memory.getBrowserSamplingProfile', 'Cast.startDesktopMirroring',
+    'Browser.addPrivacySandboxEnrollmentOverride', 'Browser.addPrivacySandboxCoordinatorKeyConfig', 'Network.setIPProtectionProxyBypassEnabled',
+    'Network.setRequestInterception', 'Security.setIgnoreCertificateErrors', 'Security.setOverrideCertificateErrors',
+    'Security.handleCertificateError']) {
+    assert.ok(DENIED_METHODS.includes(m), m);
+  }
+});
+
+test('cdp policy: certificate overrides are denied; the user decides on Chrome\'s warning page', () => {
+  for (const [m, p] of [['Security.setIgnoreCertificateErrors', { ignore: true }], ['Security.setOverrideCertificateErrors', { override: true }],
+    ['Security.handleCertificateError', { eventId: 1, action: 'continue' }]] as const) {
+    assert.throws(() => run(m, p), (e: Error & { code: string }) => denied(e) && /certificate/.test(e.message), m);
+  }
+  assert.doesNotThrow(() => run('Security.enable', {}));
+});
+
+test('cdp known methods: methods of older supported Chrome versions stay known', () => {
+  // Dropped from the protocol after Chrome 125 (the minimum version), still there in it.
+  for (const m of ['Network.setAcceptedEncodings', 'Audits.checkContrast', 'Page.getAdScriptId', 'Database.executeSQL']) {
+    assert.doesNotThrow(() => run(m, {}), m);
+  }
+  assert.doesNotThrow(() => run('Storage.getInterestGroupDetails', { ownerOrigin: 'http://localhost:8790', name: 'g' }));
+  assert.throws(() => run('Storage.getInterestGroupDetails', { ownerOrigin: OTHER, name: 'g' }), denied);
+  // The site-scope lists would be dead entries if the method were refused as unknown.
+  for (const m of SITE_CHECKED_METHODS) assert.ok(KNOWN_CDP_METHODS.has(m), `${m} has a site check but is not in cdp-known-methods.ts`);
+});
+
+/** CDP events the engine listens for: not commands, so not in the known set. */
+const EVENTS = new Set([
+  'Debugger.paused', 'Debugger.scriptParsed', 'Debugger.resumed', 'Fetch.requestPaused', 'Input.dragIntercepted', 'Log.entryAdded',
+  'Network.loadingFailed', 'Network.loadingFinished', 'Network.requestServedFromCache', 'Network.requestWillBeSent',
+  'Network.responseReceived', 'Page.downloadWillBegin', 'Page.fileChooserOpened', 'Page.frameNavigated',
+  'Page.frameRequestedNavigation', 'Page.frameStartedNavigating', 'Page.frameStartedLoading', 'Page.javascriptDialogClosed', 'Page.javascriptDialogOpening',
+  'Page.loadEventFired', 'Page.navigatedWithinDocument', 'Page.screencastFrame', 'Runtime.consoleAPICalled',
+  'Runtime.exceptionThrown', 'Runtime.executionContextCreated', 'Runtime.executionContextDestroyed',
+  'Runtime.executionContextsCleared', 'Target.attachedToTarget', 'Target.detachedFromTarget', 'Target.targetCreated',
+  'Target.targetInfoChanged', 'Tracing.dataCollected',
+  'Tracing.tracingComplete',
+]);
+
+function sourceFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = join(dir, e.name);
+    return e.isDirectory() ? sourceFiles(p) : p.endsWith('.ts') ? [p] : [];
+  });
+}
+
+test('cdp known methods: every command literal in the engine is in the known list (string literals only)', () => {
+  const root = join(import.meta.dirname, '..', '..');
+  const domains = new Set([...KNOWN_CDP_METHODS].map((m) => m.split('.')[0]));
+  // The filter comes from the list itself, so pin the domains the engine depends on.
+  for (const d of ['Runtime', 'Debugger', 'Profiler', 'HeapProfiler', 'Page', 'Network', 'Input', 'DOM', 'Emulation', 'Performance', 'Target', 'Fetch']) {
+    assert.ok(domains.has(d), `${d} is missing from the known list`);
+  }
+  const files = [...sourceFiles(join(root, 'extension', 'src')), ...sourceFiles(join(root, 'mcp')), ...sourceFiles(join(root, 'shared'))]
+    .filter((f) => !/cdp-known-methods\.ts$|cdp-policy\.ts$/.test(f));
+  const seen = new Set<string>();
+  /** Sent by the engine through the same check (the recorder drives its own headless Chrome). */
+  const engine = new Set<string>();
+  for (const f of files) {
+    for (const m of readFileSync(f, 'utf8').matchAll(/['"`]([A-Z][A-Za-z]+\.[a-z][A-Za-z]+)['"`]/g)) {
+      if (!domains.has(m[1].split('.')[0])) continue;
+      seen.add(m[1]);
+      if (f.startsWith(join(root, 'mcp')) && !f.endsWith('recorder.ts')) engine.add(m[1]);
+    }
+  }
+  assert.ok(seen.size > 60, `found ${seen.size} CDP method literals`);
+  for (const m of seen) {
+    if (EVENTS.has(m)) assert.ok(!KNOWN_CDP_METHODS.has(m), `${m} is an event, not a command`);
+    else assert.ok(KNOWN_CDP_METHODS.has(m), `${m} is sent by the engine but missing from cdp-known-methods.ts (or add it to EVENTS if it is an event)`);
+  }
+  for (const m of engine) if (!EVENTS.has(m)) assert.ok(!DENIED_METHODS.includes(m), `${m} is sent by the engine but denied`);
+});
+
+test('cdp policy: Page.navigate cannot open a local file', () => {
+  for (const url of ['file:///etc/passwd', 'FILE:///tmp/a', 'view-source:file:///tmp/a', 'filesystem:file:///temporary/a']) {
+    assert.throws(() => checkCdpMethod('Page.navigate', { url }), (e: Error & { code: string }) => e.code === 'BAD_REQUEST' && /not allowed/.test(e.message), url);
+  }
+  assert.doesNotThrow(() => checkCdpMethod('Page.navigate', { url: 'about:blank' }));
+  assert.doesNotThrow(() => checkCdpMethod('Page.navigate', { url: TAB }));
+});
+
+test('cdp policy: Tracing.start records only the page\'s own categories', () => {
+  // What browser_trace sends by default, and the capability probe.
+  const ok = [
+    { transferMode: 'ReportEvents', traceConfig: { includedCategories: ['devtools.timeline', 'disabled-by-default-devtools.timeline', 'v8.execute', 'blink.user_timing', 'loading', 'latencyInfo'] } },
+    { transferMode: 'ReturnAsStream', traceConfig: { includedCategories: ['devtools.timeline'] } },
+    { traceConfig: { recordMode: 'recordContinuously', includedCategories: ['-*', 'devtools.timeline,v8'], excludedCategories: ['v8'], enableSampling: true } },
+    { categories: 'devtools.timeline,-*', tracingBackend: 'chrome', streamFormat: 'json' },
+  ];
+  for (const p of ok) assert.doesNotThrow(() => checkCdpMethod('Tracing.start', p), JSON.stringify(p));
+  const wide = [
+    {},
+    { traceConfig: {} },
+    { traceConfig: { includedCategories: ['*'] } },
+    { traceConfig: { includedCategories: ['-*'] } },
+    { traceConfig: { includedCategories: ['devtools.timeline', 'disabled-by-default-memory-infra'] } },
+    { traceConfig: { includedCategories: ['devtools.timeline,navigation'] } },
+    { traceConfig: { includedCategories: ['devtools.timeline'], memoryDumpConfig: { triggers: [] } } },
+    { traceConfig: { includedCategories: ['devtools.timeline'], enableSystrace: true } },
+    { traceConfig: { includedCategories: ['devtools.timeline'], recordMode: 'echoToConsole' } },
+    { traceConfig: { includedCategories: ['devtools.timeline'], includedProcessIds: [1] } },
+    { traceConfig: { includedCategories: ['devtools.timeline'] }, tracingBackend: 'system' },
+    { traceConfig: { includedCategories: ['devtools.timeline'] }, perfettoConfig: 'AAAA' },
+    { traceConfig: { includedCategories: ['devtools.timeline'] }, options: 'record-continuously' },
+    { categories: 'devtools.timeline,ipc' },
+    { traceConfig: 'devtools.timeline' },
+  ];
+  for (const p of wide) assert.throws(() => checkCdpMethod('Tracing.start', p), denied, JSON.stringify(p));
+  assert.throws(() => checkCdpMethod('Tracing.requestMemoryDump', {}), denied);
+  assert.doesNotThrow(() => checkCdpMethod('Tracing.end', {}));
 });

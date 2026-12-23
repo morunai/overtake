@@ -54,9 +54,12 @@ test('the panel follows the agent tab: status, then the report as it is built', 
 });
 
 test('network and console of the tab, with credentials masked', async () => {
-  await A.call('browser_evaluate', { tabId, expression: `fetch('/api/session?token=abc123secret').then(() => console.error('boom from the page'))` });
+  // fetch resolves at headers. Consume the body and wait for the panel's loadingFinished duration.
+  await A.call('browser_evaluate', { tabId, expression: `fetch('/api/session?token=abc123secret').then((r) => r.json()).then(() => console.error('boom from the page'))` });
   await h.eval(P, `document.querySelector('[data-tab=net]').click()`);
-  const net = await until(() => text('#netList'), (t) => /\/api\/session/.test(t));
+  const duration = await until(() => text('#netList .nrow[title*="/api/session"]:has(.chip.ok) .t'), Boolean);
+  assert.ok(duration, 'the session request finished successfully');
+  const net = await text('#netList');
   assert.doesNotMatch(net, /abc123secret/, 'query tokens masked');
   assert.match(net, /POST\/shop\/cart\/addDocument302/);
   await h.eval(P, `[...document.querySelectorAll('.nrow')].find((r) => r.textContent.includes('/api/session')).click()`);
