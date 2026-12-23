@@ -79,7 +79,7 @@ test('a bad checkpoint still connects the bridge; saved Spaces wait until reclai
     await ready;
     const snapshot = () => {
       let value: any;
-      runtime.onMessage.fire({ type: 'overtake:ui:get' }, {}, (v: any) => { value = v; });
+      runtime.onMessage.fire({ type: 'overtake:ui:get' }, { id: 'unit-extension', url: 'chrome-extension://unit-extension/overview.html' }, (v: any) => { value = v; });
       return value;
     };
     assert.equal(created.length, 0, 'nothing reopens on launch');

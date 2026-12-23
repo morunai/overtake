@@ -588,6 +588,10 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   (0600) to `run/focus-guard.json` first and repaired on the next broker start.
 * Human actions come only from the extension's own pages, or from a content script acting
   on its own tab's Space. Dock buttons ignore untrusted (script-generated) clicks.
+* Raw CDP commands may not act in the script worlds of browser extensions (this one's overlay, or
+  another extension's content script): not by context, object, call frame, script or breakpoint
+  condition (`extension-worlds.ts`). `Runtime.disable` is refused, since the check needs the
+  context events.
 * CDP deny-list: profile-wide cookie reads and writes, cache clearing, browser close/crash,
   target creation and closing, download behaviour and cancelling, and the gate's own
   `Input.setIgnoreInputEvents`, browser contexts, `Target.sendMessageToTarget` (it would carry a
