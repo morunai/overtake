@@ -2,7 +2,7 @@
 // sessions for out-of-process iframes, and event fan-out.
 
 import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
-import { isLocalUrl } from '../../../shared/local-url.ts';
+import { isOffLimits, isOwnPageUrl } from './off-limits.ts';
 
 export type CdpEventListener = (tabId: number, sessionId: string | undefined, method: string, params: unknown) => void;
 export type DetachListener = (tabId: number, reason: string) => void;
@@ -24,9 +24,9 @@ export interface LocalSignal {
  *  `already`: the tab was marked before this signal. */
 export type LocalListener = (tabId: number, signal: LocalSignal, already: boolean) => void;
 
-/** Every session pauses requests for local files, so none loads while a session is attached
+/** Every session pauses requests for local files and this extension's pages, so none loads while a session is attached
  *  without the extension deciding first (see LocalListener). Agent interception is added on top. */
-const LOCAL_PATTERNS = [{ urlPattern: 'file:*', requestStage: 'Request' }];
+const LOCAL_PATTERNS = ['file:*', `chrome-extension://${globalThis.chrome?.runtime?.id ?? 'none'}/*`].map((urlPattern) => ({ urlPattern, requestStage: 'Request' }));
 
 /** The URL a CDP event says a frame is going to or now shows, and which. */
 function eventUrl(method: string, params: unknown): { url: string; phase: LocalSignal['phase'] } | null {
@@ -35,7 +35,7 @@ function eventUrl(method: string, params: unknown): { url: string; phase: LocalS
     case 'Page.frameNavigated': {
       const f = p.frame ?? {};
       // An about:blank or srcdoc frame made by a local page has its origin.
-      return { url: isLocalUrl(f.url) ? f.url : isLocalUrl(f.securityOrigin) ? f.securityOrigin : f.url, phase: 'committed' };
+      return { url: isOffLimits(f.url) ? f.url : isOffLimits(f.securityOrigin) ? f.securityOrigin : f.url, phase: 'committed' };
     }
     // Started in the browser. (Page.frameRequestedNavigation is not used: the page asks for it
     // before Chrome checks the URL, and Chrome refuses a web page's own way to a local file.)
@@ -52,6 +52,7 @@ function eventUrl(method: string, params: unknown): { url: string; phase: LocalS
 }
 
 export function localError(tabId: number, url: string): OvertakeError {
+  if (isOwnPageUrl(url)) return new OvertakeError(ErrorCode.PROTECTED_PAGE, `Tab ${tabId} shows a page of the Overtake extension, which is for the user only. Navigate the tab to a web page (browser_navigate) or use another tab.`);
   return new OvertakeError(ErrorCode.LOCAL_FILE, `Tab ${tabId} shows a local file (${url.slice(0, 200)}): agents may not read pages opened from this computer's disk. Navigate the tab to a web page (browser_navigate) or use another tab.`);
 }
 
@@ -97,14 +98,14 @@ export class DebuggerManager {
       const tabId = source.tabId;
       if (tabId === undefined || !this.#attached.has(tabId)) return;
       const sessionId = (source as { sessionId?: string }).sessionId;
-      if (method === 'Fetch.requestPaused' && isLocalUrl((params as { request?: { url?: string } })?.request?.url)) {
+      if (method === 'Fetch.requestPaused' && isOffLimits((params as { request?: { url?: string } })?.request?.url)) {
         // Ours (LOCAL_PATTERNS), or the agent's that matched a local file: the listener decides.
         const p = params as { requestId: string; request: { url: string } };
         this.markLocal(tabId, { url: p.request.url, phase: 'paused', paused: { requestId: p.requestId, sessionId } });
         return;
       }
       const nav = eventUrl(method, params);
-      if (nav && isLocalUrl(nav.url)) this.markLocal(tabId, { url: nav.url, phase: nav.phase });
+      if (nav && isOffLimits(nav.url)) this.markLocal(tabId, { url: nav.url, phase: nav.phase });
       if (method === 'Runtime.executionContextCreated') {
         const { context } = params as { context: { id: number; uniqueId: string; origin: string; auxData?: { frameId?: string; type?: string } } };
         const frameId = context.auxData?.frameId;
@@ -231,10 +232,10 @@ export class DebuggerManager {
   async #localDocument(tabId: number, tab: chrome.tabs.Tab): Promise<string | undefined> {
     const marked = this.#local.get(tabId);
     if (marked !== undefined) return marked;
-    const own = [tab.pendingUrl, tab.url].find(isLocalUrl);
+    const own = [tab.pendingUrl, tab.url].find(isOffLimits);
     if (own) return own;
     const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null);
-    return frames?.find((f) => isLocalUrl(f.url))?.url;
+    return frames?.find((f) => isOffLimits(f.url))?.url;
   }
 
   isAttached(tabId: number): boolean {
