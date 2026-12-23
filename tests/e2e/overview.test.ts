@@ -130,9 +130,9 @@ test('the version in the header opens the details at the updates, and fits at ev
   await sleep(500);
   const r = await h.eval(page, `(() => { const p = document.getElementById('panel'), b = p.getBoundingClientRect(), u = document.getElementById('updateState').getBoundingClientRect(); return { open: p.classList.contains('open'), seen: u.top >= b.top + 56 && u.bottom <= b.bottom }; })()`);
   assert.deepEqual(r, { open: true, seen: true });
-  for (const tone of ['', 'new', 'warn']) for (const width of [1280, 1081, 1080, 901, 900, 801, 800, 720, 500]) {
+  for (const tone of ['', 'has-update', 'warn']) for (const width of [1280, 1081, 1080, 901, 900, 801, 800, 720, 500]) {
     await size(width, 800);
-    const over = await h.eval(page, `(() => { const v = document.getElementById('version'); v.className = 'chip ${tone}'; v.querySelector('span').textContent = 'v10.10.10 · updates off'; const bar = document.querySelector('.bar'), brand = document.querySelector('.brand').getBoundingClientRect(), right = document.querySelector('.right').getBoundingClientRect(); return { gap: right.left - brand.right, scroll: bar.scrollWidth - bar.clientWidth }; })()`);
-    assert.ok(over.gap >= 0 && over.scroll <= 0, `${tone || 'plain'} at ${width}: ${JSON.stringify(over)}`);
+    const over = await h.eval(page, `(() => { const v = document.getElementById('version'); v.className = 'chip ${tone}'; v.querySelector('span').textContent = 'v10.10.10 · updates off'; document.getElementById('agentText').textContent = 'No agents connected'; const bar = document.querySelector('.bar'), brand = document.querySelector('.brand').getBoundingClientRect(), right = document.querySelector('.right').getBoundingClientRect(); return { height: v.offsetHeight, gap: right.left - brand.right, scroll: bar.scrollWidth - bar.clientWidth }; })()`);
+    assert.ok(over.gap >= 0 && over.scroll <= 0 && over.height <= 36, `${tone || 'plain'} at ${width}: ${JSON.stringify(over)}`);
   }
 });

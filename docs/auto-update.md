@@ -265,9 +265,10 @@ it is still valid).
   dependencies, which a unit test checks against a state written the old way.
 
 The version in the overview's header opens the details at the updates. It also says when updates
-are off, a release waits to be installed by hand, or the last update failed. The details show the version and one line about updates: up to date
-and when it last checked, an update waiting for agents to finish, "updated to X (from Y). What's
-new" with a link to the release, or why the last update failed or was rolled back.
+are off, a release waits to be installed by hand, or the last update failed. The details show the
+version and one line about updates: up to date and when it last checked, an update waiting for
+agents to finish, "updated to X (from Y). What's new" with a link to the release, or why the last
+update failed or was rolled back.
 
 ## MCP server
 

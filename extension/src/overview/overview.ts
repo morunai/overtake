@@ -397,11 +397,13 @@ const installBtn = el('button', { id: 'updatesInstall', class: 'primary' });
 function renderVersion() {
   const u = snap.brokerConnected ? snap.update : null;
   const c = versionChip(snap.version, u);
-  versionBtn.className = `chip${c.tone ? ` ${c.tone}` : ''}`;
+  const cls = `chip${c.tone ? ` ${c.tone}` : ''}`;
+  if (versionBtn.className !== cls) versionBtn.className = cls;
   const label = versionBtn.querySelector('span')!;
   if (label.textContent !== c.text) label.textContent = c.text;
   const title = `Updates: ${updateSummary(u, (t) => ago(t)).text}`;
   if (versionBtn.title !== title) versionBtn.title = title;
+  versionBtn.hidden = !snap.version;
 }
 
 function renderUpdates() {

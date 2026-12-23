@@ -140,9 +140,11 @@ test('the version in the header says what there is to do about updates', () => {
   assert.equal(chip({ status: 'waiting', pending: '0.4.2' }), 'v0.4.1|', 'it installs by itself');
   assert.equal(chip({ mode: 'dev', controls: false }), 'v0.4.1|');
   assert.equal(chip({ mode: 'off' }), 'v0.4.1 · updates off|');
-  assert.equal(chip({ mode: 'off', available: '0.4.2', availableFrom: now }), '0.4.2 available|new');
+  assert.equal(chip({ mode: 'off', available: '0.4.2', availableFrom: now }), '0.4.2 available|has-update');
   assert.equal(chip({ mode: 'off', available: '0.4.2', availableFrom: now + 1 }), 'v0.4.1 · updates off|', 'not while it cannot be installed yet');
   assert.equal(chip({ mode: 'off', controls: false, oldNode: '22.22.0' }), 'v0.4.1 · updates off|warn');
+  assert.equal(chip({ mode: 'off', controls: false, oldNode: '22.22.0', status: 'failed' }), 'v0.4.1 · updates off|warn', 'an old failure nothing clears');
+  assert.equal(chip({ mode: 'off', controls: false, status: 'rolled-back' }), 'v0.4.1 · updates off|');
   assert.equal(chip({ status: 'failed', message: 'x' }), 'Update failed|warn');
   assert.equal(chip({ status: 'rolled-back', message: 'x' }), 'Update undone|warn');
 });
