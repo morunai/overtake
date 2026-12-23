@@ -607,7 +607,9 @@ export class Updater {
   #declined(message: string) {
     const n = this.#state.declines = (this.#state.declines ?? 0) + 1;
     const wait = DECLINE_BACKOFF_MS[n - 1];
-    this.#state.retryAt = wait === undefined ? (this.#state.lastCheck ?? this.#now) + CHECK_INTERVAL_MS : this.#now + wait;
+    const nextCheck = (this.#state.lastCheck ?? this.#now) + CHECK_INTERVAL_MS;
+    // With updates off the last check can be long ago.
+    this.#state.retryAt = this.#now + (wait ?? (nextCheck > this.#now ? nextCheck - this.#now : CHECK_INTERVAL_MS));
     this.#set('waiting', message);
   }
 

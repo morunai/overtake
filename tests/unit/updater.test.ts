@@ -1594,3 +1594,25 @@ test('a settings file that is there but cannot be read counts as off, and a stat
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('with updates off, an approved install that keeps being declined is tried again a day later, not every minute', async () => {
+  const home = installedHome();
+  try {
+    let now = Date.parse('2026-12-10T12:00:00Z');
+    writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false }));
+    writeVersion(home, NEW, releaseFiles(NEW));
+    saveState(home, { ...loadState(home), pending: NEW, approved: NEW, declines: 2, lastCheck: now - 9 * 24 * 60 * 60_000 });
+    const t = updater(home, OLD, { now: () => now, isIdle: async () => true });
+    await t.u.onExtensionReady(OLD, true);
+    await t.u.tick();
+    assert.equal(t.events.prepares, 1);
+    now += 60 * 60_000;
+    await t.u.tick();
+    assert.equal(t.events.prepares, 1);
+    now += 24 * 60 * 60_000;
+    await t.u.tick();
+    assert.equal(t.events.prepares, 2);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
