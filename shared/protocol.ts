@@ -181,7 +181,19 @@ export interface UpdateState {
   message: string | null;
   /** Why updates are off when that is not the settings switch (an unsupported Node). */
   offReason?: string;
+  /** This broker takes 'updates' messages: the overview shows its switch and buttons. */
+  controls?: boolean;
+  /** A newer release that is not downloaded: updates are off, or it is in its cool-down. */
+  available?: string | null;
+  /** Epoch ms from which that release can be installed. */
+  availableFrom?: number | null;
+  /** With updates off: the user asked to install `pending`. */
+  approved?: boolean;
 }
+
+/** What the user can ask of the updater in the overview: the switch, a check now, and, with
+ *  updates off, the install of the version shown. */
+export type UpdateRequest = { action: 'auto'; on: boolean } | { action: 'check' } | { action: 'install'; version: string };
 
 export interface RequestMessage {
   t: 'req';
@@ -267,6 +279,8 @@ export type BrokerToExtension =
   // Space to an agent until 'unreserve' or 30 s. Answered with 'prepared'.
   | { t: 'prepare'; id: number }
   | { t: 'unreserve' }
+  // The answer to 'updates': taken up, or why not. Progress comes as 'update'.
+  | { t: 'updatesDone'; id: number; ok: boolean; message?: string }
   // The new release is in place: reload the extension (chrome.runtime.reload), which starts the new broker.
   | { t: 'reload'; reason: string };
 
@@ -282,6 +296,8 @@ export type ExtensionToBroker =
   | { t: 'quiet'; id: number; ms: number; expires?: number }
   | { t: 'idle'; id: number; idle: boolean }
   | { t: 'prepared'; id: number; ok: boolean; reason?: string }
+  // From the overview page only. No agent operation leads here.
+  | { t: 'updates'; id: number; request: UpdateRequest }
   // The extension did not reload: an agent holds a Space, or its checkpoint could not be saved.
   | { t: 'reloadDeclined'; reason: string };
 

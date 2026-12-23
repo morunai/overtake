@@ -10,7 +10,7 @@ import { agentHolds, initialControl, transition, type ControlSnapshot } from '..
 import { checkRelease } from '../../bridge/release.ts';
 import { releaseFiles } from './release-fixture.ts';
 import { updateNotice } from '../../mcp/update-notice.ts';
-import { updateSummary } from '../../extension/src/overview/ui.ts';
+import { updateControls, updateSummary, type UpdateV } from '../../extension/src/overview/ui.ts';
 
 const root = join(import.meta.dirname, '..', '..');
 
@@ -108,4 +108,23 @@ test('a release with the launcher must contain the server behind it; one from be
   files.set('manifest.json', Buffer.from(JSON.stringify(m)));
   assert.throws(() => checkRelease(files, '1.2.0'), /missing file mcp\/server-main\.mjs/);
   assert.equal(checkRelease(releaseFiles('1.2.0'), '1.2.0').version, '1.2.0');
+});
+
+test('the update switch and buttons in the overview follow what the broker reports', () => {
+  const now = 1_000 * 3_600_000;
+  const u = (o: Partial<UpdateV>): UpdateV => ({ version: '0.4.0', mode: 'off', status: 'idle', lastCheck: now, pending: null, previous: null, message: null, controls: true, ...o });
+  const both = (o: Partial<UpdateV>) => [updateSummary(u(o), () => 'just now', now).text, updateControls(u(o), now)?.install ?? null];
+  assert.equal(updateControls(u({ controls: undefined }), now), null, 'an older broker');
+  assert.equal(updateControls(u({ mode: 'dev' }), now), null);
+  assert.deepEqual(updateControls(u({ mode: 'auto', status: 'downloading' }), now), { auto: true, busy: true, install: null });
+  assert.deepEqual(both({}), ['no newer version found, checked just now', null]);
+  assert.deepEqual(both({ lastCheck: null }), ['not checked yet', null]);
+  assert.deepEqual(both({ available: '0.4.1', availableFrom: now - 1 }), ['0.4.1 is available', '0.4.1']);
+  const [cooling, none] = both({ available: '0.4.1', availableFrom: now + 90 * 60_000 });
+  assert.match(cooling!, /^0\.4\.1 is available; .* in about 2 h$/);
+  assert.equal(none, null);
+  assert.deepEqual(both({ status: 'waiting', pending: '0.4.1' }), ['0.4.1 is downloaded, not installed', '0.4.1']);
+  assert.deepEqual(both({ status: 'waiting', pending: '0.4.1', approved: true }), ['0.4.1 is ready; it installs once no agent holds a Space', null]);
+  assert.deepEqual(both({ message: 'Last check failed: HTTP 500', available: '0.4.1', availableFrom: 0 }), ['Last check failed: HTTP 500 (checked just now)', '0.4.1']);
+  assert.equal(updateControls(u({ mode: 'auto', status: 'waiting', pending: '0.4.1' }), now)?.install, null);
 });

@@ -341,6 +341,15 @@ body.entering .list, body.entering .bar { opacity: .25; transition: opacity 200m
 .panel .tab { padding: 8px 10px; border-radius: 8px; background: var(--tab-bg); margin-bottom: 6px; font-family: var(--mono); font-size: 11px; color: var(--soft); word-break: break-all; white-space: pre-line; }
 .panel select { width: 100%; height: 30px; border-radius: 8px; background: var(--select-bg); color: var(--text); border: 0; padding: 0 8px; }
 .panel .note { color: var(--faint); margin-top: 6px; }
+#updates[hidden] { display: none; }
+#updates label { display: flex; align-items: center; gap: 8px; }
+#updates input { width: 15px; height: 15px; margin: 0; accent-color: var(--text); }
+#updatesText { margin: 8px 0; color: var(--soft); line-height: 18px; }
+#updates .buttons { display: flex; gap: 8px; }
+#updates .buttons button { height: 30px; padding: 0 12px; font-size: 12.5px; font-weight: 500; border-radius: 8px; background: var(--select-bg); color: var(--text); }
+#updates .buttons button:hover:enabled { background: var(--hover-tint); }
+#updates .buttons button:disabled { opacity: .5; }
+#updates .buttons button[hidden] { display: none; }
 
 .toast { position: fixed; left: 50%; top: 74px; translate: -50% -8px; opacity: 0; z-index: 7; padding: 9px 14px; border-radius: 10px; font-size: 13px; background: var(--toast-bg); color: var(--text);
   box-shadow: 0 0 0 1px var(--ring), 0 10px 24px var(--shadow); transition: opacity 160ms ease-out, translate 160ms ease-out; pointer-events: none; }

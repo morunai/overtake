@@ -127,7 +127,8 @@ npm run install:host
 
 `install:host` installs this checkout as a release under `~/.overtake`, registers the local
 broker with Chrome and writes `.mcp.json`. From then on Overtake updates itself from verified
-GitHub releases ([docs/auto-update.md](docs/auto-update.md)); `npm run install:host -- --dev`
+GitHub releases, or, with updates turned off in the Spaces overview's details, only when you
+say so ([docs/auto-update.md](docs/auto-update.md)); `npm run install:host -- --dev`
 keeps everything in this folder instead, for work on Overtake itself.
 
 1. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and select

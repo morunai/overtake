@@ -23,7 +23,7 @@ import { FocusGuard, gnomeWayland, guardEnabledInSettings } from './focus-guard.
 import { identifyBrowser } from './browser.ts';
 import { PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, ErrorCode, OPERATIONS, protocolSupported } from '../shared/protocol.ts';
 import type { BrokerToExtension, ExtensionToBroker, ClientMessage, ResponseMessage, EventMessage, Operation, WelcomeMessage, WireError } from '../shared/protocol.ts';
-import { OVERTAKE_VERSION } from '../shared/version.ts';
+import { OVERTAKE_VERSION, parseVersion } from '../shared/version.ts';
 import { Updater, runWatchdog, spawnWatchdog, WATCHDOG_READY, loadState, markStarted } from './updater.ts';
 import { runsFromRelease, currentVersion, layout, restoreExtensionFolder, withUpdateLock } from './layout.ts';
 import { PrepareRequests } from './prepare.ts';
@@ -279,6 +279,15 @@ function onExtensionMessage(msg: ExtensionToBroker) {
     case 'prepared':
       prepares.answer(msg.id, msg.ok === true, typeof msg.reason === 'string' ? msg.reason.slice(0, 200) : undefined);
       return;
+    case 'updates': {
+      const { id, request } = msg;
+      if (typeof id !== 'number') return;
+      void updateRequest(request).then(
+        () => sendToExtension({ t: 'updatesDone', id, ok: true }),
+        (e) => sendToExtension({ t: 'updatesDone', id, ok: false, message: String((e as Error)?.message ?? e).slice(0, 300) }),
+      );
+      return;
+    }
     case 'reloadDeclined':
       log('update: the extension declined the reload:', String(msg.reason).slice(0, 200));
       void updater.onReloadDeclined(String(msg.reason).slice(0, 200)).catch((e) => log('update:', String(e)));
@@ -288,7 +297,15 @@ function onExtensionMessage(msg: ExtensionToBroker) {
   }
 }
 
-/** No command in flight and, by the extension's own account, no Space held by an agent. */
+/** A request from the overview page, checked: it came as JSON. */
+async function updateRequest(r: unknown) {
+  const q = r as { action?: unknown; on?: unknown; version?: unknown } | null;
+  if (q?.action === 'auto' && typeof q.on === 'boolean') await updater.request({ action: 'auto', on: q.on });
+  else if (q?.action === 'check') await updater.request({ action: 'check' });
+  else if (q?.action === 'install' && parseVersion(q.version)) await updater.request({ action: 'install', version: q.version as string });
+  else throw new Error('Unknown update request');
+}
+
 /** Asks the extension to get ready for a reload (see 'prepare' in shared/protocol.ts). */
 const prepares = new PrepareRequests({ send: (msg) => sendToExtension(msg), busy: () => (pending.size ? 'a command is in flight' : null) });
 function extensionPrepare(): Promise<{ ok: boolean; reason?: string }> {
@@ -417,6 +434,7 @@ const updater: Updater = new Updater({
       switching = false;
     }, 20_000).unref();
   },
+  active: () => server !== null,
   onState: (state) => {
     if (extensionReady) sendToExtension({ t: 'update', state });
   },
