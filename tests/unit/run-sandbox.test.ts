@@ -477,3 +477,18 @@ test('a missing or wrong-typed target fails with a plain message before reaching
   assert.equal(ok.ok, true, JSON.stringify(ok.error));
   assert.equal(reached, 6);
 });
+
+test('note() passes its text and target on, waits as long as it is told, and needs a report', async () => {
+  const waits: number[] = [], notes: unknown[] = [];
+  const engine = fakeEngine({ wait: async (_t: number, c: { delayMs: number }) => { waits.push(c.delayMs); return {}; } });
+  const run = (code: string, onNote?: any) => runScript(engine, fakeClient, { tabId: 1, code, filename: 'a.js', timeoutMs: 20000, maxSteps: 50, onNote });
+  const onNote = async (text: string, o: object) => { notes.push([text, o]); return { holdMs: 2500 }; };
+  const r = await run(`await note('Look here', { target: '#a' }); await note('Plain', { holdMs: 0 }); await note('Short', { holdMs: 300 });`, onNote);
+  assert.equal(r.ok, true, JSON.stringify(r.error));
+  assert.deepEqual(notes, [['Look here', { target: '#a' }], ['Plain', { target: undefined }], ['Short', { target: undefined }]]);
+  assert.deepEqual(waits, [2500, 300]);
+  assert.match((await run(`await note('x')`)).error!.message, /needs a report/);
+  assert.match((await run(`await note('')`, onNote)).error!.message, /needs its text/);
+  assert.match((await run(`await note('x', { target: '' })`, onNote)).error!.message, /target/);
+  assert.equal(notes.length, 3, 'a refused note is not added');
+});

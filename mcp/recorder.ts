@@ -28,8 +28,10 @@ import { OvertakeError, ErrorCode, type ControlState } from '../shared/protocol.
 import { agentIdentity } from '../extension/src/ui/identity.ts';
 
 const MARK_MS = 4000; // a note's box on the page, at most
+const MIN_READ_MS = 1000; // a step or box shown for less cannot be read
 const KEEP_MOVED_MS = 3000; // long enough for the frame with the overlay back
 const SHOWN_MS = 3000; // for the browser to show the page without the effects, at most
+const AFTER_HIDDEN_MS = 200; // for a newer frame to come first
 const REDUCE_RETRY_MS = 2000;
 const MISFIT_MS = 3000;
 const MAX_FPS = 10;
@@ -66,6 +68,8 @@ export interface Timeline {
   viewport: { w: number; h: number };
   /** Image pixels per CSS pixel in the frames (absent in older recordings: 1). */
   scale?: number;
+  /** Later frames have 1 image pixel per CSS pixel: the recording got too large. */
+  reduced?: boolean;
   frames: TimelineFrame[];
   actions: TimelineAction[];
   steps: TimelineStep[];
@@ -200,6 +204,18 @@ export function markTimes(marks: (Omit<TimelineMark, 'tEnd'> & { framed?: boolea
     const ends = [stepEnd, ...moved, ...(framed ? frameNavs : []), ...elsewhere, ...marks.map((o) => o.t)].filter((t) => t > m.t);
     return { ...m, tEnd: Math.min(m.t + MARK_MS, ...ends) };
   });
+}
+
+/** What a person watching may miss, for the agent to fix before it shows them the recording. */
+export function viewerHints(tl: Pick<Timeline, 'durationMs' | 'steps' | 'reduced'>): string[] {
+  const hints: string[] = [];
+  const name = (xs: string[]) => xs.slice(0, 3).map((x) => `"${x.length > 60 ? `${x.slice(0, 57)}...` : x}"`).join(', ') + (xs.length > 3 ? ` and ${xs.length - 3} more` : '');
+  const short = tl.steps.filter((s) => (s.tEnd ?? tl.durationMs) - s.t < MIN_READ_MS).map((s) => s.title);
+  if (short.length) hints.push(`Shown for under a second, too short to read: ${short.length === 1 ? 'step' : 'steps'} ${name(short)}. Wait after the step, or join it with another.`);
+  const marks = tl.steps.flatMap((s) => s.marks ?? []).filter((m) => m.tEnd - m.t < MIN_READ_MS).map((m) => m.note);
+  if (marks.length) hints.push(`The box was gone within a second: ${marks.length === 1 ? 'note' : 'notes'} ${name(marks)}. It ends when the step ends, the page moves or you act elsewhere: wait 2 to 3 s after the note.`);
+  if (tl.reduced) hints.push('The recording got too large, so its later frames have a lower resolution. Record less at once for sharp text throughout.');
+  return hints;
 }
 
 /** Output time for a recording with long idle gaps shortened: between two moments where
@@ -431,8 +447,10 @@ export class Recorder {
   }
 
   #result(tl: Timeline) {
+    const hints = viewerHints(tl);
     return {
-      recording: tl.id, dir: join(this.root, tl.id), seconds: Math.round(tl.durationMs / 1000), frames: tl.frames.length, actions: tl.actions.length, steps: tl.steps.length, stoppedBy: tl.stoppedBy,
+      recording: tl.id, dir: join(this.root, tl.id), seconds: Math.round(tl.durationMs / 1000), frames: tl.frames.length, actions: tl.actions.length, steps: tl.steps.length, highlights: tl.steps.reduce((n, s) => n + (s.marks?.length ?? 0), 0), width: Math.round(tl.viewport.w * (tl.scale ?? 1)), stoppedBy: tl.stoppedBy,
+      ...(hints.length ? { hints } : {}),
       next: 'browser_record export (format html: a player page, no extra software; mp4 or gif need ffmpeg).',
     };
   }
@@ -451,7 +469,10 @@ export class Recorder {
     }
     r.view = view;
     r.skipped = hidden && at >= r.keepUntil ? f : null;
-    if (r.skipped) return;
+    if (r.skipped) {
+      this.#afterHidden(r, r.skipped, at);
+      return;
+    }
     const frame = { ...f, receivedAt: at };
     const gap = 1000 / (at < r.motionUntil ? MOTION_FPS : MAX_FPS);
     if (at - r.lastWritten >= gap && !r.pending) {
@@ -469,6 +490,17 @@ export class Recorder {
         if (p) this.#write(r, p);
       }, Math.max(0, r.lastWritten + gap - Date.now()));
     }
+  }
+
+  /** The last frame skipped around a screenshot has the overlay back, and any change of the page
+   *  meanwhile: a page that then stays still sends no other. */
+  #afterHidden(r: Rec, f: ScreencastFrame, at: number) {
+    setTimeout(() => {
+      if (r.skipped !== f || r.stopping || this.#active.get(r.tabId) !== r) return;
+      if (this.#engine.overlayHiddenAt(r.tabId, Date.now())) return this.#afterHidden(r, f, at);
+      r.skipped = null;
+      this.#write(r, { ...f, receivedAt: at });
+    }, AFTER_HIDDEN_MS).unref();
   }
 
   /** A frame of the page as it is, when the screencast has sent none yet. */
@@ -537,6 +569,7 @@ export class Recorder {
         r.pending = null;
         this.#write(r, p);
       }
+      if (r.skipped && !last && !this.#engine.overlayHiddenAt(tabId, Date.now(), 0)) this.#write(r, r.skipped);
       if (last) this.#write(r, last);
       await r.writing;
       const endedAt = Date.now();
@@ -550,7 +583,7 @@ export class Recorder {
         }));
       const tl: Timeline = {
         version: 1, id: r.id, live: r.live, startedAt: r.startedAt, durationMs: endedAt - r.startedAt, stoppedBy: by, url: r.url, title: rep?.title ?? r.title,
-        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, scale: r.scale, frames: withoutMisfits(r.frames) as TimelineFrame[], actions: r.actions, steps, ...(rep?.report && steps.length ? { report: rep.report } : {}),
+        agent: agentIdentity(this.#agent()).label, viewport: r.viewport, scale: r.scale, ...(r.reduced ? { reduced: true } : {}), frames: withoutMisfits(r.frames) as TimelineFrame[], actions: r.actions, steps, ...(rep?.report && steps.length ? { report: rep.report } : {}),
       };
       await writeFile(join(r.dir, 'timeline.json'), JSON.stringify(tl, null, 1), { mode: 0o600 });
       this.#active.delete(tabId);
@@ -583,8 +616,10 @@ export class Recorder {
   }
 
   /** Write recording.html (a player), or recording.mp4 / recording.gif with ffmpeg. */
-  async export(id: string, o: { format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number; sidebar?: boolean; credits?: boolean } = {}) {
+  async export(id: string, o: { format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number; sidebar?: boolean; requests?: boolean; credits?: boolean } = {}) {
     const tl = await this.#load(id);
+    // Left out of the data, not only of the picture.
+    if (o.requests === false) for (const s of tl.steps) s.requests = [];
     if (!tl.frames.length) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Recording ${id} has no frames (the page never painted while recording).`);
     const dir = join(this.root, id);
     const format = o.format ?? 'html';
@@ -598,7 +633,7 @@ export class Recorder {
     const scale = Math.max(1, Math.min(tl.scale ?? 1, MAX_VIDEO_WIDTH / picture.w));
     // Without the column the page is left alone: no boxes, and no time for them.
     const steps = layout.col ? tl.steps : tl.steps.map(({ marks: _m, ...s }) => s);
-    const base = { ...tl, steps, scale, canvas, layout, list, credits: o.credits ?? true, moments: moments({ ...tl, steps }), trim };
+    const base = { ...tl, steps, scale, canvas, layout, list, credits: o.credits ?? true, ...(o.requests === false ? { noRequests: true } : {}), moments: moments({ ...tl, steps }), trim };
     if (format === 'html') {
       const sizes = await Promise.all(tl.frames.map((f) => stat(join(dir, f.file)).then((s) => s.size, () => 0)));
       const total = sizes.reduce((a, b) => a + b, 0);

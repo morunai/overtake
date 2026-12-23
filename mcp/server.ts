@@ -195,6 +195,8 @@ const actChains = new Map<number, Promise<unknown>>();
 
 /** How long after an action a modal may still open (a timer, an animation frame) and count. */
 const MODAL_SETTLE_MS = 100;
+/** How long a script stays on a note while the tab is recorded: its box ends with the next action. */
+const NOTE_HOLD_MS = 2500;
 
 /** Run an input action: watch for waitForText and note the open modals from before it starts,
  *  then add what it caused to the receipt (the text appearing, the requests the page made, a
@@ -403,7 +405,7 @@ server.registerTool('browser_run', {
     'The script is the body of an async function. Its calls use the same real input, checks and targets as the tools (a target must be a non-empty string; only type() and scroll() take null for none):',
     'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
     'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
-    'assert(condition, message), log(...values), args, step(title, {how, expect}) for a browser_report on this tab.',
+    'assert(condition, message), log(...values), args, step(title, {how, expect}) and note(text, {target, holdMs}) for a browser_report on this tab (a note with a target is a box around it in the report and the recording; while recording the script then waits holdMs, default 2500, so it can be read).',
     'Errors are thrown (e.code, e.message). An uncaught one fails the run with the step, the line and a snapshot. USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the script at once and cannot be caught.',
   ].join(' '),
   inputSchema: {
@@ -422,6 +424,10 @@ server.registerTool('browser_run', {
   const r = await runScript(engine, client, {
     tabId: a.tabId, code, filename: a.file || scriptName(), args: a.args, timeoutMs: a.timeoutMs, maxSteps: a.maxSteps,
     onStep: (title, o) => reports.step(a.tabId, { title, how: o.how, expect: o.expect }),
+    onNote: async (text, o) => {
+      await reports.note(a.tabId, { note: text, target: o.target });
+      return { holdMs: recorder.active(a.tabId) ? NOTE_HOLD_MS : 0 };
+    },
   });
   if (r.hardStop) {
     const where = [r.error?.step && `step ${r.error.step}`, r.error?.line && `line ${r.error.line}`].filter(Boolean).join(', ');
@@ -521,7 +527,7 @@ server.registerTool('browser_report', {
 server.registerTool('browser_record', {
   description: [
     'Record the page while you work, for a person to watch: the page, your clicks and typing, and beside it the steps and requests of a browser_report on the same tab (start one, or the column only lists your actions). Never add captions or banners to the page itself. Nothing is recorded while the user has control; stop, a release or another owner ends the recording.',
-    'start, stop (returns the recording id), status, export: html (default, a player page; if the result says it is not selfContained, share the whole folder), mp4 or gif (need ffmpeg: never install it without asking the user).',
+    'start, stop (returns the recording id, and what a viewer may miss: read hints before you export), status, export: html (default, a player page; if the result says it is not selfContained, share the whole folder), mp4 or gif (need ffmpeg: never install it without asking the user).',
     'Kept 7 days. Page content is not masked: record test accounts.',
   ].join(' '),
   inputSchema: {
@@ -535,12 +541,13 @@ server.registerTool('browser_record', {
     skipIdle: z.boolean().optional().describe('export: shorten waits longer than maxIdleMs (default true).'),
     maxIdleMs: z.number().int().min(300).max(10000).optional(),
     sidebar: z.boolean().optional().describe('export: the steps column and the boxes of notes (default true); false only when the user wants the page alone.'),
+    requests: z.boolean().optional().describe('export: the requests under the steps (default true); false for a product demo.'),
     credits: z.boolean().optional().describe('export html: the line that says what was captured and what you wrote (default true); false only when the user asks.'),
   },
-}, wrap(async (a: { tabId?: number; action: 'start' | 'stop' | 'status' | 'export'; live?: boolean; maxMinutes?: number; smoothScroll?: boolean; recording?: string; format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number; sidebar?: boolean; credits?: boolean }) => {
+}, wrap(async (a: { tabId?: number; action: 'start' | 'stop' | 'status' | 'export'; live?: boolean; maxMinutes?: number; smoothScroll?: boolean; recording?: string; format?: 'html' | 'mp4' | 'gif'; skipIdle?: boolean; maxIdleMs?: number; sidebar?: boolean; requests?: boolean; credits?: boolean }) => {
   if (a.action === 'export') {
     if (!a.recording) throw new OvertakeError('BAD_REQUEST', 'export needs recording (the id from stop).');
-    return recorder.export(a.recording, { format: a.format, skipIdle: a.skipIdle, maxIdleMs: a.maxIdleMs, sidebar: a.sidebar, credits: a.credits });
+    return recorder.export(a.recording, { format: a.format, skipIdle: a.skipIdle, maxIdleMs: a.maxIdleMs, sidebar: a.sidebar, requests: a.requests, credits: a.credits });
   }
   if (a.tabId === undefined) throw new OvertakeError('BAD_REQUEST', `${a.action} needs tabId.`);
   switch (a.action) {

@@ -69,6 +69,9 @@ export interface RunOptions {
   maxSteps: number;
   /** step(title, {how, expect}) in the script: marks a step of the tab's repro report. */
   onStep?: (title: string, o: { how?: string; expect?: string }) => Promise<unknown>;
+  /** note(text, {target}): a line in the current step, or a box around an element. Answers how long
+   *  the script waits after it, so that a person watching the recording can read it. */
+  onNote?: (text: string, o: { target?: string }) => Promise<{ holdMs: number }>;
 }
 
 export interface Step {
@@ -235,6 +238,14 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       if (!o.onStep) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'step() needs a report: call browser_report with action "start" on this tab first.');
       const r = await o.onStep(String(title), { how: typeof opts?.how === 'string' ? opts.how : undefined, expect: typeof opts?.expect === 'string' ? opts.expect : undefined });
       return (r as { step?: number }).step;
+    },
+    note: async (text: string, opts: Opts) => {
+      if (!o.onNote) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'note() needs a report: call browser_report with action "start" on this tab first.');
+      if (typeof text !== 'string' || !text.trim()) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'note needs its text.');
+      const target = opts?.target === undefined ? undefined : need('note', opts.target) as string;
+      const hold = opts?.holdMs === undefined ? undefined : Math.min(Math.max(Number(opts.holdMs) || 0, 0), 10_000);
+      const { holdMs } = await o.onNote(text, { target });
+      if (hold ?? holdMs) await engine.wait(tabId, { delayMs: hold ?? holdMs });
     },
     evaluate: async (expression: string) => {
       const r = await engine.evaluate(tabId, String(expression));

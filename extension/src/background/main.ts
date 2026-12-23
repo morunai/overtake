@@ -368,6 +368,9 @@ function summary(s: Space, human = false): SpaceSummary {
 
 const tabInfo = new Map<number, { url?: string; title?: string; active?: boolean; index?: number }>();
 
+/** Where the agent's pointer was last in each tab, in the page's viewport. */
+const pointers = new Map<number, { x: number; y: number }>();
+
 function overlayStateFor(s: Space | undefined, tabId?: number): OverlayState {
   if (!s || tabId === undefined) {
     return { shield: false, control: 'NONE', spaceId: null, spaceName: '', ownerName: null, ownerConnected: false, statusText: '', actionRequired: null, userReason: null, inSpace: false, error: null, suppressForeignFrames: false, recording: null };
@@ -387,6 +390,7 @@ function overlayStateFor(s: Space | undefined, tabId?: number): OverlayState {
     error: s.error,
     suppressForeignFrames: s.ctl.owner !== null,
     recording: recordings.get(tabId)?.mode ?? null,
+    ...(recordings.get(tabId)?.mode === 'live' && pointers.has(tabId) ? { cursor: pointers.get(tabId) } : {}),
   };
 }
 
@@ -1220,6 +1224,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         if (typeof p.x === 'number' && typeof p.y === 'number' && !step.sessionId) {
           sendTop(tabId, { type: 'overtake:cursor', x: p.x, y: p.y, kind: p.type, label });
           last = { x: p.x, y: p.y };
+          pointers.set(tabId, last);
         }
       }
       if (step.method === 'Input.dispatchDragEvent') {
@@ -1227,6 +1232,7 @@ async function runInputBurst(s: Space, agentKey: string, tabId: number, steps: I
         if (typeof p.x === 'number' && typeof p.y === 'number' && !step.sessionId) {
           sendTop(tabId, { type: 'overtake:cursor', x: p.x, y: p.y, kind: 'mouseMoved', label });
           last = { x: p.x, y: p.y };
+          pointers.set(tabId, last);
         }
       }
       const isDrop = step.method === 'Input.dispatchDragEvent' && step.params.type === 'drop';
@@ -1764,6 +1770,7 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
   const fresh = freshTabs.delete(tabId);
   tabInfo.delete(tabId);
   panelHub.forget(tabId);
+  pointers.delete(tabId);
   if (recordings.delete(tabId)) updateBadge();
   const s = spaceOfTab(tabId);
   if (!s) return;
