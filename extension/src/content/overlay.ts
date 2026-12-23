@@ -1236,6 +1236,10 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   }
 
   hello();
+  // A page back from Chrome's back/forward cache still has the state it left with, and one
+  // rendered ahead has the state of that time.
+  window.addEventListener('pageshow', (e) => { if (alive && e.persisted) hello(); });
+  document.addEventListener('prerenderingchange', () => { if (alive) hello(); });
   // Heartbeat: keeps state honest after service-worker restarts and guarantees
   // the shield cannot outlive the extension.
   setInterval(() => {
