@@ -105,7 +105,7 @@ test('a tab of the person next to the agent\'s works as anywhere, until the agen
   await h.humanAction(ext, 'takeover', s.spaceId);
   await h.humanAction(ext, 'giveback', s.spaceId);
   assert.equal(await presses(), 2, 'nor after a take-over and back');
-  await assert.rejects(A.call('browser_evaluate', { tabId: id, expression: '1' }), 'the agent has no access');
+  await assert.rejects(A.call('browser_evaluate', { tabId: id, expression: '1' }), /TAB_NOT_MANAGED|not managed/i);
 
   await A.call('browser_tabs', { action: 'adopt', tabId: id });
   await until('the controls show', async () => (await dock()) !== null);
@@ -117,4 +117,20 @@ test('a tab of the person next to the agent\'s works as anywhere, until the agen
   await until('the tab of the agent goes', async () => (await urlOf(s.tabId)) === undefined);
   assert.equal(await urlOf(other), `${SITE}/index.html?kept`);
   assert.equal(await urlOf(id), `${SITE}/index.html?beside`, 'adopting does not make it the agent\'s to close');
+});
+
+test('a Space the person hands to an agent has the shield and the controls at once', async () => {
+  const { result } = await h.humanAction(ext, 'create', undefined, { name: 'Given', url: `${SITE}/index.html?given` });
+  const id = result.tabs[0].tabId;
+  await until('it loads', async () => (await urlOf(id)) === `${SITE}/index.html?given`);
+  await sleep(700);
+  const page = await h.humanSession('index.html?given');
+  await h.eval(page, `document.body.insertAdjacentHTML('beforeend', '<button style="position:fixed;left:200px;top:200px;width:200px;height:200px" onclick="window.clicks = (window.clicks || 0) + 1">mine</button>')`);
+  const key = (await A.call('spaces_list')).you;
+  assert.equal((await h.humanAction(ext, 'assign', result.id ?? result.spaceId, { agentKey: key })).ok, true);
+  await sleep(700);
+  await h.humanClick(page, 300, 300);
+  await sleep(300);
+  assert.equal(await h.eval(page, 'window.clicks || 0'), 0, 'shielded');
+  assert.ok(await h.overlayElement(page, (n) => n.localName === 'button'), 'with the controls');
 });

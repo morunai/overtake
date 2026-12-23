@@ -2320,6 +2320,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       s.error = null;
       if (s.createdBy === 'user') for (const t of s.tabs.values()) if (t.openedBy === 'agent') t.managed = true;
+      pushOverlay(s);
       persist();
       return summary(s);
     }
@@ -2403,7 +2404,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         // Chrome can report the tab before this call returns its id.
         agentOpening.set(s.id, (agentOpening.get(s.id) ?? 0) + 1);
         const tab = await chrome.tabs.create({ windowId: s.windowId, url: typeof args.url === 'string' ? args.url : 'about:blank', active: args.active !== false })
-          .finally(() => agentOpening.set(s.id, agentOpening.get(s.id)! - 1));
+          .finally(() => { if (agentOpening.has(s.id)) agentOpening.set(s.id, agentOpening.get(s.id)! - 1); });
         pendingAgentTabs.add(tab.id!);
         setTimeout(() => pendingAgentTabs.delete(tab.id!), 5000);
         addTab(s, { tabId: tab.id!, openedBy: 'agent', managed: true });
@@ -2706,6 +2707,7 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
       const r = applyControl(s, { type: 'HUMAN_ASSIGN', agent: agentKey });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       for (const t of s.tabs.values()) t.managed = true; // the human handed the whole space over
+      pushOverlay(s); // with the shield and the dock now also on tabs that were the person's
       persist();
       pushUi();
       return summary(s);
