@@ -88,6 +88,10 @@ test('a binding stays out of the worlds of extensions, seen or not', () => {
   for (const name of ['mine', 'setTimeout', '__overtakeOverlay']) for (const none of [{}, { executionContextName: '' }, { executionContextName: null }]) assert.deepEqual(add({ name, ...none })(), { name, executionContextName: '' }, 'only the page\'s own world');
   for (const name of ['__overtakeOverlay', '__overtake\nx', 'chrome', 'browser']) assert.throws(add({ name, executionContextName: 'not seen yet' }), /not allowed here/, name);
   add({ name: 'mine', executionContextName: 'agent world' })();
+  const on = (reach: 'every' | 'worker', name: string) => w.check(1, undefined, 'Runtime.addBinding', { name }, reach);
+  assert.deepEqual(on('every', 'mine'), { name: 'mine' }, 'a Chrome that refuses the empty name does not get it');
+  assert.throws(() => on('every', '__overtakeOverlay'), /not allowed here/);
+  assert.deepEqual(on('worker', 'chrome'), { name: 'chrome' });
   add({ name: 'chrome', executionContextId: 4 })();
   assert.throws(add({ name: 'mine', executionContextName: 'Own name' }), /script world/, 'also before it runs in the tab');
   w.onEvent(1, undefined, 'Runtime.executionContextsCleared', {});

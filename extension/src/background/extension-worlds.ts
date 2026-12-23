@@ -35,8 +35,12 @@ const IN_EXTENSION = 'it would act in the script world of a browser extension, w
 /** A regular expression for exactly this text. */
 const literal = (s: string) => s.replace(/[^\w/:]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
-/** Whether Runtime.addBinding is for the worlds of a name, also ones that come later. */
-export const forWorldName = (params: Params) => params.executionContextId === undefined && !!params.executionContextName;
+/** Where a session's Runtime.addBinding without a context can go: 'page' in the page's own world alone,
+ *  'every' in every world (a Chrome that cannot do the first), 'worker' where no extension has one. */
+export type BindingReach = 'page' | 'every' | 'worker';
+
+/** Whether a binding can go over a global in an extension's world, now or in a later page. */
+export const reachesOthers = (params: Params, reach: BindingReach) => reach !== 'worker' && params.executionContextId === undefined && (!!params.executionContextName || reach === 'every');
 
 /** The context a V8 object or call frame ID ("isolate.context.number") belongs to. */
 export function contextOfId(id: unknown): number | null {
@@ -57,7 +61,7 @@ function remoteIds(v: unknown, out: unknown[] = []): unknown[] {
   return out;
 }
 
-/** Names no binding of an agent may have in worlds that are only named: an extension's API, and what the overlay
+/** Names no binding of an agent may have in worlds that can be an extension's: an extension's API, and what the overlay
  *  keeps on its window. */
 export const RESERVED_BINDING = /^(__overtake.*|chrome|browser)$/s;
 
@@ -148,7 +152,7 @@ export class ExtensionWorlds {
 
   /** Refuses an agent's command that would run code in an extension's world, or gives the
    *  parameters to send. Runtime must be on in the session. */
-  check(tabId: number, sessionId: string | undefined, method: string, params: Params): Params {
+  check(tabId: number, sessionId: string | undefined, method: string, params: Params, reach: BindingReach = 'page'): Params {
     const s = this.#state(tabId, sessionId);
     for (const id of remoteIds(params)) {
       const ctx = contextOfId(id);
@@ -161,11 +165,11 @@ export class ExtensionWorlds {
     if (Object.hasOwn(BY_NUMBER, method)) {
       if (params.uniqueContextId !== undefined) this.#pageWorld(method, s.worlds.get(String(params.uniqueContextId)));
       if (params.executionContextName !== undefined && this.#names.has(String(params.executionContextName))) throw refuse(method, IN_EXTENSION);
-      if (method === 'Runtime.addBinding' && params.executionContextId === undefined) {
+      if (method === 'Runtime.addBinding') {
+        if (reachesOthers(params, reach) && RESERVED_BINDING.test(String(params.name))) throw refuse(method, 'browser extensions use that name. Use another one');
         // Without a name Chrome puts it in every world, over a global of that name, and in those of
         // later pages too. With an empty one, in the page's own: extensions' have a name.
-        if (!forWorldName(params)) return { ...params, executionContextName: '' };
-        if (RESERVED_BINDING.test(String(params.name))) throw refuse(method, 'browser extensions use that name. Use another one');
+        if (reach === 'page' && params.executionContextId === undefined && !params.executionContextName) return { ...params, executionContextName: '' };
       }
       const key = BY_NUMBER[method];
       if (params[key] !== undefined) {

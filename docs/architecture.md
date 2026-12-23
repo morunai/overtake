@@ -593,8 +593,9 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   on its own tab's Space. Dock buttons ignore untrusted (script-generated) clicks.
 * Raw CDP commands may not act in the script worlds of browser extensions (this one's overlay, or
   another extension's content script): not by context, object, call frame, script or breakpoint
-  condition (`extension-worlds.ts`). A binding without a context goes into the page's own world only, and
-  one for a world name may not have the name of a global.
+  condition (`extension-worlds.ts`). A binding without a context goes into the page's own world only.
+  One for a world name, or any before Chrome 145, which cannot do that, may not have the name of a
+  global.
   A script of another extension that names itself with a `sourceURL` is known by that name once it
   was seen, so a condition set before that can still reach it. `Runtime.disable` is refused, since the check needs the
   context events.

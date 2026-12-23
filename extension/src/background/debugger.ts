@@ -2,7 +2,7 @@
 // sessions for out-of-process iframes, and event fan-out.
 
 import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
-import { ExtensionWorlds, forWorldName } from './extension-worlds.ts';
+import { ExtensionWorlds, reachesOthers, type BindingReach } from './extension-worlds.ts';
 import { isOffLimits, isOwnPageUrl } from './off-limits.ts';
 
 export type CdpEventListener = (tabId: number, sessionId: string | undefined, method: string, params: unknown) => void;
@@ -400,11 +400,18 @@ export class DebuggerManager {
    *  checks control after it: it can wait for the page, and sendForAgent does not ask again. */
   async knowWorlds(tabId: number, method: string, params: Record<string, unknown>, sessionId?: string): Promise<void> {
     await this.#contextsKnown(tabId, method, params, sessionId);
-    // A binding for a world name also goes into worlds that come later, over a global there, and an
-    // extension that was not seen yet can have that world name.
-    if (method === 'Runtime.addBinding' && forWorldName(params) && (await this.#isGlobal(tabId, String(params.name), sessionId))) {
-      throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed here: "${String(params.name).slice(0, 80)}" is already a global, and a browser extension can have a world of that name. Use another name for the binding.`);
+    // Such a binding also goes into worlds that come later, over a global there, and a world name can
+    // be that of an extension that was not seen yet.
+    if (method === 'Runtime.addBinding' && reachesOthers(params, this.#bindingReach(tabId, sessionId)) && (await this.#isGlobal(tabId, String(params.name), sessionId))) {
+      throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed here: "${String(params.name).slice(0, 80)}" is already a global, and the binding could replace it in a browser extension's world. Use another name.`);
     }
+  }
+
+  #bindingReach(tabId: number, sessionId?: string): BindingReach {
+    const type = sessionId && this.#childSessions.get(tabId)?.get(sessionId)?.type;
+    if (type && /worker|worklet/.test(type)) return 'worker';
+    // Older versions refuse an empty world name (V8 before 14.4).
+    return Number(/Chrome\/(\d+)/.exec(navigator.userAgent)?.[1]) >= 145 ? 'page' : 'every';
   }
 
   /** Whether every window has a global of that name. Asked in a new world: the page or the agent can
@@ -427,7 +434,7 @@ export class DebuggerManager {
    *  overlay, or another's content script). Every raw command goes through here. */
   async sendForAgent<T = unknown>(tabId: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
     await this.#contextsKnown(tabId, method, params, sessionId);
-    const checked = ExtensionWorlds.concerns(method, params) ? this.#worlds.check(tabId, sessionId, method, params) : params;
+    const checked = ExtensionWorlds.concerns(method, params) ? this.#worlds.check(tabId, sessionId, method, params, this.#bindingReach(tabId, sessionId)) : params;
     return this.send<T>(tabId, method, checked, sessionId).catch((e) => {
       // The agent named the context by number; answer as Chrome does for one that is gone.
       if (checked !== params && /uniqueContextId not found/i.test(e instanceof Error ? e.message : '')) throw new OvertakeError(ErrorCode.CDP_ERROR, `${method}: Cannot find context with specified id`);
