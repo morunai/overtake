@@ -69,6 +69,10 @@ test('breakpoints and script changes stay out of extension scripts', () => {
     for (const url of ['', OWN, 'webpack://ext/a.js?x=(1)',  'chrome-extension://bbbb/fill.js', 'Chrome-Extension://cccc/app.js']) assert.ok(!re(r).test(url), `${r} ${url}`);
   }
   assert.ok(re('.*').test('webpack://ext/a.js?x=(1)2') && re('.*').test('webpack://page/b.js'), 'only that very name');
+  const long = `webpack://${'x'.repeat(300)}`;
+  parsed('14', `${long}1`, 3);
+  no(bp, { lineNumber: 0, condition: '1', url: `${long}1` });
+  assert.ok(!re('1$').test(`${long}1`) && !re('.*').test(`${long}1`), 'a long name is known by its start');
   assert.ok(!re('^app').test('https://a.test/app.js'));
   assert.throws(() => re('a)(?:b'), /not a valid/);
   w.check(1, undefined, 'Debugger.setBreakpoint', { location: { scriptId: '10' }, condition: '1' });
@@ -78,12 +82,13 @@ test('breakpoints and script changes stay out of extension scripts', () => {
   w.check(1, undefined, 'Debugger.setReturnValue', { newValue: { value: true } });
 });
 
-test('a binding for every world may not have a name extensions use, nor one for an extension\'s world', () => {
+test('a binding stays out of the worlds of extensions, seen or not', () => {
   const { w } = setup();
   const add = (params: Record<string, unknown>) => () => w.check(1, undefined, 'Runtime.addBinding', params);
-  for (const name of ['__overtakeOverlay', '__overtake\nx', 'chrome', 'browser']) assert.throws(add({ name }), /not allowed here/, name);
-  add({ name: 'mine' })();
-  add({ name: 'chrome', executionContextName: 'agent world' })();
+  for (const name of ['mine', 'setTimeout', '__overtakeOverlay']) for (const none of [{}, { executionContextName: '' }, { executionContextName: null }]) assert.deepEqual(add({ name, ...none })(), { name, executionContextName: '' }, 'only the page\'s own world');
+  for (const name of ['__overtakeOverlay', '__overtake\nx', 'chrome', 'browser']) assert.throws(add({ name, executionContextName: 'not seen yet' }), /not allowed here/, name);
+  add({ name: 'mine', executionContextName: 'agent world' })();
+  add({ name: 'chrome', executionContextId: 4 })();
   assert.throws(add({ name: 'mine', executionContextName: 'Own name' }), /script world/, 'also before it runs in the tab');
   w.onEvent(1, undefined, 'Runtime.executionContextsCleared', {});
   assert.throws(add({ name: 'mine', executionContextName: 'Passwords' }), /script world/, 'one seen before');

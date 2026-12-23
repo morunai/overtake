@@ -28,7 +28,6 @@ test('no context number reaches the overlay, also after a navigation, and the pa
   await A.call('browser_navigate', { tabId, url: `${SITE}/index.html?again` });
   await sweep();
   await assert.rejects(cdp(tabId, 'Runtime.disable'), /not allowed/);
-  await assert.rejects(cdp(tabId, 'Runtime.addBinding', { name: 'setTimeout' }), /already a global/);
   await cdp(tabId, 'Runtime.addBinding', { name: 'agentBinding' });
   assert.equal((await cdp(tabId, 'Runtime.evaluate', { expression: 'typeof agentBinding' })).result.value, 'function');
   // The agent's own isolated world still works.
@@ -83,15 +82,25 @@ test('the page\'s listeners do not lead to the overlay\'s functions', async () =
   assert.equal(await reach({ ...args, pierce: true }), 0);
 });
 
-test('a binding set on a page without the overlay does not reach the overlay of a later page', async () => {
+test('a binding goes into the page, not into the overlay, there and on a later page', async () => {
   const { tabId } = await A.call('spaces_create', { name: 'bindings', url: 'about:blank' });
-  await cdp(tabId, 'Runtime.evaluate', { expression: 'delete globalThis.setTimeout; delete globalThis.fetch; typeof setTimeout' }).then((r) => assert.equal(r.result.value, 'undefined'));
-  for (const name of ['setTimeout', 'fetch', 'document', 'caches', '__overtakeOverlay', 'chrome']) await assert.rejects(cdp(tabId, 'Runtime.addBinding', { name }), DENIED, name);
-  const own = await h.eval<string>(await h.extensionPage('overview.html'), 'chrome.runtime.getManifest().name');
+  const ext = await h.extensionPage('overview.html');
+  const inOverlay = () => h.eval<string>(ext, `chrome.scripting.executeScript({ target: { tabId: ${tabId} }, func: () => [typeof agentBinding, typeof laterBinding, globalThis.__overtakeOverlay === true].join() }).then((r) => r[0].result)`);
+  const inPage = async () => (await cdp(tabId, 'Runtime.evaluate', { expression: '[typeof agentBinding, typeof laterBinding, typeof __overtakeOverlay].join()' })).result.value;
+  // On a page without the overlay, for the ones to come. Twice is the same as once.
+  for (const name of ['agentBinding', '__overtakeOverlay', 'agentBinding']) await cdp(tabId, 'Runtime.addBinding', { name });
+  await cdp(tabId, 'Runtime.evaluate', { expression: 'delete globalThis.setTimeout; delete globalThis.fetch' });
+  for (const name of ['setTimeout', 'fetch', 'document', 'caches', '__overtakeOverlay', 'chrome']) await assert.rejects(cdp(tabId, 'Runtime.addBinding', { name, executionContextName: 'an extension not seen yet' }), DENIED, name);
+  const own = await h.eval<string>(ext, 'chrome.runtime.getManifest().name');
   await assert.rejects(cdp(tabId, 'Runtime.addBinding', { name: 'any', executionContextName: own }), DENIED);
-  await cdp(tabId, 'Runtime.addBinding', { name: 'agentBinding' });
   await A.call('browser_navigate', { tabId, url: `${SITE}/index.html` });
-  assert.equal((await cdp(tabId, 'Runtime.evaluate', { expression: 'typeof agentBinding + typeof setTimeout' })).result.value, 'functionfunction');
+  // With the overlay there already.
+  await cdp(tabId, 'Runtime.addBinding', { name: 'laterBinding' });
+  for (const url of ['', '?again']) {
+    if (url) await A.call('browser_navigate', { tabId, url: `${SITE}/index.html${url}` });
+    assert.equal(await inPage(), 'function,function,function', url);
+    assert.equal(await inOverlay(), 'undefined,undefined,true', url);
+  }
 });
 
 test('no breakpoint condition runs in an extension script that calls itself something else', async () => {

@@ -30,21 +30,28 @@ async function manager(isGlobal: boolean) {
 
 test('a binding is looked up once, before the control check, in a world made for it', async () => {
   const d = await manager(false);
-  await d.knowWorlds(1, 'Runtime.addBinding', { name: 'mine' });
+  await d.knowWorlds(1, 'Runtime.addBinding', { name: 'mine', executionContextName: 'w' });
   assert.equal(sent.find((c) => c.method === 'Runtime.evaluate')?.params.contextId, 9);
   assert.ok(sent.some((c) => c.method === 'Page.createIsolatedWorld'));
   sent.length = 0;
-  await d.sendForAgent(1, 'Runtime.addBinding', { name: 'mine' });
+  await d.sendForAgent(1, 'Runtime.addBinding', { name: 'mine', executionContextName: 'w' });
   assert.deepEqual(sent.map((c) => c.method), ['Runtime.addBinding']);
 });
 
 test('a global, or an answer that does not say it is none, refuses the binding', async () => {
   const d = await manager(true);
-  await assert.rejects(d.knowWorlds(1, 'Runtime.addBinding', { name: 'document' }), /already a global/);
+  await assert.rejects(d.knowWorlds(1, 'Runtime.addBinding', { name: 'document', executionContextName: 'w' }), /already a global/);
   answer = (method) => { if (method === 'Page.getFrameTree') throw new Error('Not attached to an active page'); return {}; };
-  await assert.rejects(d.knowWorlds(1, 'Runtime.addBinding', { name: 'mine' }), /Not attached/);
+  await assert.rejects(d.knowWorlds(1, 'Runtime.addBinding', { name: 'mine', executionContextName: 'w' }), /Not attached/);
   // Only a worker has no Page commands.
   answer = (method) => { if (method === 'Page.getFrameTree') throw new Error("'Page.getFrameTree' wasn't found"); return {}; };
-  await assert.rejects(d.knowWorlds(1, 'Runtime.addBinding', { name: 'mine' }), /wasn't found/);
-  await d.knowWorlds(1, 'Runtime.addBinding', { name: 'mine' }, 'worker');
+  await assert.rejects(d.knowWorlds(1, 'Runtime.addBinding', { name: 'mine', executionContextName: 'w' }), /wasn't found/);
+  await d.knowWorlds(1, 'Runtime.addBinding', { name: 'mine', executionContextName: 'w' }, 'worker');
+});
+
+test('a binding without a world is sent for the page\'s own, with nothing asked', async () => {
+  const d = await manager(true);
+  await d.knowWorlds(1, 'Runtime.addBinding', { name: 'setTimeout' });
+  await d.sendForAgent(1, 'Runtime.addBinding', { name: 'setTimeout' });
+  assert.deepEqual(sent.filter((c) => c.method !== 'Runtime.enable'), [{ method: 'Runtime.addBinding', params: { name: 'setTimeout', executionContextName: '' } }]);
 });

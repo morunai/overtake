@@ -11,7 +11,9 @@ interface SessionState { worlds: Map<string, World>; scripts: Set<string>; pause
 
 const EXTENSION_URL = /^chrome-extension:/i;
 const MAX_ID = 0x7fffffff;
-const MAX_URLS = 1000;
+const MAX_URLS = 500;
+/** Of a longer URL its start counts, so that a rewritten breakpoint stays small. */
+const MAX_URL_CHARS = 200;
 
 /** Commands that take a context by number, and the parameter it is in. */
 const BY_NUMBER: Record<string, string> = {
@@ -31,10 +33,10 @@ const refuse = (method: string, why: string) => new OvertakeError(ErrorCode.CDP_
 const IN_EXTENSION = 'it would act in the script world of a browser extension, which is not part of the page';
 
 /** A regular expression for exactly this text. */
-const literal = (s: string) => s.replace(/[^A-Za-z0-9]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+const literal = (s: string) => s.replace(/[^\w/:]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
-/** Whether Runtime.addBinding is for every world, also ones that come later. */
-export const inEveryWorld = (params: Params) => params.executionContextId === undefined && !params.executionContextName;
+/** Whether Runtime.addBinding is for the worlds of a name, also ones that come later. */
+export const forWorldName = (params: Params) => params.executionContextId === undefined && !!params.executionContextName;
 
 /** The context a V8 object or call frame ID ("isolate.context.number") belongs to. */
 export function contextOfId(id: unknown): number | null {
@@ -55,13 +57,12 @@ function remoteIds(v: unknown, out: unknown[] = []): unknown[] {
   return out;
 }
 
-/** Names no binding of an agent may have in every world: an extension's API, and what the overlay
+/** Names no binding of an agent may have in worlds that are only named: an extension's API, and what the overlay
  *  keeps on its window. */
 export const RESERVED_BINDING = /^(__overtake.*|chrome|browser)$/s;
 
 export class ExtensionWorlds {
-  /** The world names of extensions seen in any tab, and this one's. A binding for a world name also
-   *  goes into worlds that come later. */
+  /** The world names of extensions seen in any tab, and this one's. */
   #names: Set<string>;
   /** What the scripts of extensions call themselves (sourceURL), where that is not an extension URL. */
   #urls = new Set<string>();
@@ -108,8 +109,9 @@ export class ExtensionWorlds {
         if (EXTENSION_URL.test(url) || this.#byNumber(s, p.executionContextId)?.extension) {
           s.scripts.add(String(p.scriptId));
           if (url && !EXTENSION_URL.test(url)) {
-            this.#urls.delete(url);
-            this.#urls.add(url);
+            const start = url.slice(0, MAX_URL_CHARS);
+            this.#urls.delete(start);
+            this.#urls.add(start);
             if (this.#urls.size > MAX_URLS) this.#urls.delete(this.#urls.values().next().value!);
           }
         } else s.scripts.delete(String(p.scriptId));
@@ -159,7 +161,12 @@ export class ExtensionWorlds {
     if (Object.hasOwn(BY_NUMBER, method)) {
       if (params.uniqueContextId !== undefined) this.#pageWorld(method, s.worlds.get(String(params.uniqueContextId)));
       if (params.executionContextName !== undefined && this.#names.has(String(params.executionContextName))) throw refuse(method, IN_EXTENSION);
-      if (method === 'Runtime.addBinding' && inEveryWorld(params) && RESERVED_BINDING.test(String(params.name))) throw refuse(method, 'browser extensions use that name, and the binding would replace it there too. Use another name');
+      if (method === 'Runtime.addBinding' && params.executionContextId === undefined) {
+        // Without a name Chrome puts it in every world, over a global of that name, and in those of
+        // later pages too. With an empty one, in the page's own: extensions' have a name.
+        if (!forWorldName(params)) return { ...params, executionContextName: '' };
+        if (RESERVED_BINDING.test(String(params.name))) throw refuse(method, 'browser extensions use that name. Use another one');
+      }
       const key = BY_NUMBER[method];
       if (params[key] !== undefined) {
         const world = this.#byNumber(s, params[key]);
@@ -180,15 +187,16 @@ export class ExtensionWorlds {
 
   #withCondition(method: string, p: Params): Params {
     if (typeof p.url === 'string' && p.url && p.urlRegex === undefined && p.scriptHash === undefined) {
-      if (EXTENSION_URL.test(p.url) || this.#urls.has(p.url)) throw refuse(method, IN_EXTENSION);
+      if (EXTENSION_URL.test(p.url) || this.#urls.has(p.url.slice(0, MAX_URL_CHARS))) throw refuse(method, IN_EXTENSION);
       return p;
     }
     if (typeof p.urlRegex !== 'string' || p.scriptHash !== undefined || p.url !== undefined) throw refuse(method, 'a condition needs the script\'s url or urlRegex');
+    // Only compiled: run here, one that takes forever would stop the whole extension.
     try { new RegExp(p.urlRegex); } catch { throw new OvertakeError(ErrorCode.BAD_REQUEST, `${method}: urlRegex is not a valid expression.`); }
     // The agent's expression, but never for an extension's script or one with no URL (an extension
     // can add those). Chrome keeps it for scripts that load later, so it must say so itself.
     // An extension's script that names itself otherwise is known once it was seen in a tab.
-    const own = [...this.#urls].map((u) => `|${literal(u)}$`).join('');
-    return { ...p, urlRegex: `^(?!$|[cC][hH][rR][oO][mM][eE]-[eE][xX][tT][eE][nN][sS][iI][oO][nN]:${own})(?=[\\s\\S]*?(?:${p.urlRegex}))` };
+    const known = [...this.#urls].map((u) => `|${literal(u)}${u.length === MAX_URL_CHARS ? '' : '$'}`).join('');
+    return { ...p, urlRegex: `^(?!$|[cC][hH][rR][oO][mM][eE]-[eE][xX][tT][eE][nN][sS][iI][oO][nN]:${known})(?=[\\s\\S]*?(?:${p.urlRegex}))` };
   }
 }

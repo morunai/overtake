@@ -2,7 +2,7 @@
 // sessions for out-of-process iframes, and event fan-out.
 
 import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
-import { ExtensionWorlds, inEveryWorld } from './extension-worlds.ts';
+import { ExtensionWorlds, forWorldName } from './extension-worlds.ts';
 import { isOffLimits, isOwnPageUrl } from './off-limits.ts';
 
 export type CdpEventListener = (tabId: number, sessionId: string | undefined, method: string, params: unknown) => void;
@@ -400,10 +400,10 @@ export class DebuggerManager {
    *  checks control after it: it can wait for the page, and sendForAgent does not ask again. */
   async knowWorlds(tabId: number, method: string, params: Record<string, unknown>, sessionId?: string): Promise<void> {
     await this.#contextsKnown(tabId, method, params, sessionId);
-    // Without a context a binding is put in every world, over a global of that name, and Chrome puts
-    // it in the worlds of later pages too.
-    if (method === 'Runtime.addBinding' && inEveryWorld(params) && (await this.#isGlobal(tabId, String(params.name), sessionId))) {
-      throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed here: "${String(params.name).slice(0, 80)}" is already a global, and the binding would replace it in browser extensions too. Use another name.`);
+    // A binding for a world name also goes into worlds that come later, over a global there, and an
+    // extension that was not seen yet can have that world name.
+    if (method === 'Runtime.addBinding' && forWorldName(params) && (await this.#isGlobal(tabId, String(params.name), sessionId))) {
+      throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed here: "${String(params.name).slice(0, 80)}" is already a global, and a browser extension can have a world of that name. Use another name for the binding.`);
     }
   }
 
