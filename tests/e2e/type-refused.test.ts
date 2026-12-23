@@ -180,6 +180,24 @@ test('a part of a date field: what it does not take is an error, and Enter waits
   assert.equal((await type(at('Day'), '15', { clear: true })).partShows, '15');
   assert.doesNotMatch((await type(at('Day'), '', { clear: true })).partShows, /\d/);
 
+  // A whole date typed into one part goes on in the parts after it: no Enter on what came of it.
+  at = await part('value="2027-03-14"');
+  await assert.rejects(type(at('Month'), '2028-11-05', { submit: true }), fails('INPUT_INTERRUPTED', /the part does not show that text, so Enter was not pressed/));
+  assert.match(await state(), /\|\|false$/);
+  // A line break is an Enter: refused before the click.
+  at = await part('value="2027-03-14"');
+  await assert.rejects(type(at('Day'), '15\n'), fails('BAD_REQUEST', /Nothing was clicked or typed/));
+  assert.equal(await state(), '2027-03-14||false');
+  // A part that cannot be read back (the page took the field away) gets no Enter.
+  at = await part('value="2027-03-14"', `d.addEventListener('input', () => { d.type = 'text'; d.focus(); })`);
+  await assert.rejects(type(at('Day'), '15', { submit: true }), fails('INPUT_INTERRUPTED', /Enter was not pressed/));
+  assert.match(await state(), /false$/);
+  // The month of a month field shows its name.
+  await page('<label>Start <input id="d" type="month" value="2027-01"></label><input id="o"><button>Go</button>');
+  const month = /spinbutton "[^"]*Month[^"]*" (@\d+)/.exec(await A.call('browser_snapshot', { tabId, scope: 'full_page' }))?.[1] ?? assert.fail('no month');
+  assert.equal((await type(month, '03', { submit: true })).value, '2027-03');
+  assert.match(await state(), /true$/);
+
   // The page moves the focus: on the click nothing is typed elsewhere, after the text Enter is not pressed.
   at = await part('', `d.addEventListener('focusin', () => setTimeout(() => o.focus(), 0))`);
   await assert.rejects(type(at('Day'), '15', { submit: true }), fails('ELEMENT_NOT_ACTIONABLE', /nothing was typed/));

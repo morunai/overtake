@@ -134,3 +134,30 @@ export function typingNote(typed: TypedSoFar, text: string, value: unknown, read
   }
   return notes.length ? notes.join(' ') : undefined;
 }
+
+/** One part of a date or time field: whether it is set, what it shows, and its number. */
+export interface DatePart { set: boolean; shows: string; number: string }
+
+/** Whether a part of a date or time field (of the input type `kind`) shows the text typed into it
+ *  ("3" for "03", "a" for "AM"): Chrome drops keys a part does not take without a word, and a text
+ *  too long for the part goes on in the parts after it. */
+export function showsText(text: string, now: DatePart, kind: string): boolean {
+  if (!now.set) return false;
+  // Digits of any script as ASCII ones (each script has its ten in a row, zero first), and
+  // "p. m." as "pm".
+  const plain = (s: string) => s.toLowerCase().replace(/[\s.]/g, '').replace(/\p{Nd}/gu, (c) => {
+    let n = 0;
+    while (n < 9 && /\p{Nd}/u.test(String.fromCodePoint(c.codePointAt(0)! - n - 1))) n++;
+    return String(n);
+  });
+  const [typed, shown] = [plain(text), plain(now.shows)];
+  if (!typed) return false;
+  const bare = (s: string) => s.replace(/^0+(?=\d)/, '');
+  if (/^\d+$/.test(typed)) {
+    if (/\d/.test(shown)) return typed.length <= shown.length && bare(typed) === bare(shown);
+    // A month that shows its name. AM and PM have a number too but take no digits; these kinds have no such part.
+    return /^(date|month|week)$/.test(kind) && bare(typed) === bare(now.number);
+  }
+  // "a" for AM; for a month at least "Mar", as "Ma" could be May.
+  return typed === shown || (shown.startsWith(typed) && (typed.length >= 3 || !/^(date|month|week)$/.test(kind)));
+}

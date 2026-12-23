@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { inputFailure, typingFailure, typingNote } from '../../mcp/input-error.ts';
+import { inputFailure, typingFailure, typingNote, showsText } from '../../mcp/input-error.ts';
 import { ErrorCode, OvertakeError, type TypingProblem } from '../../shared/protocol.ts';
 
 test('a TIMEOUT from the extension stays TIMEOUT when no earlier batch of the action ran', () => {
@@ -128,4 +128,18 @@ test('old text that came back, and a text led elsewhere, are never a plain succe
   assert.match(enter.message, /so Enter was not pressed/);
   // Said of a password field too, whose value is not shown.
   assert.match(typingNote({ ...none, landed: 1, fields: 1, cleared: true, refilled: true }, 'new', '(password, 6 chars)')!, /holds more than that now: the page/);
+});
+
+test('a part of a date field shows the text typed into it, in its own script and wording', () => {
+  const shows = (text: string, now: string, kind = 'date', number = '') => showsText(text, { set: true, shows: now, number }, kind);
+  for (const [text, now, kind, number] of [
+    ['3', '03'], ['03', '03'], ['27', '0027'], ['2027', '2027'], ['12', '12', 'time'], ['5', '05', 'week'],
+    ['3', '\u0660\u0663'], ['\u06F3', '\u06F0\u06F3'], ['PM', 'PM', 'time'], ['p', 'PM', 'time'], ['PM', 'p.\u00A0m.', 'time'],
+    ['03', 'March', 'month', '3'], ['Mar', 'March', 'month', '3'], ['may', 'May', 'month', '5'],
+  ] as [string, string, string?, string?][]) assert.ok(shows(text, now, kind, number), `${text} in ${now}`);
+  for (const [text, now, kind, number] of [
+    ['13', '03'], ['0003', '03'], ['2028-11-05', '05'], ['Monday', '14'], ['1', '12'], ['\u0661', '\u0661\u0662'], ['', '14'],
+    ['Ma', 'May', 'month', '5'], ['J', 'June', 'month', '6'], ['04', 'March', 'month', '3'], ['1', 'AM', 'time', '1'], ['AM', 'PM', 'time', '2'],
+  ] as [string, string, string?, string?][]) assert.ok(!shows(text, now, kind, number), `${text} in ${now}`);
+  assert.ok(!showsText('dd', { set: false, shows: 'dd', number: '' }, 'date'));
 });
