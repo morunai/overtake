@@ -405,7 +405,7 @@ server.registerTool('browser_run', {
     'The script is the body of an async function. Its calls use the same real input, checks and targets as the tools (a target must be a non-empty string; only type() and scroll() take null for none):',
     'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
     'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
-    'assert(condition, message), log(...values), args, step(title, {how, expect}) and note(text, {target, holdMs}) for a browser_report on this tab (a note with a target is a box around it in the report and the recording; while recording the script then waits holdMs, default 2500, so it can be read).',
+    'assert(condition, message), log(...values), args, step(title, {how, expect}) and note(text, {target, holdMs}) for a browser_report on this tab (a note with a target is a box around it in the report and the recording; the script then waits holdMs, by default 2500 while recording, so it can be read).',
     'Errors are thrown (e.code, e.message). An uncaught one fails the run with the step, the line and a snapshot. USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the script at once and cannot be caught.',
   ].join(' '),
   inputSchema: {
@@ -426,7 +426,7 @@ server.registerTool('browser_run', {
     onStep: (title, o) => reports.step(a.tabId, { title, how: o.how, expect: o.expect }),
     onNote: async (text, o) => {
       await reports.note(a.tabId, { note: text, target: o.target });
-      return { holdMs: recorder.active(a.tabId) ? NOTE_HOLD_MS : 0 };
+      return { holdMs: o.target && recorder.active(a.tabId) ? NOTE_HOLD_MS : 0 };
     },
   });
   if (r.hardStop) {

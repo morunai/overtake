@@ -649,7 +649,7 @@ export class Recorder {
         file, megabytes: mb(Buffer.byteLength(html)), selfContained: embed,
         ...(embed ? {} : {
           framesMegabytes: mb(total),
-          note: `The frames (${mb(total)} MB) are over the ${EMBED_LIMIT / 1048576} MB embed limit, so recording.html reads the frames/ folder next to it: share the whole folder ${dir}.`,
+          note: `The frames (${mb(total)} MB) are over the ${EMBED_LIMIT / 1048576} MB embed limit, so recording.html reads the frames/ folder next to it: share ${o.requests === false ? `only recording.html and frames/ of ${dir} (timeline.json there still has the requests)` : `the whole folder ${dir}`}.`,
         }),
       };
     }

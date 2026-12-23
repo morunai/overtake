@@ -798,7 +798,7 @@ for (const [name, scroll, later, recorded] of [
     const { EventEmitter } = await import('node:events');
     const { Engine } = await import('../../mcp/engine.ts');
     const { Recorder } = await import('../../mcp/recorder.ts');
-    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+    const { mkdtemp, readFile, readdir, rm } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     let shots = 0, reads = 0;
@@ -806,7 +806,7 @@ for (const [name, scroll, later, recorded] of [
     const frame = (data: string, scrollOffsetY = 0) => client.emit('event', { type: 'cdp', tabId: 1, method: 'Page.screencastFrame', params: { data: Buffer.from(data).toString('base64'), metadata: { ...shown(800, 600).metadata, scrollOffsetY } } });
     Object.assign(client, { agentKey: 'me', request: async (op: string, args: any) => {
       if (op === 'spaces.list') return { spaces: [{ spaceId: 7, tabs: [{ tabId: 1 }] }] };
-      if (op === 'screenshot') { shots++; await wait(20); return { data: 'cGFnZQ==' }; }
+      if (op === 'screenshot') { shots++; if (!scroll && !later) frame('hidden'); await wait(20); return { data: 'cGFnZQ==' }; }
       switch (args.method) {
         case 'Page.getLayoutMetrics': return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 }, cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 }, cssContentSize: { x: 0, y: 0, width: 800, height: 600 } };
         case 'Page.getFrameTree': return { frameTree: { frame: { id: 'F' } } };
@@ -834,11 +834,13 @@ for (const [name, scroll, later, recorded] of [
       assert.equal(shots, later ? 2 : 1);
       assert.equal(m.box.y, 20 + later);
       frame('after', scroll); // the overlay is back
-      await wait(150);
+      await wait(400);
+      const written = (await readdir(join(dir, recording, 'frames'))).length;
       await recorder.stop(1);
       const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
       const files = await Promise.all(tl.frames.map((f: any) => readFile(join(dir, recording, f.file), 'utf8')));
       assert.deepEqual(files, recorded);
+      assert.equal(written, recorded.length, 'a page that then stays still has them before the stop');
       if (later) assert.ok(tl.startedAt + tl.frames[1].t <= m.at, 'the box is over the place it was drawn for');
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
