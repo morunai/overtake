@@ -592,16 +592,25 @@ const NOT_TEXT = /^(date|time|datetime-local|month|week|color|range|file|checkbo
 const KEY_FIELDS = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'select']);
 const VALUE_EXAMPLES: Record<string, string> = { date: '2026-01-31', time: '09:30', 'datetime-local': '2026-01-31T09:30', month: '2026-01', week: '2026-W05', color: '#ff8800', range: '40' };
 
-/** Whether a part of a date or time field took the text: Chrome drops keys a part does not take
- *  without a word. A part that shows the same as before did when that is what the text says
- *  ("3" for "03", "a" for "AM"). */
-function tookText(text: string, was: { shows: string }, now: { set: boolean; shows: string }): boolean {
+/** Whether a part of a date or time field shows the text typed into it ("3" for "03", "a" for
+ *  "AM"): Chrome drops keys a part does not take without a word, and a text too long for the part
+ *  goes on in the parts after it. */
+function showsText(text: string, now: DatePart, kind: string): boolean {
   if (!now.set) return false;
-  if (now.shows !== was.shows) return true;
   const plain = (s: string) => s.trim().toLowerCase().replace(/^0+(?=\d)/, '');
   const [typed, shown] = [plain(text), plain(now.shows)];
-  return typed.startsWith(shown) || (!/\d/.test(typed) && shown.startsWith(typed));
+  if (typed === shown || (!/\d/.test(typed) && typed !== '' && shown.startsWith(typed))) return true;
+  // A month field shows names ("March"), and some languages have digits of their own. Not for
+  // AM and PM, which have a number too but take no digits.
+  return (kind === 'month' || /\p{Nd}/u.test(shown)) && typed === now.number;
 }
+
+/** One part of a date or time field: whether it is set, what it shows, and its number. */
+interface DatePart { set: boolean; shows: string; number: string }
+
+/** The kinds #untypable names for a part of a field. The page can reach the code that answers, so
+ *  nothing else of what it says goes into a message. */
+const PART_OF = /^part of (date|time|datetime-local|month|week)$/;
 
 /** What to use for a field that browser_type refuses. */
 function insteadOfTyping(kind: string): string {
@@ -3233,7 +3242,7 @@ export class Engine {
       const at = Date.now();
       let point: { x: number; y: number } | undefined;
       let field: (RefTarget & { objectId?: string }) | undefined;
-      let part: { kind: string; node: RefTarget; was: { set: boolean; shows: string } } | undefined;
+      let part: { kind: string; node: RefTarget; was: DatePart } | undefined;
       if (opts.target) {
         const r = await this.#resolve(t, opts.target);
         desc = r.desc;
@@ -3247,6 +3256,8 @@ export class Engine {
         // A part takes key presses only (its digits), and the click puts the focus on that part. The
         // page sees the focus on the date field, so that is what the checks below ask about.
         if (field && kind?.startsWith('part of ')) {
+          // As keys these are Enter and the like, which leave the part or submit the form.
+          if (/\p{Cc}/u.test(opts.text)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `${desc} is one part of a field and takes no line breaks or other control characters. Nothing was clicked or typed. Use submit to press Enter after the text.`);
           const [was, host] = await Promise.all([this.#datePart(tabId, field), this.#hostOf(tabId, field)]);
           if (!was || !host) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} could not be read (the page may have replaced the field). Nothing was clicked or typed. Take a new snapshot before you retry.`);
           part = { kind: kind.slice('part of '.length), node: field, was };
@@ -3349,10 +3360,17 @@ export class Engine {
           ({ typed } = await this.#input<{ typed?: TypedSoFar }>({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined));
           if (part && clearSteps.length + textSteps.length > 0) {
             const now = await this.#datePart(tabId, part.node);
-            if (now && !(opts.text ? tookText(opts.text, part.was, now) : !now.set)) {
+            const fits = !!now && (opts.text ? showsText(opts.text, now, part.kind) : !now.set);
+            if (now && !fits && !(opts.text && now.set && now.shows !== part.was.shows)) {
               acted(opts.text, false);
               throw typingFailure(opts.text ? 'refused' : 'clear', typed ?? { landed: 0, handled: 0, refused: 0, unknown: 1, fields: 1, cleared: false },
                 { desc, clicked: true, now: '', slowly: true, chars: textSteps.filter((s) => s.typing).length, part: part.kind, submit: !!opts.submit, ...(typed ? { data: { typing: typed } } : {}) });
+            }
+            // Enter could submit another date than the one that was meant.
+            if (enterApart && !fits) {
+              acted(opts.text, false);
+              throw new OvertakeError(ErrorCode.INPUT_INTERRUPTED, `${desc} was clicked and the text was typed, but ${!now ? 'the part could not be read afterwards'
+                : secret ? 'the part does not show that text' : `the part now shows ${JSON.stringify(now.shows)}`}, so Enter was not pressed. Type each part on its own (month, day, year), and check the field before you go on.`);
             }
             if (now) partShows = now.shows;
             // Keys for a part make no input event until the whole field has a value: seen here instead.
@@ -3420,24 +3438,26 @@ export class Engine {
     }, sid).catch(() => null);
     if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     const kind = r?.result.value;
-    return kind && (NOT_TEXT.test(kind) || kind.startsWith('part of ')) ? kind : null;
+    return typeof kind === 'string' && (NOT_TEXT.test(kind) || PART_OF.test(kind)) ? kind : null;
   }
 
   /** What one part of a date or time field shows, and whether it is set (an empty part has no
    *  aria-valuenow). Null when it cannot be read. */
-  async #datePart(tabId: number, node: RefTarget): Promise<{ set: boolean; shows: string } | null> {
+  async #datePart(tabId: number, node: RefTarget): Promise<DatePart | null> {
     const object = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, node.sessionId).catch(() => null);
     if (!object) return null;
     const { objectId } = object.object;
-    const r = await this.cdp<{ result: { value?: { set: boolean; shows: string } } }>(tabId, 'Runtime.callFunctionOn', {
+    const r = await this.cdp<{ result: { value?: Partial<Record<keyof DatePart, unknown>> } }>(tabId, 'Runtime.callFunctionOn', {
       objectId, returnByValue: true,
       functionDeclaration: `function () {
         const e = (this.nodeType === 1 ? this : this.parentElement).closest('[role=spinbutton]');
-        return { set: e.hasAttribute('aria-valuenow'), shows: e.textContent };
+        return { set: e.hasAttribute('aria-valuenow'), shows: e.textContent, number: e.getAttribute('aria-valuenow') || '' };
       }`,
     }, node.sessionId).catch(() => null);
     void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, node.sessionId).catch(() => {});
-    return r?.result.value ?? null;
+    // The page can reach what this answers with: only short text of the expected kind goes on.
+    const v = r?.result.value;
+    return v && typeof v.set === 'boolean' && typeof v.shows === 'string' && typeof v.number === 'string' ? { set: v.set, shows: v.shows.slice(0, 40), number: v.number.slice(0, 20) } : null;
   }
 
   /** The element whose shadow tree a node is in. Null when the check fails. */
