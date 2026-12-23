@@ -2718,8 +2718,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'overtake:updates') {
     // The overview page only: not the content scripts, which live in the agents' pages.
-    if (!fromExtensionPage) return false;
-    void askUpdater(msg.request).then(sendResponse);
+    if (!fromExtensionPage || new URL(sender.url!).pathname !== '/overview.html') return false;
+    void askUpdater(msg.request).then((r) => sendResponse({ ...r, update: updateState }));
     return true;
   }
   if (msg.type === 'overtake:human') {

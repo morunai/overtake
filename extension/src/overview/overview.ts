@@ -376,8 +376,11 @@ const installBtn = el('button', { id: 'updatesInstall', class: 'primary' });
   const once = (request: () => Parameters<typeof requestUpdates>[0]) => async () => {
     if (askingUpdates) return;
     askingUpdates = true;
+    const r = request();
+    for (const c of [autoBox, checkBtn, installBtn]) c.disabled = true;
     try {
-      await requestUpdates(request());
+      // The state with the answer: the next snapshot comes a moment later.
+      snap.update = (await requestUpdates(r)) ?? snap.update;
     } catch (e) {
       flash((e as Error).message);
     }
@@ -400,7 +403,8 @@ function renderUpdates() {
   checkBtn.disabled = installBtn.disabled = c.busy;
   installBtn.hidden = !c.install;
   installBtn.dataset.version = c.install ?? '';
-  installBtn.textContent = `Install ${c.install ?? ''}`;
+  const label = `Install ${c.install ?? ''}`;
+  if (installBtn.textContent !== label) installBtn.textContent = label;
   $('updatesNote').hidden = c.auto;
 }
 
@@ -666,6 +670,8 @@ setInterval(() => {
     const s = snap.spaces.find((x) => x.spaceId === Number(c.dataset.space));
     if (s) setText(c, '.meta .ago', ago(s.activityAt ?? s.createdAt));
   }
+  // A release can be installed once its cool-down is over, also while nothing else changes.
+  if (detailsOpen) renderUpdates();
 }, 1000);
 
 function columns(): number {

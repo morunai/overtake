@@ -28,7 +28,7 @@ export function updateSummary(u: UpdateV | null | undefined, ago: (t: number) =>
     case 'switching': return { text: 'installing the update', release: null };
     case 'waiting':
       if (off && !u.approved) break;
-      if (u.pending) return { text: `${u.pending} is ready; it installs once no agent holds a Space`, release: RELEASES + u.pending };
+      if (u.pending) return { text: `${u.pending} is ready; it installs once no agent holds a Space${u.message ? ` (${u.message})` : ''}`, release: RELEASES + u.pending };
       break;
     case 'updated':
       if (u.previous) return { text: `updated to ${u.version} (from ${u.previous}). What's new`, release: RELEASES + u.version };
@@ -59,6 +59,7 @@ export function updateControls(u: UpdateV | null | undefined, now = Date.now()):
 export async function requestUpdates(request: { action: 'auto'; on: boolean } | { action: 'check' } | { action: 'install'; version: string }) {
   const r = await chrome.runtime.sendMessage({ type: 'overtake:updates', request });
   if (!r?.ok) throw new Error(r?.message || 'Action failed');
+  return (r.update ?? null) as UpdateV | null;
 }
 
 export async function human(action: string, spaceId?: number, extra: Record<string, unknown> = {}) {

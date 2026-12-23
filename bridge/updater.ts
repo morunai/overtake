@@ -14,7 +14,7 @@
 // user in any request.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { compareVersions, parseVersion } from '../shared/version.ts';
 import type { UpdateRequest, UpdateState } from '../shared/protocol.ts';
@@ -57,13 +57,15 @@ export const ALLOWED_HOSTS: ReadonlySet<string> = new Set([
   'api.github.com', 'github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com',
 ]);
 
-/** {"autoUpdate": false} in ~/.overtake/settings.json turns updates off (on by default). */
+/** {"autoUpdate": false} in ~/.overtake/settings.json turns updates off (on by default). A file
+ *  that is there but cannot be read counts as off: it may be the one that says so. */
 export function autoUpdateEnabledInSettings(home: string): boolean {
+  const path = join(home, 'settings.json');
   try {
-    const s = JSON.parse(readFileSync(join(home, 'settings.json'), 'utf8'));
-    return s?.autoUpdate !== false;
-  } catch {
-    return true;
+    const s = JSON.parse(readFileSync(path, 'utf8'));
+    return !!s && typeof s === 'object' && s.autoUpdate !== false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' && !lstatSync(path, { throwIfNoEntry: false });
   }
 }
 
@@ -76,7 +78,8 @@ export function setAutoUpdateInSettings(home: string, on: boolean) {
     path = realpathSync(path); // a link (into a dotfiles folder, say) stays one
     settings = JSON.parse(readFileSync(path, 'utf8'));
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`${path} could not be read (${(e as Error).message}); fix it by hand first`);
+    // A link to nothing is not an absent file.
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT' || lstatSync(path, { throwIfNoEntry: false })) throw new Error(`${path} could not be read (${(e as Error).message}); fix it by hand first`);
   }
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error(`${path} does not hold a JSON object; fix it by hand first`);
   writeFileAtomic(path, JSON.stringify({ ...settings, autoUpdate: on }, null, 1) + '\n', { durable: true });
@@ -259,6 +262,12 @@ export class Updater {
   readonly #o: UpdaterOptions;
   #state: PersistedState;
   #busy = false;
+  /** The check that runs now. */
+  #checking: Promise<void> | null = null;
+  /** The user turned updates off, and settings.json does not say so yet (it waits for the lock). */
+  #turningOff = false;
+  /** Counts the turns of the switch: an install asked for before one is no longer wanted. */
+  #turns = 0;
   #status: UpdateState['status'] = 'idle';
   #message: string | null = null;
   #timers: ReturnType<typeof setInterval>[] = [];
@@ -280,7 +289,7 @@ export class Updater {
 
   mode(): UpdateState['mode'] {
     if (!this.#o.installed) return 'dev';
-    if (!nodeSupportsUpdater(this.#o.nodeVersion)) return 'off';
+    if (!nodeSupportsUpdater(this.#o.nodeVersion) || this.#turningOff) return 'off';
     return autoUpdateEnabledInSettings(this.#o.home) ? 'auto' : 'off';
   }
 
@@ -299,7 +308,7 @@ export class Updater {
   /** Whether `version` may be switched to: updates are on, or the user asked for this one. */
   #allowed(version: string): boolean {
     const mode = this.mode();
-    return mode === 'auto' || (mode === 'off' && nodeSupportsUpdater(this.#o.nodeVersion) && this.#state.approved === version);
+    return mode === 'auto' || (mode === 'off' && !this.#turningOff && nodeSupportsUpdater(this.#o.nodeVersion) && this.#state.approved === version);
   }
 
   state(): UpdateState {
@@ -342,8 +351,12 @@ export class Updater {
     const s = loadState(this.#o.home);
     const before = JSON.stringify(this.state());
     this.#state = s;
-    this.#status = s.status === 'switching' || s.status === 'downloading' || s.status === 'checking' ? 'idle' : s.status;
-    this.#message = s.message;
+    const transient = (v: string) => v === 'switching' || v === 'downloading' || v === 'checking';
+    // What this broker is doing right now stays; on disk it is left over from one that is gone.
+    if (!this.#busy || !transient(this.#status)) {
+      this.#status = transient(s.status) ? 'idle' : s.status;
+      this.#message = s.message;
+    }
     if (JSON.stringify(this.state()) !== before) this.#o.onState(this.state());
   }
 
@@ -367,16 +380,28 @@ export class Updater {
       done: work().then(() => {}, (e) => this.#o.log('update: a request from the overview failed', String((e as Error)?.stack ?? e))),
     });
     if (r.action === 'auto') {
-      await withUpdateLock(this.#o.home, () => {
-        setAutoUpdateInSettings(this.#o.home, r.on);
-        this.#refresh();
-        // An approval is for the time updates are off, and turning them off takes it back.
-        this.#state.approved = null;
-        saveState(this.#o.home, this.#state);
-      });
+      // From here on, before the lock is free: what runs now stops at its next step.
+      this.#turns++;
+      this.#turningOff = !r.on;
+      try {
+        await withUpdateLock(this.#o.home, () => {
+          // Turning the switch takes an approval back; first, so that it cannot outlive a crash.
+          // A state file in doubt is left alone (an unreadable one approves nothing).
+          if (this.#soundState()) {
+            this.#refresh();
+            this.#state.approved = null;
+            saveState(this.#o.home, this.#state);
+          }
+          setAutoUpdateInSettings(this.#o.home, r.on);
+        });
+      } finally {
+        this.#turningOff = false;
+      }
       this.#o.log('update: the user turned updates', r.on ? 'on' : 'off');
       this.#o.onState(this.state());
       return background(async () => {
+        // A check by hand that runs now does not download: what it finds is fetched after it.
+        await this.#checking;
         if (r.on) await this.maybeCheck(!!this.#state.available);
         await this.tryApply();
       });
@@ -399,7 +424,7 @@ export class Updater {
         this.#state.approved = r.version;
         this.#state.declines = 0;
         this.#state.retryAt = null;
-        this.#set('waiting');
+        this.#set('waiting', null, { strict: true });
       });
       return background(() => this.tryApply());
     }
@@ -602,9 +627,26 @@ export class Updater {
 
   /** `get`: which newer release to download: any, only this version (the one the user asked to
    *  install, with updates off), or none. One that is not downloaded is reported as available. */
-  async #check(get: 'any' | (string & {}) | null): Promise<void> {
-    if (this.#busy) return;
+  #check(get: 'any' | (string & {}) | null): Promise<void> {
+    if (this.#busy) return Promise.resolve();
     this.#busy = true;
+    const run = this.#runCheck(get).finally(() => { this.#checking = null; });
+    this.#checking = run;
+    return run;
+  }
+
+  /** Saves how a check went, on top of what is on disk now: the watchdog or an install by hand may
+   *  have written meanwhile. */
+  #checked(message: string | null = null, status?: UpdateState['status']) {
+    const { lastCheck, available } = this.#state;
+    this.#state = { ...loadState(this.#o.home), lastCheck, available };
+    this.#set(status ?? (this.#state.pending ? 'waiting' : 'idle'), message);
+  }
+
+  async #runCheck(get: 'any' | (string & {}) | null): Promise<void> {
+    const turns = this.#turns;
+    /** Still wanted: updates are on, or the switch was not touched since the user asked. */
+    const wanted = () => (get === 'any' ? this.mode() === 'auto' : turns === this.#turns);
     const f = this.#o.fetch ?? fetch;
     const { home } = this.#o;
     try {
@@ -626,30 +668,32 @@ export class Updater {
         if (older) this.#o.log('update: ignoring', latest!.version, '; this install has seen', seen);
         this.#state.available = null;
         if (latest && !older && compareVersions(latest.version, this.#o.version) > 0 && this.#state.bad.includes(latest.version)) {
-          this.#set(this.#state.pending ? 'waiting' : 'idle', `${latest.version} did not start on this computer before, so it is not offered again`);
+          this.#checked(`${latest.version} did not start on this computer before, so it is not offered again`);
           return;
         }
-        this.#set(this.#state.pending ? 'waiting' : 'idle');
+        this.#checked();
         return;
       }
       const age = this.#now - latest.publishedAt;
       this.#state.available = { version: latest.version, from: latest.publishedAt + RELEASE_COOLDOWN_MS };
       if (age >= RELEASE_COOLDOWN_MS && get !== 'any' && get !== latest.version) {
         this.#o.log('update:', latest.version, 'is available; updates are off');
-        this.#set(this.#state.pending ? 'waiting' : 'idle');
+        this.#checked();
         return;
       }
       if (age < RELEASE_COOLDOWN_MS) {
         // Too fresh: look again once the cool-down is over.
         if (get === 'any') this.#state.lastCheck = this.#now - CHECK_INTERVAL_MS + (RELEASE_COOLDOWN_MS - age);
         this.#o.log('update:', latest.version, 'was published', Math.round(age / 60_000), 'min ago; waiting for the cool-down');
-        this.#set(this.#state.pending ? 'waiting' : 'idle');
+        this.#checked();
         return;
       }
+      if (!wanted()) return this.#checked();
       this.#set('downloading');
       this.#o.log('update: downloading', latest.version);
       const base = `https://github.com/${RELEASE_SOURCE.repo}/releases/download/${tagOf(latest.version)}/`;
       const bundle = await fetchChecked(f, base + bundleName(latest.version), 'application/octet-stream', MAX_BUNDLE);
+      if (!wanted()) return this.#checked();
       const tarball = await fetchChecked(f, base + tarballName(latest.version), 'application/octet-stream', MAX_TARBALL);
       let bundleJson: unknown;
       try {
@@ -666,6 +710,7 @@ export class Updater {
       const committed = await withUpdateLock(home, () => {
         this.#refresh();
         const active = currentVersion(home);
+        if (!wanted()) return false;
         if (active !== this.#o.version || active === version || this.#state.bad.includes(version)) {
           this.#o.log('update: not unpacking', version, '; the active install is', active);
           return false;
@@ -673,23 +718,21 @@ export class Updater {
         writeVersion(home, version, files);
         this.#state.pending = version;
         this.#state.available = null;
-        if (get !== 'any') this.#state.approved = version;
+        this.#state.approved = get === 'any' ? null : version;
         this.#state.highestSeen = version;
         this.#state.declines = 0;
         this.#state.retryAt = null;
+        this.#set('waiting');
         return true;
       });
-      if (!committed) {
-        this.#set(this.#state.pending ? 'waiting' : 'idle');
-        return;
-      }
+      if (!committed) return this.#checked();
       this.#o.log('update:', version, 'verified and unpacked; waiting until no agent holds a Space');
-      this.#set('waiting');
     } catch (e) {
       const err = e as Error & { code?: string };
       const verification = err.name === 'AttestationError';
       this.#o.log('update: check failed', err.code ?? '', err.message);
-      this.#set(verification ? 'failed' : (this.#state.pending ? 'waiting' : 'idle'), verification ? `Update failed verification: ${err.message}` : `Last check failed: ${err.message}`);
+      if (verification) this.#checked(`Update failed verification: ${err.message}`, 'failed');
+      else this.#checked(`Last check failed: ${err.message}`);
     } finally {
       this.#busy = false;
     }
@@ -702,21 +745,22 @@ export class Updater {
     const to = this.#state.pending;
     if (!to || !this.#allowed(to)) return false;
     if (compareVersions(to, this.#o.version) <= 0 || this.#state.bad.includes(to)) {
-      this.#state.pending = null;
+      this.#state.pending = this.#state.approved = null;
       this.#set('idle');
       return false;
     }
     if (this.#state.retryAt && this.#now < this.#state.retryAt) return false;
-    if (!(await this.#o.isIdle())) {
-      if (this.#status !== 'waiting') this.#set('waiting');
-      return false;
-    }
     this.#busy = true;
     // Set once the extension agreed to a reload: every way out that does not end in the reload
     // must lift its reservation again.
     let prepared = false;
     let switched = false;
     try {
+      if (!(await this.#o.isIdle())) {
+        this.#refresh();
+        if (this.#state.pending && this.#status !== 'waiting') this.#set('waiting');
+        return false;
+      }
       switched = await withUpdateLock(this.#o.home, async () => {
         // Under the lock, from disk: a watchdog or an install may have acted meanwhile.
         this.#refresh();
@@ -727,14 +771,14 @@ export class Updater {
         const from = currentVersion(this.#o.home);
         if (from !== this.#o.version) {
           this.#o.log('update: the active install is', from, 'not', this.#o.version, '; dropping the pending', to);
-          this.#state.pending = null;
+          this.#state.pending = this.#state.approved = null;
           this.#set('idle');
           return false;
         }
         try {
           checkVersionFolder(this.#o.home, to);
         } catch (e) {
-          this.#state.pending = null;
+          this.#state.pending = this.#state.approved = null;
           this.#set('failed', `The downloaded ${to} is incomplete: ${(e as Error).message}`);
           return false;
         }
@@ -765,6 +809,13 @@ export class Updater {
           this.#set('failed', `Could not prepare the switch to ${to}: ${(e as Error).message}`);
           return false;
         }
+        // Turned off meanwhile. Without the record the watchdog stands down.
+        if (!this.#allowed(to)) {
+          this.#state.switch = null;
+          this.#state.pending = to;
+          this.#set('waiting');
+          return false;
+        }
         const act = this.#o.activate ?? activate;
         try {
           act(this.#o.home, to);
@@ -772,7 +823,7 @@ export class Updater {
           this.#o.log('update: switch failed', String(e));
           try {
             act(this.#o.home, from);
-            this.#state.switch = null;
+            this.#state.switch = this.#state.approved = null;
             this.#set('failed', `Could not switch to ${to}: ${(e as Error).message}`);
           } catch (e2) {
             // Keep the switch record: the watchdog retries the restore when its time is up.
@@ -862,7 +913,7 @@ export async function runWatchdog(home: string, opts: { timeoutMs?: number; poll
         sw.phase = 'rolled-back';
         st.status = 'rolled-back';
         st.message = `${sw.to} did not start within ${Math.round(timeoutMs / 1000)} s; back on ${sw.from}. ` +
-          (bad ? 'It will not be tried again.' : 'It will be tried once more at a later check.');
+          (bad ? 'It will not be tried again.' : autoUpdateEnabledInSettings(home) ? 'It will be tried once more at a later check.' : 'You can install it once more after a new check.');
         st.pending = null;
         st.approved = null;
         save(home, st);
@@ -944,7 +995,7 @@ export function supersedeForInstall(home: string, installed: string) {
     changed = true;
   }
   if (s.pending && compareVersions(s.pending, installed) <= 0) {
-    s.pending = null;
+    s.pending = s.approved = null;
     changed = true;
   }
   if (!changed) return;

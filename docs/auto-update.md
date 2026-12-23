@@ -396,6 +396,7 @@ tools work with its behaviour and checks, and new tools show up after a reconnec
   automatic update. An update that was already downloaded when the switch was turned off stays
   uninstalled until the user presses **Install** or turns updates on. Security fixes do not install
   by themselves while updates are off.
+- A `settings.json` that is there but cannot be read (a slip in a hand edit) counts as off.
 - With updates on, the button checks at once instead of at the next daily check.
 - Only the overview page can ask for any of this. No agent tool or broker operation reaches it, and
   agents cannot drive the extension's own pages. (An agent that may write files or run
