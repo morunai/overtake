@@ -83,10 +83,11 @@ test('after a Chrome quit, Spaces wait until their original session or the human
   const recovered = list.spaces.find((x: any) => x.spaceId === s.spaceId);
   assert.equal(recovered.name, 'Recovered task');
   assert.deepEqual(recovered.tabs.map((t: any) => [t.url, t.openedBy, t.managed]), [
-    [`${SITE}/?restore=untouched`, 'user', false],
+    [undefined, 'user', false], // no agent has adopted it: its address is the person's
     [`${SITE}/?restore=latest`, 'agent', true],
     [`${SITE}/?restore=human`, 'user', true],
   ]);
+  assert.equal(await h.eval(ext, `chrome.tabs.get(${recovered.tabs[0].tabId}).then((t) => t.pendingUrl || t.url)`), `${SITE}/?restore=untouched`);
   const targets = await h.eval<any[]>(ext, 'chrome.debugger.getTargets()');
   assert.ok(targets.filter(t => recovered.tabs.some((x: any) => x.tabId === t.tabId)).every(t => !t.attached));
   const human = await h.humanSession('?restore=latest');
