@@ -2,7 +2,7 @@
 // sessions for out-of-process iframes, and event fan-out.
 
 import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
-import { ExtensionWorlds } from './extension-worlds.ts';
+import { ExtensionWorlds, reachesOthers, type BindingReach } from './extension-worlds.ts';
 import { isOffLimits, isOwnPageUrl } from './off-limits.ts';
 
 export type CdpEventListener = (tabId: number, sessionId: string | undefined, method: string, params: unknown) => void;
@@ -90,7 +90,7 @@ export class DebuggerManager {
   #agentFetch = new Set<string>();
   /** Sessions (same key) where Runtime is on, so that their contexts are known. */
   #runtimeOn = new Set<string>();
-  #worlds = new ExtensionWorlds();
+  #worlds = new ExtensionWorlds(chrome.runtime.getManifest().name);
 
   constructor(onEvent: CdpEventListener, onDetach: DetachListener, onAttach: AttachListener, setupChild: ChildSetup = async () => {}, onLocal: LocalListener = () => {}) {
     this.#onEvent = onEvent;
@@ -392,24 +392,49 @@ export class DebuggerManager {
     return result;
   }
 
-  /** What sendForAgent needs to know before it can check a command. Nothing to do in a session where
-   *  it was done; called on its own so that the caller can check control after it. */
-  async knowWorlds(tabId: number, method: string, params: Record<string, unknown>, sessionId?: string): Promise<void> {
+  async #contextsKnown(tabId: number, method: string, params: Record<string, unknown>, sessionId?: string): Promise<void> {
     if (ExtensionWorlds.concerns(method, params) && !this.#runtimeOn.has(`${tabId}:${sessionId ?? ''}`)) await this.send(tabId, 'Runtime.enable', {}, sessionId);
-    // Without a context a binding is put in every world, over a global of that name.
-    if (method !== 'Runtime.addBinding' || params.executionContextId !== undefined || params.executionContextName) return;
-    for (const c of this.overlayContexts(tabId)) {
-      if (c.sessionId !== sessionId) continue;
-      const r = await this.send<{ result?: { value?: unknown } }>(tabId, 'Runtime.evaluate', { uniqueContextId: c.uniqueId, expression: `${JSON.stringify(String(params.name))} in globalThis`, returnByValue: true }, sessionId).catch(() => null);
-      if (r?.result?.value === true) throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed here: "${String(params.name).slice(0, 80)}" is already a global, and the binding would replace it in browser extensions too. Use another name.`);
+  }
+
+  /** What has to be asked of the page before sendForAgent. Every caller of that calls this first, and
+   *  checks control after it: it can wait for the page, and sendForAgent does not ask again. */
+  async knowWorlds(tabId: number, method: string, params: Record<string, unknown>, sessionId?: string): Promise<void> {
+    await this.#contextsKnown(tabId, method, params, sessionId);
+    // Such a binding also goes into worlds that come later, over a global there, and a world name can
+    // be that of an extension that was not seen yet.
+    if (method === 'Runtime.addBinding' && reachesOthers(params, this.#bindingReach(tabId, sessionId)) && (await this.#isGlobal(tabId, String(params.name), sessionId))) {
+      throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed here: "${String(params.name).slice(0, 80)}" is already a global, and the binding could replace it in a browser extension's world. Use another name.`);
     }
+  }
+
+  #bindingReach(tabId: number, sessionId?: string): BindingReach {
+    const type = sessionId && this.#childSessions.get(tabId)?.get(sessionId)?.type;
+    if (type && /worker|worklet/.test(type)) return 'worker';
+    // Older versions refuse an empty world name (V8 before 14.4).
+    return Number(/Chrome\/(\d+)/.exec(navigator.userAgent)?.[1]) >= 145 ? 'page' : 'every';
+  }
+
+  /** Whether every window has a global of that name. Asked in a new world: the page or the agent can
+   *  have deleted it in the ones that are there. */
+  async #isGlobal(tabId: number, name: string, sessionId?: string): Promise<boolean> {
+    // Some are missing in a page that is not a secure context; the worker has those.
+    if (name in globalThis) return true;
+    const tree = await this.send<{ frameTree: { frame: { id: string } } }>(tabId, 'Page.getFrameTree', {}, sessionId).catch((e) => {
+      // A worker: no extension has a script world there.
+      if (sessionId && /wasn't found/.test(e instanceof Error ? e.message : '')) return null;
+      throw e;
+    });
+    if (!tree) return false;
+    const { executionContextId } = await this.send<{ executionContextId: number }>(tabId, 'Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: crypto.randomUUID() }, sessionId);
+    const r = await this.send<{ result: { value?: unknown } }>(tabId, 'Runtime.evaluate', { contextId: executionContextId, expression: `${JSON.stringify(name)} in globalThis`, returnByValue: true }, sessionId);
+    return r.result.value !== false;
   }
 
   /** A raw command of the agent: as send, but not into the script world of an extension (this one's
    *  overlay, or another's content script). Every raw command goes through here. */
   async sendForAgent<T = unknown>(tabId: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
-    await this.knowWorlds(tabId, method, params, sessionId);
-    const checked = ExtensionWorlds.concerns(method, params) ? this.#worlds.check(tabId, sessionId, method, params) : params;
+    await this.#contextsKnown(tabId, method, params, sessionId);
+    const checked = ExtensionWorlds.concerns(method, params) ? this.#worlds.check(tabId, sessionId, method, params, this.#bindingReach(tabId, sessionId)) : params;
     return this.send<T>(tabId, method, checked, sessionId).catch((e) => {
       // The agent named the context by number; answer as Chrome does for one that is gone.
       if (checked !== params && /uniqueContextId not found/i.test(e instanceof Error ? e.message : '')) throw new OvertakeError(ErrorCode.CDP_ERROR, `${method}: Cannot find context with specified id`);
