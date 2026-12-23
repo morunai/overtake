@@ -4,7 +4,8 @@
 
 import { reclaimFor, mayReclaim, restorableUrl, reopenableUrl, parseCheckpoint, expired, liveMatch, type Reclaim, type SavedSpace, type SpaceCheckpoint } from './space-recovery.ts';
 import { DebuggerManager, localError, type LocalSignal } from './debugger.ts';
-import { isLocalUrl, refusedPageUrl } from '../../../shared/local-url.ts';
+import { refusedPageUrl } from '../../../shared/local-url.ts';
+import { isOffLimits, isOwnPageUrl } from './off-limits.ts';
 import { OVERRIDES, overrideOf } from '../../../shared/emulation.ts';
 import { downloadCloseMessage, matchesDownload, type RecentDownload } from './download-close.ts';
 import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from './close-window.ts';
@@ -341,7 +342,7 @@ function reopenFor(agentKey: string, proof?: string) {
 function summary(s: Space, human = false): SpaceSummary {
   const tab = (t: Space['tabs'] extends Map<number, infer T> ? T : never) => {
     const info = { ...t, ...(tabInfo.get(t.tabId) || {}) };
-    if (!human && (isLocalUrl(info.url) || dbg.localUrl(t.tabId) !== undefined)) info.title = '';
+    if (!human && (isOffLimits(info.url) || dbg.localUrl(t.tabId) !== undefined)) info.title = '';
     return info;
   };
   return {
@@ -1696,7 +1697,7 @@ chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url, timeSt
     // It began before the human got the page, or in the same moment: only the event is late.
     else if (humanTookPage(s) && timeStamp < (s.handedOverAt ?? 0) + 3 * SAME_MOMENT_MS) stopNavigation(tabId);
   }
-  if (!isLocalUrl(url) || !spaceOfTab(tabId)) return;
+  if (!isOffLimits(url) || !spaceOfTab(tabId)) return;
   localPending.set(tabId, (localPending.get(tabId) ?? new Set()).add(frameId));
   dbg.markLocal(tabId, { url, phase: 'pending' });
 });
@@ -1712,7 +1713,7 @@ chrome.webNavigation.onErrorOccurred.addListener(({ tabId, frameId }) => {
   const mark = dbg.localMark(tabId);
   if (!mark || localPending.has(tabId)) return;
   void Promise.all([chrome.tabs.get(tabId), chrome.webNavigation.getAllFrames({ tabId })]).then(([tab, frames]) => {
-    const local = [tab.pendingUrl, tab.url, ...(frames ?? []).map((f) => f.url)].some(isLocalUrl);
+    const local = [tab.pendingUrl, tab.url, ...(frames ?? []).map((f) => f.url)].some(isOffLimits);
     if (!local && !localPending.has(tabId)) dbg.clearLocal(tabId, mark.epoch);
   }, () => {});
 });
@@ -1730,7 +1731,7 @@ function onCommit(tabId: number, fn: () => void): () => void {
 
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
   settleLocal(tabId, frameId);
-  if (isLocalUrl(url)) {
+  if (isOffLimits(url)) {
     if (spaceOfTab(tabId)) dbg.markLocal(tabId, { url, phase: 'committed' });
   } else if (frameId === 0) {
     // A new top document, not local: whatever local frame or navigation the tab had is gone.
@@ -1809,7 +1810,7 @@ chrome.tabs.onRemoved.addListener(lifecycle((tabId, info) => {
 
 chrome.tabs.onUpdated.addListener(lifecycle((tabId, change, tab) => {
   if (!spaceOfTab(tabId)) return;
-  if (isLocalUrl(change.url)) dbg.markLocal(tabId, { url: change.url!, phase: 'committed' });
+  if (isOffLimits(change.url)) dbg.markLocal(tabId, { url: change.url!, phase: 'committed' });
   if (change.url || change.title || change.status) {
     tabInfo.set(tabId, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
     persist();
@@ -1883,7 +1884,7 @@ function withoutLocalTitles(method: string, result: unknown): unknown {
   if (method !== 'Page.getNavigationHistory') return result;
   const r = result as { entries?: { url?: string; userTypedURL?: string; title?: string }[] };
   if (!Array.isArray(r?.entries)) return result;
-  return { ...r, entries: r.entries.map((e) => (isLocalUrl(e.url) || isLocalUrl(e.userTypedURL) ? { ...e, title: '' } : e)) };
+  return { ...r, entries: r.entries.map((e) => (isOffLimits(e.url) || isOffLimits(e.userTypedURL) ? { ...e, title: '' } : e)) };
 }
 
 /** Fails once if a local document was stopped in the tab since the agent's last command. */
@@ -1891,6 +1892,7 @@ function takeLocalNotice(tabId: number) {
   const url = localNotices.get(tabId);
   if (url === undefined) return;
   localNotices.delete(tabId);
+  if (isOwnPageUrl(url)) throw new OvertakeError(ErrorCode.PROTECTED_PAGE, `Tab ${tabId} started to open a page of the Overtake extension, which is for the user only; Overtake stopped it and opened about:blank.`);
   throw new OvertakeError(ErrorCode.LOCAL_FILE, `Tab ${tabId} started to open a local file (${url.slice(0, 200)}), which agents may not read; Overtake stopped it and opened about:blank. Serve the folder over http and open that, or use browser_upload to give a file to a page.`);
 }
 
@@ -2407,7 +2409,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         persist();
         pushUi();
         const tab = await chrome.tabs.get(tabId).catch(() => null);
-        const local = dbg.localUrl(tabId) ?? [tab?.pendingUrl, tab?.url].find(isLocalUrl);
+        const local = dbg.localUrl(tabId) ?? [tab?.pendingUrl, tab?.url].find(isOffLimits);
         return {
           adopted: true, openedBy: space.tabs.get(tabId)!.openedBy,
           ...(local ? { note: localError(tabId, local).message } : {}),

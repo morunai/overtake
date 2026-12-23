@@ -1,4 +1,4 @@
-// Which URLs open a document read from this computer's disk. Used by the MCP server (to refuse
+// Which URLs open a document read from this computer's disk, or a page of an extension. Used by the MCP server (to refuse
 // them up front) and by the extension, which also watches what Space tabs actually load.
 
 /** Whether url would show a local file as a page: file:, view-source: of one, and the forms
@@ -8,6 +8,13 @@
  *  Chrome ignores tabs and newlines in a URL and spaces before it, and schemes are case-blind. */
 export function isLocalUrl(url: unknown): boolean {
   return typeof url === 'string' && /^(file|externalfile|content):/.test(innerUrl(url));
+}
+
+/** Whether url is a page of an extension (of the one with this id, when given). */
+export function isExtensionUrl(url: unknown, id?: string): boolean {
+  if (typeof url !== 'string') return false;
+  const m = /^chrome-extension:[\\/]*([^\\/?#]*)/.exec(innerUrl(url));
+  return !!m && (id === undefined || m[1] === id);
 }
 
 /** The URL as Chrome reads its scheme, without what wraps it. */
@@ -26,6 +33,7 @@ function innerUrl(url: string): string {
 export function refusedPageUrl(url: unknown): string | null {
   if (typeof url !== 'string') return null;
   if (isLocalUrl(url)) return localPageMessage(url);
+  if (isExtensionUrl(url)) return `${url.slice(0, 200)} is not allowed: agents do not open pages of extensions.`;
   return innerUrl(url).startsWith('javascript:') ? 'javascript: URLs are not allowed: they open no page. Use browser_evaluate to run script in the page.' : null;
 }
 
