@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0d1117"></a>
-  <img alt="Node 24+" src="https://img.shields.io/badge/node-%3E%3D24-0d1117">
+  <img alt="Node 24.15+" src="https://img.shields.io/badge/node-%3E%3D24.15-0d1117">
   <img alt="Chrome 125+" src="https://img.shields.io/badge/chrome-%3E%3D125-0d1117">
   <img alt="Manifest V3" src="https://img.shields.io/badge/extension-MV3-0d1117">
   <img alt="MCP" src="https://img.shields.io/badge/protocol-MCP-0d1117">

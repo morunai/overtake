@@ -75,7 +75,7 @@ if (!nodeSupported()) {
   if (dev) console.warn(`Warning: Overtake needs ${NODE_NEEDED}; ${found}.`);
   else {
     console.error(`Overtake needs ${NODE_NEEDED}; ${found}.
-With this one it could not check that updates are genuine, so it would never update itself.
+Older versions cannot check that updates are genuine, and then Overtake never updates itself.
 Nothing was installed or changed. Install a newer Node.js, check it with \`node -v\`, then run
 \`npm install\` and \`npm run install:host\` again.`);
     process.exit(1);
