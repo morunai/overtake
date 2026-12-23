@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0d1117"></a>
-  <img alt="Node 24+" src="https://img.shields.io/badge/node-%3E%3D24-0d1117">
+  <img alt="Node 24.15+" src="https://img.shields.io/badge/node-%3E%3D24.15-0d1117">
   <img alt="Chrome 125+" src="https://img.shields.io/badge/chrome-%3E%3D125-0d1117">
   <img alt="Manifest V3" src="https://img.shields.io/badge/extension-MV3-0d1117">
   <img alt="MCP" src="https://img.shields.io/badge/protocol-MCP-0d1117">
@@ -98,7 +98,7 @@ remote debugging port.
 
 Requirements: macOS, or Linux with an X11 or Wayland session or Xvfb ([experimental](#linux-experimental)),
 Google Chrome 125 or later (stable channel), or current Brave stable,
-Node.js 24 or later.
+Node.js 24 (24.15 or later) or 26.
 Other Chromium browsers need Chromium 125 or later and `chrome.debugger`; see
 [Other Chromium browsers](#other-chromium-browsers).
 

@@ -17,7 +17,7 @@ import { paths } from '../bridge/paths.ts';
 import { currentVersion, installedLayout } from '../bridge/layout.ts';
 import { autoUpdateEnabledInSettings, loadState, nodeSupportsUpdater } from '../bridge/updater.ts';
 import { BrokerClient } from '../mcp/broker-client.ts';
-import { BROWSERS, browserPath, browserVersion, browserRegistrations, parseOptions, registrationWarning, stableNodePath } from './platform.mjs';
+import { BROWSERS, NODE_NEEDED, nodeSupported, browserPath, browserVersion, browserRegistrations, parseOptions, registrationWarning, stableNodePath } from './platform.mjs';
 import type { BrowserIdentity } from '../shared/protocol.ts';
 // @ts-expect-error plain .mjs helper without type declarations
 import { shellQuote } from './shell-quote.mjs';
@@ -87,9 +87,8 @@ export async function runDoctor({ args = process.argv.slice(2), probe = probeBro
     else note('display', 'no display in this shell. Chrome must run in an X11 or Wayland session, or under Xvfb (for example `xvfb-run -a`).');
   } else fail(os, 'Overtake supports macOS and Linux (an X11 or Wayland session, or Xvfb).');
 
-  const nodeMajor = Number(process.versions.node.split('.')[0]);
-  if (nodeMajor >= 24) ok('Node.js', process.versions.node);
-  else fail(`Node.js ${process.versions.node}`, 'Overtake needs Node.js 24 or later. Ask the user before installing or upgrading it.');
+  if (nodeSupported()) ok('Node.js', process.versions.node);
+  else fail(`Node.js ${process.versions.node}`, `Overtake needs ${NODE_NEEDED}. Ask the user before installing or upgrading it, then run \`npm install\` and \`npm run install:host\` again so the broker uses it.`);
 
   const registrations = browserRegistrations();
   if (hostDir) {
@@ -169,7 +168,7 @@ export async function runDoctor({ args = process.argv.slice(2), probe = probeBro
     if (!existsSync(join(extensionDir, 'manifest.json'))) fail('installed release', `${extensionDir} is missing. ${needInstall}`);
     else ok('installed release', `${release} (${join(p.home, 'current')})`);
     // Updates: off for an old Node, and what the last attempt said.
-    if (!nodeSupportsUpdater()) note('updates', `off: Node ${process.versions.node} cannot verify releases. Use Node 22.22.2, 24.15.0, 26 or later, then run \`npm run install:host\` again so the broker uses it.`);
+    if (!nodeSupportsUpdater()) note('updates', `off: Node ${process.versions.node} cannot verify releases. Use ${NODE_NEEDED}, then run \`npm run install:host\` again so the broker uses it.`);
     else if (!autoUpdateEnabledInSettings(p.home)) note('updates', `off: ${join(p.home, 'settings.json')} says so, or cannot be read. Turn them on, or check by hand, in the details of the Spaces overview.`);
     const u = loadState(p.home);
     if (u.status === 'failed' || u.status === 'rolled-back') note('updates', `${u.message ?? u.status}. If verification keeps failing, update by hand (git pull, npm install, npm run install:host); see docs/auto-update.md, "Trust root".`);

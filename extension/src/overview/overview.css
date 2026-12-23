@@ -371,6 +371,13 @@ body.entering .list, body.entering .bar { opacity: .25; transition: opacity 200m
   .flow { display: none; }
 }
 
+/* Something the user must fix, above the Spaces. */
+.warning { align-self: center; box-sizing: border-box; width: calc(100% - 64px); max-width: 1216px; margin: 24px 32px 0; padding: 14px 18px; border: 1px solid var(--amber-edge); border-radius: 12px; background: var(--control); }
+.warning b { font-size: 14px; font-weight: 600; color: var(--amber-text); }
+.warning p { margin: 4px 0 0; font-size: 13px; line-height: 20px; color: var(--soft); }
+.warning code { white-space: nowrap; padding: 1px 5px; border-radius: 5px; background: var(--url-bg); font: 12px/1.4 var(--mono); }
+@media (max-width: 720px) { .warning { width: calc(100% - 32px); margin: 16px 16px 0; } }
+
 /* Saved Spaces from before a Chrome restart: restore or forget. */
 .saved { width: 100%; max-width: 1280px; margin: 0 auto; padding: 0 32px 40px; order: 2; }
 .saved h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 600; }

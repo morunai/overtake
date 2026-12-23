@@ -31,7 +31,7 @@ import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { shellQuote } from './shell-quote.mjs';
-import { browserInfo, browserRegistrations, registrationWarning, nativeHostsDir, parseOptions, sharesHostsWith, stableNodePath, userDataDirLaunch } from './platform.mjs';
+import { NODE_NEEDED, browserInfo, browserRegistrations, registrationWarning, nativeHostsDir, nodeSupported, parseOptions, sharesHostsWith, stableNodePath, userDataDirLaunch } from './platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 // Strict: an unknown option or form must not fall back to Chrome (and uninstall its host).
@@ -65,6 +65,21 @@ if (args.includes('--uninstall')) {
   console.log('Removed native host manifest(s). ~/.overtake was left in place.');
   if (sharedWith.length) console.log(`${browserInfo(browser).displayName} and ${sharedWith.join(', ')} read the same manifest here, so this unregistered all of them.`);
   process.exit(0);
+}
+
+// The installed broker keeps running on the Node that runs this script. On an unsupported one it
+// works but never updates itself, so stop before anything is written: an existing install keeps
+// the Node it has. The development layout does not update itself, so there it is only a warning.
+if (!nodeSupported()) {
+  const found = `this is Node.js ${process.versions.node} (${process.execPath})`;
+  if (dev) console.warn(`Warning: Overtake needs ${NODE_NEEDED}; ${found}.`);
+  else {
+    console.error(`Overtake needs ${NODE_NEEDED}; ${found}.
+Older versions cannot check that updates are genuine, and then Overtake never updates itself.
+Nothing was installed or changed. Install a newer Node.js, check it with \`node -v\`, then run
+\`npm install\` and \`npm run install:host\` again.`);
+    process.exit(1);
+  }
 }
 
 // 1. State dir + token (owner-only)

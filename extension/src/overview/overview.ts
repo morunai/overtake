@@ -3,7 +3,7 @@
 // tile, and an empty state that walks through setup.
 import { apply, loadChoice, parseChoice, readMirror, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
 import { NOTIFY_KEY } from '../background/handoff-notice.ts';
-import { canGiveBack, human, identityOf, el, activeTab, requestUpdates, updateControls, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
+import { canGiveBack, human, identityOf, el, activeTab, oldNode, requestUpdates, updateControls, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
 type Filter = 'all' | 'needs' | 'paused';
@@ -590,6 +590,11 @@ function render() {
   $('agentText').textContent = !snap.brokerConnected ? 'Bridge offline' : connected ? `${connected} agent${connected === 1 ? '' : 's'} connected` : 'No agents connected';
   agentsBtn.title = snap.brokerConnected ? 'Show details' : 'Bridge offline: agents cannot reach Chrome. Show details';
   document.title = `${all.length} Space${all.length === 1 ? '' : 's'} · Overtake`;
+
+  // Not only in the details: nobody looks there while everything seems to work.
+  const node = snap.brokerConnected ? oldNode(snap.update) : null;
+  $('oldNode').hidden = !node;
+  if (node && $('oldNodeVersion').textContent !== node) $('oldNodeVersion').textContent = node;
 
   const has = all.length > 0;
   $('list').hidden = !has;

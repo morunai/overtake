@@ -24,4 +24,6 @@ export declare function claimIsolatedProfile(dir: string, browser: string): stri
 export declare function isolatedProfileRefusal(browser: string, os?: string): string;
 export interface UserDataDirLaunch { hostDir: string; env: Record<string, string>; args: string[] }
 export declare function userDataDirLaunch(browser: string, userDataDir: string, os?: string): UserDataDirLaunch;
+export declare const NODE_NEEDED: string;
+export declare function nodeSupported(version?: string): boolean;
 export declare function stableNodePath(execPath?: string, real?: (path: string) => string): string;

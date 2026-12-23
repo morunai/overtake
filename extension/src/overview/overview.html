@@ -26,6 +26,10 @@
 </header>
 <div class="layout">
   <main id="main" class="main">
+    <div id="oldNode" class="warning" role="status" hidden>
+      <b>Overtake cannot update itself</b>
+      <p>It runs on Node.js <span id="oldNodeVersion"></span>, which cannot check that updates are genuine, so security fixes do not arrive. Install Node.js 24 (24.15 or later) or 26, then run <code>npm install</code> and <code>npm run install:host</code> in the Overtake folder and reload the extension.</p>
+    </div>
     <section id="list" class="list" hidden>
       <div class="head">
         <div>

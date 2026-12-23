@@ -131,7 +131,8 @@ extension/background.js ... (the built extension, with source maps)
 
 The updater checks and switches only in the broker that owns the socket, only when it runs from
 `versions/`, only on a Node that sigstore-js supports (22.22.2, 24.15.0, 26 or later; otherwise
-updates are off and the overview and doctor say why), and only after the extension reports that
+updates are off, with a warning above the Spaces in the overview, and doctor says why; the
+installer stops on a Node outside `engines` in `package.json`, before it changes anything), and only after the extension reports that
 it was loaded from `~/.overtake/extension` (it finds `release.json` in its own folder). An
 extension loaded from `dist/extension` would not pick an update up, so in that case nothing is
 checked. Every installed broker, socket or not, confirms a switch to its own version.

@@ -9,7 +9,7 @@ export interface SpaceV {
 }
 export interface AgentV { agentKey: string; name: string; connected: boolean }
 export interface SavedV { spaceId: number; name: string; tabCount: number; savedAt: number }
-export interface UpdateV { version: string; mode: 'auto' | 'off' | 'dev'; status: string; lastCheck: number | null; pending: string | null; previous: string | null; message: string | null; offReason?: string;
+export interface UpdateV { version: string; mode: 'auto' | 'off' | 'dev'; status: string; lastCheck: number | null; pending: string | null; previous: string | null; message: string | null; offReason?: string; oldNode?: string;
   controls?: boolean; available?: string | null; availableFrom?: number | null; approved?: boolean }
 export interface Snapshot { spaces: SpaceV[]; agents: AgentV[]; saved?: SavedV[]; brokerConnected: boolean; strictInputGate: boolean | null; version?: string; update?: UpdateV | null }
 
@@ -44,6 +44,11 @@ export function updateSummary(u: UpdateV | null | undefined, ago: (t: number) =>
   if (!u.message && off && u.pending) return { text: `${u.pending} is downloaded, not installed`, release: RELEASES + u.pending };
   if (off) return { text: u.message ? `${u.message} (${checked})` : u.lastCheck ? `no newer version found, ${checked}` : checked, release: null };
   return { text: u.message ? `${u.message} (${checked})` : `up to date, ${checked}`, release: null };
+}
+
+/** The Node version the overview warns about: Overtake works on it but cannot update itself. */
+export function oldNode(u: UpdateV | null | undefined): string | null {
+  return u?.mode === 'off' && u.oldNode ? u.oldNode : null;
 }
 
 /** The switch and buttons for updates in the details, or null where Overtake does not update

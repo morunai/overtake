@@ -822,7 +822,9 @@ test('updates stay off on a Node that cannot verify releases, and say why', asyn
     await t.u.maybeCheck(true);
     assert.deepEqual(gh.requests, []);
     assert.equal(t.u.state().mode, 'off');
-    assert.match(t.u.offReason() ?? '', /Node 24\.14\.0 is too old/);
+    assert.match(t.u.offReason() ?? '', /Node 24\.14\.0 cannot verify releases/);
+    assert.equal(t.u.state().oldNode, '24.14.0', 'the overview can warn about it');
+    assert.equal(updater(home, OLD, { fetch: gh.fetchFn, nodeVersion: '24.15.0' }).u.state().oldNode, undefined);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
