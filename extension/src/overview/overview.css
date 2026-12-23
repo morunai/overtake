@@ -166,11 +166,12 @@ kbd { font-family: var(--mono); font-size: 11px; line-height: 1; padding: 3px 6p
 #version.warn { color: var(--amber-text); border-color: var(--amber-edge); }
 #version.warn .dot { background: var(--amber); }
 /* No room for all of the header: only a dot, and only when it says something. */
-@media (max-width: 1040px) {
+@media (max-width: 1080px) {
   #version:not(.new, .warn), #version span { display: none; }
 }
-@media (max-width: 860px) { .brand .word { display: none; } }
-@media (max-width: 760px) { #notify { padding: 0 8px; } #notify span { display: none; } }
+@media (max-width: 900px) { .brand .word { display: none; } }
+@media (max-width: 800px) { #notify { padding: 0 8px; } #notify span { display: none; } }
+@media (max-width: 560px) { .right { gap: 6px; } }
 .chip:focus-visible { outline-offset: 2px; }
 .primary { display: inline-flex; align-items: center; gap: 10px; height: 36px; padding: 0 8px 0 14px; border-radius: 10px; background: var(--primary-bg); color: var(--primary-fg); font-size: 14px; font-weight: 600; white-space: nowrap; }
 .primary:hover { background: var(--primary-hover); }
