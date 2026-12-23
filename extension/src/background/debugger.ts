@@ -90,7 +90,7 @@ export class DebuggerManager {
   #agentFetch = new Set<string>();
   /** Sessions (same key) where Runtime is on, so that their contexts are known. */
   #runtimeOn = new Set<string>();
-  #worlds = new ExtensionWorlds(`chrome-extension://${globalThis.chrome?.runtime?.id ?? 'none'}/overlay.js`);
+  #worlds = new ExtensionWorlds();
 
   constructor(onEvent: CdpEventListener, onDetach: DetachListener, onAttach: AttachListener, setupChild: ChildSetup = async () => {}, onLocal: LocalListener = () => {}) {
     this.#onEvent = onEvent;
@@ -392,14 +392,24 @@ export class DebuggerManager {
     return result;
   }
 
+  /** What sendForAgent needs to know before it can check a command. Nothing to do in a session where
+   *  it was done; called on its own so that the caller can check control after it. */
+  async knowWorlds(tabId: number, method: string, params: Record<string, unknown>, sessionId?: string): Promise<void> {
+    if (ExtensionWorlds.concerns(method, params) && !this.#runtimeOn.has(`${tabId}:${sessionId ?? ''}`)) await this.send(tabId, 'Runtime.enable', {}, sessionId);
+    // Without a context a binding is put in every world, over a global of that name.
+    if (method !== 'Runtime.addBinding' || params.executionContextId !== undefined || params.executionContextName) return;
+    for (const c of this.overlayContexts(tabId)) {
+      if (c.sessionId !== sessionId) continue;
+      const r = await this.send<{ result?: { value?: unknown } }>(tabId, 'Runtime.evaluate', { uniqueContextId: c.uniqueId, expression: `${JSON.stringify(String(params.name))} in globalThis`, returnByValue: true }, sessionId).catch(() => null);
+      if (r?.result?.value === true) throw new OvertakeError(ErrorCode.CDP_METHOD_DENIED, `${method} is not allowed here: "${String(params.name).slice(0, 80)}" is already a global, and the binding would replace it in browser extensions too. Use another name.`);
+    }
+  }
+
   /** A raw command of the agent: as send, but not into the script world of an extension (this one's
    *  overlay, or another's content script). Every raw command goes through here. */
   async sendForAgent<T = unknown>(tabId: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
-    let checked = params;
-    if (ExtensionWorlds.concerns(method, params)) {
-      if (!this.#runtimeOn.has(`${tabId}:${sessionId ?? ''}`)) await this.send(tabId, 'Runtime.enable', {}, sessionId);
-      checked = this.#worlds.check(tabId, sessionId, method, params);
-    }
+    await this.knowWorlds(tabId, method, params, sessionId);
+    const checked = ExtensionWorlds.concerns(method, params) ? this.#worlds.check(tabId, sessionId, method, params) : params;
     return this.send<T>(tabId, method, checked, sessionId).catch((e) => {
       // The agent named the context by number; answer as Chrome does for one that is gone.
       if (checked !== params && /uniqueContextId not found/i.test(e instanceof Error ? e.message : '')) throw new OvertakeError(ErrorCode.CDP_ERROR, `${method}: Cannot find context with specified id`);

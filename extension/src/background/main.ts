@@ -2434,6 +2434,9 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         const dialog = method === 'Page.handleJavaScriptDialog' ? await openDialog(tabId) : undefined;
         if (dialog?.lost) throw new OvertakeError(ErrorCode.DIALOG_OPEN, dialogOpenText(dialog), { dialog });
         await dbg.ensureAttached(tabId);
+        await dbg.knowWorlds(tabId, method, params, sessionId);
+        const still = gate(space.ctl, agentKey);
+        if (!still.run && !still.wait) throw new OvertakeError(still.code, still.message);
         return dbg.sendForAgent(tabId, method, params, sessionId).catch((e) => {
           // Chrome says none is open: no command is refused for one any longer. After another
           // error (a bad parameter) it still is.
@@ -2451,6 +2454,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
           return {};
         }
         await dbg.ensureAttached(tabId);
+        await dbg.knowWorlds(tabId, method, sent, sessionId);
         const ifHumanHasPage = () => {
           if (!humanHasPage(space)) return;
           const d = gate(space.ctl, agentKey);

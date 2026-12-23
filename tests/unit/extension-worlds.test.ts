@@ -4,7 +4,7 @@ import { ExtensionWorlds, contextOfId } from '../../extension/src/background/ext
 
 const OWN = 'chrome-extension://aaaa/overlay.js';
 function setup() {
-  const w = new ExtensionWorlds(OWN);
+  const w = new ExtensionWorlds();
   const ctx = (id: number, uniqueId: string, origin: string, name = '', session?: string) =>
     w.onEvent(1, session, 'Runtime.executionContextCreated', { context: { id, uniqueId, origin, name } });
   ctx(1, 'u1', 'https://a.test');
@@ -12,7 +12,7 @@ function setup() {
   ctx(3, 'u3', 'chrome-extension://bbbb', 'Passwords');
   ctx(4, 'u4', 'https://a.test', 'agent world');
   ctx(2, 's2', 'https://frame.test', '', 'S');
-  const no = (method: string, params: Record<string, unknown>, session?: string) => assert.throws(() => w.check(1, session, method, params), /script world|condition/, `${method} ${JSON.stringify(params)}`);
+  const no = (method: string, params: Record<string, unknown>, session?: string) => assert.throws(() => w.check(1, session, method, params), /script world|condition|pierce/, `${method} ${JSON.stringify(params)}`);
   return { w, ctx, no };
 }
 
@@ -41,6 +41,10 @@ test('the page\'s own worlds work, numbers are per session, and are sent as the 
   const p = { objectId: '0.1.1', arguments: [{ value: { objectId: '0.2.1' } }] };
   assert.equal(w.check(1, undefined, 'Runtime.callFunctionOn', p), p);
   assert.throws(() => w.check(1, undefined, 'Runtime.evaluate', { contextId: 9 }), /Cannot find context/);
+  assert.throws(() => w.check(1, undefined, 'Runtime.getProperties', { objectId: '0.9.1' }), /Cannot find context/);
+  assert.throws(() => w.check(1, undefined, 'Runtime.evaluate', { uniqueContextId: 'x' }), /Cannot find context/);
+  no('DOMDebugger.getEventListeners', { objectId: '0.1.1', pierce: true });
+  w.check(1, undefined, 'DOMDebugger.getEventListeners', { objectId: '0.1.1', depth: -1 });
   // A new process starts its numbers again.
   w.onEvent(1, undefined, 'Runtime.executionContextsCleared', {});
   ctx(4, 'n4', 'chrome-extension://aaaa');
@@ -56,8 +60,15 @@ test('breakpoints and script changes stay out of extension scripts', () => {
   parsed('12', 'chrome-extension://bbbb/fill.js', 3);
   const bp = 'Debugger.setBreakpointByUrl';
   for (const scriptId of ['11', '12']) { no('Debugger.setBreakpoint', { location: { scriptId }, condition: '1' }); no('Debugger.setScriptSource', { scriptId }); }
-  for (const extra of [{ url: OWN }, { urlRegex: 'overlay' }, { urlRegex: 'fill\\.js$' }, { urlRegex: '.*' }, { scriptHash: 'x' }, { url: 'https://a.test/app.js', urlRegex: '.*' }, { url: '' }, {}]) no(bp, { lineNumber: 0, condition: '1', ...extra });
-  for (const ok of [{ url: 'https://a.test/app.js', condition: 'n > 1' }, { urlRegex: 'app\\.js$', condition: 'n > 1' }, { urlRegex: '.*' }]) w.check(1, undefined, bp, { lineNumber: 0, ...ok });
+  for (const extra of [{ url: OWN }, { scriptHash: 'x' }, { url: 'https://a.test/app.js', urlRegex: '.*' }, { url: '' }, {}]) no(bp, { lineNumber: 0, condition: '1', ...extra });
+  for (const ok of [{ url: 'https://a.test/app.js', condition: 'n > 1' }, { urlRegex: '.*' }]) w.check(1, undefined, bp, { lineNumber: 0, ...ok });
+  const re = (urlRegex: string) => new RegExp(w.check(1, undefined, bp, { lineNumber: 0, urlRegex, condition: '1' }).urlRegex as string);
+  for (const r of ['.*', '', 'app\\.js$|fill', '^https:|^chrome', '(a)pp|(?<n>x)', 'overlay|a.test']) {
+    assert.ok(re(r).test('https://a.test/app.js'), r);
+    for (const url of ['', OWN, 'chrome-extension://bbbb/fill.js', 'Chrome-Extension://cccc/app.js']) assert.ok(!re(r).test(url), `${r} ${url}`);
+  }
+  assert.ok(!re('^app').test('https://a.test/app.js'));
+  assert.throws(() => re('a)(?:b'), /not a valid/);
   w.check(1, undefined, 'Debugger.setBreakpoint', { location: { scriptId: '10' }, condition: '1' });
   w.onEvent(1, undefined, 'Debugger.paused', { callFrames: [{ callFrameId: '0.3.0' }] });
   no('Debugger.setReturnValue', { newValue: { value: true } });

@@ -27,6 +27,9 @@ test('no context number reaches the overlay, also after a navigation, and the pa
   await A.call('browser_navigate', { tabId, url: `${SITE}/index.html?again` });
   await sweep();
   await assert.rejects(cdp(tabId, 'Runtime.disable'), /not allowed/);
+  await assert.rejects(cdp(tabId, 'Runtime.addBinding', { name: 'setTimeout' }), /already a global/);
+  await cdp(tabId, 'Runtime.addBinding', { name: 'agentBinding' });
+  assert.equal((await cdp(tabId, 'Runtime.evaluate', { expression: 'typeof agentBinding' })).result.value, 'function');
   // The agent's own isolated world still works.
   const { frameTree } = await cdp(tabId, 'Page.getFrameTree');
   const { executionContextId } = await cdp(tabId, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'mine' });
@@ -39,7 +42,8 @@ test('no breakpoint condition runs in the overlay script; one in the page does',
   const { tabId } = await A.call('spaces_create', { name: 'breakpoints', url: `${SITE}/index.html` });
   await cdp(tabId, 'Debugger.enable');
   for (const urlRegex of ['overlay', '.*']) {
-    await assert.rejects(cdp(tabId, 'Debugger.setBreakpointByUrl', { lineNumber: 1, urlRegex, condition: 'chrome.runtime.sendMessage({}), false' }), DENIED);
+    const r = await cdp(tabId, 'Debugger.setBreakpointByUrl', { lineNumber: 1, urlRegex, condition: 'chrome.runtime.sendMessage({}), false' });
+    for (const l of r.locations) assert.doesNotMatch((await cdp(tabId, 'Debugger.getScriptSource', { scriptId: l.scriptId })).scriptSource, /overtake:hello/);
   }
   for (let id = 1; id < 12; id++) {
     const src = await cdp(tabId, 'Debugger.getScriptSource', { scriptId: String(id) }).catch(() => null);
@@ -50,4 +54,30 @@ test('no breakpoint condition runs in the overlay script; one in the page does',
   const b = await A.call('browser_debug', { tabId, action: 'set_breakpoint', urlRegex: 'index\\.html', line: 1, condition: 'false' });
   assert.ok(b.breakpointId);
   await cdp(tabId, 'Debugger.disable');
+});
+
+test('the page\'s listeners do not lead to the overlay\'s functions', async () => {
+  const { tabId } = await A.call('spaces_create', { name: 'listeners', url: `${SITE}/index.html` });
+  await A.call('browser_snapshot', { tabId });
+  const { result } = await cdp(tabId, 'Runtime.evaluate', { expression: 'document', objectGroup: 'g' });
+  const args = { objectId: result.objectId, depth: -1 };
+  // Whatever functions come back must not have an extension's API in reach.
+  const reach = async (params: object) => {
+    const r = await cdp(tabId, 'DOMDebugger.getEventListeners', params).catch(text);
+    if (typeof r === 'string') { assert.match(r, /not allowed/); return 0; }
+    let found = 0;
+    for (const l of r.listeners) {
+      const props = await cdp(tabId, 'Runtime.getProperties', { objectId: l.handler.objectId, ownProperties: true });
+      const scopes = props.internalProperties?.find((p: any) => p.name === '[[Scopes]]')?.value.objectId;
+      if (!scopes) continue;
+      for (const scope of (await cdp(tabId, 'Runtime.getProperties', { objectId: scopes, ownProperties: true })).result) {
+        if (!scope.value?.objectId) continue;
+        const v = await cdp(tabId, 'Runtime.callFunctionOn', { objectId: scope.value.objectId, functionDeclaration: 'function () { return typeof this.object?.chrome?.runtime?.sendMessage; }', returnByValue: true }).catch(() => null);
+        if (v?.result?.value === 'function') found++;
+      }
+    }
+    return found;
+  };
+  assert.equal(await reach(args), 0);
+  assert.equal(await reach({ ...args, pierce: true }), 0);
 });
