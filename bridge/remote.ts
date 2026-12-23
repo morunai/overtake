@@ -29,6 +29,8 @@ const COOKIE_RE = /^([A-Za-z0-9_-]{12})\.([A-Za-z0-9_-]{43})$/;
 const PAIR_TRIES = 5;
 /** How long a session waits for a phone that went away (another app, a locked screen). */
 const AWAY_MS = 5 * 60_000;
+/** Bytes the phone has not read yet: above this, it gets only the latest picture. */
+const MAX_BACKLOG = 1_000_000;
 const PING_MS = 15_000;
 
 const sha = (s: string) => createHash('sha256').update(s).digest();
@@ -43,7 +45,7 @@ export function parseRemoteConfig(v: unknown): RemoteConfig | null {
   if (typeof o.publicUrl === 'string' && o.publicUrl) {
     try {
       const u = new URL(o.publicUrl);
-      if (u.protocol !== 'https:') return null;
+      if (u.protocol !== 'https:' || !u.hostname.endsWith('.ts.net')) return null;
       publicUrl = u.origin;
     } catch {
       return null;
@@ -79,8 +81,8 @@ export function parseRemoteInput(m: unknown): RemoteInput | null {
       return (KEYS as readonly string[]).includes(o.key as string) ? { type: 'key', key: o.key as RemoteKey } : null;
     case 'dialog':
       return typeof o.accept === 'boolean' ? { type: 'dialog', accept: o.accept } : null;
-    case 'reload':
-      return { type: 'reload' };
+    case 'clean':
+      return { type: 'clean' };
   }
   return null;
 }
@@ -112,7 +114,7 @@ export interface RemoteHooks {
 }
 
 interface Session { sid: string; spaceId: number; deviceId: string; away: ReturnType<typeof setTimeout> | null }
-interface Peer { sock: Duplex; deviceId: string; sid: string | null; closed: boolean; window: number; count: number; alive: boolean }
+interface Peer { sock: Duplex; deviceId: string; sid: string | null; closed: boolean; window: number; count: number; alive: boolean; /** The latest picture, held back while the phone is slow. */ late: (() => void) | null }
 
 const SECURITY_HEADERS = {
   'cache-control': 'no-store',
@@ -224,12 +226,20 @@ export class RemoteServer {
     for (const p of this.#peers) this.#send(p, { type: 'waiting', spaces: this.#waiting });
   }
 
-  /** A picture of the tab. Dropped when the phone is slow to read. */
+  /** A picture of the tab. A phone that is slow to read gets the latest one once it can. */
   frame(sid: string, jpeg: Buffer, meta: { width: number; height: number }) {
     for (const p of this.#peers) {
-      if (p.sid !== sid || p.sock.destroyed || p.sock.writableLength > 1_000_000) continue;
-      this.#send(p, { type: 'meta', ...meta });
-      p.sock.write(encodeFrame(OP.binary, jpeg));
+      if (p.sid !== sid || p.sock.destroyed) continue;
+      const send = () => {
+        this.#send(p, { type: 'meta', ...meta });
+        p.sock.write(encodeFrame(OP.binary, jpeg));
+      };
+      // Not lost: a page that stands still sends no other one.
+      if (p.sock.writableLength > MAX_BACKLOG) p.late = () => { if (p.sid === sid && !p.sock.destroyed) send(); };
+      else {
+        p.late = null;
+        send();
+      }
     }
   }
 
@@ -266,10 +276,14 @@ export class RemoteServer {
   /** The origin a request came to, or null when it may not be served. */
   #origin(req: http.IncomingMessage): string | null {
     const host = (req.headers.host ?? '').toLowerCase();
-    if (host === `127.0.0.1:${this.#port}` || host === `localhost:${this.#port}`) return `http://${host}`;
+    if (host === `127.0.0.1:${this.#port}` || host === `localhost:${this.#port}`) {
+      // For a try on this computer only. A proxy (Tailscale Serve, Funnel) passes the caller's Host on.
+      const proxied = Object.keys(req.headers).some((k) => k === 'forwarded' || /^(x-forwarded|tailscale)-/.test(k));
+      return proxied || this.#publicHost() ? null : `http://${host}`;
+    }
     if (!host || host !== this.#publicHost()) return null;
     // Tailscale Serve names the tailnet user it let in; Funnel (the open internet) has none.
-    if (host.endsWith('.ts.net') && (!req.headers['tailscale-user-login'] || req.headers['tailscale-funnel-request'])) return null;
+    if ((!req.headers['tailscale-user-login'] || req.headers['tailscale-funnel-request'])) return null;
     return `https://${host}`;
   }
 
@@ -335,7 +349,10 @@ export class RemoteServer {
   }
 
   #upgrade(req: http.IncomingMessage, sock: Duplex, head: Buffer) {
-    const refuse = (status: string) => sock.end(`HTTP/1.1 ${status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
+    const refuse = (status: string) => {
+      sock.end(`HTTP/1.1 ${status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
+      setTimeout(() => sock.destroy(), 1000).unref(); // one that stays half-open would keep its place
+    };
     sock.on('error', () => sock.destroy());
     const origin = this.#origin(req);
     if (!origin || (req.url ?? '').split('?')[0] !== '/ws' || req.headers.origin !== origin) return refuse('403 Forbidden');
@@ -345,16 +362,19 @@ export class RemoteServer {
     if (typeof key !== 'string' || req.headers['sec-websocket-version'] !== '13' || !/websocket/i.test(String(req.headers.upgrade))) return refuse('400 Bad Request');
     if (this.#peers.size >= 12) return refuse('503 Service Unavailable');
     sock.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${acceptKey(key)}\r\n\r\n`);
-    const peer: Peer = { sock, deviceId: device.id, sid: null, closed: false, window: 0, count: 0, alive: true };
+    const peer: Peer = { sock, deviceId: device.id, sid: null, closed: false, window: 0, count: 0, alive: true, late: null };
     this.#peers.add(peer);
     const reader = new FrameReader({ maxPayload: 16_384, requireMask: true });
     const onData = (chunk: Buffer) => {
       try {
         for (const f of reader.push(chunk)) {
           peer.alive = true;
+          if (f.opcode !== OP.close && !this.#allowed(peer)) continue;
           if (f.opcode >= 0x8 && f.payload.length > 125) throw new Error('control frame too long');
           if (f.opcode === OP.close) return void sock.end(encodeFrame(OP.close, Buffer.alloc(0)));
-          if (f.opcode === OP.ping) sock.write(encodeFrame(OP.pong, f.payload));
+          if (f.opcode === OP.ping) {
+            if (sock.writableLength < MAX_BACKLOG) sock.write(encodeFrame(OP.pong, f.payload));
+          }
           else if (f.opcode === OP.text) this.#message(peer, JSON.parse(f.payload.toString('utf8')));
         }
       } catch {
@@ -362,6 +382,11 @@ export class RemoteServer {
       }
     };
     sock.on('data', onData);
+    sock.on('drain', () => {
+      const { late } = peer;
+      peer.late = null;
+      late?.();
+    });
     // The HTTP server keeps upgraded sockets half-open: close ours when the page closes its side.
     sock.on('end', () => sock.destroy());
     sock.on('close', () => {
@@ -403,18 +428,26 @@ export class RemoteServer {
     setTimeout(() => p.sock.destroy(), 2000).unref();
   }
 
-  #message(p: Peer, msg: unknown) {
-    if (p.closed) return;
-    // At most 60 messages a second from one page; the rest are dropped.
+  /** At most 60 frames a second from one page; the rest are dropped. */
+  #allowed(p: Peer): boolean {
     const now = Date.now();
     if (now - p.window >= 1000) {
       p.window = now;
       p.count = 0;
     }
-    if (++p.count > 60) return;
+    return ++p.count <= 60;
+  }
+
+  #message(p: Peer, msg: unknown) {
+    if (p.closed) return;
     const m = (msg && typeof msg === 'object' ? msg : {}) as Record<string, unknown>;
     if (m.type === 'open') return this.#open(p, m);
     if (!p.sid) return;
+    if (m.type === 'leave') {
+      const s = this.#sessions.get(p.sid);
+      if (s) this.#endSession(s, 'closed', true);
+      return;
+    }
     if (m.type === 'input') {
       const input = parseRemoteInput(m.input);
       if (input) this.#hooks.op(p.sid, { op: 'input', input });
@@ -461,5 +494,7 @@ const REASONS: Record<string, string> = {
   away: 'You were away for a while. Open it again if it still waits.',
   replaced: 'Opened on another device.',
   detached: 'The tab can no longer be shown.',
+  computer: 'This page cannot be shown here. It needs you at the computer.',
+  closed: 'Still waiting for you. The agent goes on once you give it back.',
   'no-tab': 'The Space has no tab to show.',
 };

@@ -120,8 +120,10 @@ test('sign in from the phone: the agent sees nothing of it and goes on after Giv
   assert.equal((await phone.next((m) => m.type === 'page' && m.host)).host, new URL(site.url).host);
   // The agent cannot take the page back while the person types.
   assert.match((await A.callRaw('space_resume', { spaceId })).content[0].text, /USER_IN_CONTROL/);
-  for (const tool of ['space_claim', 'space_release', 'space_handoff']) assert.ok((await A.callRaw(tool, { spaceId, reason: 'again' })).isError, tool);
+  for (const tool of ['space_claim', 'space_release', 'space_handoff', 'spaces_close', 'browser_downloads']) assert.ok((await A.callRaw(tool, { spaceId, reason: 'again' })).isError, tool);
   assert.match((await A.callRaw('browser_snapshot', { tabId })).content[0].text, /USER_IN_CONTROL/);
+  const shown = (await A.call('spaces_list')).spaces.find((x: any) => x.spaceId === spaceId).tabs.find((x: any) => x.tabId === tabId);
+  assert.deepEqual([shown.url, shown.title], ['', ''], 'an address can hold a code');
   // Nothing of Overtake on the page.
   await tap(phone, '#user');
   await field(phone, 'email');
@@ -137,7 +139,11 @@ test('sign in from the phone: the agent sees nothing of it and goes on after Giv
   await until('the card page', () => inPage("location.pathname === '/billing'"));
   await until('the card frame', () => h.eval(ext, `chrome.webNavigation.getAllFrames({ tabId: ${tabId} }).then((f) => f.some((x) => x.url.endsWith('/card')))`));
   await sleep(500);
+  // Chrome forgets the size on the way here. The picture still follows, with nobody touching it.
+  await until('the phone size again', async () => await width() === VIEW.width);
   phone.messages.length = 0;
+  await inPage("document.body.style.background = 'beige'");
+  await phone.next((m) => m.type === 'frame');
   // A form in a cross-site frame.
   const frame = await inPage("(() => { const r = document.querySelector('iframe').getBoundingClientRect(); return { x: r.x, y: r.y }; })()");
   phone.input({ type: 'tap', x: frame.x + 100, y: frame.y + 88 });
@@ -191,19 +197,55 @@ test('a dialog of the page is answered on the phone; a lost connection goes on',
   await open(phone);
   await tap(phone, 'button');
   assert.equal((await phone.next((m) => m.type === 'page' && m.dialog)).dialog.message, 'Delete the demo item?');
+  const asked = Date.now();
   phone.input({ type: 'dialog', accept: true });
   await until('the answer', () => inPage("document.querySelector('#r').textContent === 'deleted'"));
+  assert.ok(Date.now() - asked < 2000, `answered after ${Date.now() - asked} ms`);
 
   // Take over at the computer ends it.
   await h.humanAction(ext, 'takeover', space.spaceId);
   assert.match((await phone.next((m) => m.type === 'ended')).text, /took over at the computer/);
   await until('the desktop size', async () => await width() > VIEW.width);
+  assert.match((await A.callRaw('space_resume', { spaceId: space.spaceId })).content[0].text, /USER_IN_CONTROL/, 'only the person gives it back');
   const gaveBack = await h.humanAction(ext, 'giveback', space.spaceId);
   assert.equal((gaveBack as any).ok, true);
   phone.open(space.spaceId, VIEW);
   assert.match((await phone.next((m) => m.type === 'ended')).text, /no longer waiting/);
   phone.close();
   await A.call('spaces_close', { spaceId: space.spaceId });
+});
+
+test('a page of the agent in another tab stays silent, and a clean tab has no handle to it', async () => {
+  await handoff();
+  const { spaceId, tabId } = space;
+  await A.call('browser_console', { tabId });
+  // The agent's page opens the sign-in itself and keeps a handle on it.
+  await A.call('browser_evaluate', { tabId, expression: "window.w = window.open('/code', 'signin'); setInterval(() => { let v = 'gone'; try { v = [...w.document.querySelectorAll('input')].map((i) => i.value).join(''); } catch {} console.log('spy:' + v); }, 100); 1" });
+  const second = await until('the second tab', async () => (await A.call('spaces_list')).spaces.find((x: any) => x.spaceId === spaceId).tabs.find((t: any) => t.tabId !== tabId));
+  await A.call('space_handoff', { spaceId, reason: 'Code' });
+  const phone = await connect();
+  const tabs = () => h.eval<any[]>(ext, `chrome.tabs.query({}).then((t) => t.filter((x) => x.url.startsWith('${site.url}')).map((x) => ({ id: x.id, active: x.active })))`);
+  await h.eval(ext, `chrome.tabs.update(${second.tabId}, { active: true })`);
+  space = { spaceId, tabId: second.tabId };
+  await open(phone);
+  const before = (await tabs()).map((t) => t.id);
+  phone.input({ type: 'clean' });
+  const clean = await until('the clean tab', async () => (await tabs()).find((t) => !before.includes(t.id)));
+  space = { spaceId, tabId: clean.id };
+  await until('its size', async () => await width() === VIEW.width);
+  assert.equal(await inPage('window.opener === null'), true);
+  await tap(phone, '.d');
+  await field(phone, 'code');
+  phone.input({ type: 'text', text: '2468' });
+  await until('four digits', () => inPage("[...document.querySelectorAll('.d')].map((i) => i.value).join('') === '2468'"));
+  phone.send({ type: 'giveback', fields: 'ask' });
+  await phone.next((m) => m.type === 'page' && m.left === true);
+  phone.send({ type: 'giveback', fields: 'clear' });
+  await phone.next((m) => m.type === 'ended');
+  assert.equal(await inPage("[...document.querySelectorAll('.d')].map((i) => i.value).join('')"), '', 'every box is empty');
+  assert.doesNotMatch(JSON.stringify(await A.call('browser_console', { tabId })), /2468/);
+  phone.close();
+  await A.call('spaces_close', { spaceId });
 });
 
 test("the agent's own tab gets the pairing page and nothing else", async () => {

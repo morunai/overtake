@@ -333,7 +333,7 @@ export type RemoteInput =
   | { type: 'text'; text: string }
   | { type: 'key'; key: RemoteKey }
   | { type: 'dialog'; accept: boolean }
-  | { type: 'reload' };
+  | { type: 'clean' };
 export type RemoteOp =
   | { op: 'open'; spaceId: number; viewport: RemoteViewport }
   | { op: 'view'; viewport: RemoteViewport }
@@ -349,8 +349,8 @@ export interface RemotePage {
   /** The kind of field that has the caret. */
   field?: 'password' | 'code' | 'email' | 'text' | null;
   dialog?: { type: string; message: string } | null;
-  /** Give back found a field that still holds a secret. */
-  left?: boolean;
+  /** Give back found a field that still holds a secret, or could not look. */
+  left?: boolean | 'unknown';
   notice?: string;
 }
 

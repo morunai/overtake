@@ -37,7 +37,7 @@ export interface SpaceCheckpoint {
 
 export function reclaimFor(ctl: ControlSnapshot, proof?: string | null, prior?: Reclaim): Reclaim {
   // Human takeover and pause remain hard stops even after a previous recovery.
-  if (ctl.control === 'STOPPED' || ctl.control === 'AGENT_PAUSED' || ctl.userReason === 'takeover') return { agentKey: null, proof: null };
+  if (ctl.control === 'STOPPED' || ctl.control === 'AGENT_PAUSED' || ctl.userReason === 'takeover' || ctl.held) return { agentKey: null, proof: null };
   if (prior) return prior;
   return ctl.owner && proof
     ? { agentKey: ctl.owner, proof }

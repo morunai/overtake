@@ -22,9 +22,12 @@ export interface ControlSnapshot {
   ownerConnected: boolean;
   userReason: UserControlReason | null;
   actionRequired: string | null;
+  /** The person used this handoff from their phone: only they give the Space back. */
+  held?: true;
 }
 
 export type ControlEvent =
+  | { type: 'HUMAN_PHONE' }
   | { type: 'AGENT_CLAIM'; agent: string; force?: boolean }
   | { type: 'AGENT_RELEASE'; agent: string }
   | { type: 'AGENT_HANDOFF'; agent: string; reason?: string }
@@ -59,16 +62,18 @@ const agentState = (agent: string): ControlSnapshot => ({
   control: 'AGENT_CONTROL', owner: agent, ownerConnected: true, userReason: null, actionRequired: null,
 });
 
+const HELD = 'The user works in this Space from their phone, or did. Only they can give it back, on the phone or in Overtake on the computer; wait with space_wait_for_control.';
 const PAUSED = 'The human paused the agent; wait for Resume.';
 
 /** The human stopped the agent for now (take over, pause): only the human lets an agent go on. */
 export function humanHolds(s: ControlSnapshot): boolean {
-  return s.control === 'AGENT_PAUSED' || s.userReason === 'takeover';
+  return s.control === 'AGENT_PAUSED' || s.userReason === 'takeover' || s.held === true;
 }
 
 export function transition(s: ControlSnapshot, e: ControlEvent): TransitionResult {
   switch (e.type) {
     case 'AGENT_CLAIM': {
+      if (s.held) return fail(ErrorCode.USER_IN_CONTROL, HELD);
       if (s.userReason === 'takeover') return fail(ErrorCode.USER_IN_CONTROL, 'The human took over this space; wait until they give control back.');
       if (s.owner === e.agent) {
         if (s.control === 'AGENT_CONTROL' || s.control === 'AGENT_PAUSED') return ok(s, { ...s, ownerConnected: true });
@@ -94,6 +99,7 @@ export function transition(s: ControlSnapshot, e: ControlEvent): TransitionResul
     case 'AGENT_RESUME': {
       if (s.owner !== e.agent) return fail(ErrorCode.NOT_OWNER, 'Only the owning agent can resume this space.');
       if (s.control === 'AGENT_CONTROL') return ok(s, s);
+      if (s.held) return fail(ErrorCode.USER_IN_CONTROL, HELD);
       if (s.control === 'USER_CONTROL' && s.userReason === 'handoff') return ok(s, agentState(e.agent));
       if (s.control === 'AGENT_PAUSED') return fail(ErrorCode.USER_IN_CONTROL, PAUSED);
       return fail(ErrorCode.USER_IN_CONTROL, 'The human controls this space; wait until they give control back.');
@@ -111,6 +117,10 @@ export function transition(s: ControlSnapshot, e: ControlEvent): TransitionResul
       // until the agent explicitly claims again (an explicit, visible transition).
       return ok(s, { ...s, ownerConnected: true });
     }
+    case 'HUMAN_PHONE': {
+      if (s.control !== 'USER_CONTROL' || s.userReason !== 'handoff' || !s.owner) return fail(ErrorCode.BAD_REQUEST, 'Only a handoff can be done from the phone.');
+      return ok(s, s.held ? s : { ...s, held: true });
+    }
     case 'HUMAN_TAKEOVER': {
       if (s.control === 'AGENT_CONTROL' || s.control === 'AGENT_PAUSED') {
         return ok(s, { ...s, control: 'USER_CONTROL', userReason: 'takeover', actionRequired: null });
@@ -122,7 +132,7 @@ export function transition(s: ControlSnapshot, e: ControlEvent): TransitionResul
       if (s.control !== 'USER_CONTROL') return fail(ErrorCode.BAD_REQUEST, 'Only a space under human control can be given back.');
       // Nobody to give it to: the take-over ends, and any agent may claim the Space. The old owner
       // has no part in it any more, so that one coming back is told to claim it like the others.
-      if (s.userReason === 'takeover' && !s.ownerConnected) return ok(s, { ...s, owner: null, userReason: 'released' });
+      if ((s.userReason === 'takeover' || s.held) && !s.ownerConnected) return ok(s, { control: 'USER_CONTROL', owner: null, ownerConnected: false, userReason: 'released', actionRequired: null });
       if (!s.owner) return fail(ErrorCode.BAD_REQUEST, 'No agent owns this space; assign one first.');
       if (!s.ownerConnected) return fail(ErrorCode.BAD_REQUEST, 'The owning agent is disconnected.');
       return ok(s, agentState(s.owner));
@@ -154,7 +164,7 @@ export type GateDecision = { run: true } | { run: false; wait: true } | { run: f
 export function gate(s: ControlSnapshot, agent: string): GateDecision {
   if (s.owner !== agent) {
     // Its agent is gone, but the human still has it: not a Space to claim.
-    if (s.userReason === 'takeover' && !s.ownerConnected) return { run: false, wait: false, code: ErrorCode.USER_IN_CONTROL, message: HARD_STOP };
+    if ((s.userReason === 'takeover' || s.held) && !s.ownerConnected) return { run: false, wait: false, code: ErrorCode.USER_IN_CONTROL, message: HARD_STOP };
     if (s.control === 'STOPPED') return { run: false, wait: false, code: ErrorCode.STOPPED, message: 'The human stopped the agent in this space. Claim it again only if the user asks.' };
     return { run: false, wait: false, code: ErrorCode.NOT_OWNER, message: 'This agent does not own the space. Use space_claim first.' };
   }
@@ -168,7 +178,7 @@ export function gate(s: ControlSnapshot, agent: string): GateDecision {
         run: false,
         wait: false,
         code: ErrorCode.USER_IN_CONTROL,
-        message: s.userReason === 'handoff'
+        message: s.held ? HELD : s.userReason === 'handoff'
           ? 'Control is with the user (hand-off). Wait for space_wait_for_control or resume only when the user says so.'
           : HARD_STOP,
       };

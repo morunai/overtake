@@ -8,7 +8,7 @@ import { parseRemoteConfig, parseRemoteInput, parseViewport, RemoteServer } from
 import { encodeFrame, FrameReader, OP } from '../../bridge/ws.ts';
 import { inHandoff, RemoteRelay, whereOf, type RemoteDeps } from '../../extension/src/background/remote.ts';
 import { parsePublicUrl } from '../../extension/src/background/remote-switch.ts';
-import type { ControlSnapshot } from '../../shared/control.ts';
+import { transition, type ControlSnapshot } from '../../shared/control.ts';
 import type { RemoteDevice, RemoteOp } from '../../shared/protocol.ts';
 import { Phone } from '../remote-phone.ts';
 
@@ -65,12 +65,14 @@ test('a code pairs one phone; wrong ones use it up; an old one does nothing', as
 });
 
 test('pairing and the socket need this origin, an allowed host, and a paired phone', async () => {
-  const l = await listener('https://mac.example.ts.net');
+  const l = await listener();
   l.server.pair('12345678', 60_000);
   assert.equal((await Phone.pair(l.port, '12345678', { origin: 'https://evil.example' })).status, 403);
   assert.equal((await Phone.pair(l.port, '12345678', { 'content-type': 'text/plain' })).status, 403);
   assert.equal((await Phone.pair(l.port, '12345678', { host: 'evil.example' })).status, 403);
   const { cookie } = await Phone.pair(l.port, '12345678');
+  // What a proxy brings from outside is never the computer itself, whatever Host it names.
+  for (const name of ['tailscale-funnel-request', 'tailscale-user-login', 'x-forwarded-for', 'forwarded']) assert.equal((await get(l.port, '/', { [name]: 'x' })).status, 403, name);
   await assert.rejects(Phone.connect(l.port), /401/);
   await assert.rejects(Phone.connect(l.port, { cookie: cookie.slice(0, -1) + (cookie.endsWith('A') ? 'B' : 'A') }), /401/);
   await assert.rejects(Phone.connect(l.port, { cookie, origin: null }), /403/);
@@ -84,6 +86,7 @@ test('pairing and the socket need this origin, an allowed host, and a paired pho
 test('behind Tailscale only a signed-in tailnet user gets in, and the cookie is for https', async () => {
   const l = await listener('https://mac.example.ts.net');
   const host = 'mac.example.ts.net';
+  assert.equal((await get(l.port, '/')).status, 403, 'with an address, not on 127.0.0.1');
   assert.equal((await get(l.port, '/', { host })).status, 403, 'no user: Funnel, the open internet');
   assert.equal((await get(l.port, '/', { host, 'tailscale-user-login': 'someone@example.com', 'tailscale-funnel-request': '?1' })).status, 403);
   const user = { host, 'tailscale-user-login': 'someone@example.com' };
@@ -174,7 +177,9 @@ test('the configuration is checked: an https address, a user port, whole hashes'
   assert.equal(parseRemoteConfig(null), null);
   assert.equal(parseRemoteConfig({ port: 80, devices: [] }), null);
   assert.equal(parseRemoteConfig({ port: 8790, publicUrl: 'http://x.example' }), null);
-  assert.deepEqual(parseRemoteConfig({ port: 8790, publicUrl: 'https://x.example/path', devices: [{ id: 'a', hash: 'short', name: '' }] }), { port: 8790, publicUrl: 'https://x.example', devices: [] });
+  assert.deepEqual(parseRemoteConfig({ port: 8790, publicUrl: 'https://x.example.ts.net/path', devices: [{ id: 'a', hash: 'short', name: '' }] }), { port: 8790, publicUrl: 'https://x.example.ts.net', devices: [] });
+  assert.equal(parseRemoteConfig({ port: 8790, publicUrl: 'https://x.example' }), null);
+  assert.throws(() => parsePublicUrl('https://x.example'), /ts\.net/);
   assert.equal(parsePublicUrl(' mac.example.ts.net/ '), 'https://mac.example.ts.net');
   assert.equal(parsePublicUrl(''), null);
   assert.throws(() => parsePublicUrl('http://mac.example.ts.net'), /https/);
@@ -204,7 +209,7 @@ const HANDOFF: ControlSnapshot = { owner: 'a', ownerConnected: true, control: 'U
 function relay(over: Partial<RemoteDeps> = {}) {
   const calls: string[] = [];
   const sent: any[] = [];
-  const state = { ctl: HANDOFF as ControlSnapshot | null, tabs: new Set([7, 8]), left: false };
+  const state = { ctl: HANDOFF as ControlSnapshot | null, tabs: new Set([7, 8]), left: false, blocked: false, kind: 'text' as const };
   let r: RemoteRelay;
   const deps: RemoteDeps = {
     control: () => state.ctl,
@@ -218,10 +223,13 @@ function relay(over: Partial<RemoteDeps> = {}) {
       if (method === 'Emulation.setDeviceMetricsOverride') r.onFrame(t, { data: 'x', sessionId: 1, metadata: { deviceWidth: Number(params!.width), deviceHeight: Number(params!.height) } });
     },
     url: async () => 'https://bank.example/login?token=secret',
-    reload: async () => void calls.push('reload'),
+    clean: async (t) => { calls.push(`clean ${t}`); state.tabs.add(9); return 9; },
+    blocked: async () => state.blocked,
+    hold: () => { calls.push('hold'); return true; },
     fields: async (_t, task) => {
       calls.push(`fields ${task}`);
-      return [{ kind: null, left: task === 'left' && state.left }];
+      if (task === 'clear') state.left = false;
+      return [{ kind: state.kind, left: task === 'left' && state.left }];
     },
     giveBack: async () => void calls.push('giveBack'),
     changed: () => {},
@@ -235,7 +243,7 @@ function relay(over: Partial<RemoteDeps> = {}) {
 test('a session starts and ends with a new debugger session, and only shows the address without its path', async () => {
   const t = relay();
   await t.open();
-  assert.equal(t.calls[0], 'fresh 7');
+  assert.deepEqual(t.calls.slice(0, 2), ['hold', 'fresh 7']);
   assert.ok(t.r.isPrivate(7) && t.r.active(1));
   await tick(150);
   assert.ok(t.sent.some((m) => m.t === 'remoteFrame' && m.width === 390));
@@ -275,7 +283,7 @@ test('plain text goes in key by key, other text at once', async () => {
   t.calls.length = 0;
   await t.r.on('s', { op: 'input', input: { type: 'text', text: 'a1' } });
   assert.deepEqual(t.calls.filter((c) => c.startsWith('Input')), ['keyDown a', 'keyUp a', 'keyDown 1', 'keyUp 1'].map((k) => `Input.dispatchKeyEvent ${k}`));
-  assert.equal(t.calls[0], 'fields typed', 'remembered before a field can send itself off');
+  assert.ok(t.calls.indexOf('fields typing') < t.calls.findIndex((c) => c.startsWith('Input')), 'remembered before a field can send itself off');
   t.calls.length = 0;
   await t.r.on('s', { op: 'input', input: { type: 'text', text: 'mật khẩu' } });
   assert.deepEqual(t.calls.filter((c) => c.startsWith('Input')), ['Input.insertText mật khẩu']);
@@ -289,7 +297,78 @@ test('Give back asks first while a field still holds a secret', async () => {
   assert.ok(!t.calls.includes('giveBack'));
   assert.deepEqual(t.sent.at(-1).page, { left: true });
   await t.r.on('s', { op: 'giveback', fields: 'clear' });
-  assert.deepEqual(t.calls.slice(-2), ['fields clear', 'giveBack']);
+  assert.deepEqual(t.calls.slice(-3), ['fields clear', 'fields left', 'giveBack']);
+});
+
+test('a page that does not answer about its fields is the person\'s decision', async () => {
+  const t = relay({ fields: async (_t, task) => { if (task === 'left' || task === 'clear') throw new Error('no answer'); return []; } });
+  await t.open();
+  for (const fields of ['ask', 'clear'] as const) {
+    await t.r.on('s', { op: 'giveback', fields });
+    assert.deepEqual(t.sent.at(-1).page, { left: 'unknown' });
+  }
+  assert.ok(!t.calls.includes('giveBack'));
+  await t.r.on('s', { op: 'giveback', fields: 'keep' });
+  assert.ok(t.calls.includes('giveBack'));
+});
+
+test('a dialog is answered at once, while the tap that opened it still waits', async () => {
+  const calls: string[] = [];
+  let release!: () => void;
+  const t = relay({ cdp: async (id, method, params) => {
+    calls.push(method);
+    if (method === 'Emulation.setDeviceMetricsOverride') t.r.onFrame(id, { data: 'x', metadata: { deviceWidth: VIEW.width, deviceHeight: VIEW.height } });
+    if (params?.type === 'mouseReleased') await new Promise<void>((r) => { release = r; });
+  } });
+  await t.open();
+  const tap = t.r.on('s', { op: 'input', input: { type: 'tap', x: 1, y: 1 } });
+  await tick();
+  t.r.dialog(7, { type: 'confirm', message: 'Sure?' });
+  await t.r.on('s', { op: 'input', input: { type: 'dialog', accept: true } });
+  assert.equal(calls.at(-1), 'Page.handleJavaScriptDialog');
+  const started = Date.now();
+  await tap;
+  assert.ok(Date.now() - started < 500);
+  release();
+});
+
+test('a size Chrome forgot is set again; a tab it cannot show says so; text needs a field', async () => {
+  const t = relay();
+  await t.open();
+  t.calls.length = 0;
+  t.r.onFrame(7, { data: 'x', metadata: { deviceWidth: 1280, deviceHeight: 700 } });
+  t.r.onFrame(7, { data: 'x', metadata: { deviceWidth: 1280, deviceHeight: 700 } });
+  await tick();
+  assert.equal(t.calls.filter((c) => c === 'Emulation.setDeviceMetricsOverride').length, 1);
+  assert.ok(!t.sent.some((m) => m.t === 'remoteFrame' && m.width === 1280), 'never shown at a size the taps do not match');
+  await t.r.on('s', { op: 'input', input: { type: 'clean' } });
+  assert.ok(t.calls.indexOf('drop 7') < t.calls.indexOf('fresh 9') && t.r.viewed(9) && !t.r.viewed(7));
+  t.state.kind = null as never;
+  t.calls.length = 0;
+  await t.r.on('s', { op: 'input', input: { type: 'text', text: 'abc' } });
+  assert.ok(!t.calls.some((c) => c.startsWith('Input')));
+  assert.match(t.sent.at(-1).page.notice, /Tap a field/);
+  const b = relay();
+  b.state.blocked = true;
+  await b.open();
+  assert.equal(b.sent.at(-1).reason, 'computer');
+});
+
+test('once the phone was used, only the person gives the Space back', () => {
+  const held = transition(HANDOFF, { type: 'HUMAN_PHONE' });
+  assert.ok(held.ok);
+  const s = held.state;
+  const agent = HANDOFF.owner!;
+  assert.equal(transition(s, { type: 'AGENT_RESUME', agent }).ok, false);
+  assert.equal(transition(s, { type: 'AGENT_CLAIM', agent }).ok, false);
+  assert.equal(transition({ ...s, ownerConnected: false }, { type: 'AGENT_CLAIM', agent: 'other' }).ok, false);
+  const released = transition(s, { type: 'AGENT_RELEASE', agent });
+  assert.ok(released.ok && released.state.userReason === 'takeover');
+  const back = transition(s, { type: 'HUMAN_GIVE_BACK' });
+  assert.ok(back.ok && back.state.control === 'AGENT_CONTROL' && !back.state.held);
+  const alone = transition({ ...s, ownerConnected: false }, { type: 'HUMAN_GIVE_BACK' });
+  assert.ok(alone.ok && alone.state.owner === null && !alone.state.held);
+  assert.equal(transition({ ...HANDOFF, userReason: 'takeover' }, { type: 'HUMAN_PHONE' }).ok, false);
 });
 
 test('a refused Give back is told on the phone', async () => {
@@ -347,7 +426,6 @@ test('the last picture always arrives', async () => {
   const t = relay();
   await t.open();
   for (let i = 0; i < 20; i++) t.r.onFrame(7, { data: `f${i}`, sessionId: 1, metadata: { deviceWidth: 390, deviceHeight: 600 } });
-  t.r.onFrame(7, { data: 'other size', sessionId: 1, metadata: { deviceWidth: 1280, deviceHeight: 600 } });
   await tick(200);
   const frames = t.sent.filter((m) => m.t === 'remoteFrame');
   assert.equal(frames.at(-1).data, 'f19');

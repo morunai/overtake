@@ -349,6 +349,7 @@ function summary(s: Space, human = false): SpaceSummary {
   const tab = (t: Space['tabs'] extends Map<number, infer T> ? T : never) => {
     const info = { ...t, ...(tabInfo.get(t.tabId) || {}) };
     if (!human && (isOffLimits(info.url) || dbg.localUrl(t.tabId) !== undefined)) info.title = '';
+    if (!human && remote.isPrivate(t.tabId)) info.url = info.title = ''; // an address can hold a sign-in code
     return info;
   };
   return {
@@ -398,7 +399,7 @@ function overlayStateFor(s: Space | undefined, tabId?: number): OverlayState {
     error: s.error,
     suppressForeignFrames: s.ctl.owner !== null,
     recording: recordings.get(tabId)?.mode ?? null,
-    ...(remote.showing(tabId) ? { remote: true } : {}),
+    ...(remote.viewed(tabId) ? { remote: true } : {}),
     ...(recordings.get(tabId)?.mode === 'live' && pointers.has(tabId) ? { cursor: pointers.get(tabId) } : {}),
   };
 }
@@ -497,8 +498,18 @@ const remote = new RemoteRelay({
   },
   cdp: (tabId, method, params) => dbg.send(tabId, method, params),
   url: async (tabId) => (await chrome.tabs.get(tabId).catch(() => null))?.url,
-  reload: (tabId) => chrome.tabs.reload(tabId),
-  fields: async (tabId, task) => (await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: fieldTask, args: [task] })).flatMap((r) => (r.result ? [r.result] : [])),
+  clean: async (tabId) => {
+    const s = spaceOfTab(tabId);
+    const { url } = await chrome.tabs.get(tabId);
+    if (!s || !url || refusedPageUrl(url)) throw new Error('This page cannot be opened again.');
+    return openManagedTab(s, url, true);
+  },
+  blocked: async (tabId) => openDialogs.has(tabId) || !/^https?:/.test((await chrome.tabs.get(tabId)).url ?? ''),
+  hold: (id) => {
+    const s = spaces.get(id);
+    return !!s && applyControl(s, { type: 'HUMAN_PHONE' }).ok;
+  },
+  fields: async (tabId, task) => (await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, injectImmediately: true, func: fieldTask, args: [task] })).flatMap((r) => (r.result ? [r.result] : [])),
   giveBack: async (id) => {
     const s = spaces.get(id);
     if (!s || !inHandoff(s.ctl)) return;
@@ -2031,7 +2042,8 @@ function takeLocalNotice(tabId: number) {
 // Debugger events
 
 function onCdpEvent(tabId: number, sessionId: string | undefined, method: string, params: unknown) {
-  if (remote.isPrivate(tabId)) return onRemoteEvent(tabId, sessionId, method, params);
+  // Every tab of the Space: a page in another one may hold a handle on the shown one.
+  if (remote.isPrivate(tabId) || remote.active(spaceOfTab(tabId)?.id ?? -1)) return onRemoteEvent(tabId, sessionId, method, params);
   if (method === 'Input.dragIntercepted' && !sessionId) dragWatch.get(tabId)?.((params as { data?: unknown })?.data);
   if (method === 'Page.screencastFrame') {
     // No REC mark on this tab: the recording ended, or none was announced.
@@ -2337,6 +2349,24 @@ async function scaleImage(data: string, factor: number, format: string, quality?
   }
 }
 
+/** A tab the agent may use, in the Space's window. */
+async function openManagedTab(s: Space, url: string, active: boolean): Promise<number> {
+  // Chrome can report the tab before this call returns its id.
+  agentOpening.set(s.id, (agentOpening.get(s.id) ?? 0) + 1);
+  const tab = await chrome.tabs.create({ windowId: s.windowId!, url, active })
+    .finally(() => { if (agentOpening.has(s.id)) agentOpening.set(s.id, agentOpening.get(s.id)! - 1); });
+  const tabId = tab.id!;
+  pendingAgentTabs.add(tabId);
+  setTimeout(() => pendingAgentTabs.delete(tabId), 5000);
+  addTab(s, { tabId, openedBy: 'agent', managed: true });
+  tabInfo.set(tabId, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
+  await ensureGroup(s, [tabId]);
+  persist();
+  broadcastState(tabId, overlayStateFor(s, tabId));
+  pushUi();
+  return tabId;
+}
+
 async function handleRequest(agentKey: string, op: Operation, args: Record<string, unknown>): Promise<unknown> {
   // Commands made for a browser_run carry its runId. Once the run ends (run.cancel), any of
   // them still queued, for example behind a pause, is refused instead of running late.
@@ -2375,6 +2405,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'spaces.close': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
+      refuseWhileOnPhone(s);
       const r = await closeSpace(s, { agent: agentKey }, `Space ${s.id} was closed by its agent.`);
       if (r.gone) return { closed: true };
       requireOwner(s, agentKey); // stopped or reassigned meanwhile
@@ -2407,6 +2438,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'spaces.rename': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
+      refuseWhileOnPhone(s);
       return renameSpace(s, String(args.name ?? ''));
     }
 
@@ -2476,6 +2508,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
     case 'downloads.list': {
       const s = getSpace(args.spaceId);
       requireOwner(s, agentKey);
+      refuseWhileOnPhone(s);
       const ids = spaceDownloads.get(s.id) ?? [];
       const items = (await Promise.all(ids.map((id) => chrome.downloads.search({ id })))).flat();
       return {
@@ -2500,19 +2533,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       if (refused) throw new OvertakeError(ErrorCode.BAD_REQUEST, refused);
       return gated(s, agentKey, 'opening a tab', async () => {
         if (s.windowId === null) throw new OvertakeError(ErrorCode.SPACE_CLOSED, 'Space has no window.');
-        // Chrome can report the tab before this call returns its id.
-        agentOpening.set(s.id, (agentOpening.get(s.id) ?? 0) + 1);
-        const tab = await chrome.tabs.create({ windowId: s.windowId, url: typeof args.url === 'string' ? args.url : 'about:blank', active: args.active !== false })
-          .finally(() => { if (agentOpening.has(s.id)) agentOpening.set(s.id, agentOpening.get(s.id)! - 1); });
-        pendingAgentTabs.add(tab.id!);
-        setTimeout(() => pendingAgentTabs.delete(tab.id!), 5000);
-        addTab(s, { tabId: tab.id!, openedBy: 'agent', managed: true });
-        tabInfo.set(tab.id!, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
-        await ensureGroup(s, [tab.id!]);
-        persist();
-        broadcastState(tab.id!, overlayStateFor(s, tab.id!));
-        pushUi();
-        return { tabId: tab.id! };
+        return { tabId: await openManagedTab(s, typeof args.url === 'string' ? args.url : 'about:blank', args.active !== false) };
       });
     }
 
@@ -2681,6 +2702,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
 
     case 'record.state': {
       const { space, tabId } = managedTab(agentKey, args.tabId);
+      refuseWhileOnPhone(space);
       const mode = args.mode === 'live' || args.mode === 'clean' ? args.mode : null;
       if (mode) recordings.set(tabId, { mode, startedAt: typeof args.startedAt === 'number' ? args.startedAt : undefined });
       else endRecording(tabId);

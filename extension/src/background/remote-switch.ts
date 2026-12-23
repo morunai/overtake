@@ -42,6 +42,7 @@ export function parsePublicUrl(v: unknown): string | null {
     throw new Error('That is not an address.');
   }
   if (u.protocol !== 'https:') throw new Error('The address must start with https://.');
+  if (!u.hostname.endsWith('.ts.net')) throw new Error('Enter the address that tailscale serve prints. It ends in .ts.net.');
   return u.origin;
 }
 

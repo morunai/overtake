@@ -23,7 +23,7 @@ export const PAGE_HTML = `<!doctype html>
 <section id="list"><h1>Waiting for you</h1><p id="note" role="status"></p><div id="spaces"></div></section>
 <section id="tab">
   <header><div id="where"><b id="host">...</b><span id="why"></span></div><button id="more" aria-label="More">&middot;&middot;&middot;</button><button id="giveback" class="main">Give back</button></header>
-  <div id="menu" hidden><button id="reload">Reload the page</button><button id="leave">Back to the list</button></div>
+  <div id="menu" hidden><button id="clean">Open in a clean tab</button><button id="leave">Back to the list</button></div>
   <div id="screen"><img id="frame" alt="The tab on your computer" draggable="false"><p id="busy">Opening the tab...</p></div>
   <footer>
     <form id="send"><input id="text" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="Tap a field above, then type here" aria-label="Text for the page"><button type="submit">Send</button></form>
@@ -98,7 +98,10 @@ export const PAGE_JS = `(() => {
     const room = $('screen').clientHeight;
     img.style.marginTop = -Math.max(0, Math.min(tapped - room * 0.6, img.clientHeight - room)) + 'px';
   };
-  if (window.visualViewport) visualViewport.addEventListener('resize', fit);
+  if (window.visualViewport) {
+    visualViewport.addEventListener('resize', fit);
+    visualViewport.addEventListener('scroll', fit);
+  }
   fit();
 
   // The size the tab gets. It is taken when a tab opens and when the phone turns: not when the
@@ -123,14 +126,16 @@ export const PAGE_JS = `(() => {
     $('ask').hidden = false;
   }
 
+  let note = ''; // how the last session ended, until another one opens
   function showList(text) {
+    if (text) note = text;
     spaceId = null;
     $('ask').hidden = true;
     img.removeAttribute('src');
     meta = null;
     setField(null);
     tapped = 0;
-    $('note').textContent = text || (spaces.length ? '' : 'Nothing right now. This page updates by itself.');
+    $('note').textContent = note || (spaces.length ? '' : 'Nothing right now. This page updates by itself.');
     $('spaces').replaceChildren(...spaces.map((s) => {
       const b = document.createElement('button');
       b.textContent = s.name;
@@ -146,6 +151,7 @@ export const PAGE_JS = `(() => {
   function open(id) {
     const s = spaces.find((x) => x.spaceId === id);
     spaceId = id;
+    note = '';
     view('tab');
     $('host').textContent = '...';
     $('why').textContent = s ? s.reason : '';
@@ -160,7 +166,9 @@ export const PAGE_JS = `(() => {
     const t = $('text');
     const next = { password: ['password', 'off', 'text', 'Password'], code: ['text', 'one-time-code', 'numeric', 'Code'], email: ['text', 'off', 'email', 'Email or user name'] }[kind]
       || ['text', 'off', 'text', kind === 'text' ? 'Text for the field' : 'Tap a field above, then type here'];
-    if (t.type !== next[0]) { t.value = ''; t.type = next[0]; }
+    // Never shown in the open: what was typed as a password.
+    if (t.type === 'password' && next[0] !== 'password') t.value = '';
+    t.type = next[0];
     t.autocomplete = next[1];
     t.inputMode = next[2];
     t.placeholder = next[3];
@@ -176,7 +184,8 @@ export const PAGE_JS = `(() => {
     if (p.notice) { $('why').textContent = p.notice; $('giveback').disabled = false; }
     if (p.left) {
       $('giveback').disabled = false;
-      ask('A field still holds what you typed', 'The agent could read it. Clear it first?', [
+      const unknown = p.left === 'unknown';
+      ask(unknown ? 'The page does not answer' : 'A field still holds what you typed', unknown ? 'Overtake cannot check its fields. The agent could read what you typed there.' : 'The agent could read it. Clear it first?', [
         ['Clear, then give back', () => giveBack('clear'), true], ['Give back as it is', () => giveBack('keep')], ['Cancel', () => {}]]);
     }
     if (p.dialog !== undefined) {
@@ -210,7 +219,7 @@ export const PAGE_JS = `(() => {
         if (spaceId === null) showList();
         else if (!mine.opened) open(spaceId); // connected again: go on where it was
       } else if (m.type === 'opened') mine.opened = true;
-      else if (m.type === 'ended') { spaceId = null; showList(m.text); $('note').dataset.keep = '1'; }
+      else if (m.type === 'ended') { spaceId = null; showList(m.text); }
       else if (m.type === 'closed') { stopped = true; view('wait'); $('waitText').textContent = m.text; }
     };
     ws.onclose = () => {
@@ -237,7 +246,7 @@ export const PAGE_JS = `(() => {
   const back = () => {
     if (document.hidden || stopped) return;
     if (ws && ws.readyState === 1 && !hiddenAt) return;
-    if (hiddenAt && Date.now() - hiddenAt > 3000 && ws) { const old = ws; ws = null; old.close(); }
+    if (hiddenAt && Date.now() - hiddenAt > 1000 && ws) { const old = ws; ws = null; old.close(); }
     hiddenAt = 0;
     if (!ws) { retry = 0; start(); }
   };
@@ -251,6 +260,7 @@ export const PAGE_JS = `(() => {
     const r = await fetch('/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }) }).catch(() => null);
     if (r && r.ok) { $('code').value = ''; $('pairText').textContent = ''; view('wait'); start(); return; }
     const why = r ? await r.text() : '';
+    $('code').value = '';
     $('pairText').textContent = why === 'Wrong code' ? 'That code is not right.' : why === 'Not pairing' ? 'No code is waiting. Press Pair a phone on your computer.' : 'That did not work. Try again.';
   });
 
@@ -322,12 +332,16 @@ export const PAGE_JS = `(() => {
   }
   $('giveback').addEventListener('click', () => giveBack('ask'));
   $('more').addEventListener('click', () => { $('menu').hidden = !$('menu').hidden; });
-  $('reload').addEventListener('click', () => { $('menu').hidden = true; input({ type: 'reload' }); });
-  $('leave').addEventListener('click', () => { const old = ws; ws = null; if (old) old.close(); spaceId = null; view('wait'); start(); });
+  $('clean').addEventListener('click', () => { $('menu').hidden = true; $('busy').hidden = false; input({ type: 'clean' }); });
+  $('leave').addEventListener('click', () => { send({ type: 'leave' }); showList(); });
   window.addEventListener('resize', () => setTimeout(() => {
-    if (spaceId === null) return;
-    const before = size;
-    if (viewport() !== before) send({ type: 'viewport', viewport: size }); // turned
+    if (spaceId === null || (size && size.width === Math.round($('screen').getBoundingClientRect().width))) return;
+    $('text').blur();
+    // Turned. The size without the keyboard, which goes first.
+    setTimeout(() => {
+      const before = size;
+      if (viewport() !== before) send({ type: 'viewport', viewport: size });
+    }, 400);
   }, 300));
 
   start();

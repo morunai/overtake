@@ -26,7 +26,12 @@ export interface RemoteDeps {
   cdp(tabId: number, method: string, params?: Record<string, unknown>): Promise<unknown>;
   /** The tab's address, from Chrome and not from the page. */
   url(tabId: number): Promise<string | undefined>;
-  reload(tabId: number): Promise<void>;
+  /** The same address in a new tab of the Space, which no page has a handle on. */
+  clean(tabId: number): Promise<number>;
+  /** Why Chrome will not let the tab be shown: a dialog is open in it, or it is no web page. */
+  blocked(tabId: number): Promise<boolean>;
+  /** From here on only the person can give the Space back. False: not in a handoff any more. */
+  hold(spaceId: number): boolean;
   /** Run fieldTask in every frame, in the extension's own world. */
   fields(tabId: number, task: FieldTask): Promise<Awaited<ReturnType<typeof fieldTask>>[]>;
   /** The human Give back (the same as the dock's button). */
@@ -49,6 +54,10 @@ interface Session {
   sized: boolean;
   frame: { data: string; width: number; height: number } | null;
   sentAt: number;
+  /** A page dialog is open: Chrome holds every other command. */
+  dialog: boolean;
+  /** Stops the steps that wait for the page when a dialog opens. */
+  stops: Set<() => void>;
   /** Everything about a session runs one after another, input too: it needs what came before. */
   queue: Promise<unknown>;
 }
@@ -91,6 +100,7 @@ export function whereOf(url: string | undefined): { host: string; secure: boolea
 
 export class RemoteRelay {
   #sessions = new Map<string, Session>();
+  #opening = new Map<string, Promise<unknown>>();
   #deps: RemoteDeps;
 
   constructor(deps: RemoteDeps) {
@@ -98,19 +108,35 @@ export class RemoteRelay {
   }
 
   on(sid: string, op: RemoteOp): Promise<unknown> {
-    if (op.op === 'open') return this.#open(sid, op.spaceId, op.viewport);
+    if (op.op === 'open') {
+      const opening = this.#open(sid, op.spaceId, op.viewport).catch(() => this.#deps.toBroker({ t: 'remoteEnded', sid, reason: 'detached' })).finally(() => this.#opening.delete(sid));
+      this.#opening.set(sid, opening);
+      return opening;
+    }
     const s = this.#sessions.get(sid);
-    if (!s) return Promise.resolve();
+    if (!s) {
+      const opening = this.#opening.get(sid);
+      if (opening) return opening.then(() => (this.#sessions.has(sid) ? this.on(sid, op) : undefined));
+      if (op.op !== 'end') this.#deps.toBroker({ t: 'remoteEnded', sid, reason: 'left' });
+      return Promise.resolve();
+    }
     switch (op.op) {
       case 'view': return this.#run(s, async () => {
         s.viewport = op.viewport;
         await this.#show(s);
+        await this.where(s.tabId);
       });
       case 'unview': return this.#run(s, async () => {
         s.viewing = false;
         await bounded(this.#deps.cdp(s.tabId, 'Page.stopScreencast')).catch(() => {});
+        // The computer gets the page back as it was, with the dock and its Give back.
+        await bounded(this.#deps.cdp(s.tabId, 'Emulation.clearDeviceMetricsOverride')).catch(() => {});
+        this.#deps.changed(s.spaceId);
       });
-      case 'input': return this.#run(s, () => this.#input(s, op.input));
+      case 'input':
+        // Not in the queue: what is in there may wait for this very answer.
+        if (op.input.type === 'dialog') return this.#live(s) ? bounded(this.#deps.cdp(s.tabId, 'Page.handleJavaScriptDialog', { accept: op.input.accept })).catch(() => {}) : Promise.resolve();
+        return this.#run(s, () => this.#input(s, op.input));
       case 'giveback': return this.#run(s, () => this.#giveBack(s, op.fields));
       case 'end': return this.end(s, op.reason, false);
     }
@@ -118,13 +144,14 @@ export class RemoteRelay {
 
   async #open(sid: string, spaceId: number, viewport: RemoteViewport) {
     await this.endSpace(spaceId, 'replaced');
+    await Promise.all(this.#endings);
     const c = this.#deps.control(spaceId);
     const tabId = inHandoff(c) ? await this.#deps.handoffTab(spaceId) : null;
-    if (!inHandoff(c) || tabId === null || !this.#waits(spaceId, c.owner)) {
+    if (!inHandoff(c) || tabId === null || !this.#waits(spaceId, c.owner) || !this.#deps.hold(spaceId)) {
       this.#deps.toBroker({ t: 'remoteEnded', sid, reason: inHandoff(c) ? 'no-tab' : 'left' });
       return;
     }
-    const s: Session = { sid, spaceId, owner: c.owner, tabId, tabs: new Set([tabId]), viewport, viewing: false, detaches: 0, sized: false, frame: null, sentAt: 0, queue: Promise.resolve() };
+    const s: Session = { sid, spaceId, owner: c.owner, tabId, tabs: new Set([tabId]), viewport, viewing: false, detaches: 0, sized: false, frame: null, sentAt: 0, dialog: false, stops: new Set(), queue: Promise.resolve() };
     this.#sessions.set(sid, s);
     this.#deps.changed(spaceId);
     await this.#run(s, () => this.#enter(s, tabId));
@@ -149,15 +176,20 @@ export class RemoteRelay {
   async #enter(s: Session, tabId: number) {
     s.tabId = tabId;
     s.tabs.add(tabId);
+    s.dialog = false;
     try {
       await bounded(this.#deps.activate(tabId));
-      await bounded(this.#deps.fresh(tabId), 8000);
+      if (await bounded(this.#deps.blocked(tabId))) return void this.end(s, 'computer', true);
+      const fresh = this.#deps.fresh(tabId);
+      // Attached only after this gave up: nobody would take it down again.
+      void fresh.then(() => { if (!this.isPrivate(tabId)) return this.#deps.drop(tabId); }).catch(() => {});
+      await bounded(fresh, 8000);
       if (!this.#live(s)) return void (await this.#deps.drop(tabId));
       await bounded(this.#deps.cdp(tabId, 'Page.enable'));
       // The Space's window is rarely the focused one: without this the page has no caret.
       await bounded(this.#deps.cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
     } catch {
-      return void this.end(s, 'detached', true);
+      return void this.end(s, 'computer', true);
     }
     await this.#show(s);
     await this.where(tabId);
@@ -170,6 +202,7 @@ export class RemoteRelay {
     const stop = () => bounded(this.#deps.cdp(s.tabId, 'Page.stopScreencast')).catch(() => {});
     if (s.viewing) await stop();
     s.viewing = true;
+    this.#deps.changed(s.spaceId); // hides the dock, which would be in the picture
     s.sized = false;
     s.frame = null;
     // The screencast first: while it runs Chrome paints the tab, also in a covered window, and
@@ -205,7 +238,15 @@ export class RemoteRelay {
     void this.#deps.cdp(tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
     const { deviceWidth: width = 0, deviceHeight: height = 0 } = params.metadata ?? {};
     // A picture from before the resize would put a tap in the wrong place.
-    if (!s?.viewing || typeof params.data !== 'string' || Math.round(width) !== s.viewport.width) return;
+    if (!s?.viewing || typeof params.data !== 'string') return;
+    if (Math.round(width) !== s.viewport.width) {
+      // Chrome forgot the size (it does on some navigations): set it again.
+      if (s.sized) {
+        s.sized = false;
+        void this.#run(s, async () => { if (s.viewing && !s.sized) await this.#show(s); });
+      }
+      return;
+    }
     s.sized = true;
     // The latest one always goes out, the ones in between do not.
     const first = s.frame === null;
@@ -227,8 +268,15 @@ export class RemoteRelay {
     return false;
   }
 
+  /** The phone has the picture of this tab right now. */
+  viewed(tabId: number): boolean {
+    for (const s of this.#sessions.values()) if (s.tabId === tabId && s.viewing) return true;
+    return false;
+  }
+
+  /** A phone uses the Space, or its session is just being taken down. */
   active(spaceId: number): boolean {
-    for (const s of this.#sessions.values()) if (s.spaceId === spaceId) return true;
+    for (const s of [...this.#sessions.values(), ...this.#ending]) if (s.spaceId === spaceId) return true;
     return false;
   }
 
@@ -237,53 +285,73 @@ export class RemoteRelay {
   }
 
   dialog(tabId: number, dialog: { type: string; message: string } | null) {
-    for (const s of this.#sessions.values()) if (s.tabId === tabId) void this.#tell(s, { dialog });
+    for (const s of this.#sessions.values()) if (s.tabId === tabId) {
+      s.dialog = dialog !== null;
+      if (dialog) for (const stop of s.stops) stop();
+      void this.#tell(s, { dialog });
+    }
   }
 
-  /** The tab's address may have changed. */
+  /** The tab's address may have changed, and the field with the caret with it. */
   async where(tabId: number) {
-    for (const s of this.#sessions.values()) if (s.tabId === tabId) await this.#tell(s, whereOf(await this.#deps.url(tabId)));
+    for (const s of this.#sessions.values()) if (s.tabId === tabId) {
+      await this.#tell(s, whereOf(await this.#deps.url(tabId)));
+      if (s.viewing) await this.#tell(s, { field: await this.#kind(s) });
+    }
   }
 
   async #kind(s: Session): Promise<FieldKind | null> {
-    const r = await bounded(this.#deps.fields(s.tabId, 'kind'), 1500).catch(() => []);
+    if (s.dialog) return null;
+    const r = await this.#step(s, this.#deps.fields(s.tabId, 'kind'), 1500).catch(() => []);
     return r.find((x) => x.kind)?.kind ?? null;
   }
 
+  /** Wait for the page, but not past a dialog: it answers nothing until that is closed. */
+  #step<T>(s: Session, p: Promise<T>, ms = STEP_MS): Promise<T> {
+    let stop!: () => void;
+    const dialog = new Promise<T>((_, no) => { stop = () => no(new Error('a dialog opened')); });
+    s.stops.add(stop);
+    return bounded(Promise.race([p, dialog]), ms).finally(() => s.stops.delete(stop));
+  }
+
   async #input(s: Session, input: RemoteInput) {
-    if (!s.viewing) return;
+    if (!s.viewing || s.dialog) return;
     const send = async (method: string, params: Record<string, unknown>) => {
       if (!this.#live(s)) throw new Error('ended');
-      await bounded(this.#deps.cdp(s.tabId, method, params));
+      await this.#step(s, this.#deps.cdp(s.tabId, method, params));
     };
     const key = async (k: { key: string; code?: string; vk: number; text?: string }) => {
       const base = { key: k.key, ...(k.code ? { code: k.code } : {}), windowsVirtualKeyCode: k.vk };
       await send('Input.dispatchKeyEvent', { type: k.text ? 'keyDown' : 'rawKeyDown', ...base, ...(k.text ? { text: k.text } : {}) });
       // Let go of what was pressed, also when the session ended in between.
-      await bounded(this.#deps.cdp(s.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base })).catch(() => {});
+      await this.#step(s, this.#deps.cdp(s.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base })).catch(() => {});
     };
     switch (input.type) {
-      case 'dialog':
-        return send('Page.handleJavaScriptDialog', { accept: input.accept });
-      case 'reload':
-        return this.#deps.reload(s.tabId);
+      case 'clean': {
+        const old = s.tabId;
+        const tabId = await this.#deps.clean(old);
+        s.viewing = false;
+        await this.#deps.drop(old).catch(() => {});
+        return this.#enter(s, tabId);
+      }
       case 'scroll':
         return send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: input.x, y: input.y, deltaX: input.dx, deltaY: input.dy });
       case 'tap': {
         const at = { x: input.x, y: input.y, pointerType: 'mouse' };
         await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
         await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', buttons: 1, clickCount: 1 });
-        await bounded(this.#deps.cdp(s.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', buttons: 0, clickCount: 1 })).catch(() => {});
+        await this.#step(s, this.#deps.cdp(s.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', buttons: 0, clickCount: 1 })).catch(() => {});
         break;
       }
       case 'text':
-        // Before it is typed: the field may send itself off with the last character.
-        await bounded(this.#deps.fields(s.tabId, 'typed'), 1500).catch(() => {});
+        // Without a caret in a field, the keys would be shortcuts of the page.
+        if (await this.#kind(s) === null) return this.#tell(s, { field: null, notice: 'Tap a field in the page first.' });
+        await this.#step(s, this.#deps.fields(s.tabId, 'typing'), 1500).catch(() => {});
         // Real keys for plain text: a code split into one box per digit moves on by itself.
         if (/^[\x20-\x7e]{1,64}$/.test(input.text)) {
           for (const c of input.text) await key({ key: c, vk: /[a-z0-9]/i.test(c) ? c.toUpperCase().charCodeAt(0) : 0, text: c });
         } else await send('Input.insertText', { text: input.text });
-        await bounded(this.#deps.fields(s.tabId, 'typed'), 1500).catch(() => {});
+        await this.#step(s, this.#deps.fields(s.tabId, 'typed'), 1500).catch(() => {});
         break;
       case 'key':
         await key({ key: input.key, ...KEYS[input.key] });
@@ -293,10 +361,15 @@ export class RemoteRelay {
   }
 
   async #giveBack(s: Session, fields: 'ask' | 'clear' | 'keep') {
-    if (fields === 'clear') await bounded(this.#deps.fields(s.tabId, 'clear'), 2000).catch(() => {});
-    else if (fields === 'ask') {
-      const left = await bounded(this.#deps.fields(s.tabId, 'left'), 2000).catch(() => []);
-      if (left.some((x) => x.left)) return this.#tell(s, { left: true });
+    if (fields !== 'keep') {
+      const tabs = [...s.tabs].filter((id) => this.#deps.tabInSpace(s.spaceId, id));
+      const check = async (task: FieldTask) => (await Promise.all(tabs.map((id) => this.#step(s, this.#deps.fields(id, task), 2500)))).flat().some((x) => x.left);
+      try {
+        if (fields === 'clear') await check('clear');
+        if (await check('left')) return this.#tell(s, { left: true });
+      } catch {
+        return this.#tell(s, { left: 'unknown' }); // the person decides, not a page that does not answer
+      }
     }
     if (!this.#live(s)) return;
     // Not awaited: it ends this session, which waits for this step.
@@ -364,16 +437,19 @@ export class RemoteRelay {
     const ended: Session = { ...s, sid: `ended:${s.sid}` };
     this.#sessions.delete(s.sid);
     this.#ending.add(ended);
+    for (const stop of s.stops) stop();
     if (tellBroker) this.#deps.toBroker({ t: 'remoteEnded', sid: s.sid, reason });
-    try {
-      for (const tabId of ended.tabs) await bounded(this.#deps.drop(tabId)).catch(() => {});
-    } finally {
+    const down = Promise.all([...ended.tabs].map((id) => bounded(this.#deps.drop(id)).catch(() => {}))).then(() => {
       this.#ending.delete(ended);
+      this.#endings.delete(down);
       this.#deps.changed(s.spaceId);
-    }
+    });
+    this.#endings.add(down);
+    await down;
   }
 
   #ending = new Set<Session>();
+  #endings = new Set<Promise<unknown>>();
 
   /** The tab is shown, or its session is just being taken down. */
   isPrivate(tabId: number): boolean {
