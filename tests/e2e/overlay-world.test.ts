@@ -2,6 +2,7 @@
 // what the user's own clicks on the dock send, and take back a Space the user took over.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { Harness, SITE, type Agent } from './harness.ts';
 
 const h = new Harness();
@@ -80,4 +81,34 @@ test('the page\'s listeners do not lead to the overlay\'s functions', async () =
   };
   assert.equal(await reach(args), 0);
   assert.equal(await reach({ ...args, pierce: true }), 0);
+});
+
+test('a binding set on a page without the overlay does not reach the overlay of a later page', async () => {
+  const { tabId } = await A.call('spaces_create', { name: 'bindings', url: 'about:blank' });
+  await cdp(tabId, 'Runtime.evaluate', { expression: 'delete globalThis.setTimeout; delete globalThis.fetch; typeof setTimeout' }).then((r) => assert.equal(r.result.value, 'undefined'));
+  for (const name of ['setTimeout', 'fetch', 'document', 'caches', '__overtakeOverlay', 'chrome']) await assert.rejects(cdp(tabId, 'Runtime.addBinding', { name }), DENIED, name);
+  const own = await h.eval<string>(await h.extensionPage('overview.html'), 'chrome.runtime.getManifest().name');
+  await assert.rejects(cdp(tabId, 'Runtime.addBinding', { name: 'any', executionContextName: own }), DENIED);
+  await cdp(tabId, 'Runtime.addBinding', { name: 'agentBinding' });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/index.html` });
+  assert.equal((await cdp(tabId, 'Runtime.evaluate', { expression: 'typeof agentBinding + typeof setTimeout' })).result.value, 'functionfunction');
+});
+
+test('no breakpoint condition runs in an extension script that calls itself something else', async () => {
+  await h.browser.send('Extensions.loadUnpacked', { path: join(import.meta.dirname, '..', 'fixtures', 'named-script') });
+  const { tabId } = await A.call('spaces_create', { name: 'named', url: `${SITE}/index.html` });
+  await cdp(tabId, 'Debugger.enable');
+  const url = 'webpack://named/content.js';
+  const at = { lineNumber: 2, condition: 'globalThis.touched = true, false' };
+  // Without a condition nothing runs there: this shows that the script is there and is found.
+  const plain = await cdp(tabId, 'Debugger.setBreakpointByUrl', { url, lineNumber: 2 });
+  assert.equal(plain.locations.length, 1);
+  await cdp(tabId, 'Debugger.removeBreakpoint', { breakpointId: plain.breakpointId });
+  await cdp(tabId, 'Debugger.resume').catch(() => {});
+  await assert.rejects(cdp(tabId, 'Debugger.setBreakpointByUrl', { url, ...at }), DENIED);
+  for (const urlRegex of ['webpack', '.*']) {
+    const r = await cdp(tabId, 'Debugger.setBreakpointByUrl', { urlRegex, ...at });
+    for (const l of r.locations) assert.doesNotMatch((await cdp(tabId, 'Debugger.getScriptSource', { scriptId: l.scriptId })).scriptSource, /namedScript/, urlRegex);
+  }
+  await cdp(tabId, 'Debugger.disable');
 });
