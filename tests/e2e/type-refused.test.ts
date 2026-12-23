@@ -113,3 +113,81 @@ test('what typing fills still works', async () => {
     assert.equal((await type('#b', 'abc')).value, 'abc', b);
   }
 });
+
+// A snapshot lists the parts of a date field (month, day, year) as elements of their own, so
+// agents type into them. They take key presses only; plain text was turned away as "read-only or full".
+test('the parts of a date or time field take text without slowly', async () => {
+  const parts = async () => {
+    const snap: string = await A.call('browser_snapshot', { tabId, scope: 'full_page' });
+    return (name: string) => new RegExp(`spinbutton "[^"]*${name}[^"]*" (@\\d+)`, 'i').exec(snap)?.[1] ?? assert.fail(`no ${name} in ${snap}`);
+  };
+  for (const src of [null, `${REMOTE_SITE}/frame.html?in`]) {
+    const html = '<label>Start <input id="d" type="date"></label> <label>At <input id="t" type="time"></label>';
+    let frame: string | undefined;
+    if (src) {
+      await page(`<iframe id="outer" src="${src}" style="width:500px;height:300px"></iframe>`);
+      await A.call('browser_wait', { tabId, selector: '#inner', state: 'attached', timeoutMs: 15_000 });
+      frame = (await A.call('browser_frames', { tabId })).frames.find((f: { url: string }) => f.url === src).frameId;
+      await js(SET(html), frame);
+    } else await page(html);
+    let at = await parts();
+    // One part at a time, in any order.
+    await type(at('year'), '2027');
+    assert.equal((await type(at('month'), '03')).partShows, '03');
+    assert.equal((await type(at('day'), '14')).value, '2027-03-14');
+    assert.equal(await js('d.value', frame), '2027-03-14');
+    // Over a value that is there, with and without clear.
+    await type(at('day'), '21', { clear: true });
+    assert.equal(await js('d.value', frame), '2027-03-21');
+    await type(at('month'), '11');
+    assert.equal(await js('d.value', frame), '2027-11-21');
+    await type(at('hour'), '09');
+    await type(at('minute'), '45');
+    if (/spinbutton "[^"]*AM/.test(await A.call('browser_snapshot', { tabId, scope: 'full_page' }))) await type(at('AM/PM'), 'AM');
+    assert.equal(await js('t.value', frame), '09:45');
+  }
+});
+
+test('a part of a date field: what it does not take is an error, and Enter waits for the text', async () => {
+  const part = async (attrs: string, script = '', label = 'Start') => {
+    await page(`<label>${label} <input id="d" type="date" ${attrs}></label><input id="o"><button>Go</button>`);
+    if (script) await js(`${script}; 1`);
+    const snap: string = await A.call('browser_snapshot', { tabId, scope: 'full_page' });
+    return (name: string) => new RegExp(`spinbutton "[^"]*${name}[^"]*" (@\\d+)`).exec(snap)?.[1] ?? assert.fail(`no ${name} in ${snap}`);
+  };
+  const state = () => js(`[d.value, o.value, log.includes('submit')].join('|')`);
+  const fails = (code: string, says: RegExp) => (e: Error & { code?: string }) => { assert.equal(e.code, code, e.message); assert.match(e.message, says); return true; };
+  const notTaken = fails('INPUT_INTERRUPTED', /one part of a date field and took none of the text: type its digits.*Check the page/);
+
+  let at = await part('');
+  await assert.rejects(type(at('Day'), 'Monday', { submit: true }), notTaken);
+  assert.equal(await state(), '||false');
+  // A value that stays as it was is not a success.
+  at = await part('value="2027-03-14"');
+  await assert.rejects(type(at('Day'), 'Monday', { submit: true }), notTaken);
+  assert.equal(await state(), '2027-03-14||false');
+  assert.equal((await type(at('Day'), '14')).partShows, '14');
+  assert.equal((await type(at('Day'), '15', { submit: true })).value, '2027-03-15');
+  assert.equal(await state(), '2027-03-15||true');
+  at = await part('value="2027-03-14" readonly');
+  await assert.rejects(type(at('Day'), '15'), notTaken);
+
+  // Partly filled, the field has no value: clear works on the part all the same.
+  at = await part('');
+  await type(at('Month'), '03');
+  const typed = await type(at('Day'), '14');
+  assert.deepEqual([typed.partShows, typed.value, typed.note], ['14', '', undefined]);
+  assert.equal((await type(at('Day'), '15', { clear: true })).partShows, '15');
+  assert.doesNotMatch((await type(at('Day'), '', { clear: true })).partShows, /\d/);
+
+  // The page moves the focus: on the click nothing is typed elsewhere, after the text Enter is not pressed.
+  at = await part('', `d.addEventListener('focusin', () => setTimeout(() => o.focus(), 0))`);
+  await assert.rejects(type(at('Day'), '15', { submit: true }), fails('ELEMENT_NOT_ACTIONABLE', /nothing was typed/));
+  assert.equal(await state(), '||false');
+  at = await part('', `d.addEventListener('keyup', () => o.focus())`);
+  await assert.rejects(type(at('Year'), '2', { submit: true }), fails('INPUT_INTERRUPTED', /Enter was not pressed/));
+  assert.equal(await state(), '||false');
+
+  at = await part('', '', 'Security code');
+  assert.equal('partShows' in (await type(at('Day'), '14')), false);
+});

@@ -592,6 +592,17 @@ const NOT_TEXT = /^(date|time|datetime-local|month|week|color|range|file|checkbo
 const KEY_FIELDS = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'select']);
 const VALUE_EXAMPLES: Record<string, string> = { date: '2026-01-31', time: '09:30', 'datetime-local': '2026-01-31T09:30', month: '2026-01', week: '2026-W05', color: '#ff8800', range: '40' };
 
+/** Whether a part of a date or time field took the text: Chrome drops keys a part does not take
+ *  without a word. A part that shows the same as before did when that is what the text says
+ *  ("3" for "03", "a" for "AM"). */
+function tookText(text: string, was: { shows: string }, now: { set: boolean; shows: string }): boolean {
+  if (!now.set) return false;
+  if (now.shows !== was.shows) return true;
+  const plain = (s: string) => s.trim().toLowerCase().replace(/^0+(?=\d)/, '');
+  const [typed, shown] = [plain(text), plain(now.shows)];
+  return typed.startsWith(shown) || (!/\d/.test(typed) && shown.startsWith(typed));
+}
+
 /** What to use for a field that browser_type refuses. */
 function insteadOfTyping(kind: string): string {
   if (kind === 'select') return 'Use browser_select on the <select>.';
@@ -3222,6 +3233,7 @@ export class Engine {
       const at = Date.now();
       let point: { x: number; y: number } | undefined;
       let field: (RefTarget & { objectId?: string }) | undefined;
+      let part: { kind: string; node: RefTarget; was: { set: boolean; shows: string } } | undefined;
       if (opts.target) {
         const r = await this.#resolve(t, opts.target);
         desc = r.desc;
@@ -3232,7 +3244,15 @@ export class Engine {
         await this.#checkSameItem(t, r);
         // Before the click: it would toggle a checkbox, move a slider or submit a form.
         const kind = field && (await this.#untypable(tabId, field));
-        if (kind && !(KEY_FIELDS.has(kind) && (opts.slowly || !opts.text))) {
+        // A part takes key presses only (its digits), and the click puts the focus on that part. The
+        // page sees the focus on the date field, so that is what the checks below ask about.
+        if (field && kind?.startsWith('part of ')) {
+          const [was, host] = await Promise.all([this.#datePart(tabId, field), this.#hostOf(tabId, field)]);
+          if (!was || !host) throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `${desc} could not be read (the page may have replaced the field). Nothing was clicked or typed. Take a new snapshot before you retry.`);
+          part = { kind: kind.slice('part of '.length), node: field, was };
+          field = host;
+          opts = { ...opts, slowly: true };
+        } else if (kind && !(KEY_FIELDS.has(kind) && (opts.slowly || !opts.text))) {
           throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `Typing does not fill ${desc} (${kind}). ${insteadOfTyping(kind)} Nothing was clicked or typed.`);
         }
         // Same as a default click: visual glide only, real move onto the field, press, release.
@@ -3296,14 +3316,16 @@ export class Engine {
       }
       const secret = sensitive !== false || /passw|passcode|pin\b|otp|one-time|secret|token|cvv|cvc|security code|card number/i.test(named);
       // The focused field may be inside an iframe: FOCUSED_OP follows focus there.
-      if (opts.clear && !(await this.#onFocused(t, 'clear'))) {
+      if (opts.clear && !part && !(await this.#onFocused(t, 'clear'))) {
         const on = await moved('nothing on the page has the focus');
         throw new OvertakeError(ErrorCode.ELEMENT_NOT_ACTIONABLE, `clear works on a text field only, and ${on}, so nothing was typed${opts.target ? ` (${desc} was clicked)` : ''}. Without clear, slowly sends the keys to whatever has the focus.`);
       }
       // Marked, so that the document that gets a key or the text turns it away when the focus is
       // not where the text belongs, and the extension says what each one led to (InputStep.typing).
       const mark = (list: InputStep[], typing: TypingKind) => list.map((s): InputStep => (s.params.type === 'keyUp' ? s : { ...s, typing }));
-      const clearSteps = opts.clear ? mark(chordSteps('Backspace'), 'clear') : [];
+      // What is typed into a part replaces it. Without text the key is checked by what the part
+      // shows: the field's value does not tell, it is empty while any part is.
+      const clearSteps = !opts.clear || (part && opts.text) ? [] : mark(chordSteps('Backspace'), part ? 'text' : 'clear');
       const textSteps = mark(opts.slowly ? typeSteps(opts.text).map((s) => ({ ...s, delayMs: 25 })) : opts.text ? [{ method: 'Input.insertText', params: { text: opts.text } }] : [], 'text');
       const submitSteps = opts.submit ? mark(chordSteps('Enter'), 'submit') : [];
       // The page can still move the focus after the check above (on a timer, in an effect after a
@@ -3313,27 +3335,44 @@ export class Engine {
       // after each digit).
       if (held && field && focusedNodeId !== null) {
         const focus = { backendNodeId: field.backendNodeId, ...(field.sessionId ? { sessionId: field.sessionId } : {}), state: held, focusedNodeId };
-        for (const list of clearSteps.length || textSteps.length ? [clearSteps, textSteps] : [submitSteps]) if (list[0]) list[0] = { ...list[0], focus };
+        for (const list of part ? [clearSteps, textSteps, submitSteps] : clearSteps.length || textSteps.length ? [clearSteps, textSteps] : [submitSteps]) if (list[0]) list[0] = { ...list[0], focus };
       }
-      steps.push(...clearSteps, ...textSteps, ...submitSteps);
+      // Enter after a part goes out on its own, once the part is seen to have taken the text.
+      const enterApart = !!part && submitSteps.length > 0 && clearSteps.length + textSteps.length > 0;
+      steps.push(...clearSteps, ...textSteps, ...(enterApart ? [] : submitSteps));
       let typed: TypedSoFar | undefined;
+      let partShows: string | undefined;
       const acted = (text: string, submit: boolean) => this.#acted({ tabId, kind: 'type', at, desc: named, point, ...(secret ? { secret: true } : { text }), ...(submit ? { submit: true } : {}) });
       const navBefore = t.navFrom = Date.now();
       if (steps.length) {
         try {
           ({ typed } = await this.#input<{ typed?: TypedSoFar }>({ tabId, steps }, opts.target ? `${desc} was clicked` : undefined));
+          if (part && clearSteps.length + textSteps.length > 0) {
+            const now = await this.#datePart(tabId, part.node);
+            if (now && !(opts.text ? tookText(opts.text, part.was, now) : !now.set)) {
+              acted(opts.text, false);
+              throw typingFailure(opts.text ? 'refused' : 'clear', typed ?? { landed: 0, handled: 0, refused: 0, unknown: 1, fields: 1, cleared: false },
+                { desc, clicked: true, now: '', slowly: true, chars: textSteps.filter((s) => s.typing).length, part: part.kind, submit: !!opts.submit, ...(typed ? { data: { typing: typed } } : {}) });
+            }
+            if (now) partShows = now.shows;
+            // Keys for a part make no input event until the whole field has a value: seen here instead.
+            if (now && typed) typed = { ...typed, landed: typed.landed + typed.handled, handled: 0 };
+          }
+          if (enterApart) await this.#input({ tabId, steps: submitSteps }, `${desc} was clicked and the text was typed`);
         } catch (e) {
-          const at = e instanceof OvertakeError ? (e.data as { typing?: TypedSoFar & { problem?: TypingProblem } } | undefined)?.typing : undefined;
-          if (!at?.problem) throw e;
+          const stopped = e instanceof OvertakeError ? (e.data as { typing?: TypedSoFar & { problem?: TypingProblem } } | undefined)?.typing : undefined;
+          if (!stopped?.problem) throw e;
+          // Enter on its own: the text before it is in.
+          const at = enterApart && typed ? { ...typed, problem: stopped.problem } : stopped;
           // What did go in is part of what the report and a recording show.
           const gone = at.landed + at.handled + at.unknown;
           if (gone) acted(opts.slowly ? [...opts.text].slice(0, gone + at.refused).join('') : opts.text, false);
           const now = at.problem === 'moved' || at.problem === 'enter' || at.problem === 'elsewhere' ? await moved('nothing on the page has the focus any more') : '';
-          throw typingFailure(at.problem, at, { desc, clicked: !!opts.target, now, slowly: !!opts.slowly, chars: textSteps.filter((s) => s.typing).length, data: (e as OvertakeError).data });
+          throw typingFailure(at.problem!, at, { desc, clicked: !!opts.target, now, slowly: !!opts.slowly, chars: textSteps.filter((s) => s.typing).length, data: (e as OvertakeError).data });
         }
         // Every key went to the field, and it took none of them.
         if (typed && noneTaken(typed)) {
-          throw typingFailure('refused', typed, { desc, clicked: !!opts.target, now: '', slowly: !!opts.slowly, chars: typed.refused, data: { typing: typed } });
+          throw typingFailure('refused', typed, { desc, clicked: !!opts.target, now: '', slowly: !!opts.slowly, chars: typed.refused, part: part?.kind, data: { typing: typed } });
         }
       }
       // The field's value, to check what was typed. Null when focus is not on an editable
@@ -3344,9 +3383,9 @@ export class Engine {
       // The element that took the text, when it is not the target itself (a field inside it, the
       // field a label is for, or wherever a custom control put the focus).
       const readable = !opts.submit && (typed?.fields ?? 0) <= 1 && typeof value === 'string' && shownText(value) === value;
-      const note = typed && typingNote(typed, opts.text, value, readable);
+      const note = typed && partShows === undefined && typingNote(typed, opts.text, value, readable);
       return {
-        typedInto: desc, ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value,
+        typedInto: desc, ...(partShows !== undefined && !secret ? { partShows } : {}), ...(receivedBy && receivedBy !== named ? { receivedBy } : {}), value,
         ...(typed && typed.fields > 1 ? { acrossFields: typed.fields } : {}), ...(note ? { note } : {}), ...receipt,
       };
     });
@@ -3354,7 +3393,9 @@ export class Engine {
 
   /** The kind of a type target that takes no text (NOT_TEXT), or null when it may take some or
    *  the check fails. A label, or an element in one, counts as the control the label is for,
-   *  unless something else in there could get the click and the text. */
+   *  unless something else in there could get the click and the text. "part of date" for the month,
+   *  day or year inside a date field (likewise the other KEY_FIELDS inputs), which Chrome draws in
+   *  its own shadow tree and snapshots list as spinbuttons. */
   async #untypable(tabId: number, node: RefTarget & { objectId?: string }): Promise<string | null> {
     const sid = node.sessionId;
     const existing = sid ? undefined : node.objectId;
@@ -3365,6 +3406,8 @@ export class Engine {
       functionDeclaration: `function () {
         const e = this.nodeType === 1 ? this : this.parentElement;
         if (!e) return null;
+        const host = e.getRootNode().host;
+        if (host && host.localName === 'input' && e.closest('[role=spinbutton]')) return 'part of ' + host.type;
         const label = e.closest('label');
         const own = e.closest('a[href], button, input, select, textarea, [contenteditable], [tabindex], [role=checkbox], [role=radio], [role=switch]');
         const inside = own && own !== label && (!label || label.contains(own));
@@ -3377,7 +3420,38 @@ export class Engine {
     }, sid).catch(() => null);
     if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
     const kind = r?.result.value;
-    return kind && NOT_TEXT.test(kind) ? kind : null;
+    return kind && (NOT_TEXT.test(kind) || kind.startsWith('part of ')) ? kind : null;
+  }
+
+  /** What one part of a date or time field shows, and whether it is set (an empty part has no
+   *  aria-valuenow). Null when it cannot be read. */
+  async #datePart(tabId: number, node: RefTarget): Promise<{ set: boolean; shows: string } | null> {
+    const object = await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, node.sessionId).catch(() => null);
+    if (!object) return null;
+    const { objectId } = object.object;
+    const r = await this.cdp<{ result: { value?: { set: boolean; shows: string } } }>(tabId, 'Runtime.callFunctionOn', {
+      objectId, returnByValue: true,
+      functionDeclaration: `function () {
+        const e = (this.nodeType === 1 ? this : this.parentElement).closest('[role=spinbutton]');
+        return { set: e.hasAttribute('aria-valuenow'), shows: e.textContent };
+      }`,
+    }, node.sessionId).catch(() => null);
+    void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, node.sessionId).catch(() => {});
+    return r?.result.value ?? null;
+  }
+
+  /** The element whose shadow tree a node is in. Null when the check fails. */
+  async #hostOf(tabId: number, node: RefTarget): Promise<RefTarget | null> {
+    const sid = node.sessionId;
+    const objectId = (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
+    if (!objectId) return null;
+    const r = await this.cdp<{ result: { objectId?: string } }>(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: 'function () { return this.getRootNode().host || null; }' }, sid).catch(() => null);
+    void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
+    const host = r?.result.objectId;
+    if (!host) return null;
+    const d = await this.cdp<{ node: { backendNodeId: number } }>(tabId, 'DOM.describeNode', { objectId: host }, sid).catch(() => null);
+    void this.cdp(tabId, 'Runtime.releaseObject', { objectId: host }, sid).catch(() => {});
+    return d ? { ...node, backendNodeId: d.node.backendNodeId } : null;
   }
 
   /** Whether a node is a text field, or inside one, that does not have the focus. False when it
