@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { writeSync, chmodSync, existsSync, lstatSync, symlinkSync, mkdirSync, renameSync, utimesSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall, unconfirmForInstall, markStarted, nodeSupportsUpdater, RELEASE_COOLDOWN_MS } from '../../bridge/updater.ts';
+import { Updater, runWatchdog, loadState, saveState, fetchChecked, parseLatest, FetchRefused, spawnWatchdog, supersedeForInstall, unconfirmForInstall, markStarted, nodeSupportsUpdater, setAutoUpdateInSettings, RELEASE_COOLDOWN_MS } from '../../bridge/updater.ts';
 import { activate, currentVersion, layout, writeVersion, pruneVersions, markVersionInUse, versionsInUse, installedLayout, assertManagedLayout, withUpdateLock, restoreExtensionFolder, refreshRecoverScript, RecoverDurabilityError, RELEASE_MARKER } from '../../bridge/layout.ts';
 import { tarballName, bundleName } from '../../bridge/release.ts';
 import { FakeSigstore, OVERTAKE_IDENTITY } from './fake-sigstore.ts';
@@ -1302,6 +1302,316 @@ test('an install by hand under the confirmed version number takes the confirmati
     // The broker and extension that come up with the new files confirm them.
     await u.onExtensionReady(OLD, true);
     assert.equal(loadState(home).confirmed, OLD);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+const settingsOf = (home: string) => JSON.parse(readFileSync(join(home, 'settings.json'), 'utf8'));
+
+test('with updates off the user checks and installs by hand: a check downloads nothing, and only the approved version is switched to', async () => {
+  const home = installedHome();
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false, gnomeFocusGuard: true }));
+    const t = updater(home, OLD, { fetch: gh.fetchFn });
+    await t.u.onExtensionReady(OLD, true);
+    t.setIdle(true);
+    await t.u.tick();
+    assert.equal(gh.requests.length, 0, 'nothing by itself');
+    assert.equal(t.u.state().controls, true);
+
+    await (await t.u.request({ action: 'check' })).done;
+    assert.deepEqual(gh.requests.map((r) => new URL(r.url).hostname), ['api.github.com'], 'asked, not downloaded');
+    assert.deepEqual([t.u.state().available, t.u.state().pending, currentVersion(home)], [NEW, null, OLD]);
+    await t.u.tick();
+    assert.equal(gh.requests.length, 1);
+
+    // Only what the overview showed.
+    await assert.rejects(t.u.request({ action: 'install', version: '0.9.9' }), /no longer the one on offer/);
+
+    // Another broker (after a restart) knows of it; an agent holds a Space, so the install waits, approved.
+    const again = updater(home, OLD, { fetch: gh.fetchFn });
+    await again.u.onExtensionReady(OLD, true);
+    await (await again.u.request({ action: 'install', version: NEW })).done;
+    assert.deepEqual([again.u.state().status, again.u.state().pending, again.u.state().approved, currentVersion(home)], ['waiting', NEW, true, OLD]);
+    again.setIdle(true);
+    await again.u.tick();
+    assert.equal(currentVersion(home), NEW);
+    assert.deepEqual(again.events.reloads, [`update to ${NEW}`]);
+    const next = updater(home, NEW);
+    await next.u.onExtensionReady(NEW, true);
+    assert.deepEqual([loadState(home).approved, loadState(home).available], [null, null], 'the approval was for this install');
+    assert.deepEqual(settingsOf(home), { autoUpdate: false, gnomeFocusGuard: true });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('the switch: turned off, a downloaded update stays where it is until the user installs it or turns updates on', async () => {
+  const home = installedHome();
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    writeFileSync(join(home, 'settings.json'), JSON.stringify({ gnomeFocusGuard: false }));
+    const { u, setIdle } = updater(home, OLD, { fetch: gh.fetchFn });
+    await u.onExtensionReady(OLD, true);
+    await u.maybeCheck();
+    assert.equal(u.state().pending, NEW);
+    await assert.rejects(u.request({ action: 'install', version: NEW }), /Updates are on/);
+
+    setIdle(true);
+    await (await u.request({ action: 'auto', on: false })).done;
+    assert.deepEqual(settingsOf(home), { gnomeFocusGuard: false, autoUpdate: false });
+    await u.tick();
+    assert.deepEqual([u.state().mode, u.state().approved, currentVersion(home)], ['off', false, OLD]);
+
+    // Asked for and then turned off again: the approval is gone.
+    setIdle(false);
+    const before = gh.requests.length;
+    await (await u.request({ action: 'install', version: NEW })).done;
+    assert.equal(gh.requests.length, before, 'already here and verified');
+    assert.equal(u.state().approved, true);
+    await (await u.request({ action: 'auto', on: false })).done;
+    setIdle(true);
+    await u.tick();
+    assert.equal(currentVersion(home), OLD);
+
+    await (await u.request({ action: 'auto', on: true })).done;
+    assert.equal(settingsOf(home).autoUpdate, true);
+    assert.equal(currentVersion(home), NEW);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('updates turned off while the extension gets ready: nothing is switched, and the reservation is lifted', async () => {
+  const home = installedHome();
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    const { u, events, setIdle } = updater(home, OLD, { fetch: gh.fetchFn, prepare: async () => { setAutoUpdateInSettings(home, false); return { ok: true }; } });
+    await u.onExtensionReady(OLD, true);
+    await u.maybeCheck();
+    setIdle(true);
+    assert.equal(await u.tryApply(), false);
+    assert.deepEqual([currentVersion(home), events.ended, events.reloads.length], [OLD, 1, 0]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a check by hand keeps the cool-down and the bad versions, and reports both', async () => {
+  const home = installedHome();
+  try {
+    let now = Date.parse('2026-12-10T12:00:00Z');
+    const gh = fakeGitHub(signedRelease(sigstore, NEW), { published_at: new Date(now - 60 * 60_000).toISOString() });
+    writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false }));
+    const { u } = updater(home, OLD, { fetch: gh.fetchFn, now: () => now });
+    await u.onExtensionReady(OLD, true);
+    await (await u.request({ action: 'check' })).done;
+    assert.deepEqual([u.state().available, u.state().availableFrom, u.state().lastCheck], [NEW, now + RELEASE_COOLDOWN_MS - 60 * 60_000, now]);
+    await (await u.request({ action: 'install', version: NEW })).done;
+    assert.equal(u.state().pending, null, 'not before the cool-down ends');
+    assert.equal(gh.requests.length, 2);
+    now += RELEASE_COOLDOWN_MS;
+    saveState(home, { ...loadState(home), bad: [NEW] });
+    await (await u.request({ action: 'check' })).done;
+    assert.deepEqual([u.state().available, u.state().pending], [null, null]);
+    assert.match(u.state().message ?? '', /0\.3\.0 did not start/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a rollback takes the approval back', async () => {
+  const home = installedHome();
+  try {
+    saveState(home, { ...loadState(home), approved: NEW, switch: { from: OLD, to: NEW, at: Date.now(), phase: 'switched' } });
+    writeVersion(home, NEW, releaseFiles(NEW));
+    activate(home, NEW);
+    assert.equal(await runWatchdog(home, { timeoutMs: 20, pollMs: 5 }), 'rolled-back');
+    assert.equal(loadState(home).approved, null);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('no requests from the overview where updates cannot work: development install, old Node, another broker in charge', async () => {
+  const home = installedHome();
+  const noFetch = (async () => { throw new Error('no request may go out'); }) as typeof fetch;
+  try {
+    for (const o of [{ installed: false }, { nodeVersion: '22.1.0' }, { active: () => false }]) {
+      const { u } = updater(home, OLD, { fetch: noFetch, ...o });
+      await u.onExtensionReady(OLD, true);
+      assert.equal(u.state().controls, false);
+      for (const r of [{ action: 'auto', on: false }, { action: 'check' }, { action: 'install', version: NEW }] as const) await assert.rejects(u.request(r), /does not update itself/);
+    }
+    assert.equal(existsSync(join(home, 'settings.json')), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('the settings switch keeps other settings, a link and a file it cannot read', () => {
+  const home = mkdtempSync(join(tmpdir(), 'overtake-settings-'));
+  const path = join(home, 'settings.json');
+  try {
+    setAutoUpdateInSettings(home, false);
+    assert.deepEqual(settingsOf(home), { autoUpdate: false });
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    writeFileSync(path, '{"autoUpdate": false,}');
+    assert.throws(() => setAutoUpdateInSettings(home, true), /fix it by hand/);
+    assert.equal(readFileSync(path, 'utf8'), '{"autoUpdate": false,}');
+    writeFileSync(path, '[]');
+    assert.throws(() => setAutoUpdateInSettings(home, true), /JSON object/);
+    rmSync(path);
+    writeFileSync(join(home, 'mine.json'), '{"gnomeFocusGuard": false}');
+    symlinkSync('mine.json', path);
+    setAutoUpdateInSettings(home, false);
+    assert.ok(lstatSync(path).isSymbolicLink());
+    assert.deepEqual(settingsOf(home), { gnomeFocusGuard: false, autoUpdate: false });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+/** A fetch that waits before its first answer, to act while a check runs. */
+function heldFetch(f: typeof fetch) {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  return { release, fetchFn: (async (...a: Parameters<typeof fetch>) => { await gate; return f(...a); }) as typeof fetch };
+}
+
+test('the switch turned while a check runs: off stops the download, on fetches what a check by hand found', async () => {
+  const home = installedHome();
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    let held = heldFetch(gh.fetchFn);
+    const { u } = updater(home, OLD, { fetch: ((...a: Parameters<typeof fetch>) => held.fetchFn(...a)) as typeof fetch });
+    await u.onExtensionReady(OLD, true);
+    const running = u.maybeCheck();
+    const off = await u.request({ action: 'auto', on: false });
+    assert.equal(u.state().status, 'checking', 'still shown');
+    held.release();
+    await Promise.all([running, off.done]);
+    assert.equal(gh.requests.length, 1, 'nothing downloaded');
+    assert.deepEqual([u.state().available, u.state().pending], [NEW, null]);
+
+    held = heldFetch(gh.fetchFn);
+    const check = await u.request({ action: 'check' });
+    const on = await u.request({ action: 'auto', on: true });
+    held.release();
+    await Promise.all([check.done, on.done]);
+    assert.equal(u.state().pending, NEW);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an install asked for before the switch was turned does not come back', async () => {
+  const home = installedHome();
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false }));
+    let held = heldFetch(gh.fetchFn);
+    held.release();
+    const { u, setIdle } = updater(home, OLD, { fetch: ((...a: Parameters<typeof fetch>) => held.fetchFn(...a)) as typeof fetch });
+    await u.onExtensionReady(OLD, true);
+    setIdle(true);
+    await (await u.request({ action: 'check' })).done;
+    held = heldFetch(gh.fetchFn);
+    const install = await u.request({ action: 'install', version: NEW });
+    const off = await u.request({ action: 'auto', on: false });
+    held.release();
+    await Promise.all([install.done, off.done]);
+    await u.tick();
+    assert.equal(currentVersion(home), OLD);
+    assert.ok(!loadState(home).approved);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+for (const at of ['prepare', 'watchdog'] as const) test(`updates turned off in the overview during the ${at} step: nothing is switched`, async () => {
+  const home = installedHome();
+  try {
+    const gh = fakeGitHub(signedRelease(sigstore, NEW));
+    let off: Promise<unknown> | undefined;
+    const turnOff = () => { off = t.u.request({ action: 'auto', on: false }); };
+    const t: ReturnType<typeof updater> = updater(home, OLD, {
+      fetch: gh.fetchFn,
+      prepare: async () => { if (at === 'prepare') turnOff(); return { ok: true }; },
+      spawnWatchdog: async () => { if (at === 'watchdog') turnOff(); },
+    });
+    await t.u.onExtensionReady(OLD, true);
+    await t.u.maybeCheck();
+    t.setIdle(true);
+    assert.equal(await t.u.tryApply(), false);
+    await off;
+    const s = loadState(home);
+    assert.deepEqual([currentVersion(home), s.pending, s.switch, t.events.reloads.length, t.events.ended], [OLD, NEW, null, 0, 1]);
+    assert.equal(settingsOf(home).autoUpdate, false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a check that ends after a rollback keeps what the watchdog wrote', async () => {
+  const home = installedHome();
+  try {
+    const held = heldFetch((async () => new Response('', { status: 500 })) as typeof fetch);
+    const { u } = updater(home, OLD, { fetch: held.fetchFn });
+    await u.onExtensionReady(OLD, true);
+    const running = u.maybeCheck();
+    saveState(home, { ...loadState(home), bad: ['0.2.9'], failures: { '0.2.9': 2 } });
+    held.release();
+    await running;
+    assert.deepEqual([loadState(home).bad, loadState(home).failures], [['0.2.9'], { '0.2.9': 2 }]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a settings file that is there but cannot be read counts as off, and a state file in doubt is not overwritten by the switch', async () => {
+  const home = installedHome();
+  try {
+    const { u } = updater(home, OLD, { fetch: (async () => { throw new Error('no request may go out'); }) as typeof fetch });
+    await u.onExtensionReady(OLD, true);
+    assert.equal(u.mode(), 'auto', 'no file: on');
+    for (const bad of ['{"autoUpdate": false,}', 'null', '']) {
+      writeFileSync(join(home, 'settings.json'), bad);
+      assert.equal(u.mode(), 'off', bad);
+    }
+    rmSync(join(home, 'settings.json'));
+    symlinkSync('nowhere.json', join(home, 'settings.json'));
+    assert.equal(u.mode(), 'off', 'a link to nothing');
+    assert.throws(() => setAutoUpdateInSettings(home, true), /fix it by hand/);
+    rmSync(join(home, 'settings.json'));
+    writeFileSync(layout(home).state, '{ broken');
+    await u.request({ action: 'auto', on: false });
+    assert.equal(readFileSync(layout(home).state, 'utf8'), '{ broken');
+    assert.equal(settingsOf(home).autoUpdate, false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('with updates off, an approved install that keeps being declined is tried again a day later, not every minute', async () => {
+  const home = installedHome();
+  try {
+    let now = Date.parse('2026-12-10T12:00:00Z');
+    writeFileSync(join(home, 'settings.json'), JSON.stringify({ autoUpdate: false }));
+    writeVersion(home, NEW, releaseFiles(NEW));
+    saveState(home, { ...loadState(home), pending: NEW, approved: NEW, declines: 2, lastCheck: now - 9 * 24 * 60 * 60_000 });
+    const t = updater(home, OLD, { now: () => now, isIdle: async () => true });
+    await t.u.onExtensionReady(OLD, true);
+    await t.u.tick();
+    assert.equal(t.events.prepares, 1);
+    now += 60 * 60_000;
+    await t.u.tick();
+    assert.equal(t.events.prepares, 1);
+    now += 24 * 60 * 60_000;
+    await t.u.tick();
+    assert.equal(t.events.prepares, 2);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

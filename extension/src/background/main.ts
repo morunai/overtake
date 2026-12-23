@@ -26,7 +26,7 @@ import { SpaceExecutor } from '../../../shared/executor.ts';
 import { FOCUS_STATE_FN, HELD_FOCUS_STATES, IS_FOCUSED_FN } from '../../../shared/focus.ts';
 import {
   OvertakeError, ErrorCode, NATIVE_HOST_NAME, PROTOCOL_VERSION, TYPING_KINDS, noneTaken, toWireError,
-  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab, type TypedSoFar, type TypingProblem, type UpdateState,
+  type AgentEvent, type BrokerToExtension, type ExtensionToBroker, type InputStep, type Operation, type SpaceSummary, type SpaceTab, type TypedSoFar, type TypingProblem, type UpdateRequest, type UpdateState,
 } from '../../../shared/protocol.ts';
 
 // ---------------------------------------------------------------------------
@@ -2716,6 +2716,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse(uiSnapshot());
     return false;
   }
+  if (msg.type === 'overtake:updates') {
+    // The overview page only: not the content scripts, which live in the agents' pages.
+    if (!fromExtensionPage || new URL(sender.url!).pathname !== '/overview.html') return false;
+    void askUpdater(msg.request).then((r) => sendResponse({ ...r, update: updateState }));
+    return true;
+  }
   if (msg.type === 'overtake:human') {
     // Content scripts may only act on the space of their own tab; extension pages on any.
     let spaceId: number | undefined = msg.spaceId;
@@ -2880,6 +2886,25 @@ function extensionLayout(): Promise<'release' | 'dev'> {
 let focusGuard = false;
 let nextQuietId = 1;
 const quietWaiters = new Map<number, () => void>();
+const updateWaiters = new Map<number, (r: { ok: boolean; message?: string }) => void>();
+let nextUpdateRequest = 1;
+
+/** Passes what the user asked for in the overview on to the broker's updater. */
+function askUpdater(request: UpdateRequest): Promise<{ ok: boolean; message?: string }> {
+  if (!brokerPort || !updateState?.controls) return Promise.resolve({ ok: false, message: 'The local bridge is not connected.' });
+  return new Promise((resolve) => {
+    const id = nextUpdateRequest++;
+    const done = (r: { ok: boolean; message?: string }) => {
+      clearTimeout(timer);
+      updateWaiters.delete(id);
+      resolve(r);
+    };
+    // Above the wait for the update lock (40 s).
+    const timer = setTimeout(() => done({ ok: false, message: 'The local bridge did not answer.' }), 45_000);
+    updateWaiters.set(id, done);
+    brokerSend({ t: 'updates', id, request });
+  });
+}
 
 /** Before opening a window that must not take the focus: on GNOME, the broker holds
  *  focus-new-windows at 'strict' for a moment. Elsewhere, or if it does not answer, this
@@ -2923,6 +2948,7 @@ function connectBroker() {
     if (msg.t === 'ping') brokerSend({ t: 'pong', n: msg.n });
     else if (msg.t === 'features') focusGuard = msg.focusGuard === true;
     else if (msg.t === 'quietDone') quietWaiters.get(msg.id)?.();
+    else if (msg.t === 'updatesDone') updateWaiters.get(msg.id)?.({ ok: msg.ok === true, message: msg.message });
     else if (msg.t === 'update') {
       updateState = msg.state;
       pushUi();
@@ -2942,6 +2968,7 @@ function connectBroker() {
     brokerPort = null;
     focusGuard = false;
     for (const done of [...quietWaiters.values()]) done();
+    for (const done of [...updateWaiters.values()]) done({ ok: false, message: 'The local bridge went away.' });
     for (const [key, a] of agents) if (a.connected) onAgent(key, a.name, false);
     pushUi();
     scheduleReconnect();

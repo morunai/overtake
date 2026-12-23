@@ -15,7 +15,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths } from '../bridge/paths.ts';
 import { currentVersion, installedLayout } from '../bridge/layout.ts';
-import { loadState, nodeSupportsUpdater } from '../bridge/updater.ts';
+import { autoUpdateEnabledInSettings, loadState, nodeSupportsUpdater } from '../bridge/updater.ts';
 import { BrokerClient } from '../mcp/broker-client.ts';
 import { BROWSERS, browserPath, browserVersion, browserRegistrations, parseOptions, registrationWarning, stableNodePath } from './platform.mjs';
 import type { BrowserIdentity } from '../shared/protocol.ts';
@@ -170,6 +170,7 @@ export async function runDoctor({ args = process.argv.slice(2), probe = probeBro
     else ok('installed release', `${release} (${join(p.home, 'current')})`);
     // Updates: off for an old Node, and what the last attempt said.
     if (!nodeSupportsUpdater()) note('updates', `off: Node ${process.versions.node} cannot verify releases. Use Node 22.22.2, 24.15.0, 26 or later, then run \`npm run install:host\` again so the broker uses it.`);
+    else if (!autoUpdateEnabledInSettings(p.home)) note('updates', `off: ${join(p.home, 'settings.json')} says so, or cannot be read. Turn them on, or check by hand, in the details of the Spaces overview.`);
     const u = loadState(p.home);
     if (u.status === 'failed' || u.status === 'rolled-back') note('updates', `${u.message ?? u.status}. If verification keeps failing, update by hand (git pull, npm install, npm run install:host); see docs/auto-update.md, "Trust root".`);
   } else if (!existsSync(join(extensionDir, 'manifest.json'))) fail('extension built', needInstall);

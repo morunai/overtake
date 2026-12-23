@@ -647,7 +647,9 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   release is unpacked only after its Sigstore build provenance attestation verifies against a
   pinned trust root and names this repository's release workflow on the release tag, and it is
   applied only when no agent holds a Space. A version that does not come up in 60 s is rolled
-  back and never retried. `{"autoUpdate": false}` in `~/.overtake/settings.json` turns it off.
+  back and never retried. The switch in the overview's
+  details (`autoUpdate` in `~/.overtake/settings.json`) turns it off; then only the user's own check and install
+  there make a request. That path starts in an extension page and has no agent operation.
 * Logs: the broker logs connection events with the token redacted. The MCP server logs tool
   name, duration and outcome, never arguments or page data.
 

@@ -3,7 +3,7 @@
 // tile, and an empty state that walks through setup.
 import { apply, loadChoice, parseChoice, readMirror, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
 import { NOTIFY_KEY } from '../background/handoff-notice.ts';
-import { canGiveBack, human, identityOf, el, activeTab, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
+import { canGiveBack, human, identityOf, el, activeTab, requestUpdates, updateControls, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
 type Filter = 'all' | 'needs' | 'paused';
@@ -17,6 +17,8 @@ let confirming: number | null = null;
 let renaming: number | null = null;
 let menuFor: number | null = null;
 let detailsOpen = false;
+/** A request to the updater is on its way: its controls keep what the user chose until the answer. */
+let askingUpdates = false;
 let filter: Filter = 'all';
 let newTileNode: HTMLElement | null = null;
 let firstSnapshot = true;
@@ -353,19 +355,69 @@ async function newSpace() {
   await act('create', undefined, { name: `Space ${snap.spaces.length + 1}` });
 }
 
+// The details are rebuilt with every change of a Space; the updates part stays in place, so a
+// click or the focus on its controls is not lost meanwhile.
+const panelHead = el('div', { class: 'head' }, el('b', {}, 'Details'));
+const panelInfo = el('div');
+const updatesBox = el('section', { id: 'updates', 'aria-label': 'Updates' });
+const autoBox = el('input', { type: 'checkbox', id: 'updatesAuto' });
+const updatesText = el('p', { id: 'updatesText', role: 'status' });
+const checkBtn = el('button', { id: 'updatesCheck' }, 'Check for updates');
+const installBtn = el('button', { id: 'updatesInstall', class: 'primary' });
+{
+  const close = el('button', { class: 'close', title: 'Close (Esc)', 'aria-label': 'Close details' });
+  close.innerHTML = ICONS.close;
+  close.addEventListener('click', () => toggleDetails(false));
+  panelHead.append(close);
+  updatesBox.append(el('h3', {}, 'Updates'), el('label', {}, autoBox, 'Install updates automatically'), updatesText,
+    el('div', { class: 'buttons' }, checkBtn, installBtn),
+    el('p', { class: 'note', id: 'updatesNote' }, 'Security fixes do not install by themselves while this is off.'));
+  panel.append(panelHead, panelInfo, updatesBox);
+  const once = (request: () => Parameters<typeof requestUpdates>[0]) => async () => {
+    if (askingUpdates) return;
+    askingUpdates = true;
+    const r = request();
+    for (const c of [autoBox, checkBtn, installBtn]) c.disabled = true;
+    try {
+      // The state with the answer: the next snapshot comes a moment later.
+      snap.update = (await requestUpdates(r)) ?? snap.update;
+    } catch (e) {
+      flash((e as Error).message);
+    }
+    askingUpdates = false;
+    renderUpdates();
+  };
+  autoBox.addEventListener('change', once(() => ({ action: 'auto', on: autoBox.checked })));
+  checkBtn.addEventListener('click', once(() => ({ action: 'check' })));
+  installBtn.addEventListener('click', once(() => ({ action: 'install', version: installBtn.dataset.version! })));
+}
+
+function renderUpdates() {
+  const c = snap.brokerConnected ? updateControls(snap.update) : null;
+  updatesBox.hidden = !c;
+  if (!c || askingUpdates) return;
+  const s = updateSummary(snap.update, (t) => ago(t));
+  if (updatesText.textContent !== s.text) updatesText.replaceChildren(s.release ? el('a', { href: s.release, target: '_blank', rel: 'noreferrer' }, s.text) : s.text);
+  autoBox.checked = c.auto;
+  autoBox.disabled = false;
+  checkBtn.disabled = installBtn.disabled = c.busy;
+  installBtn.hidden = !c.install;
+  installBtn.dataset.version = c.install ?? '';
+  const label = `Install ${c.install ?? ''}`;
+  if (installBtn.textContent !== label) installBtn.textContent = label;
+  $('updatesNote').hidden = c.auto;
+}
+
 function renderPanel() {
   panel.classList.toggle('open', detailsOpen);
   panel.setAttribute('aria-hidden', String(!detailsOpen));
   panel.inert = !detailsOpen;
   if (!detailsOpen) return;
   const s = snap.spaces.find((x) => x.spaceId === selected) || ordered()[0];
-  panel.replaceChildren();
-  const close = el('button', { class: 'close', title: 'Close (Esc)', 'aria-label': 'Close details' });
-  close.innerHTML = ICONS.close;
-  close.addEventListener('click', () => toggleDetails(false));
-  panel.append(el('div', { class: 'head' }, el('b', {}, 'Details'), close));
+  renderUpdates();
+  panelInfo.replaceChildren();
   if (s) {
-    panel.append(el('h2', {}, s.name));
+    panelInfo.append(el('h2', {}, s.name));
     const dl = el('dl');
     const row = (k: string, v: string) => dl.append(el('dt', {}, k), el('dd', {}, v));
     row('space id', String(s.spaceId));
@@ -377,28 +429,30 @@ function renderPanel() {
     row('owner key', s.owner ?? '-');
     row('connected', String(s.ownerConnected));
     row('status', s.statusText || '-');
-    panel.append(el('h3', {}, 'Space'), dl);
-    panel.append(el('h3', {}, `Tabs (${s.tabs.length})`));
-    for (const t of s.tabs) panel.append(el('div', { class: 'tab' }, `#${t.tabId} · ${t.openedBy}${t.managed ? ' · managed' : ''}${t.active ? ' · active' : ''}\n${t.url || ''}`));
+    panelInfo.append(el('h3', {}, 'Space'), dl);
+    panelInfo.append(el('h3', {}, `Tabs (${s.tabs.length})`));
+    for (const t of s.tabs) panelInfo.append(el('div', { class: 'tab' }, `#${t.tabId} · ${t.openedBy}${t.managed ? ' · managed' : ''}${t.active ? ' · active' : ''}\n${t.url || ''}`));
     const free = snap.agents.filter((a) => a.connected);
     if (free.length && (!s.owner || !s.ownerConnected)) {
       const sel = el('select', { 'aria-label': 'Assign agent' }, el('option', { value: '' }, 'Assign to agent…'));
       for (const a of free) sel.append(el('option', { value: a.agentKey }, a.name));
       sel.addEventListener('change', () => sel.value && act('assign', s.spaceId, { agentKey: sel.value }));
-      panel.append(el('h3', {}, 'Assign'), sel);
+      panelInfo.append(el('h3', {}, 'Assign'), sel);
     }
-    panel.append(el('p', { class: 'note' }, 'Spaces on this profile share cookies and storage. For a separate identity use the isolated Chrome mode.'));
+    panelInfo.append(el('p', { class: 'note' }, 'Spaces on this profile share cookies and storage. For a separate identity use the isolated Chrome mode.'));
   }
-  panel.append(el('h3', {}, 'Bridge'));
+  panelInfo.append(el('h3', {}, 'Bridge'));
   const dl = el('dl');
   dl.append(el('dt', {}, 'broker'), el('dd', {}, snap.brokerConnected ? 'connected' : 'offline'));
   dl.append(el('dt', {}, 'input gate'), el('dd', {}, snap.strictInputGate === false ? 'page-level only' : 'browser-level'));
   const brokerVersion = snap.update?.version;
   dl.append(el('dt', {}, 'version'), el('dd', {}, `${snap.version ?? '?'}${brokerVersion && brokerVersion !== snap.version ? ` (broker ${brokerVersion})` : ''}`));
-  const upd = updateSummary(snap.update, (t) => ago(t));
-  dl.append(el('dt', {}, 'updates'), el('dd', { id: 'updateState' }, upd.release ? el('a', { href: upd.release, target: '_blank', rel: 'noreferrer' }, upd.text) : upd.text));
-  panel.append(dl, el('h3', {}, `Agents (${snap.agents.length})`));
-  for (const a of snap.agents) panel.append(el('div', { class: 'tab' }, `${a.name}${a.connected ? '' : ' (disconnected)'}\n${a.agentKey}`));
+  if (updatesBox.hidden) {
+    const upd = updateSummary(snap.update, (t) => ago(t));
+    dl.append(el('dt', {}, 'updates'), el('dd', { id: 'updateState' }, upd.release ? el('a', { href: upd.release, target: '_blank', rel: 'noreferrer' }, upd.text) : upd.text));
+  }
+  panelInfo.append(dl, el('h3', {}, `Agents (${snap.agents.length})`));
+  for (const a of snap.agents) panelInfo.append(el('div', { class: 'tab' }, `${a.name}${a.connected ? '' : ' (disconnected)'}\n${a.agentKey}`));
 }
 
 function toggleDetails(open = !detailsOpen) {
@@ -616,6 +670,8 @@ setInterval(() => {
     const s = snap.spaces.find((x) => x.spaceId === Number(c.dataset.space));
     if (s) setText(c, '.meta .ago', ago(s.activityAt ?? s.createdAt));
   }
+  // A release can be installed once its cool-down is over, also while nothing else changes.
+  if (detailsOpen) renderUpdates();
 }, 1000);
 
 function columns(): number {

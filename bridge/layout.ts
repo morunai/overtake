@@ -87,7 +87,7 @@ export function writeFileAtomic(path: string, data: string | Buffer, opts: { dur
   const sync = opts.fsync ?? fsyncSync;
   const fd = openSync(tmp, 'w', 0o600);
   try {
-    writeSync(fd, typeof data === 'string' ? Buffer.from(data) : data);
+    writeFileSync(fd, data); // all of it, also after a short write
     sync(fd);
   } finally {
     closeSync(fd);

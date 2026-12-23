@@ -23,7 +23,7 @@
 //   node scripts/install.mjs --skip-build         # leave dist/extension untouched (tests)
 //   node scripts/install.mjs --uninstall
 
-import { mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, lstatSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -219,8 +219,10 @@ Next:
 
 function autoUpdateOn() {
   try {
-    return JSON.parse(readFileSync(join(home, 'settings.json'), 'utf8'))?.autoUpdate !== false;
-  } catch {
-    return true;
+    const s = JSON.parse(readFileSync(join(home, 'settings.json'), 'utf8'));
+    return !!s && typeof s === 'object' && s.autoUpdate !== false;
+  } catch (e) {
+    // As the updater reads it: a file that is there but cannot be read counts as off.
+    return e.code === 'ENOENT' && !lstatSync(join(home, 'settings.json'), { throwIfNoEntry: false });
   }
 }

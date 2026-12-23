@@ -24,7 +24,8 @@ unverified source, and can be turned off.
                            refreshed from each confirmed version, see "bin/recover.mjs" below)
   update.json              updater state: last check, failures, bad versions, a switch in
                            progress, the confirmed version; written with fsync
-  settings.json            {"autoUpdate": false} turns updates off (on by default)
+  settings.json            {"autoUpdate": false} turns updates off (on by default); the overview's
+                           switch writes it
 ```
 
 - Directories are 0700 and files 0600, like the rest of `~/.overtake`.
@@ -386,8 +387,21 @@ tools work with its behaviour and checks, and new tools show up after a reconnec
 
 ## The person stays in control
 
-- `{"autoUpdate": false}` in `~/.overtake/settings.json` turns updates off: no request is made.
-  Updating by hand is `git pull && npm install && npm run install:host`.
+- The details in the Spaces overview (the agents button) have a switch, **Install updates
+  automatically**, and a **Check for updates** button. The switch writes `autoUpdate` in
+  `~/.overtake/settings.json`; `{"autoUpdate": false}` can also be set there by hand.
+- With updates off, no request is made until the user presses the button. A check then only asks
+  GitHub for the latest release and shows its version, with a link to what is new; **Install**
+  downloads that version, with the same verification, cool-down, wait for agents and rollback as an
+  automatic update. An update that was already downloaded when the switch was turned off stays
+  uninstalled until the user presses **Install** or turns updates on. Security fixes do not install
+  by themselves while updates are off.
+- A `settings.json` that is there but cannot be read (a slip in a hand edit) counts as off.
+- With updates on, the button checks at once instead of at the next daily check.
+- Only the overview page can ask for any of this. No agent tool or broker operation reaches it, and
+  agents cannot drive the extension's own pages. (An agent that may write files or run
+  commands on the computer can change `settings.json` like any other file.)
+- Updating by hand is `git pull && npm install && npm run install:host`.
 - `npm run doctor` names the installed release, and says so when the extension or broker runs
   another version. It tells the layouts apart by what the launcher starts, not by `current`
   (which remains after a switch to `--dev`).
@@ -396,7 +410,7 @@ tools work with its behaviour and checks, and new tools show up after a reconnec
 ## Security notes
 
 - No new listener and no new inbound path. The broker makes one HTTPS request a day to the
-  GitHub API, plus two downloads when there is a release, all to GitHub hosts.
+  GitHub API (with updates off, only when the user asks), plus two downloads when there is a release, all to GitHub hosts.
 - The Sigstore trust root (`bridge/sigstore-trusted-root.json`, the public-good instance, taken
   from Sigstore's TUF repository) is pinned in the broker and changes only with a release. The
   broker never fetches trust material.
