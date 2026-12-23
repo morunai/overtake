@@ -60,6 +60,20 @@ export function updateControls(u: UpdateV | null | undefined, now = Date.now()):
   return { auto, busy: ['checking', 'downloading', 'switching'].includes(u.status), install: auto ? null : ready ?? null };
 }
 
+/** The version in the header, and what the user should know about updates before opening the
+ *  details: 'has-update' for a release to install by hand, 'warn' for an update that did not work. */
+export function versionChip(version: string | undefined, u: UpdateV | null | undefined, now = Date.now()): { text: string; tone: '' | 'has-update' | 'warn' } {
+  const plain = version ? `v${version}` : 'Updates';
+  if (!u || u.mode === 'dev') return { text: plain, tone: '' };
+  // Without the controls nothing clears an old failure, and the details do not show it.
+  if (u.mode === 'off' && !u.controls) return { text: `${plain} · updates off`, tone: oldNode(u) ? 'warn' : '' };
+  if (u.status === 'failed') return { text: 'Update failed', tone: 'warn' };
+  if (u.status === 'rolled-back') return { text: 'Update undone', tone: 'warn' };
+  if (u.mode === 'auto') return { text: plain, tone: '' };
+  const install = updateControls(u, now)?.install;
+  return install ? { text: `${install} available`, tone: 'has-update' } : { text: `${plain} · updates off`, tone: '' };
+}
+
 /** Asks the broker's updater for something, from an extension page. */
 export async function requestUpdates(request: { action: 'auto'; on: boolean } | { action: 'check' } | { action: 'install'; version: string }) {
   const r = await chrome.runtime.sendMessage({ type: 'overtake:updates', request });

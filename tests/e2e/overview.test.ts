@@ -119,3 +119,20 @@ test('the details show the version, and that a development install does not upda
   // The harness installs the development layout (--user-data-dir): the broker says so.
   assert.ok(rows.includes('updates=off: development install'), rows.join(' | '));
 });
+
+test('the version in the header opens the details at the updates, and fits at every width', async () => {
+  const page = await h.extensionPage('overview.html');
+  const size = (width: number, height: number) => h.browser.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }, page);
+  await size(1280, 420);
+  await sleep(500);
+  assert.equal(await h.eval(page, `document.getElementById('version').innerText.trim()`), `v${OVERTAKE_VERSION}`);
+  await h.eval(page, `document.getElementById('version').click()`);
+  await sleep(500);
+  const r = await h.eval(page, `(() => { const p = document.getElementById('panel'), b = p.getBoundingClientRect(), u = document.getElementById('updateState').getBoundingClientRect(); return { open: p.classList.contains('open'), seen: u.top >= b.top + 56 && u.bottom <= b.bottom }; })()`);
+  assert.deepEqual(r, { open: true, seen: true });
+  for (const tone of ['', 'has-update', 'warn']) for (const width of [1280, 1081, 1080, 901, 900, 801, 800, 720, 500]) {
+    await size(width, 800);
+    const over = await h.eval(page, `(() => { const v = document.getElementById('version'); v.className = 'chip ${tone}'; v.querySelector('span').textContent = 'v10.10.10 · updates off'; document.getElementById('agentText').textContent = 'No agents connected'; const bar = document.querySelector('.bar'), brand = document.querySelector('.brand').getBoundingClientRect(), right = document.querySelector('.right').getBoundingClientRect(); return { height: v.offsetHeight, gap: right.left - brand.right, scroll: bar.scrollWidth - bar.clientWidth }; })()`);
+    assert.ok(over.gap >= 0 && over.scroll <= 0 && over.height <= 36, `${tone || 'plain'} at ${width}: ${JSON.stringify(over)}`);
+  }
+});

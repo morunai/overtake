@@ -3,7 +3,7 @@
 // tile, and an empty state that walks through setup.
 import { apply, loadChoice, parseChoice, readMirror, writeMirror, STORAGE_KEY, type Choice } from './theme.ts';
 import { NOTIFY_KEY } from '../background/handoff-notice.ts';
-import { canGiveBack, human, identityOf, el, activeTab, oldNode, requestUpdates, updateControls, updateSummary, type Snapshot, type SpaceV } from './ui.ts';
+import { canGiveBack, human, identityOf, el, activeTab, oldNode, requestUpdates, updateControls, updateSummary, versionChip, type Snapshot, type SpaceV } from './ui.ts';
 
 type Kind = 'agent' | 'needs' | 'paused' | 'human' | 'idle' | 'failed' | 'stopped';
 type Filter = 'all' | 'needs' | 'paused';
@@ -28,6 +28,7 @@ const grid = $('grid');
 const panel = $('panel');
 const toast = $('toast');
 const agentsBtn = $('agents');
+const versionBtn = $('version');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
 const svg = (body: string, vb = '0 0 24 24') => `<svg viewBox="${vb}" aria-hidden="true">${body}</svg>`;
@@ -385,11 +386,24 @@ const installBtn = el('button', { id: 'updatesInstall', class: 'primary' });
       flash((e as Error).message);
     }
     askingUpdates = false;
+    renderVersion();
     renderUpdates();
   };
   autoBox.addEventListener('change', once(() => ({ action: 'auto', on: autoBox.checked })));
   checkBtn.addEventListener('click', once(() => ({ action: 'check' })));
   installBtn.addEventListener('click', once(() => ({ action: 'install', version: installBtn.dataset.version! })));
+}
+
+function renderVersion() {
+  const u = snap.brokerConnected ? snap.update : null;
+  const c = versionChip(snap.version, u);
+  const cls = `chip${c.tone ? ` ${c.tone}` : ''}`;
+  if (versionBtn.className !== cls) versionBtn.className = cls;
+  const label = versionBtn.querySelector('span')!;
+  if (label.textContent !== c.text) label.textContent = c.text;
+  const title = `Updates: ${updateSummary(u, (t) => ago(t)).text}`;
+  if (versionBtn.title !== title) versionBtn.title = title;
+  versionBtn.hidden = !snap.version;
 }
 
 function renderUpdates() {
@@ -487,6 +501,12 @@ for (const b of $('filters').querySelectorAll<HTMLElement>('[data-filter]')) {
   });
 }
 agentsBtn.addEventListener('click', () => toggleDetails());
+// The version opens the details at the updates, wherever they were scrolled to.
+versionBtn.addEventListener('click', () => {
+  toggleDetails(true);
+  const target = updatesBox.hidden ? document.getElementById('updateState') : updatesBox;
+  if (target) panel.scrollTop = target.offsetTop - panelHead.offsetHeight - 16;
+});
 
 // Theme: Auto follows the system; the choice is kept in chrome.storage.local (theme-init.ts has
 // already applied it before first paint).
@@ -591,6 +611,7 @@ function render() {
   agentsBtn.title = snap.brokerConnected ? 'Show details' : 'Bridge offline: agents cannot reach Chrome. Show details';
   document.title = `${all.length} Space${all.length === 1 ? '' : 's'} · Overtake`;
 
+  renderVersion();
   // Not only in the details: nobody looks there while everything seems to work.
   const node = snap.brokerConnected ? oldNode(snap.update) : null;
   $('oldNode').hidden = !node;
@@ -676,6 +697,7 @@ setInterval(() => {
     if (s) setText(c, '.meta .ago', ago(s.activityAt ?? s.createdAt));
   }
   // A release can be installed once its cool-down is over, also while nothing else changes.
+  renderVersion();
   if (detailsOpen) renderUpdates();
 }, 1000);
 
