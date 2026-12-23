@@ -2,6 +2,7 @@
 // sessions for out-of-process iframes, and event fan-out.
 
 import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
+import { ExtensionWorlds } from './extension-worlds.ts';
 import { isOffLimits, isOwnPageUrl } from './off-limits.ts';
 
 export type CdpEventListener = (tabId: number, sessionId: string | undefined, method: string, params: unknown) => void;
@@ -87,6 +88,9 @@ export class DebuggerManager {
   #localEpoch = new Map<number, number>();
   /** Sessions ("tabId:sessionId") where the agent's request interception is on. */
   #agentFetch = new Set<string>();
+  /** Sessions (same key) where Runtime is on, so that their contexts are known. */
+  #runtimeOn = new Set<string>();
+  #worlds = new ExtensionWorlds(`chrome-extension://${globalThis.chrome?.runtime?.id ?? 'none'}/overlay.js`);
 
   constructor(onEvent: CdpEventListener, onDetach: DetachListener, onAttach: AttachListener, setupChild: ChildSetup = async () => {}, onLocal: LocalListener = () => {}) {
     this.#onEvent = onEvent;
@@ -104,6 +108,7 @@ export class DebuggerManager {
         this.markLocal(tabId, { url: p.request.url, phase: 'paused', paused: { requestId: p.requestId, sessionId } });
         return;
       }
+      this.#worlds.onEvent(tabId, sessionId, method, params);
       const nav = eventUrl(method, params);
       if (nav && isOffLimits(nav.url)) this.markLocal(tabId, { url: nav.url, phase: nav.phase });
       if (method === 'Runtime.executionContextCreated') {
@@ -136,6 +141,7 @@ export class DebuggerManager {
         const p = params as { sessionId: string };
         this.#childSessions.get(tabId)?.delete(p.sessionId);
         this.#agentFetch.delete(`${tabId}:${p.sessionId}`);
+        this.#runtimeOn.delete(`${tabId}:${p.sessionId}`);
         this.#clearContexts(tabId, p.sessionId);
       }
       // Nothing from a local document, or from the old one while a local one loads.
@@ -225,7 +231,8 @@ export class DebuggerManager {
   }
 
   #forgetSessions(tabId: number) {
-    for (const key of this.#agentFetch) if (key.startsWith(`${tabId}:`)) this.#agentFetch.delete(key);
+    for (const set of [this.#agentFetch, this.#runtimeOn]) for (const key of set) if (key.startsWith(`${tabId}:`)) set.delete(key);
+    this.#worlds.forget(tabId);
   }
 
   /** The URL of a local document the tab shows: its own URL, a pending one, or any frame's. */
@@ -385,6 +392,21 @@ export class DebuggerManager {
     return result;
   }
 
+  /** A raw command of the agent: as send, but not into the script world of an extension (this one's
+   *  overlay, or another's content script). Every raw command goes through here. */
+  async sendForAgent<T = unknown>(tabId: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+    let checked = params;
+    if (ExtensionWorlds.concerns(method, params)) {
+      if (!this.#runtimeOn.has(`${tabId}:${sessionId ?? ''}`)) await this.send(tabId, 'Runtime.enable', {}, sessionId);
+      checked = this.#worlds.check(tabId, sessionId, method, params);
+    }
+    return this.send<T>(tabId, method, checked, sessionId).catch((e) => {
+      // The agent named the context by number; answer as Chrome does for one that is gone.
+      if (checked !== params && /uniqueContextId not found/i.test(e instanceof Error ? e.message : '')) throw new OvertakeError(ErrorCode.CDP_ERROR, `${method}: Cannot find context with specified id`);
+      throw e;
+    });
+  }
+
   /** For the extension's own clean-up that reads nothing from the page (lifting interception or
    *  emulation when the human gets the page): runs also while the tab is marked local. */
   sendOwn<T = unknown>(tabId: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
@@ -426,7 +448,7 @@ export class DebuggerManager {
       await after;
       if (method === 'Fetch.enable' && agentFetch) this.#agentFetch.add(key);
       else if (method === 'Fetch.disable') this.#agentFetch.delete(key);
-      if (method === 'Runtime.disable') this.#clearContexts(tabId, sessionId);
+      if (method === 'Runtime.enable') this.#runtimeOn.add(key);
       return result;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

@@ -63,7 +63,7 @@ test('tab movement and creation during recovery cannot leave agent access outsid
     await ready;
     const snapshot = () => {
       let value: any;
-      fake.runtime.onMessage.fire({ type: 'overtake:ui:get' }, {}, (v: any) => { value = v; });
+      fake.runtime.onMessage.fire({ type: 'overtake:ui:get' }, { id: 'unit-extension', url: 'chrome-extension://unit-extension/overview.html' }, (v: any) => { value = v; });
       return value;
     };
     const space = snapshot().spaces.find((s: any) => s.spaceId === 1);

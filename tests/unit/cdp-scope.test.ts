@@ -221,7 +221,7 @@ test('cdp known methods: methods of older supported Chrome versions stay known',
 
 /** CDP events the engine listens for: not commands, so not in the known set. */
 const EVENTS = new Set([
-  'Debugger.paused', 'Debugger.resumed', 'Fetch.requestPaused', 'Input.dragIntercepted', 'Log.entryAdded',
+  'Debugger.paused', 'Debugger.scriptParsed', 'Debugger.resumed', 'Fetch.requestPaused', 'Input.dragIntercepted', 'Log.entryAdded',
   'Network.loadingFailed', 'Network.loadingFinished', 'Network.requestServedFromCache', 'Network.requestWillBeSent',
   'Network.responseReceived', 'Page.downloadWillBegin', 'Page.fileChooserOpened', 'Page.frameNavigated',
   'Page.frameRequestedNavigation', 'Page.frameStartedNavigating', 'Page.frameStartedLoading', 'Page.javascriptDialogClosed', 'Page.javascriptDialogOpening',

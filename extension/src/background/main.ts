@@ -2434,7 +2434,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         const dialog = method === 'Page.handleJavaScriptDialog' ? await openDialog(tabId) : undefined;
         if (dialog?.lost) throw new OvertakeError(ErrorCode.DIALOG_OPEN, dialogOpenText(dialog), { dialog });
         await dbg.ensureAttached(tabId);
-        return dbg.send(tabId, method, params, sessionId).catch((e) => {
+        return dbg.sendForAgent(tabId, method, params, sessionId).catch((e) => {
           // Chrome says none is open: no command is refused for one any longer. After another
           // error (a bad parameter) it still is.
           if (method === 'Page.handleJavaScriptDialog' && !sessionId && /No dialog is showing/i.test(e instanceof Error ? e.message : String(e))) openDialogs.delete(tabId);
@@ -2467,7 +2467,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         const leaves = !sessionId && LEAVE_PAGE.has(method);
         const leaving = Symbol();
         if (leaves) leavingNow.set(leaving, tabId);
-        const result = withoutLocalTitles(method, await dbg.send(tabId, method, sent, sessionId).finally(() => {
+        const result = withoutLocalTitles(method, await dbg.sendForAgent(tabId, method, sent, sessionId).finally(() => {
           if (!leaves) return;
           // Chrome answers a reload or a step in the history at once, whatever the page still does:
           // such a one counts as in flight until the page answers.
@@ -2664,6 +2664,8 @@ async function handleHuman(action: HumanAction, spaceId: number | undefined, ext
   }
 }
 
+/** What the dock in a page can ask for; the rest is on the extension's own pages. */
+const DOCK_ACTIONS = new Set(['takeover', 'giveback', 'pause', 'resume', 'stop', 'dismissError']);
 const EXTENSION_ORIGIN = `chrome-extension://${chrome.runtime.id}/`;
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -2715,6 +2717,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return !!target;
   }
   if (msg.type === 'overtake:ui:get') {
+    if (!fromExtensionPage) return false; // it names every Space and agent
     sendResponse(uiSnapshot());
     return false;
   }
@@ -2722,7 +2725,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // Content scripts may only act on the space of their own tab; extension pages on any.
     let spaceId: number | undefined = msg.spaceId;
     if (!fromExtensionPage) {
-      if (tabId === undefined || msg.action === 'restore' || msg.action === 'forget') return false;
+      if (tabId === undefined || !DOCK_ACTIONS.has(msg.action)) return false;
       spaceId = spaceOfTab(tabId)?.id;
       if (spaceId === undefined) return false;
     }
