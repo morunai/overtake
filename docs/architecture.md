@@ -509,7 +509,9 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
   address bar right after opening the tab is not interrupted.
 * Tabs carry `openedBy` (`agent`/`user`) and `managed`. Agents may only operate managed
   tabs. User-opened tabs need an explicit `adopt` and can never be closed by an agent;
-  closing a Space that contains them releases it instead. Popups opened by a managed tab
+  closing a Space that contains them releases it instead. While an agent has the Space, a tab it
+  does not manage has no shield and no dock: the person uses it as any other tab, and both
+  appear when the agent adopts it. Popups opened by a managed tab
   while the agent drives are adopted automatically.
 * **Isolation:** Spaces in one profile share cookies and storage. This was measured. For real
   isolation, `scripts/isolated-chrome.mjs <name>` runs a **separate Chrome process with its

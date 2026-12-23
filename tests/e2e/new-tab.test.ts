@@ -90,3 +90,31 @@ test('no notice for a tab with an address, a tab of the agent, other windows, or
   await sleep(700);
   for (const id of ids) assert.notEqual(await urlOf(id), notice());
 });
+
+test('a tab of the person next to the agent\'s works as anywhere, until the agent adopts it; it outlives the Space', async () => {
+  const s = await space('Beside');
+  const id = await open(s.windowId, `${SITE}/index.html?beside`);
+  await until('it loads', async () => (await urlOf(id)) === `${SITE}/index.html?beside`);
+  await sleep(500);
+  const mine = await h.humanSession('index.html?beside');
+  await h.eval(mine, `document.body.insertAdjacentHTML('beforeend', '<button style="position:fixed;left:200px;top:200px;width:200px;height:200px" onclick="window.clicks = (window.clicks || 0) + 1">mine</button>')`);
+  const presses = async () => { await h.humanClick(mine, 300, 300); await sleep(300); return h.eval<number>(mine, 'window.clicks || 0'); };
+  const dock = () => h.overlayElement(mine, (n) => n.localName === 'button');
+  assert.equal(await presses(), 1, 'not shielded');
+  assert.equal(await dock(), null, 'no controls');
+  await h.humanAction(ext, 'takeover', s.spaceId);
+  await h.humanAction(ext, 'giveback', s.spaceId);
+  assert.equal(await presses(), 2, 'nor after a take-over and back');
+  await assert.rejects(A.call('browser_evaluate', { tabId: id, expression: '1' }), 'the agent has no access');
+
+  await A.call('browser_tabs', { action: 'adopt', tabId: id });
+  await until('the controls show', async () => (await dock()) !== null);
+  assert.equal(await presses(), 2, 'shielded once the agent has it');
+
+  const other = await open(s.windowId, `${SITE}/index.html?kept`);
+  await until('it loads', async () => (await urlOf(other)) === `${SITE}/index.html?kept`);
+  await A.call('spaces_close', { spaceId: s.spaceId });
+  await until('the tab of the agent goes', async () => (await urlOf(s.tabId)) === undefined);
+  assert.equal(await urlOf(other), `${SITE}/index.html?kept`);
+  assert.equal(await urlOf(id), `${SITE}/index.html?beside`, 'adopting does not make it the agent\'s to close');
+});

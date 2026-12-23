@@ -374,7 +374,9 @@ const tabInfo = new Map<number, { url?: string; title?: string; active?: boolean
 const pointers = new Map<number, { x: number; y: number }>();
 
 function overlayStateFor(s: Space | undefined, tabId?: number): OverlayState {
-  if (!s || tabId === undefined) {
+  // A tab the person opened next to an agent's is theirs to use as anywhere: the agent cannot
+  // touch it unless it adopts it.
+  if (!s || tabId === undefined || (s.ctl.owner !== null && s.tabs.get(tabId)?.managed === false)) {
     return { shield: false, control: 'NONE', spaceId: null, spaceName: '', ownerName: null, ownerConnected: false, statusText: '', actionRequired: null, userReason: null, inSpace: false, error: null, suppressForeignFrames: false, recording: null };
   }
   const sum = summary(s, true);
@@ -2459,6 +2461,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       requireOwner(space, agentKey);
       return gated(space, agentKey, 'adopting a tab', async () => {
         space.tabs.get(tabId)!.managed = true;
+        broadcastState(tabId, overlayStateFor(space, tabId)); // from here on shielded, with the dock
         persist();
         pushUi();
         const tab = await chrome.tabs.get(tabId).catch(() => null);
