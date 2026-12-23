@@ -1586,6 +1586,7 @@ function endSpace(s: Space, code: string, message: string) {
     broadcastState(tabId, overlayStateFor(undefined));
   }
   spaces.delete(s.id);
+  newTabsStay.delete(s.id);
   handoffNotices.gone(s.id);
   spaceDownloads.delete(s.id);
   lastAgentAt.delete(s.id);
@@ -1621,12 +1622,41 @@ chrome.tabs.onCreated.addListener(lifecycle((tab) => {
   addTab(s, { tabId: tab.id, openedBy: byAgent ? 'agent' : 'user', managed: byAgent });
   tabInfo.set(tab.id, { url: tab.pendingUrl || tab.url, title: tab.title, active: tab.active, index: tab.index });
   freshTabs.add(tab.id);
+  if (!byAgent) noticeNewTab(s, tab.id, url);
   void ensureGroup(s, [tab.id]);
   refreshTabs(s);
   persist();
   pushOverlay(s);
   pushUi();
 }));
+
+const NEW_TAB = 'chrome://newtab/';
+/** Spaces where the person chose to open tabs of their own next to the agent's. */
+const newTabsStay = new Set<number>();
+/** An empty tab the person opens in a Space while its agent works is easily meant for their own
+ *  window, and nothing can be shown over Chrome's page there: Overtake's page takes its place. */
+function noticeNewTab(s: Space, tabId: number, url: string) {
+  if (s.ctl.control !== 'AGENT_CONTROL' || newTabsStay.has(s.id) || !/^(chrome|edge|brave):\/\/(newtab|new-tab-page)\/?$/.test(url)) return;
+  void chrome.tabs.update(tabId, { url: chrome.runtime.getURL('newtab.html') }).catch(() => {});
+}
+/** A button of that page. The new tab in the person's window opens first, so that nothing is
+ *  lost when it cannot. */
+async function answerNewTab(action: unknown, tabId: number) {
+  const s = spaceOfTab(tabId);
+  if (action === 'move') {
+    const home = await homeWindow();
+    if (home === undefined) await chrome.windows.create({ focused: true });
+    else {
+      await chrome.tabs.create({ windowId: home, active: true });
+      await chrome.windows.update(home, { focused: true });
+    }
+    await chrome.tabs.remove(tabId);
+  } else if (action === 'stay') {
+    if (s) newTabsStay.add(s.id);
+    await chrome.tabs.update(tabId, { url: NEW_TAB });
+  }
+  return s?.name ?? null;
+}
 
 let recentDownloads: RecentDownload[] = [];
 // Tabs that have not committed a document since they opened. Chrome closes a tab by itself only
@@ -2604,7 +2634,7 @@ type HumanAction = 'takeover' | 'giveback' | 'pause' | 'resume' | 'stop' | 'clos
 
 async function handleHuman(action: HumanAction, spaceId: number | undefined, extra: Record<string, unknown> = {}): Promise<unknown> {
   if (action === 'create') {
-    const s = await createSpace(String(extra.name || `Space ${nextSpaceId}`), 'user', null, typeof extra.url === 'string' ? extra.url : 'chrome://newtab/');
+    const s = await createSpace(String(extra.name || `Space ${nextSpaceId}`), 'user', null, typeof extra.url === 'string' ? extra.url : NEW_TAB);
     return summary(s);
   }
   if (action === 'restore') return summary(await reopen(Number(spaceId)));
@@ -2736,6 +2766,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // The overview page only: not the content scripts, which live in the agents' pages.
     if (!fromExtensionPage || new URL(sender.url!).pathname !== '/overview.html') return false;
     void askUpdater(msg.request).then((r) => sendResponse({ ...r, update: updateState }));
+    return true;
+  }
+  if (msg.type === 'overtake:newtab') {
+    if (!fromExtensionPage || tabId === undefined || new URL(sender.url!).pathname !== '/newtab.html') return false;
+    void ready.then(() => answerNewTab(msg.action, tabId)).then(sendResponse, () => sendResponse(null));
     return true;
   }
   if (msg.type === 'overtake:human') {
@@ -3070,6 +3105,13 @@ chrome.action.onClicked.addListener(() => {
   void openOverview();
 });
 
+/** The person's window: the last focused normal one that is not a Space. */
+async function homeWindow(): Promise<number | undefined> {
+  const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => undefined);
+  const others = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [] as chrome.windows.Window[]);
+  return [last, ...others].find((w) => w?.id !== undefined && !w.incognito && !spaceOfWindow(w.id))?.id;
+}
+
 /** Show the overview, never inside a Space window: a tab opened there would count as the
  *  user's and keep the agent from closing its Space. An open overview outside Spaces is
  *  focused; otherwise it opens in the last focused normal window that is not a Space, or in
@@ -3082,12 +3124,10 @@ async function openOverview() {
     await chrome.windows.update(open.windowId, { focused: true }).catch(() => {});
     return;
   }
-  const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => undefined);
-  const others = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [] as chrome.windows.Window[]);
-  const home = [last, ...others].find((w): w is chrome.windows.Window => w?.id !== undefined && !w.incognito && !spaceOfWindow(w.id));
-  if (home?.id !== undefined) {
-    await chrome.tabs.create({ windowId: home.id, url, active: true });
-    await chrome.windows.update(home.id, { focused: true }).catch(() => {});
+  const home = await homeWindow();
+  if (home !== undefined) {
+    await chrome.tabs.create({ windowId: home, url, active: true });
+    await chrome.windows.update(home, { focused: true }).catch(() => {});
   } else {
     await chrome.windows.create({ url, focused: true });
   }

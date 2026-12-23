@@ -402,3 +402,7 @@ body.entering .list, body.entering .bar { opacity: .25; transition: opacity 200m
 .saved li b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .saved li span { flex: 1; font-size: 13px; color: var(--muted); white-space: nowrap; }
 .saved li button { height: 30px; padding: 0 12px; font-size: 13px; }
+
+/* The page for an empty tab opened in an agent's Space (newtab.html). */
+.newtab img { margin-bottom: 24px; }
+.newtab .primary.big { padding: 0 18px; }

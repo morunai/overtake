@@ -503,6 +503,10 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 * If the human closes the Space's last agent tab (tab ✕, "Close group" and so on), the Space
   ends: queued work is cancelled and the agent gets `SPACE_CLOSED`. Chrome-created pages such
   as New Tab are never counted as the agent's.
+* An empty tab the person opens in a Space while its agent has control shows a page of
+  Overtake in place of Chrome's New Tab: it says whose window this is, and offers a tab in the
+  person's own window, or to stay (then it is not shown again in that Space). Typing in the
+  address bar right after opening the tab is not interrupted.
 * Tabs carry `openedBy` (`agent`/`user`) and `managed`. Agents may only operate managed
   tabs. User-opened tabs need an explicit `adopt` and can never be closed by an agent;
   closing a Space that contains them releases it instead. Popups opened by a managed tab

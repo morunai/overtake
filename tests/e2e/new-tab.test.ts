@@ -1,0 +1,65 @@
+// An empty tab the person opens in a Space while its agent works says so, and leads to the
+// person's own window.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { Harness, SITE, sleep, type Agent } from './harness.ts';
+
+const h = new Harness();
+let A: Agent;
+let ext: string;
+before(async () => { await h.start(); A = await h.agent('new tabs'); ext = await h.extensionPage('overview.html'); });
+after(() => h.stop());
+
+type Tab = { id: number; windowId: number; url: string; active: boolean };
+const tabs = async () => (await h.eval<Tab[]>(ext, 'chrome.tabs.query({}).then((l) => l.map((t) => ({ id: t.id, windowId: t.windowId, url: t.pendingUrl || t.url, active: t.active })))'));
+const notice = () => `chrome-extension://${h.extensionId}/newtab.html`;
+const urlOf = async (id: number) => (await tabs()).find((t) => t.id === id)?.url;
+const until = async (what: string, f: () => Promise<boolean>) => { for (let i = 0; i < 60; i++) { if (await f()) return; await sleep(100); } assert.fail(what); };
+async function space(name: string) {
+  const { tabId, spaceId } = await A.call('spaces_create', { name, url: `${SITE}/index.html` });
+  return { tabId, spaceId, windowId: (await tabs()).find((t) => t.id === tabId)!.windowId };
+}
+const open = (windowId: number, url?: string) => h.eval<number>(ext, `chrome.tabs.create(${JSON.stringify({ windowId, url })}).then((t) => t.id)`);
+async function press(id: 'move' | 'stay') {
+  const page = await h.humanSession('/newtab.html');
+  await until('the page names the Space', () => h.eval(page, `document.getElementById('title').textContent.includes(': ')`));
+  if (process.env.SHOTS) for (const theme of ['dark', 'light']) { await sleep(400); await h.eval(page, `document.documentElement.dataset.theme = '${theme}'`); await h.screenshot(page, join(process.env.SHOTS, `new-tab-${theme}.png`)); }
+  const [x, y] = await h.eval<number[]>(page, `(() => { const r = document.getElementById('${id}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+  await h.humanClick(page, x!, y!);
+}
+
+test('the notice opens a tab in the window of the person, and leaves the agent alone', async () => {
+  const s = await space('Moves');
+  const id = await open(s.windowId);
+  await until('the notice shows', async () => (await urlOf(id)) === notice());
+  const before = await tabs();
+  await press('move');
+  await until('the tab leaves the Space', async () => (await urlOf(id)) === undefined);
+  const added = (await tabs()).filter((t) => !before.some((b) => b.id === t.id));
+  assert.equal(added.length, 1);
+  const home = before.find((t) => t.url.endsWith('/overview.html'))!.windowId;
+  assert.deepEqual([added[0]!.windowId, added[0]!.active, added[0]!.url], [home, true, 'chrome://newtab/']);
+  assert.equal((await A.call('browser_evaluate', { tabId: s.tabId, expression: '1 + 1' })).value, 2, 'the agent goes on');
+});
+
+test('to stay gives the usual new tab, and the Space does not ask again', async () => {
+  const s = await space('Stays');
+  const id = await open(s.windowId);
+  await until('the notice shows', async () => (await urlOf(id)) === notice());
+  await press('stay');
+  await until('the usual page is back', async () => (await urlOf(id)) === 'chrome://newtab/');
+  const next = await open(s.windowId);
+  await sleep(700);
+  assert.equal(await urlOf(next), 'chrome://newtab/');
+});
+
+test('no notice for a tab with an address, a tab of the agent, other windows, or while the person has control', async () => {
+  const s = await space('Quiet');
+  const own = (await tabs()).find((t) => t.url.endsWith('/overview.html'))!.windowId;
+  const ids = [await open(s.windowId, `${SITE}/index.html?mine`), (await A.call('browser_tabs', { action: 'new', spaceId: s.spaceId })).tabId, await open(own)];
+  await h.humanAction(ext, 'takeover', s.spaceId);
+  ids.push(await open(s.windowId));
+  await sleep(700);
+  for (const id of ids) assert.notEqual(await urlOf(id), notice());
+});
