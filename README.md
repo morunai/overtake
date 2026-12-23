@@ -98,7 +98,7 @@ remote debugging port.
 
 Requirements: macOS, or Linux with an X11 or Wayland session or Xvfb ([experimental](#linux-experimental)),
 Google Chrome 125 or later (stable channel), or current Brave stable,
-Node.js 24 or later.
+Node.js 24 (24.15 or later) or 26.
 Other Chromium browsers need Chromium 125 or later and `chrome.debugger`; see
 [Other Chromium browsers](#other-chromium-browsers).
 

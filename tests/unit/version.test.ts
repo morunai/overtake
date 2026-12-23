@@ -10,7 +10,7 @@ import { agentHolds, initialControl, transition, type ControlSnapshot } from '..
 import { checkRelease } from '../../bridge/release.ts';
 import { releaseFiles } from './release-fixture.ts';
 import { updateNotice } from '../../mcp/update-notice.ts';
-import { updateControls, updateSummary, type UpdateV } from '../../extension/src/overview/ui.ts';
+import { updateControls, updateSummary, oldNode, type UpdateV } from '../../extension/src/overview/ui.ts';
 
 const root = join(import.meta.dirname, '..', '..');
 
@@ -79,6 +79,8 @@ test('the overview says plainly what the updater does', () => {
   assert.equal(updateSummary({ ...base, mode: 'off' }, ago).text, 'off (autoUpdate in ~/.overtake/settings.json)');
   assert.equal(updateSummary({ ...base, mode: 'dev' }, ago).text, 'off: development install');
   assert.equal(updateSummary({ ...base, mode: 'off', offReason: 'Node 24.1.0 is too old for update verification' }, ago).text, 'off (Node 24.1.0 is too old for update verification)');
+  assert.equal(oldNode({ ...base, mode: 'off', oldNode: '22.22.0' }), '22.22.0');
+  for (const u of [null, base, { ...base, mode: 'off' as const }, { ...base, mode: 'dev' as const, oldNode: '22.22.0' }]) assert.equal(oldNode(u), null, 'no warning');
   assert.deepEqual(updateSummary({ ...base, status: 'waiting', pending: '0.3.0' }, ago),
     { text: '0.3.0 is ready; it installs once no agent holds a Space', release: 'https://github.com/morunai/overtake/releases/tag/v0.3.0' });
   assert.deepEqual(updateSummary({ ...base, version: '0.3.0', status: 'updated', previous: '0.2.0' }, ago),

@@ -29,7 +29,12 @@ function checkout() {
   };
   const home = join(fixture, 's');
   const run = (...args: string[]) => spawnSync(process.execPath, [join(fixture, 'scripts', 'install.mjs'), '--home', home, ...args], { env, encoding: 'utf8', timeout: 120_000 });
-  return { fixture, home, run };
+  // Runs the installer as if by another Node version.
+  const runOn = (version: string, ...args: string[]) => {
+    const fake = `data:text/javascript,${encodeURIComponent(`Object.defineProperty(process, 'versions', { value: { ...process.versions, node: '${version}' } })`)}`;
+    return spawnSync(process.execPath, ['--import', fake, join(fixture, 'scripts', 'install.mjs'), '--home', home, ...args], { env, encoding: 'utf8', timeout: 120_000 });
+  };
+  return { fixture, home, run, runOn };
 }
 
 const mode = (p: string) => statSync(p).mode & 0o777;
@@ -348,4 +353,30 @@ test('the release\'s own broker.mjs bundle verifies a real recorded attestation 
   const wrong = spawnSync(process.execPath, [broker, '--verify-attestation', fixture, policy({ repo: 'morunai/overtake' })], { encoding: 'utf8', timeout: 20_000 });
   assert.equal(wrong.status, 1);
   assert.match(wrong.stderr, /FAILED WRONG_SIGNER/);
+});
+
+test('an unsupported Node: the installer stops before it changes anything, and an existing install keeps its Node', () => {
+  const { fixture, home, run, runOn } = checkout();
+  const refused = runOn('22.22.0');
+  assert.equal(refused.status, 1, refused.stdout);
+  assert.match(refused.stderr, /needs Node\.js 24 \(24\.15 or later\).*this is Node\.js 22\.22\.0/);
+  assert.match(refused.stderr, /Nothing was installed or changed/);
+  assert.equal(existsSync(home), false, 'no state folder');
+  assert.equal(existsSync(join(fixture, 'user')), false, 'no browser registration');
+  assert.equal(existsSync(join(fixture, '.mcp.json')), false, 'no MCP registration');
+
+  assert.equal(run().status, 0);
+  const launcher = join(home, 'bin', 'overtake-broker');
+  writeFileSync(launcher, '#!/bin/sh\n# the good one');
+  assert.equal(runOn('22.22.0').status, 1);
+  assert.equal(readFileSync(launcher, 'utf8'), '#!/bin/sh\n# the good one');
+  assert.equal(runOn('22.22.0', '--uninstall').status, 0, 'uninstalling still works');
+});
+
+test('an unsupported Node with --dev is only a warning', () => {
+  const { home, runOn } = checkout();
+  const r = runOn('22.22.0', '--dev', '--skip-build');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /Warning: Overtake needs Node\.js 24/);
+  assert.ok(existsSync(join(home, 'bin', 'overtake-broker')));
 });

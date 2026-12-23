@@ -296,7 +296,7 @@ export class Updater {
   /** Why updates are off, for the overview and doctor; null when they are on. */
   offReason(): string | null {
     if (!this.#o.installed) return 'development install';
-    if (!nodeSupportsUpdater(this.#o.nodeVersion)) return `Node ${this.#o.nodeVersion ?? process.versions.node} is too old for update verification; use Node 22.22.2, 24.15.0, 26 or later`;
+    if (!nodeSupportsUpdater(this.#o.nodeVersion)) return `Node ${this.#o.nodeVersion ?? process.versions.node} cannot verify releases; use Node 24 (24.15 or later) or 26, then run npm run install:host again`;
     return autoUpdateEnabledInSettings(this.#o.home) ? null : 'autoUpdate is false in settings.json';
   }
 
@@ -320,7 +320,7 @@ export class Updater {
       message: this.#message, controls: this.#controls(),
       available: available?.version ?? null, availableFrom: available?.from ?? null,
       approved: !!this.#state.pending && this.#state.approved === this.#state.pending,
-      ...(this.#o.installed && !nodeSupportsUpdater(this.#o.nodeVersion) ? { offReason: this.offReason()! } : {}),
+      ...(this.#o.installed && !nodeSupportsUpdater(this.#o.nodeVersion) ? { offReason: this.offReason()!, oldNode: this.#o.nodeVersion ?? process.versions.node } : {}),
     };
   }
 

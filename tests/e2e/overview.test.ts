@@ -88,6 +88,28 @@ test('a user tab navigating away from the overview is kept when its agent closes
   await h.eval(ext, `chrome.tabs.remove(${extra}).then(() => true)`);
 });
 
+test('an old Node that keeps updates off is said above the Spaces, not only in the details', async () => {
+  // The harness runs a development install, so the page is given an installed broker's state.
+  const page = await h.extensionPage('overview.html');
+  assert.equal(await h.eval(page, `document.getElementById('oldNode').hidden`), true, 'no warning without a reason');
+  await h.browser.send('Page.enable', {}, page);
+  await h.browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `{
+    const connect = chrome.runtime.connect.bind(chrome.runtime);
+    chrome.runtime.connect = (...args) => {
+      const port = connect(...args);
+      const add = port.onMessage.addListener.bind(port.onMessage);
+      port.onMessage.addListener = (f) => add((m) => f(m.type === 'overtake:spaces' ? { ...m, update: { ...m.update, mode: 'off', controls: false, oldNode: '22.22.0' } } : m));
+      return port;
+    };
+  }` }, page);
+  await h.browser.send('Page.reload', {}, page);
+  await sleep(800);
+  const seen = await h.eval(page, `(() => { const e = document.getElementById('oldNode'); const r = e.getBoundingClientRect(); return { hidden: e.hidden, text: e.innerText, visible: r.height > 0 && r.top >= 0 && r.bottom <= innerHeight, above: r.bottom <= document.getElementById('grid').getBoundingClientRect().top }; })()`);
+  assert.equal(seen.hidden, false);
+  assert.match(seen.text, /Overtake cannot update itself[\s\S]*Node\.js 22\.22\.0[\s\S]*npm run install:host/);
+  assert.ok(seen.visible && seen.above, JSON.stringify(seen));
+});
+
 test('the details show the version, and that a development install does not update itself', async () => {
   await h.eval(ext, `document.getElementById('agents').click()`);
   await sleep(300);

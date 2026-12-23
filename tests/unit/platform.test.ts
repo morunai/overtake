@@ -1,8 +1,9 @@
 // Per-platform Chrome locations used by the installer, doctor and test harness.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BROWSERS, browserInfo, browserPath, browserRegistrations, chromePath, nativeHostsDir, registrationWarning, sharesHostsWith, stableNodePath, userDataDirLaunch } from '../../scripts/platform.mjs';
+import { BROWSERS, browserInfo, browserPath, browserRegistrations, chromePath, nativeHostsDir, nodeSupported, registrationWarning, sharesHostsWith, stableNodePath, userDataDirLaunch } from '../../scripts/platform.mjs';
 
 test('native host dir: macOS default profile', () => {
   assert.equal(nativeHostsDir('darwin', '/Users/a', {}), '/Users/a/Library/Application Support/Google/Chrome/NativeMessagingHosts');
@@ -143,4 +144,11 @@ test('node path: a Homebrew Cellar node uses the bin symlink of its own prefix o
   // No symlink at all.
   const missing = (p: string) => { if (p.endsWith('/usr/local/bin/node')) throw new Error('ENOENT'); return p; };
   assert.equal(stableNodePath('/usr/local/Cellar/node/24.1.0/bin/node', missing), '/usr/local/Cellar/node/24.1.0/bin/node');
+});
+
+test('the Node versions the installer takes are the ones package.json asks for', () => {
+  const { engines } = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'package.json'), 'utf8'));
+  assert.equal(engines.node, '^24.15.0 || >=26', 'when this changes, change nodeSupported() and NODE_NEEDED too');
+  for (const v of ['24.15.0', '24.16.1', '26.0.0', '27.1.0']) assert.equal(nodeSupported(v), true, v);
+  for (const v of ['20.19.0', '22.22.0', '22.22.2', '24.14.9', '25.9.0']) assert.equal(nodeSupported(v), false, v);
 });

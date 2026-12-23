@@ -181,6 +181,8 @@ export interface UpdateState {
   message: string | null;
   /** Why updates are off when that is not the settings switch (an unsupported Node). */
   offReason?: string;
+  /** The broker's Node version, when it cannot verify releases: the overview warns about it. */
+  oldNode?: string;
   /** This broker takes 'updates' messages: the overview shows its switch and buttons. */
   controls?: boolean;
   /** A newer release that is not downloaded: updates are off, or it is in its cool-down. */

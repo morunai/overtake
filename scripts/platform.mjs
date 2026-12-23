@@ -255,6 +255,17 @@ export function userDataDirLaunch(browser, userDataDir, os = platform()) {
   throw new Error(`Overtake supports macOS and Linux; this is ${os}.`);
 }
 
+/** What package.json's `engines` asks for, in words. */
+export const NODE_NEEDED = 'Node.js 24 (24.15 or later) or Node.js 26 or later';
+
+/** Whether this Node is one package.json's `engines` allows (a unit test keeps them equal).
+ *  npm only warns about that. Overtake itself runs on some older ones, but the libraries that
+ *  check the signature of a release do not support them, so it could never update itself. */
+export function nodeSupported(version = process.versions.node) {
+  const [major, minor] = version.split('.').map(Number);
+  return major >= 26 || (major === 24 && minor >= 15);
+}
+
 /** A stable path to the running node binary. Homebrew's Cellar path changes on `brew upgrade`,
  *  so prefer the symlink in the same Homebrew prefix (/opt/homebrew, /usr/local or
  *  /home/linuxbrew/.linuxbrew), and only when it points at this very node. Elsewhere
