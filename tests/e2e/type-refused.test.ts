@@ -182,7 +182,7 @@ test('a part of a date field: what it does not take is an error, and Enter waits
 
   // A whole date typed into one part goes on in the parts after it: no Enter on what came of it.
   at = await part('value="2027-03-14"');
-  await assert.rejects(type(at('Month'), '2028-11-05', { submit: true }), fails('INPUT_INTERRUPTED', /the part now shows "\d+", so Enter was not pressed/));
+  await assert.rejects(type(at('Month'), '2028-11-05', { submit: true }), fails('INPUT_INTERRUPTED', /the part does not show that text, so Enter was not pressed/));
   assert.match(await state(), /\|\|false$/);
   // A line break is an Enter: refused before the click.
   at = await part('value="2027-03-14"');

@@ -14,7 +14,7 @@ import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, t
 import { OVERRIDES, overrideOf } from '../shared/emulation.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
-import { inputFailure, shownText, typingFailure, typingNote } from './input-error.ts';
+import { inputFailure, shownText, showsText, typingFailure, typingNote, type DatePart } from './input-error.ts';
 import { dialogOpenText, type PageDialog } from '../shared/page-dialog.ts';
 import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
 
@@ -591,22 +591,6 @@ const NOT_TEXT = /^(date|time|datetime-local|month|week|color|range|file|checkbo
 /** Those that key presses (slowly) can fill, and Backspace can clear. */
 const KEY_FIELDS = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'select']);
 const VALUE_EXAMPLES: Record<string, string> = { date: '2026-01-31', time: '09:30', 'datetime-local': '2026-01-31T09:30', month: '2026-01', week: '2026-W05', color: '#ff8800', range: '40' };
-
-/** Whether a part of a date or time field shows the text typed into it ("3" for "03", "a" for
- *  "AM"): Chrome drops keys a part does not take without a word, and a text too long for the part
- *  goes on in the parts after it. */
-function showsText(text: string, now: DatePart, kind: string): boolean {
-  if (!now.set) return false;
-  const plain = (s: string) => s.trim().toLowerCase().replace(/^0+(?=\d)/, '');
-  const [typed, shown] = [plain(text), plain(now.shows)];
-  if (typed === shown || (!/\d/.test(typed) && typed !== '' && shown.startsWith(typed))) return true;
-  // A month field shows names ("March"), and some languages have digits of their own. Not for
-  // AM and PM, which have a number too but take no digits.
-  return (kind === 'month' || /\p{Nd}/u.test(shown)) && typed === now.number;
-}
-
-/** One part of a date or time field: whether it is set, what it shows, and its number. */
-interface DatePart { set: boolean; shows: string; number: string }
 
 /** The kinds #untypable names for a part of a field. The page can reach the code that answers, so
  *  nothing else of what it says goes into a message. */
@@ -3361,16 +3345,18 @@ export class Engine {
           if (part && clearSteps.length + textSteps.length > 0) {
             const now = await this.#datePart(tabId, part.node);
             const fits = !!now && (opts.text ? showsText(opts.text, now, part.kind) : !now.set);
-            if (now && !fits && !(opts.text && now.set && now.shows !== part.was.shows)) {
+            const same = now?.shows === part.was.shows;
+            // Too many digits for this part: they may be in the parts after it.
+            const over = !!now && /\p{Nd}/u.test(opts.text) && opts.text.trim().length > now.shows.trim().length;
+            if ((typed && noneTaken(typed)) || (now && !fits && (!opts.text || !now.set || (same && !over)))) {
               acted(opts.text, false);
               throw typingFailure(opts.text ? 'refused' : 'clear', typed ?? { landed: 0, handled: 0, refused: 0, unknown: 1, fields: 1, cleared: false },
                 { desc, clicked: true, now: '', slowly: true, chars: textSteps.filter((s) => s.typing).length, part: part.kind, submit: !!opts.submit, ...(typed ? { data: { typing: typed } } : {}) });
             }
             // Enter could submit another date than the one that was meant.
-            if (enterApart && !fits) {
+            if (!fits && (enterApart || same)) {
               acted(opts.text, false);
-              throw new OvertakeError(ErrorCode.INPUT_INTERRUPTED, `${desc} was clicked and the text was typed, but ${!now ? 'the part could not be read afterwards'
-                : secret ? 'the part does not show that text' : `the part now shows ${JSON.stringify(now.shows)}`}, so Enter was not pressed. Type each part on its own (month, day, year), and check the field before you go on.`);
+              throw new OvertakeError(ErrorCode.INPUT_INTERRUPTED, `${desc} was clicked and the text was typed, but ${now ? 'the part does not show that text' : 'the part could not be read afterwards'}${enterApart ? ', so Enter was not pressed' : ''}. Type each part on its own (month, day, year), and check the whole field before you go on.`);
             }
             if (now) partShows = now.shows;
             // Keys for a part make no input event until the whole field has a value: seen here instead.
