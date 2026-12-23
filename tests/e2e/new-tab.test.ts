@@ -23,7 +23,7 @@ async function space(name: string) {
 const open = (windowId: number, url?: string) => h.eval<number>(ext, `chrome.tabs.create(${JSON.stringify({ windowId, url })}).then((t) => t.id)`);
 async function press(id: 'move' | 'stay') {
   const page = await h.humanSession('/newtab.html');
-  await until('the page names the Space', () => h.eval(page, `document.getElementById('title').textContent.includes(': ')`));
+  await until('the page names the Space', () => h.eval(page, `!document.documentElement.classList.contains('theme-pending') && document.getElementById('space').textContent.startsWith('Space: ')`));
   if (process.env.SHOTS) for (const theme of ['dark', 'light']) { await sleep(400); await h.eval(page, `document.documentElement.dataset.theme = '${theme}'`); await h.screenshot(page, join(process.env.SHOTS, `new-tab-${theme}.png`)); }
   const [x, y] = await h.eval<number[]>(page, `(() => { const r = document.getElementById('${id}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
   await h.humanClick(page, x!, y!);
@@ -54,10 +54,37 @@ test('to stay gives the usual new tab, and the Space does not ask again', async 
   assert.equal(await urlOf(next), 'chrome://newtab/');
 });
 
+test('the page goes once no agent works in the window, and outside of a Space', async () => {
+  const s = await space('Ends');
+  const id = await open(s.windowId);
+  await until('the notice shows', async () => (await urlOf(id)) === notice());
+  const page = await h.humanSession('/newtab.html');
+  await until('the page names the Space', () => h.eval(page, `document.getElementById('space').textContent === 'Space: Ends'`));
+  await h.humanAction(ext, 'takeover', s.spaceId);
+  await h.eval(page, `document.dispatchEvent(new Event('visibilitychange'))`);
+  await until('the usual page is back', async () => (await urlOf(id)) === 'chrome://newtab/');
+  const own = (await tabs()).find((t) => t.url.endsWith('/overview.html'))!.windowId;
+  const other = await open(own, notice());
+  await until('also in the window of the person', async () => (await urlOf(other)) === 'chrome://newtab/');
+});
+
+test('a double click opens one tab', async () => {
+  const s = await space('Twice');
+  const id = await open(s.windowId);
+  await until('the notice shows', async () => (await urlOf(id)) === notice());
+  const page = await h.humanSession('/newtab.html');
+  await until('the page is ready', () => h.eval(page, `document.getElementById('space').textContent !== ''`));
+  const count = (await tabs()).length;
+  await h.eval(page, `(() => { const b = document.getElementById('move'); b.click(); b.click(); })()`);
+  await until('the tab leaves the Space', async () => (await urlOf(id)) === undefined);
+  await sleep(500);
+  assert.equal((await tabs()).length, count);
+});
+
 test('no notice for a tab with an address, a tab of the agent, other windows, or while the person has control', async () => {
   const s = await space('Quiet');
   const own = (await tabs()).find((t) => t.url.endsWith('/overview.html'))!.windowId;
-  const ids = [await open(s.windowId, `${SITE}/index.html?mine`), (await A.call('browser_tabs', { action: 'new', spaceId: s.spaceId })).tabId, await open(own)];
+  const ids = [await open(s.windowId, `${SITE}/index.html?mine`), (await A.call('browser_tabs', { action: 'new', spaceId: s.spaceId })).tabId, (await A.call('browser_tabs', { action: 'new', spaceId: s.spaceId, url: 'chrome://newtab/' })).tabId, await open(own)];
   await h.humanAction(ext, 'takeover', s.spaceId);
   ids.push(await open(s.windowId));
   await sleep(700);

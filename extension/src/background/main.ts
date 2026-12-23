@@ -70,6 +70,7 @@ let nextSpaceId = 1;
 let strictInputGate: boolean | null = null; // Input.setIgnoreInputEvents usable via chrome.debugger?
 const busyTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const pendingAgentTabs = new Set<number>(); // tabs being created by tabs.create
+const agentOpening = new Map<number, number>(); // spaceId -> tabs.create calls that have no tab id yet
 const lastAgentAt = new Map<number, number>(); // spaceId -> last gated agent command
 const spaceDownloads = new Map<number, number[]>(); // spaceId -> chrome.downloads ids
 /** The tabs an agent records: the overlay hides its dock and effects there (clean also the agent
@@ -190,7 +191,8 @@ async function restore() {
   try { await chrome.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' }); } catch { /* keep going */ }
   try {
     const local = await chrome.storage.local.get('spaceCheckpoint');
-    const session = await chrome.storage.session.get(['spaceEpoch', 'spaces', 'nextSpaceId']);
+    const session = await chrome.storage.session.get(['spaceEpoch', 'spaces', 'nextSpaceId', 'newTabsStay']);
+    if (Array.isArray(session.newTabsStay)) for (const id of session.newTabsStay) newTabsStay.add(id);
     const freshSession = typeof session.spaceEpoch !== 'string';
     epoch = freshSession ? crypto.randomUUID() : session.spaceEpoch as string;
     await chrome.storage.session.set({ spaceEpoch: epoch });
@@ -867,9 +869,13 @@ let refusedActivations = 0;
 // Times a Chrome window gained focus, and input bursts started, to tell overlapping work apart.
 let chromeFocusGains = 0;
 let inputBurstsStarted = 0;
+/** The last focused window that is not a Space: usually the person's own. */
+let lastOwnWindow: number | null = null;
 chrome.windows.onFocusChanged.addListener((windowId) => {
   focusedWindowId = windowId;
-  if (windowId !== chrome.windows.WINDOW_ID_NONE) chromeFocusGains++;
+  if (windowId === chrome.windows.WINDOW_ID_NONE) return;
+  chromeFocusGains++;
+  if (!spaceOfWindow(windowId)) lastOwnWindow = windowId;
 });
 
 /** Whether the window reports focus within `ms`. */
@@ -1587,6 +1593,7 @@ function endSpace(s: Space, code: string, message: string) {
   }
   spaces.delete(s.id);
   newTabsStay.delete(s.id);
+  agentOpening.delete(s.id);
   handoffNotices.gone(s.id);
   spaceDownloads.delete(s.id);
   lastAgentAt.delete(s.id);
@@ -1631,16 +1638,18 @@ chrome.tabs.onCreated.addListener(lifecycle((tab) => {
 }));
 
 const NEW_TAB = 'chrome://newtab/';
-/** Spaces where the person chose to open tabs of their own next to the agent's. */
+/** Spaces where the person chose to open tabs of their own next to the agent's. Kept while Chrome
+ *  runs (storage.session), as this worker can restart. */
 const newTabsStay = new Set<number>();
 /** An empty tab the person opens in a Space while its agent works is easily meant for their own
  *  window, and nothing can be shown over Chrome's page there: Overtake's page takes its place. */
 function noticeNewTab(s: Space, tabId: number, url: string) {
-  if (s.ctl.control !== 'AGENT_CONTROL' || newTabsStay.has(s.id) || !/^(chrome|edge|brave):\/\/(newtab|new-tab-page)\/?$/.test(url)) return;
+  if (s.ctl.control !== 'AGENT_CONTROL' || newTabsStay.has(s.id) || agentOpening.get(s.id) || !/^(chrome|edge|brave):\/\/(newtab|new-tab-page)\/?$/.test(url)) return;
   void chrome.tabs.update(tabId, { url: chrome.runtime.getURL('newtab.html') }).catch(() => {});
 }
-/** A button of that page. The new tab in the person's window opens first, so that nothing is
- *  lost when it cannot. */
+/** What that page asks. `name`: the Space's, or null once its text is not true (the agent stopped,
+ *  the page was reopened elsewhere), and the usual page is back. `move` opens the new tab in the
+ *  person's window first, so that nothing is lost when it cannot. */
 async function answerNewTab(action: unknown, tabId: number) {
   const s = spaceOfTab(tabId);
   if (action === 'move') {
@@ -1648,14 +1657,18 @@ async function answerNewTab(action: unknown, tabId: number) {
     if (home === undefined) await chrome.windows.create({ focused: true });
     else {
       await chrome.tabs.create({ windowId: home, active: true });
-      await chrome.windows.update(home, { focused: true });
+      await chrome.windows.update(home, { focused: true }).catch(() => {});
     }
     await chrome.tabs.remove(tabId);
-  } else if (action === 'stay') {
-    if (s) newTabsStay.add(s.id);
+  } else {
+    if (action === 'name' && s?.ctl.control === 'AGENT_CONTROL' && !newTabsStay.has(s.id)) return s.name;
+    if (action === 'stay' && s) {
+      newTabsStay.add(s.id);
+      void chrome.storage.session.set({ newTabsStay: [...newTabsStay] }).catch(() => {});
+    }
     await chrome.tabs.update(tabId, { url: NEW_TAB });
   }
-  return s?.name ?? null;
+  return null;
 }
 
 let recentDownloads: RecentDownload[] = [];
@@ -2385,7 +2398,10 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       if (refused) throw new OvertakeError(ErrorCode.BAD_REQUEST, refused);
       return gated(s, agentKey, 'opening a tab', async () => {
         if (s.windowId === null) throw new OvertakeError(ErrorCode.SPACE_CLOSED, 'Space has no window.');
-        const tab = await chrome.tabs.create({ windowId: s.windowId, url: typeof args.url === 'string' ? args.url : 'about:blank', active: args.active !== false });
+        // Chrome can report the tab before this call returns its id.
+        agentOpening.set(s.id, (agentOpening.get(s.id) ?? 0) + 1);
+        const tab = await chrome.tabs.create({ windowId: s.windowId, url: typeof args.url === 'string' ? args.url : 'about:blank', active: args.active !== false })
+          .finally(() => agentOpening.set(s.id, agentOpening.get(s.id)! - 1));
         pendingAgentTabs.add(tab.id!);
         setTimeout(() => pendingAgentTabs.delete(tab.id!), 5000);
         addTab(s, { tabId: tab.id!, openedBy: 'agent', managed: true });
@@ -3109,7 +3125,8 @@ chrome.action.onClicked.addListener(() => {
 async function homeWindow(): Promise<number | undefined> {
   const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => undefined);
   const others = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [] as chrome.windows.Window[]);
-  return [last, ...others].find((w) => w?.id !== undefined && !w.incognito && !spaceOfWindow(w.id))?.id;
+  // Asked from inside a Space, that is the last focused one.
+  return [last, others.find((w) => w.id === lastOwnWindow), ...others].find((w) => w?.id !== undefined && !w.incognito && !spaceOfWindow(w.id))?.id;
 }
 
 /** Show the overview, never inside a Space window: a tab opened there would count as the
