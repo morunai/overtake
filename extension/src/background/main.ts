@@ -7,7 +7,7 @@ import { DebuggerManager, localError, type LocalSignal } from './debugger.ts';
 import { refusedPageUrl } from '../../../shared/local-url.ts';
 import { isOffLimits, isOwnPageUrl } from './off-limits.ts';
 import { OVERRIDES, overrideOf } from '../../../shared/emulation.ts';
-import { focusedFrameSession, inHandoff, RemoteRelay } from './remote.ts';
+import { inHandoff, RemoteRelay } from './remote.ts';
 import { fieldTask } from './remote-fields.ts';
 import { RemoteSwitch } from './remote-switch.ts';
 import { downloadCloseMessage, matchesDownload, type RecentDownload } from './download-close.ts';
@@ -495,8 +495,7 @@ const remote = new RemoteRelay({
     await detachDebugger(tabId);
     await rememberRemoteTab(tabId, false);
   },
-  cdp: (tabId, method, params, sessionId) => dbg.send(tabId, method, params, sessionId),
-  focusedSession: (tabId) => focusedFrameSession(dbg, tabId),
+  cdp: (tabId, method, params) => dbg.send(tabId, method, params),
   url: async (tabId) => (await chrome.tabs.get(tabId).catch(() => null))?.url,
   reload: (tabId) => chrome.tabs.reload(tabId),
   fields: async (tabId, task) => (await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: fieldTask, args: [task] })).flatMap((r) => (r.result ? [r.result] : [])),
@@ -512,6 +511,10 @@ const remote = new RemoteRelay({
   },
   toBroker: brokerSend,
 });
+/** An agent may end its own handoff, but not while the person types on their phone. */
+function refuseWhileOnPhone(s: Space) {
+  if (remote.active(s.id)) throw new OvertakeError(ErrorCode.USER_IN_CONTROL, `The user is working in Space ${s.id} from their phone. Wait until they give it back.`);
+}
 /** What the phone says when a control change ended its session. */
 const REMOTE_END: Partial<Record<ControlEvent['type'], string>> = { HUMAN_GIVE_BACK: 'given-back', HUMAN_TAKEOVER: 'takeover', HUMAN_STOP: 'stopped', AGENT_RESUME: 'resumed' };
 
@@ -2409,6 +2412,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
 
     case 'space.claim': {
       const s = getSpace(args.spaceId);
+      refuseWhileOnPhone(s);
       const r = applyControl(s, { type: 'AGENT_CLAIM', agent: agentKey });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       s.error = null;
@@ -2420,6 +2424,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
 
     case 'space.release': {
       const s = getSpace(args.spaceId);
+      refuseWhileOnPhone(s);
       const r = applyControl(s, { type: 'AGENT_RELEASE', agent: agentKey });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       executorFor(s).cancelQueued(ErrorCode.NOT_OWNER, 'The space was released.');
@@ -2439,7 +2444,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
 
     case 'space.resume': {
       const s = getSpace(args.spaceId);
-      if (s.ctl.owner === agentKey && remote.active(s.id)) throw new OvertakeError(ErrorCode.USER_IN_CONTROL, `The user is working in Space ${s.id} from their phone. Wait until they give it back.`);
+      refuseWhileOnPhone(s);
       const r = applyControl(s, { type: 'AGENT_RESUME', agent: agentKey });
       if (!r.ok) throw new OvertakeError(r.code, r.message);
       return summary(s);

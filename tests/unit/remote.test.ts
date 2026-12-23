@@ -204,7 +204,7 @@ const HANDOFF: ControlSnapshot = { owner: 'a', ownerConnected: true, control: 'U
 function relay(over: Partial<RemoteDeps> = {}) {
   const calls: string[] = [];
   const sent: any[] = [];
-  const state = { ctl: HANDOFF as ControlSnapshot | null, tabs: new Set([7, 8]), left: false, frame: undefined as string | undefined };
+  const state = { ctl: HANDOFF as ControlSnapshot | null, tabs: new Set([7, 8]), left: false };
   let r: RemoteRelay;
   const deps: RemoteDeps = {
     control: () => state.ctl,
@@ -213,11 +213,10 @@ function relay(over: Partial<RemoteDeps> = {}) {
     activate: async () => {},
     fresh: async (t) => void calls.push(`fresh ${t}`),
     drop: async (t) => void calls.push(`drop ${t}`),
-    cdp: async (t, method, params, sessionId) => {
-      calls.push(`${method}${params?.type ? ` ${params.type}` : ''}${params?.key ? ` ${params.key}` : ''}${params?.text && method === 'Input.insertText' ? ` ${params.text}` : ''}${sessionId ? ` @${sessionId}` : ''}`);
+    cdp: async (t, method, params) => {
+      calls.push(`${method}${params?.type ? ` ${params.type}` : ''}${params?.key ? ` ${params.key}` : ''}${params?.text && method === 'Input.insertText' ? ` ${params.text}` : ''}`);
       if (method === 'Emulation.setDeviceMetricsOverride') r.onFrame(t, { data: 'x', sessionId: 1, metadata: { deviceWidth: Number(params!.width), deviceHeight: Number(params!.height) } });
     },
-    focusedSession: async () => state.frame,
     url: async () => 'https://bank.example/login?token=secret',
     reload: async () => void calls.push('reload'),
     fields: async (_t, task) => {
@@ -270,17 +269,16 @@ test('it opens, and takes input, only in the same agent\'s handoff', async () =>
   assert.equal(t.r.size, 0);
 });
 
-test('plain text goes in key by key, other text at once, both to the frame with the caret', async () => {
+test('plain text goes in key by key, other text at once', async () => {
   const t = relay();
   await t.open();
-  t.state.frame = 'child';
   t.calls.length = 0;
   await t.r.on('s', { op: 'input', input: { type: 'text', text: 'a1' } });
-  assert.deepEqual(t.calls.filter((c) => c.startsWith('Input')), ['keyDown a', 'keyUp a', 'keyDown 1', 'keyUp 1'].map((k) => `Input.dispatchKeyEvent ${k} @child`));
+  assert.deepEqual(t.calls.filter((c) => c.startsWith('Input')), ['keyDown a', 'keyUp a', 'keyDown 1', 'keyUp 1'].map((k) => `Input.dispatchKeyEvent ${k}`));
   assert.equal(t.calls[0], 'fields typed', 'remembered before a field can send itself off');
   t.calls.length = 0;
   await t.r.on('s', { op: 'input', input: { type: 'text', text: 'mật khẩu' } });
-  assert.deepEqual(t.calls.filter((c) => c.startsWith('Input')), ['Input.insertText mật khẩu @child']);
+  assert.deepEqual(t.calls.filter((c) => c.startsWith('Input')), ['Input.insertText mật khẩu']);
 });
 
 test('Give back asks first while a field still holds a secret', async () => {

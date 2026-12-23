@@ -120,6 +120,7 @@ test('sign in from the phone: the agent sees nothing of it and goes on after Giv
   assert.equal((await phone.next((m) => m.type === 'page' && m.host)).host, new URL(site.url).host);
   // The agent cannot take the page back while the person types.
   assert.match((await A.callRaw('space_resume', { spaceId })).content[0].text, /USER_IN_CONTROL/);
+  for (const tool of ['space_claim', 'space_release', 'space_handoff']) assert.ok((await A.callRaw(tool, { spaceId, reason: 'again' })).isError, tool);
   assert.match((await A.callRaw('browser_snapshot', { tabId })).content[0].text, /USER_IN_CONTROL/);
   // Nothing of Overtake on the page.
   await tap(phone, '#user');
@@ -141,6 +142,8 @@ test('sign in from the phone: the agent sees nothing of it and goes on after Giv
   const frame = await inPage("(() => { const r = document.querySelector('iframe').getBoundingClientRect(); return { x: r.x, y: r.y }; })()");
   phone.input({ type: 'tap', x: frame.x + 100, y: frame.y + 88 });
   await field(phone, 'code');
+  phone.input({ type: 'text', text: 'é' }); // at once, not key by key
+  phone.input({ type: 'key', key: 'Backspace' });
   phone.input({ type: 'text', text: '123' });
   phone.input({ type: 'key', key: 'Enter' });
   await until('signed in', () => inPage("location.pathname === '/done'"));

@@ -7,7 +7,6 @@
 // nothing the agent set up in the old one (bindings, scripts for new documents, traces, request
 // interception) sees what is typed, and no event of the tab in between reaches the agent.
 
-import type { DebuggerManager } from './debugger.ts';
 import type { ControlSnapshot } from '../../../shared/control.ts';
 import type { ExtensionToBroker, RemoteInput, RemoteOp, RemotePage, RemoteViewport } from '../../../shared/protocol.ts';
 import { fieldTask, type FieldKind, type FieldTask } from './remote-fields.ts';
@@ -24,9 +23,7 @@ export interface RemoteDeps {
   /** Drop the debugger session, with the phone's page size. */
   drop(tabId: number): Promise<void>;
   /** One command, only while the debugger is attached. */
-  cdp(tabId: number, method: string, params?: Record<string, unknown>, sessionId?: string): Promise<unknown>;
-  /** The debugger session of the cross-site frame that has the caret, if one has it. */
-  focusedSession(tabId: number): Promise<string | undefined>;
+  cdp(tabId: number, method: string, params?: Record<string, unknown>): Promise<unknown>;
   /** The tab's address, from Chrome and not from the page. */
   url(tabId: number): Promise<string | undefined>;
   reload(tabId: number): Promise<void>;
@@ -74,23 +71,6 @@ const FRAME_MS = 120;
 function bounded<T>(p: Promise<T>, ms = STEP_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   return Promise.race([p, new Promise<T>((_, no) => { timer = setTimeout(() => no(new Error('timed out')), ms); })]).finally(() => clearTimeout(timer));
-}
-
-/** Chrome gives keys sent to the tab to its top document only. A form in a cross-site frame has its
- *  own session. Asked in a world of its own, so a page cannot claim the caret and get a password
- *  meant for another one. */
-export async function focusedFrameSession(dbg: Pick<DebuggerManager, 'childSessions' | 'send'>, tabId: number): Promise<string | undefined> {
-  const found = await Promise.all(dbg.childSessions(tabId).filter((c) => c.type === 'iframe').map(async (c) => {
-    try {
-      const { executionContextId } = await bounded(dbg.send<{ executionContextId: number }>(tabId, 'Page.createIsolatedWorld', { frameId: c.targetId, worldName: 'overtake-remote' }, c.sessionId), 1000);
-      const { result } = await bounded(dbg.send<{ result: { value?: string } }>(tabId, 'Runtime.evaluate', { contextId: executionContextId, returnByValue: true, expression: "document.hasFocus() ? (/^I?FRAME$/.test(document.activeElement?.tagName ?? '') ? 'inside' : 'here') : 'no'" }, c.sessionId), 1000);
-      return { id: c.sessionId, at: result.value };
-    } catch {
-      return { id: c.sessionId, at: 'no' };
-    }
-  }));
-  // 'inside': the caret is in a frame of that frame, with a session of its own or of the same site.
-  return (found.find((f) => f.at === 'here') ?? found.find((f) => f.at === 'inside'))?.id;
 }
 
 /** Whether a Space waits for the person in an agent's handoff. */
@@ -272,17 +252,15 @@ export class RemoteRelay {
 
   async #input(s: Session, input: RemoteInput) {
     if (!s.viewing) return;
-    const send = async (method: string, params: Record<string, unknown>, sessionId?: string) => {
+    const send = async (method: string, params: Record<string, unknown>) => {
       if (!this.#live(s)) throw new Error('ended');
-      await bounded(this.#deps.cdp(s.tabId, method, params, sessionId));
+      await bounded(this.#deps.cdp(s.tabId, method, params));
     };
-    // The frame with the caret, once per input: a code typed in one go stays in one frame.
-    const frame = input.type === 'text' || input.type === 'key' ? await this.#deps.focusedSession(s.tabId) : undefined;
     const key = async (k: { key: string; code?: string; vk: number; text?: string }) => {
       const base = { key: k.key, ...(k.code ? { code: k.code } : {}), windowsVirtualKeyCode: k.vk };
-      await send('Input.dispatchKeyEvent', { type: k.text ? 'keyDown' : 'rawKeyDown', ...base, ...(k.text ? { text: k.text } : {}) }, frame);
+      await send('Input.dispatchKeyEvent', { type: k.text ? 'keyDown' : 'rawKeyDown', ...base, ...(k.text ? { text: k.text } : {}) });
       // Let go of what was pressed, also when the session ended in between.
-      await bounded(this.#deps.cdp(s.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base }, frame)).catch(() => {});
+      await bounded(this.#deps.cdp(s.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base })).catch(() => {});
     };
     switch (input.type) {
       case 'dialog':
@@ -304,7 +282,7 @@ export class RemoteRelay {
         // Real keys for plain text: a code split into one box per digit moves on by itself.
         if (/^[\x20-\x7e]{1,64}$/.test(input.text)) {
           for (const c of input.text) await key({ key: c, vk: /[a-z0-9]/i.test(c) ? c.toUpperCase().charCodeAt(0) : 0, text: c });
-        } else await send('Input.insertText', { text: input.text }, frame);
+        } else await send('Input.insertText', { text: input.text });
         await bounded(this.#deps.fields(s.tabId, 'typed'), 1500).catch(() => {});
         break;
       case 'key':
