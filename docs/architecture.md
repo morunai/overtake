@@ -136,6 +136,9 @@ browser connection goes, and when the agent no longer has control (a pause inclu
 a change of the emulation is on its way, and stops after a reset. The held frame is recorded if no
 better one comes, and no frame is held for more than 1.5 s: the commands can wait behind a long one
 (a script of several seconds), and what the page does meanwhile is recorded as it is.
+In a live recording a page that has not shown the agent's cursor yet (at the start, or a new
+document) shows it where the pointer last was in that tab, or in the middle: the service worker keeps
+that point and sends it with the overlay state.
 The extension keeps which tabs are recorded (`record.state`, sent before the screencast starts), per
 tab, and sends frames of those tabs only; a frame of any other tab ends its screencast. While the
 human has the page it acknowledges frames and drops them, so the recording goes on after a give back

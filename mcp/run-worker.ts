@@ -189,6 +189,7 @@ function start(m: Start) {
     snapshot: (opts?: object) => call('snapshot', opts),
     url: () => call('url'),
     step: (title: string, opts?: object) => call('step', title, opts),
+    note: (text: string, opts?: object) => call('note', text, opts),
     evaluate: (fn: unknown, ...args: unknown[]) =>
       call('evaluate', typeof fn === 'function' ? `(${fn.toString()})(...${JSON.stringify(args)})` : String(fn)),
     assert: (cond: unknown, message?: string) => {

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, markTimes, moments, playerHtml, timeMap, withoutMisfits } from '../../mcp/recorder.ts';
+import { actionList, captureScale, columnLayout, ffmpegArgs, frameSize, markTimes, moments, playerHtml, timeMap, withoutMisfits, viewerHints } from '../../mcp/recorder.ts';
 
 test('idle gaps are shortened, and times map both ways', () => {
   const m = timeMap([100, 5100, 5200], 6000, 1000);
@@ -197,6 +197,26 @@ test('a video draws the box over the page and the note stands out in the column 
   const corner = await player({ steps: [{ ...steps[0], marks: [{ ...marks[0], box: { x: 0, y: 700, w: 1280, h: 90 } }] }] });
   assert.deepEqual(corner.at(2000).boxes, [[1.5, 694, 1277, 24.5]], 'cut at the edge of the page');
   assert.deepEqual((await player({ steps: [{ n: 1, title: 'Old', notes: ['x'], t: 0, requests: [] }] })).at(2000).boxes, [], 'a recording from before');
+});
+
+test('the drawn cursor is there from the first frame and glides to the first action', async () => {
+  const p = await player({ live: false, actions: [{ kind: 'click', t: 3000, tEnd: 3000, says: 'Click', point: { x: 100, y: 100 } }] });
+  const at = (t: number) => { p.at(t); return [...p.cursor]; };
+  assert.deepEqual(at(1), [640 - 3, 360 - 2], 'in the middle of the page');
+  const [x, y] = at(2650);
+  assert.ok(x < 637 && x > 97 && y < 358 && y > 98, `on its way: ${[x, y]}`);
+  assert.deepEqual(at(3000), [100 - 3, 100 - 2]);
+});
+
+test('hints name the steps and boxes shown too briefly to read', () => {
+  const step = (title: string, t: number, tEnd?: number, marks: any[] = []) => ({ n: 1, title, notes: [], t, ...(tEnd === undefined ? {} : { tEnd }), marks, requests: [] });
+  const box = (note: string, t: number, tEnd: number) => ({ note, box: markBox, t, tEnd });
+  assert.deepEqual(viewerHints({ durationMs: 9000, steps: [step('A', 0, 4000, [box('n', 1000, 3500)]), step('B', 4000)] }), []);
+  const hints = viewerHints({ durationMs: 9000, reduced: true, steps: [step('Quick', 0, 400), step('Slow', 400, 8500, [box('Gone', 1000, 1300), box('Fine', 2000, 5000)]), step('Last', 8500)] });
+  assert.equal(hints.length, 3);
+  assert.match(hints[0], /steps "Quick", "Last"\./);
+  assert.match(hints[1], /note "Gone"\./);
+  assert.match(hints[2], /lower resolution/);
 });
 
 test('without steps the column lists the actions, and without a column only the page is drawn', async () => {
@@ -770,7 +790,7 @@ test('a navigation is of the page itself only in its main frame', async () => {
 });
 
 for (const [name, scroll, later, recorded] of [
-  ['a page that stays still', 0, 0, ['before']],
+  ['a page that stays still', 0, 0, ['before', 'after']],
   ['an element that a late layout pushes down', 0, 70, ['before', 'moved', 'after']],
   ['a page that scrolls right after the capture', 300, 0, ['before', 'moved', 'after']],
 ] as [string, number, number, string[]][]) {
@@ -778,7 +798,7 @@ for (const [name, scroll, later, recorded] of [
     const { EventEmitter } = await import('node:events');
     const { Engine } = await import('../../mcp/engine.ts');
     const { Recorder } = await import('../../mcp/recorder.ts');
-    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+    const { mkdtemp, readFile, readdir, rm } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     let shots = 0, reads = 0;
@@ -786,7 +806,7 @@ for (const [name, scroll, later, recorded] of [
     const frame = (data: string, scrollOffsetY = 0) => client.emit('event', { type: 'cdp', tabId: 1, method: 'Page.screencastFrame', params: { data: Buffer.from(data).toString('base64'), metadata: { ...shown(800, 600).metadata, scrollOffsetY } } });
     Object.assign(client, { agentKey: 'me', request: async (op: string, args: any) => {
       if (op === 'spaces.list') return { spaces: [{ spaceId: 7, tabs: [{ tabId: 1 }] }] };
-      if (op === 'screenshot') { shots++; await wait(20); return { data: 'cGFnZQ==' }; }
+      if (op === 'screenshot') { shots++; if (!scroll && !later) frame('hidden'); await wait(20); return { data: 'cGFnZQ==' }; }
       switch (args.method) {
         case 'Page.getLayoutMetrics': return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 }, cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 }, cssContentSize: { x: 0, y: 0, width: 800, height: 600 } };
         case 'Page.getFrameTree': return { frameTree: { frame: { id: 'F' } } };
@@ -814,11 +834,13 @@ for (const [name, scroll, later, recorded] of [
       assert.equal(shots, later ? 2 : 1);
       assert.equal(m.box.y, 20 + later);
       frame('after', scroll); // the overlay is back
-      await wait(150);
+      await wait(400);
+      const written = (await readdir(join(dir, recording, 'frames'))).length;
       await recorder.stop(1);
       const tl = JSON.parse(await readFile(join(dir, recording, 'timeline.json'), 'utf8'));
       const files = await Promise.all(tl.frames.map((f: any) => readFile(join(dir, recording, f.file), 'utf8')));
       assert.deepEqual(files, recorded);
+      assert.equal(written, recorded.length, 'a page that then stays still has them before the stop');
       if (later) assert.ok(tl.startedAt + tl.frames[1].t <= m.at, 'the box is over the place it was drawn for');
     } finally { await rm(dir, { recursive: true, force: true }); }
   });

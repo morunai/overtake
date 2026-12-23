@@ -136,11 +136,15 @@ const D = /*__OVERTAKE_DATA__*/null;
   });
   const ease = (u) => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
   function cursorAt(t) {
-    if (!pointed.length || t < pointed[0].at - 700) return null;
+    if (!pointed.length) return null;
     let k = 0;
     while (k + 1 < pointed.length && pointed[k + 1].at <= t) k++;
     const cur = pointed[k];
-    if (t < cur.at) return { x: cur.x, y: cur.y, alpha: Math.min(1, (t - (cur.at - 700)) / 300) };
+    // From the first frame: in the middle of the page until it glides to the first action.
+    if (t < cur.at) {
+      const glide = Math.min(700, cur.at), u = Math.max(0, Math.min(1, (t - (cur.at - glide)) / glide));
+      return { x: W / 2 + (cur.x - W / 2) * ease(u), y: H / 2 + (cur.y - H / 2) * ease(u), alpha: 1 };
+    }
     const next = pointed[k + 1];
     if (!next) return { x: cur.x, y: cur.y, alpha: 1 };
     const glide = Math.min(500, (next.at - cur.at) * 0.8);
@@ -347,7 +351,7 @@ const D = /*__OVERTAKE_DATA__*/null;
   add('', new Date(D.startedAt).toLocaleString());
   add('Page', D.url || '');
   // Who says what: the reader must be able to tell captured data from the agent's words.
-  if (D.credits !== false) $('foot').textContent = `Recorded with Overtake. The page, actions and requests are captured; step texts were written by ${D.agent}. Page content is not masked.`;
+  if (D.credits !== false) $('foot').textContent = `Recorded with Overtake. ${D.noRequests ? 'The page and actions' : 'The page, actions and requests'} are captured; step texts were written by ${D.agent}. Page content is not masked.`;
   if (!L.col) document.body.classList.add('bare');
   const node = (cls, txt) => { const d = document.createElement('div'); d.className = cls; if (txt) d.textContent = txt; return d; };
   const R = D.report || {}, bug = $('bug');

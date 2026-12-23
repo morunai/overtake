@@ -19,6 +19,9 @@ export interface OverlayState {
   /** The agent is recording this page: the dock and effects hide (the human's mouse peeks the
    *  dock), clean also hides the agent cursor. The shield keeps blocking input. */
   recording: 'live' | 'clean' | null;
+  /** While recording live: where the agent's cursor was last in this tab, for a page that has not
+   *  shown it yet (a new document, or one the agent has not acted on). */
+  cursor?: { x: number; y: number };
 }
 
 export type PointerKind = 'mouse' | 'pen';

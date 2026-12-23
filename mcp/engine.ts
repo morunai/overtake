@@ -3865,6 +3865,8 @@ export class Engine {
     // Image pixels per CSS pixel: 1 unless hiDpi or pinched.
     const scale = rescale || cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000;
     let r: { data: string; rescaled?: boolean; marked?: string };
+    // Open until the capture is over: frames without the overlay come in meanwhile.
+    if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Infinity });
     try {
       // The image's size in CSS pixels is the view's (innerWidth x innerHeight). The page reports
       // those rounded down, while the device pixels times the factor can end in a fraction (719

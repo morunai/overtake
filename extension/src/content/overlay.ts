@@ -26,6 +26,7 @@ interface OverlayState {
   error: string | null;
   suppressForeignFrames: boolean;
   recording?: 'live' | 'clean' | null;
+  cursor?: { x: number; y: number };
 }
 
 import { childAt, innerTargetAt, installFrameOwnerLookup, nearPath, pressLands, targetAt } from './frame-input.ts';
@@ -837,7 +838,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     if (!s.shield) {
       el.cursor.classList.remove('show', 'idle');
       el.label.classList.remove('show');
-    }
+    } else if (s.recording === 'live' && !el.cursor.classList.contains('show')) showCursor(s.cursor);
     syncPopover();
   }
 
@@ -846,6 +847,17 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
 
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let labelTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** The recording has the cursor from its first frame, and on a new page before the agent acts:
+   *  where it was last, or in the middle. Without the fade, which would be in the frames. */
+  function showCursor(at?: { x: number; y: number }) {
+    const inside = (v: number, max: number) => Math.min(Math.max(v, 0), Math.max(0, max - 24));
+    el.cursor.style.transition = 'none';
+    field!.pointer(inside(at?.x ?? innerWidth / 2, innerWidth), inside(at?.y ?? innerHeight / 2, innerHeight), 'mouseMoved');
+    el.cursor.classList.add('show', 'idle');
+    void el.cursor.offsetWidth;
+    el.cursor.style.transition = '';
+  }
 
   function moveCursor(x: number, y: number, kind: string, label?: string) {
     if (!isTop || !state?.shield) return;

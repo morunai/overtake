@@ -291,7 +291,7 @@ make a repro report for QC"*. It calls `browser_report` as it goes:
 2. `step` before each step, with what a person does in plain words. Overtake groups the requests
    the step caused under it (pages, API calls, anything that writes or fails; images, scripts and
    styles are only counted) and takes a screenshot when the step ends. Inside `browser_run`,
-   scripts mark steps with `step(title, { how })`.
+   scripts mark steps with `step(title, { how })` and add notes with `note(text, { target })`.
 3. `note` on the key requests, by `requestId`: what the API does, and fields compared as
    expected vs actual. A `note` with a `target` points at an element of the page: the report gets
    a picture with a box around it, the rest dimmed and the note beside it.
@@ -322,8 +322,8 @@ To show the bug instead of describing it, the agent records the page with `brows
   a lost connection ends it for good, with what it had so far. Each recorded tab has its own REC
   mark, and a tab without one is not recorded.
 - **Two modes.** `live: true` (the default) keeps the agent's real cursor in the recording, without
-  its label. `live: false` hides the cursor too and draws one, with click rings, from the
-  recorded actions at export.
+  its label, from the first frame on. `live: false` hides the cursor too and draws one, with click
+  rings, from the recorded actions at export.
 - **Scrolling you can follow.** While recording, an action on an element out of view scrolls there
   in a short motion instead of a jump. `smoothScroll: false` turns it off, for bugs that depend
   on timing. Without a recording nothing changes.
@@ -337,7 +337,12 @@ To show the bug instead of describing it, the agent records the page with `brows
   the step ends, the page scrolls or navigates, or the agent acts elsewhere. For an element in a
   frame it also ends when a frame navigates. The note itself is highlighted in the column. Nothing
   else is drawn over the page, and the frames are recorded without the box; it is added at export.
-- **The page alone.** `sidebar: false` at export leaves out the column and the boxes.
+  In a `browser_run` script, `note(text, { target })` then waits 2.5 seconds (`holdMs` changes it)
+  while the tab is recorded, so that the box stays long enough to read.
+- **The page alone.** `sidebar: false` at export leaves out the column and the boxes, and
+  `requests: false` only the requests, for a product demo.
+- **Checked before you see it.** `stop` tells the agent how many boxes the recording has, and which
+  steps or boxes were shown for less than a second.
 - **Export.** `html` (the default) writes `recording.html`, a player with the steps beside the
   video, a scrubber with step marks, speeds, a "skip idle time" switch that shortens long waits,
   and a button that saves a WebM. It needs nothing installed. `mp4` and `gif` need

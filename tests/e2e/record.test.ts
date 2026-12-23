@@ -133,6 +133,92 @@ test('nor on a page that is slow to draw', async () => {
   assert.ok(tints.every((x) => x < 3), `red tint at the top edge per recording: ${tints.join(', ')}`);
 });
 
+/** How many dark pixels a frame has in a 40 px square around a point of the page. */
+async function darkAround(file: string, x: number, y: number): Promise<number> {
+  const data = readFileSync(file).toString('base64');
+  const r = await A.call('browser_evaluate', { tabId, expression: `(async () => {
+    const bytes = Uint8Array.from(atob('${data}'), (c) => c.charCodeAt(0));
+    const img = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+    const k = img.width / innerWidth;
+    const ctx = new OffscreenCanvas(40, 40).getContext('2d');
+    ctx.drawImage(img, (${x} - 20) * k, (${y} - 20) * k, 40 * k, 40 * k, 0, 0, 40, 40);
+    const px = ctx.getImageData(0, 0, 40, 40).data;
+    let dark = 0;
+    for (let i = 0; i < px.length; i += 4) if (px[i] + px[i + 1] + px[i + 2] < 200) dark++;
+    return dark;
+  })()` });
+  return r.value;
+}
+
+test('a live recording shows the cursor from its first frame, and on a new page before the agent acts', async () => {
+  const cover = `document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;background:#fff"></div>'); true`;
+  // A tab the agent's pointer was never in.
+  const fresh = await A.call('spaces_create', { name: 'Cursor', url: `${SITE}/shop` });
+  const own = tabId;
+  tabId = fresh.tabId;
+  try {
+    await A.call('browser_wait', { tabId, selector: '#add' });
+    await A.call('browser_evaluate', { tabId, expression: cover });
+    await sleep(300);
+    await A.call('browser_record', { tabId, action: 'start' });
+    await sleep(500);
+    const first = await A.call('browser_record', { tabId, action: 'stop' });
+    const view = (await A.call('browser_evaluate', { tabId, expression: '({ w: innerWidth, h: innerHeight })' })).value;
+    const frame = (dir: string, i: number) => join(dir, JSON.parse(readFileSync(join(dir, 'timeline.json'), 'utf8')).frames.at(i).file);
+    assert.ok(await darkAround(frame(first.dir, 0), view.w / 2, view.h / 2) > 10, 'the cursor in the middle of the first frame');
+
+    await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+    await A.call('browser_record', { tabId, action: 'start' });
+    await A.call('browser_hover', { tabId, target: '#add' });
+    const at = (await A.call('browser_evaluate', { tabId, expression: '(() => { const r = document.querySelector("#add").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()' })).value;
+    await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+    await A.call('browser_evaluate', { tabId, expression: cover });
+    await sleep(800);
+    const second = await A.call('browser_record', { tabId, action: 'stop' });
+    assert.ok(await darkAround(frame(second.dir, -1), at.x, at.y) > 10, 'the cursor where it was, on the new page');
+  } finally {
+    tabId = own;
+    await A.call('spaces_close', { spaceId: fresh.spaceId });
+  }
+});
+
+test('a script adds a step and a box that stays long enough, and an export can leave out the requests', async () => {
+  await A.call('browser_navigate', { tabId, url: `${SITE}/shop`, waitFor: '#add' });
+  await A.call('browser_report', { tabId, action: 'start', title: 'Demo' });
+  // On an empty part of the page, still there when the note is added.
+  const over = { x: 700, y: 400 };
+  await A.call('browser_evaluate', { tabId, expression: `document.body.insertAdjacentHTML('beforeend', '<div id="empty" style="position:fixed;left:${over.x - 100}px;top:${over.y - 100}px;width:200px;height:200px"></div>'); true` });
+  await A.call('browser_hover', { tabId, target: '#empty' });
+  await A.call('browser_record', { tabId, action: 'start' });
+  const ran = await A.call('browser_run', { tabId, script: `
+    await step('Look at the shop');
+    await sleep(1200);
+    await step('Add the lamp');
+    await note('This button', { target: '#add' });
+    await click('#add');
+    await step('Too quick');
+    await step('Done');
+    await sleep(1200);` });
+  assert.equal(ran.ok, true, JSON.stringify(ran));
+  const stopped = await A.call('browser_record', { tabId, action: 'stop' });
+  assert.equal(stopped.highlights, 1);
+  assert.ok(stopped.width > 0);
+  assert.equal(stopped.hints.length, 1, JSON.stringify(stopped.hints));
+  assert.match(stopped.hints[0], /step "Too quick"/);
+  const [mark] = JSON.parse(readFileSync(join(stopped.dir, 'timeline.json'), 'utf8')).steps[1].marks;
+  assert.ok(mark.tEnd - mark.t >= 2000, `the box stays: ${JSON.stringify(mark)}`);
+  // The picture for the report hides the overlay for a moment: the recording keeps the cursor.
+  const frames = JSON.parse(readFileSync(join(stopped.dir, 'timeline.json'), 'utf8')).frames;
+  const during = frames.filter((f: { t: number }) => f.t <= mark.t + 1500).at(-1);
+  const dark = await darkAround(join(stopped.dir, during.file), over.x, over.y);
+  assert.ok(dark > 10, 'the cursor is there while the box shows');
+  const page = async (o: object) => readFileSync((await A.call('browser_record', { action: 'export', recording: stopped.recording, ...o })).file, 'utf8');
+  assert.match(await page({}), /POST \/shop\/cart\/add/);
+  const demo = await page({ requests: false });
+  assert.doesNotMatch(demo, /POST \/shop\/cart\/add/);
+  assert.match(demo, /"title":"Add the lamp"/, 'the steps stay');
+});
+
 test('while recording, the page scrolls to an element in a motion, and the click still lands', async () => {
   // A list with its own scroll box, below the fold: the page and the box both have to scroll.
   const setup = `(() => {
