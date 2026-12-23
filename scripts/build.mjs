@@ -20,7 +20,7 @@ await build({ ...common, entryPoints: { background: join(root, 'extension/src/ba
 await build({ ...common, entryPoints: { overlay: join(root, 'extension/src/content/overlay.ts'), 'theme-init': join(root, 'extension/src/overview/theme-init.ts') }, format: 'iife', outdir: out });
 await build({
   ...common,
-  entryPoints: { overview: join(root, 'extension/src/overview/overview.ts'), panel: join(root, 'extension/src/panel/panel.ts') },
+  entryPoints: { overview: join(root, 'extension/src/overview/overview.ts'), panel: join(root, 'extension/src/panel/panel.ts'), newtab: join(root, 'extension/src/newtab/newtab.ts') },
   format: 'esm',
   outdir: out,
 });
@@ -28,6 +28,7 @@ for (const [src, dst] of [
   ['extension/manifest.json', 'manifest.json'],
   ['extension/src/overview/overview.html', 'overview.html'],
   ['extension/src/overview/overview.css', 'overview.css'],
+  ['extension/src/newtab/newtab.html', 'newtab.html'],
   ['extension/src/panel/panel.html', 'panel.html'],
   ['extension/src/panel/panel.css', 'panel.css'],
 ]) copyFileSync(join(root, src), join(out, dst));
