@@ -496,6 +496,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
   const ICON_PANEL = `<svg viewBox="0 0 14 14" aria-hidden="true"><rect x="1.8" y="2.5" width="10.4" height="9" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8.6 2.8v8.4" stroke="currentColor" stroke-width="1.4"/></svg>`;
   const ICON_STOP = `<svg viewBox="0 0 14 14"><rect x="3" y="3" width="8" height="8" rx="1.8" fill="currentColor"/></svg>`;
 
+  let dockActions = new Map<Element, string>();
+
   function buildUi() {
     if (!isTop || host) return;
     host = document.createElement('overtake-overlay');
@@ -527,6 +529,8 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       </div>`;
     for (const k of ['wrap', 'edge', 'blocker', 'cursor', 'dock', 'stash', 'mark', 't1', 't2', 'label']) el[k] = root.querySelector('.' + k) as HTMLElement;
     el.labelText = el.label.querySelector('span') as HTMLElement;
+    // Read once here: an agent can edit the attribute later, so that a click would do another thing.
+    dockActions = new Map([...root.querySelectorAll('button')].map((b) => [b, b.dataset.a!]));
     // The field canvas sits between the blocker and the cursor.
     field = new AgentField(el.wrap);
     el.wrap.insertBefore(field.canvas, el.cursor);
@@ -544,11 +548,11 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
       if (!e.isTrusted) return; // page script cannot press the dock
       const b = (e.target as HTMLElement).closest('button');
       if (!b) return;
-      if (b.dataset.a === 'panel') {
+      if (dockActions.get(b) === 'panel') {
         void chrome.runtime.sendMessage({ type: 'overtake:panel:open' }).catch(() => {});
         return;
       }
-      void chrome.runtime.sendMessage({ type: 'overtake:human', action: b.dataset.a! }).catch(() => teardown());
+      void chrome.runtime.sendMessage({ type: 'overtake:human', action: dockActions.get(b) }).catch(() => teardown());
     });
     bindDrag(root.querySelector('.grip') as HTMLElement);
     el.stash.addEventListener('click', (e) => {
@@ -819,7 +823,7 @@ import { agentIdentity, AGENT_LOGO } from '../ui/identity.ts';
     el.t1.textContent = t1;
     el.t2.textContent = t2;
     el.t2.title = t2;
-    for (const b of root!.querySelectorAll('button')) (b as HTMLButtonElement).hidden = !show[(b as HTMLElement).dataset.a!];
+    for (const b of root!.querySelectorAll('button')) (b as HTMLButtonElement).hidden = !show[dockActions.get(b) ?? ''];
     // A stop is acknowledged briefly, then the dock gets out of the way.
     if (stoppedTimer) clearTimeout(stoppedTimer);
     el.dock.classList.toggle('show', !!t1);
