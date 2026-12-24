@@ -227,6 +227,7 @@ async function restore() {
       try {
         if (adopting(s)) {
           const space = adopt(s);
+          for (const t of s.tabs) if (t.managed && t.tabId !== undefined && t.tabId !== null) dbg.carriedOver(t.tabId);
           spaces.set(space.id, space);
           await reconcileTabs(space).catch(() => {});
           // After an extension reload (an update, or a reload by hand) the pages that stayed

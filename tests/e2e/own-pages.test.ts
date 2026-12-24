@@ -143,3 +143,21 @@ test('a tab stopped on its way to an extension page is left on a blank page of t
   assert.equal((await A.call('browser_evaluate', { tabId, expression: 'origin' })).value, SITE);
   await A.call('spaces_close', { spaceId });
 });
+
+test('after an extension reload (what an update does), the history of a tab in a Space starts at its page', async () => {
+  const { tabId, spaceId } = await A.call('spaces_create', { name: 'history', url: `${SITE}/index.html?one` });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/index.html?two` });
+  const entries = async () => (await A.call('browser_cdp', { tabId, method: 'Page.getNavigationHistory' })).entries.map((e: { url: string }) => e.url);
+  assert.ok((await entries()).length > 1);
+  await sleep(1500); // the checkpoint of the Space
+  await h.browser.send('Extensions.loadUnpacked', { path: join(process.cwd(), 'dist', 'extension') });
+  await sleep(2500);
+  let claimed = false;
+  for (let i = 0; i < 40 && !claimed; i++) claimed = await A.call('space_claim', { spaceId }).then(() => true, () => sleep(250).then(() => false));
+  assert.ok(claimed);
+  assert.deepEqual(await entries(), [`${SITE}/index.html?two`]);
+  // Once: what comes after stays.
+  await A.call('browser_navigate', { tabId, url: `${SITE}/index.html?three` });
+  assert.equal((await entries()).length, 2);
+  await A.call('spaces_close', { spaceId });
+});
