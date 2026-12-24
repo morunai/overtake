@@ -304,7 +304,8 @@ async function reopen(spaceId: number): Promise<Space> {
     for (const [i, t] of tabs.entries()) {
       const url = reopenableUrl(t.url);
       // A page Chrome refuses to open becomes a blank tab rather than failing the Space.
-      const open = async (u: string) => i === 0 ? chrome.tabs.update(firstId, { url: u }) : chrome.tabs.create({ windowId: win.id, url: u, active: false, index: i });
+      // The first tab is blank already: it stays as it is.
+      const open = async (u: string) => i === 0 ? (u === 'about:blank' ? win.tabs![0]! : chrome.tabs.update(firstId, { url: u })) : chrome.tabs.create({ windowId: win.id, url: u, active: false, index: i });
       const liveTab = await open(url).catch(() => open('about:blank').catch(() => undefined));
       if (liveTab?.id === undefined) continue;
       addTab(space, { tabId: liveTab.id, openedBy: t.openedBy, managed: t.managed });
@@ -1907,8 +1908,8 @@ const localNotices = new Map<number, string>();
 const localStops = new Map<number, number>();
 
 /** A Space tab got to a local document (see DebuggerManager.markLocal; it is marked already).
- *  While the agent drives, a navigation there is stopped: the tab goes to about:blank, which also
- *  cancels a request still paused. Otherwise (the human has the page, no agent owns the Space,
+ *  While the agent drives, a navigation there is stopped, and the page before it goes to about:blank
+ *  (see leaveForBlank). Otherwise (the human has the page, no agent owns the Space,
  *  or the tab already showed a local file before, such as one the human opened and the agent
  *  adopted) the page is left to the human: the debugger leaves the tab first, so the document
  *  loads with no session on it, and agent commands are refused until the tab shows something
@@ -1924,11 +1925,25 @@ function onLocalPage(tabId: number, signal: LocalSignal, already: boolean) {
   const last = localStops.get(tabId);
   if (last === undefined || Date.now() - last > 500) {
     localStops.set(tabId, Date.now());
-    void chrome.tabs.update(tabId, { url: 'about:blank' }).catch(() => {});
+    void leaveForBlank(tabId);
   }
-  // Once the redirect is on its way, which cancels the request; on its own this would leave an
+  // Once the navigation is stopped, which cancels the request; on its own this would leave an
   // error page under the local URL.
   if (signal.paused) void dbg.failLocalRequest(tabId, signal.paused);
+}
+
+/** Stops what the tab is loading, then has the page it still shows go to about:blank by itself
+ *  (see DebuggerManager.goBlank). A document that is off limits stays as it is. */
+async function leaveForBlank(tabId: number) {
+  if (dbg.isAttached(tabId)) await dbg.sendOwn(tabId, 'Page.stopLoading').catch(() => {});
+  await chrome.scripting.executeScript({
+    target: { tabId }, injectImmediately: true,
+    func: () => {
+      window.stop();
+      if (/^(file|chrome-extension):/.test(location.protocol) || /^(file|chrome-extension):/.test(self.origin)) return;
+      location.href = 'about:blank';
+    },
+  }).catch(() => {});
 }
 
 /** The tab's history can hold a local page the human opened: its title is part of the file. */

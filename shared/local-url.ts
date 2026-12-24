@@ -28,12 +28,20 @@ function innerUrl(url: string): string {
   return s;
 }
 
+/** Whether url opens Chrome's blank page. */
+export function isBlankUrl(url: unknown): boolean {
+  if (typeof url !== 'string') return false;
+  try { return /^about:blank(?=[?#]|$)/.test(new URL(url).href); } catch { return false; }
+}
+
 /** Why no navigation of an agent may go to url, or null when it may. A javascript: URL opens no page:
  *  it runs in the one that is there, whenever that gets to it. */
 export function refusedPageUrl(url: unknown): string | null {
   if (typeof url !== 'string') return null;
   if (isLocalUrl(url)) return localPageMessage(url);
   if (isExtensionUrl(url)) return `${url.slice(0, 200)} is not allowed: agents do not open pages of extensions.`;
+  // Other about: pages are Chrome's own.
+  if (innerUrl(url).startsWith('about:') && !isBlankUrl(url)) return `${url.slice(0, 200)} is not allowed: of the about: pages, agents open only about:blank.`;
   return innerUrl(url).startsWith('javascript:') ? 'javascript: URLs are not allowed: they open no page. Use browser_evaluate to run script in the page.' : null;
 }
 
