@@ -341,11 +341,14 @@ function reopenFor(agentKey: string, proof?: string) {
 // Summaries and notifications
 
 /** The Space as agents (and, with human, the extension's own pages) see it. A tab that shows a
- *  local file gives agents no title: an HTML file's title is part of the file. */
+ *  local file gives agents no title: an HTML file's title is part of the file. A tab the person
+ *  opened in an agent's Space gives them neither address nor title until an agent adopts it; in a
+ *  Space the person made, the tabs are there for the agent to choose from. */
 function summary(s: Space, human = false): SpaceSummary {
   const tab = (t: Space['tabs'] extends Map<number, infer T> ? T : never) => {
     const info = { ...t, ...(tabInfo.get(t.tabId) || {}) };
     if (!human && (isOffLimits(info.url) || dbg.localUrl(t.tabId) !== undefined)) info.title = '';
+    if (!human && personsOwn(s, t)) { delete info.url; delete info.title; }
     return info;
   };
   return {
@@ -367,6 +370,11 @@ function summary(s: Space, human = false): SpaceSummary {
     isolation: 'shared-profile',
     createdAt: s.createdAt,
   };
+}
+
+/** A tab the person opened in a Space an agent made, and no agent adopted. */
+function personsOwn(s: Space, t: { managed: boolean }): boolean {
+  return s.createdBy === 'agent' && !t.managed;
 }
 
 const tabInfo = new Map<number, { url?: string; title?: string; active?: boolean; index?: number }>();
@@ -1535,6 +1543,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
   // Same size and position as the user's current window (a maximized window cannot be
   // created unfocused, and agent Spaces must not steal focus).
   const ref = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+  if (ref?.id !== undefined && !spaceOfWindow(ref.id)) lastOwnWindow = ref.id;
   const bounds = ref && ref.state !== 'minimized' && ref.width && ref.height
     ? { left: ref.left, top: ref.top, width: ref.width, height: ref.height }
     : { width: 1440, height: 900 };
@@ -1700,7 +1709,9 @@ chrome.downloads.onCreated.addListener((item) => {
     if (owner) emit(owner, { type: 'tab-closed', tabId, spaceId, code: gone.code, reason: gone.message });
   }
   const all = [...spaces.values()];
-  const byReferrer = item.referrer ? all.find((s) => [...s.tabs.keys()].some((id) => tabInfo.get(id)?.url === item.referrer)) : undefined;
+  const from = item.referrer ? all.flatMap((s) => [...s.tabs.values()].filter((t) => tabInfo.get(t.tabId)?.url === item.referrer).map((t) => ({ s, t }))) : [];
+  const byReferrer = from.find(({ s, t }) => !personsOwn(s, t))?.s;
+  if (from.length && !byReferrer) return; // the person's own download, from their own tab
   const byRecent = all.filter((s) => now - (lastAgentAt.get(s.id) ?? 0) < 8000).sort((a, b) => (lastAgentAt.get(b.id) ?? 0) - (lastAgentAt.get(a.id) ?? 0))[0];
   const s = byReferrer ?? byRecent;
   if (!s) return;

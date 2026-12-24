@@ -61,7 +61,6 @@ test('the page goes once no agent works in the window, and outside of a Space', 
   const page = await h.humanSession('/newtab.html');
   await until('the page names the Space', () => h.eval(page, `document.getElementById('space').textContent === 'Space: Ends'`));
   await h.humanAction(ext, 'takeover', s.spaceId);
-  await h.eval(page, `document.dispatchEvent(new Event('visibilitychange'))`);
   await until('the usual page is back', async () => (await urlOf(id)) === 'chrome://newtab/');
   const own = (await tabs()).find((t) => t.url.endsWith('/overview.html'))!.windowId;
   const other = await open(own, notice());
@@ -106,10 +105,14 @@ test('a tab of the person next to the agent\'s works as anywhere, until the agen
   await h.humanAction(ext, 'giveback', s.spaceId);
   assert.equal(await presses(), 2, 'nor after a take-over and back');
   await assert.rejects(A.call('browser_evaluate', { tabId: id, expression: '1' }), /TAB_NOT_MANAGED|not managed/i);
+  const seen = async () => JSON.stringify([await A.call('browser_tabs', { action: 'list', spaceId: s.spaceId }), await A.call('spaces_list')]);
+  assert.match(await seen(), new RegExp(`"tabId":${id}`));
+  assert.doesNotMatch(await seen(), /beside/, 'the agent sees the tab, not what is in it');
 
   await A.call('browser_tabs', { action: 'adopt', tabId: id });
   await until('the controls show', async () => (await dock()) !== null);
   assert.equal(await presses(), 2, 'shielded once the agent has it');
+  assert.match(await seen(), /beside/, 'and sees its address');
 
   const other = await open(s.windowId, `${SITE}/index.html?kept`);
   await until('it loads', async () => (await urlOf(other)) === `${SITE}/index.html?kept`);
@@ -133,4 +136,26 @@ test('a Space the person hands to an agent has the shield and the controls at on
   await sleep(300);
   assert.equal(await h.eval(page, 'window.clicks || 0'), 0, 'shielded');
   assert.ok(await h.overlayElement(page, (n) => n.localName === 'button'), 'with the controls');
+});
+
+test('a page that comes back from the back/forward cache of an adopted tab is shielded', async (t) => {
+  const s = await space('Back');
+  const id = await open(s.windowId, `${SITE}/index.html?first`);
+  await until('it loads', async () => (await urlOf(id)) === `${SITE}/index.html?first`);
+  await sleep(500);
+  const page = await h.humanSession('index.html?first');
+  await h.eval(page, `addEventListener('pageshow', (e) => { window.cached = e.persisted; })`);
+  await h.eval(page, `document.body.insertAdjacentHTML('beforeend', '<button style="position:fixed;left:200px;top:200px;width:200px;height:200px" onclick="window.clicks = (window.clicks || 0) + 1">mine</button>')`);
+  await h.eval<void>(ext, `chrome.tabs.update(${id}, { url: ${JSON.stringify(`${SITE}/index.html?second`)} }).then(() => {})`);
+  await until('the next page loads', async () => (await urlOf(id)) === `${SITE}/index.html?second`);
+  await sleep(500);
+  await A.call('browser_tabs', { action: 'adopt', tabId: id });
+  await A.call('browser_evaluate', { tabId: id, expression: 'setTimeout(() => history.back(), 0); 1' });
+  await until('the first page is back', async () => (await urlOf(id)) === `${SITE}/index.html?first`);
+  await sleep(700);
+  const back = await h.humanSession('index.html?first');
+  if (await h.eval(back, 'window.cached') !== true) return t.skip('Chrome loaded the page again');
+  await h.humanClick(back, 300, 300);
+  await sleep(300);
+  assert.equal(await h.eval(back, 'window.clicks || 0'), 0);
 });

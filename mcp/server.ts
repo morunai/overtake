@@ -305,7 +305,7 @@ server.registerTool('space_mark_error', { description: 'Mark the task as failed 
 // Tabs and navigation
 
 server.registerTool('browser_tabs', {
-  description: 'Tabs of a Space. list (managed: you may operate it), new, close (one you opened), select, adopt (take over a user-opened tab in your Space).',
+  description: 'Tabs of a Space. list (managed: you may operate it; tabs the user opened in your Space show no url or title until adopted), new, close (one you opened), select, adopt (take over a user-opened tab in your Space).',
   inputSchema: { action: z.enum(['list', 'new', 'close', 'select', 'adopt']), spaceId: spaceId.optional(), tabId: tabId.optional(), url: z.string().optional() },
 }, wrap(async (a: { action: string; spaceId?: number; tabId?: number; url?: string }) => {
   const need = (v: number | undefined, n: string) => {
