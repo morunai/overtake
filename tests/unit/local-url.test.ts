@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isExtensionUrl, isLocalUrl, refusedPageUrl } from '../../shared/local-url.ts';
+import { isBlankUrl, isExtensionUrl, isLocalUrl, refusedPageUrl } from '../../shared/local-url.ts';
 
 test('local URLs: file: and the forms that wrap a local file are local', () => {
   for (const url of [
@@ -32,4 +32,16 @@ test('pages of extensions: refused for agents however they are written, and the 
     assert.ok(!isExtensionUrl(url, 'ponmlkjihgfedcbaponmlkjihgfedcba'), url);
   }
   for (const url of [`https://example.com/chrome-extension://${id}/`, 'chrome://extensions', undefined]) assert.ok(!isExtensionUrl(url) && refusedPageUrl(url) === null, String(url));
+});
+
+test('blank pages: about:blank with a query or fragment, no other about: page', () => {
+  for (const url of ['about:blank', 'About:blank', ' about:blank', 'about:blank#x', 'about:blank?x']) {
+    assert.equal(isBlankUrl(url), true, url);
+    assert.equal(refusedPageUrl(url), null, url);
+  }
+  for (const url of ['ABOUT:BLANK', 'about:BLANK', 'about:blankx', 'about:version', 'about:srcdoc', 'view-source:about:blank']) {
+    assert.equal(isBlankUrl(url), false, url);
+    assert.match(refusedPageUrl(url)!, /only about:blank/, url);
+  }
+  for (const url of ['https://example.com/about:blank', '', undefined, 7]) assert.equal(isBlankUrl(url), false, String(url));
 });

@@ -3,6 +3,7 @@
 
 import { OvertakeError, ErrorCode } from '../../../shared/protocol.ts';
 import { ExtensionWorlds, reachesOthers, type BindingReach } from './extension-worlds.ts';
+import { isBlankUrl } from '../../../shared/local-url.ts';
 import { isOffLimits, isOwnPageUrl } from './off-limits.ts';
 
 export type CdpEventListener = (tabId: number, sessionId: string | undefined, method: string, params: unknown) => void;
@@ -61,6 +62,8 @@ export function localError(tabId: number, url: string): OvertakeError {
 const CHILD_SETUP_MS = 2000;
 /** How long detach waits for what must happen right before it (see detach). */
 const BEFORE_DETACH_MS = 1000;
+/** How long a page has to go to about:blank when asked (see DebuggerManager.goBlank). */
+const BLANK_MS = 5000;
 /** How long an attach waits for the page: one held by a dialog answers only after it. */
 const ATTACH_SETUP_MS = 5000;
 export interface OverlayContext { id: number; uniqueId: string; frameId: string; sessionId?: string }
@@ -434,12 +437,50 @@ export class DebuggerManager {
    *  overlay, or another's content script). Every raw command goes through here. */
   async sendForAgent<T = unknown>(tabId: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
     await this.#contextsKnown(tabId, method, params, sessionId);
+    if (method === 'Page.navigate' && isBlankUrl(params.url)) return (await this.goBlank(tabId, String(params.url), params.frameId, sessionId)) as T;
     const checked = ExtensionWorlds.concerns(method, params) ? this.#worlds.check(tabId, sessionId, method, params, this.#bindingReach(tabId, sessionId)) : params;
     return this.send<T>(tabId, method, checked, sessionId).catch((e) => {
       // The agent named the context by number; answer as Chrome does for one that is gone.
       if (checked !== params && /uniqueContextId not found/i.test(e instanceof Error ? e.message : '')) throw new OvertakeError(ErrorCode.CDP_ERROR, `${method}: Cannot find context with specified id`);
       throw e;
     });
+  }
+
+  /** Page.navigate to about:blank, started by the page in the tab: the blank page then belongs to
+   *  the page before it, as on the web. Keep it this way, never through Page.navigate or chrome.tabs. */
+  async goBlank(tabId: number, url: string, frame?: unknown, sessionId?: string): Promise<{ frameId: string; loaderId?: string }> {
+    type Tree = { frame: { id: string; loaderId: string; url: string }; childFrames?: Tree[] };
+    const find = (t: Tree, id: unknown): Tree['frame'] | undefined => (id === undefined || t.frame.id === id ? t.frame : t.childFrames?.map((c) => find(c, id)).find(Boolean));
+    const now = async () => find((await this.send<{ frameTree: Tree }>(tabId, 'Page.getFrameTree', {}, sessionId)).frameTree, frame);
+    let over = false;
+    const go = async () => {
+      const from = await now();
+      if (!from) throw new OvertakeError(ErrorCode.CDP_ERROR, 'Page.navigate: No frame with given id found');
+      const { executionContextId } = await this.send<{ executionContextId: number }>(tabId, 'Page.createIsolatedWorld', { frameId: from.id, worldName: crypto.randomUUID() }, sessionId);
+      if (over) return null;
+      // As Page.navigate does: a new document also when the page is blank already, except when
+      // only the fragment changes.
+      const expression = `((to) => {
+        if (/^(file|chrome-extension):/.test(self.origin) || /^(file|chrome-extension):/.test(location.protocol)) return 'refused';
+        const bare = (u) => u.split('#')[0];
+        const same = to.includes('#') && location.href !== to && bare(location.href) === bare(to);
+        if (location.href === to) location.reload(); else location.href = to;
+        return same;
+      })(${JSON.stringify(new URL(url).href)})`;
+      const r = await this.send<{ result: { value?: unknown } }>(tabId, 'Runtime.evaluate', { contextId: executionContextId, expression, returnByValue: true }, sessionId);
+      if (r.result.value === 'refused') throw new OvertakeError(ErrorCode.PROTECTED_PAGE, 'Page.navigate: about:blank opens only from a web page here. Navigate the tab to a web page first.');
+      if (r.result.value === true) return { frameId: from.id };
+      while (!over) {
+        const f = await now();
+        if (f && f.loaderId !== from.loaderId) return { frameId: f.id, loaderId: f.loaderId };
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return null;
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = await Promise.race([go(), new Promise<null>((r) => { timer = setTimeout(() => r(null), BLANK_MS); })]).finally(() => { over = true; clearTimeout(timer); });
+    if (!done) throw new OvertakeError(ErrorCode.CDP_ERROR, `Page.navigate: the page did not go to about:blank within ${BLANK_MS} ms. Navigate the tab to a web page instead, or open a new tab.`);
+    return done;
   }
 
   /** For the extension's own clean-up that reads nothing from the page (lifting interception or

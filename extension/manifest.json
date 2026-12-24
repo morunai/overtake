@@ -9,6 +9,8 @@
   "permissions": ["debugger", "tabs", "tabGroups", "storage", "nativeMessaging", "scripting", "webNavigation", "alarms", "downloads", "sidePanel"],
   "optional_permissions": ["notifications"],
   "host_permissions": ["<all_urls>"],
+  "cross_origin_opener_policy": { "value": "same-origin" },
+  "content_security_policy": { "extension_pages": "script-src 'self'; object-src 'self'; frame-ancestors 'none'" },
   "background": { "service_worker": "background.js", "type": "module" },
   "content_scripts": [
     {
