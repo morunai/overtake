@@ -30,6 +30,14 @@ export type LocalListener = (tabId: number, signal: LocalSignal, already: boolea
  *  without the extension deciding first (see LocalListener). Agent interception is added on top. */
 const LOCAL_PATTERNS = ['file:*', `chrome-extension://${globalThis.chrome?.runtime?.id ?? 'none'}/*`].map((urlPattern) => ({ urlPattern, requestStage: 'Request' }));
 
+type FrameTree = { frame: { url: string; securityOrigin?: string }; childFrames?: FrameTree[] };
+/** The off-limits origin of a document in the tree, if one has it. */
+function offLimitsOrigin(t: FrameTree): string | undefined {
+  if (isOffLimits(t.frame.securityOrigin)) return t.frame.securityOrigin;
+  for (const c of t.childFrames ?? []) { const o = offLimitsOrigin(c); if (o) return o; }
+  return undefined;
+}
+
 /** The URL a CDP event says a frame is going to or now shows, and which. */
 function eventUrl(method: string, params: unknown): { url: string; phase: LocalSignal['phase'] } | null {
   const p = (params ?? {}) as Record<string, any>;
@@ -94,6 +102,14 @@ export class DebuggerManager {
   /** Sessions (same key) where Runtime is on, so that their contexts are known. */
   #runtimeOn = new Set<string>();
   #worlds = new ExtensionWorlds(chrome.runtime.getManifest().name);
+  /** Tabs whose history was looked at (see #startHistory). Kept for as long as the extension runs
+   *  (storage.session), as this worker can restart. */
+  #historySeen: Promise<Set<number>> = chrome.storage.session.get('historySeen').then((v) => new Set(Array.isArray(v.historySeen) ? v.historySeen as number[] : []), () => new Set());
+  /** Tabs of Spaces that were there before this worker. */
+  #carriedOver = new Set<number>();
+  #starting = new Map<number, Promise<void>>();
+  /** Blank frames that were there when their session ("tabId:sessionId") began: being looked at. */
+  #frameChecks = new Map<string, Promise<void>>();
 
   constructor(onEvent: CdpEventListener, onDetach: DetachListener, onAttach: AttachListener, setupChild: ChildSetup = async () => {}, onLocal: LocalListener = () => {}) {
     this.#onEvent = onEvent;
@@ -134,6 +150,7 @@ export class DebuggerManager {
         if (!m) this.#childSessions.set(tabId, (m = new Map()));
         const child = { targetId: p.targetInfo.targetId, type: p.targetInfo.type, url: p.targetInfo.url };
         m.set(p.sessionId, child);
+        if (child.type === 'iframe' && isBlankUrl(child.url)) this.#checkFrame(tabId, p.sessionId);
         void this.#startChild(tabId, p.sessionId, child, p.waitingForDebugger === true);
       } else if (method === 'Page.frameNavigated' && sessionId) {
         // A child attaches before it commits, so its URL is known only once it does.
@@ -145,6 +162,7 @@ export class DebuggerManager {
         this.#childSessions.get(tabId)?.delete(p.sessionId);
         this.#agentFetch.delete(`${tabId}:${p.sessionId}`);
         this.#runtimeOn.delete(`${tabId}:${p.sessionId}`);
+        this.#frameChecks.delete(`${tabId}:${p.sessionId}`);
         this.#clearContexts(tabId, p.sessionId);
       }
       // Nothing from a local document, or from the old one while a local one loads.
@@ -217,8 +235,64 @@ export class DebuggerManager {
     return url === undefined ? undefined : { url, epoch: this.#localEpoch.get(tabId) ?? 0 };
   }
 
+  /** The tab was in a Space before this worker started. */
+  carriedOver(tabId: number) {
+    this.#carriedOver.add(tabId);
+  }
+
+  /** The commands of the session wait for this, and are refused when the frame does not answer. */
+  #checkFrame(tabId: number, sessionId: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, no) => { timer = setTimeout(() => no(new OvertakeError(ErrorCode.CDP_ERROR, 'A frame of the page did not answer.')), ATTACH_SETUP_MS); });
+    const check = Promise.race([this.#command<{ frameTree: FrameTree }>(tabId, 'Page.getFrameTree', {}, sessionId), late]).then(({ frameTree }) => {
+      const origin = offLimitsOrigin(frameTree);
+      if (origin) this.markLocal(tabId, { url: origin, phase: 'found' });
+    }).finally(() => clearTimeout(timer));
+    check.catch(() => {});
+    this.#frameChecks.set(`${tabId}:${sessionId}`, check);
+  }
+
+  /** Before the first command in a tab: a tab from before this worker, or with blank pages behind
+   *  it, starts its history at the page it shows, and that page must not be off limits. Refused when
+   *  Chrome does not do it. */
+  async #startHistory(tabId: number): Promise<void> {
+    const seen = await this.#historySeen;
+    if (seen.has(tabId)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error('the page does not answer; it may be busy or have a dialog open')), ATTACH_SETUP_MS); });
+    late.catch(() => {});
+    try {
+      type History = { currentIndex: number; entries: { url: string }[] };
+      const history = () => Promise.race([this.#command<History>(tabId, 'Page.getNavigationHistory', {}), late]);
+      for (let h = await history(), i = 0; h.entries.length > 1 && (this.#carriedOver.has(tabId) || h.entries.some((e) => isBlankUrl(e.url))); h = await history(), i++) {
+        // Chrome refuses it while the tab goes somewhere.
+        if (i) await Promise.race([new Promise((r) => setTimeout(r, 100)), late]);
+        await Promise.race([this.#command(tabId, 'Page.resetNavigationHistory', {}).catch(() => {}), late]);
+      }
+      // The page answers this one, so it is asked only where it matters.
+      if (this.#carriedOver.has(tabId) || (await history()).entries.some((e) => isBlankUrl(e.url))) {
+        const { frameTree } = await Promise.race([this.#command<{ frameTree: FrameTree }>(tabId, 'Page.getFrameTree', {}), late]);
+        const origin = offLimitsOrigin(frameTree);
+        if (origin) {
+          this.markLocal(tabId, { url: origin, phase: 'found' });
+          throw localError(tabId, origin);
+        }
+      }
+    } catch (e) {
+      if (e instanceof OvertakeError) throw e;
+      throw new OvertakeError(ErrorCode.DEBUGGER_ATTACH_FAILED, `Could not prepare tab ${tabId}: ${e instanceof Error ? e.message : String(e)}. Try again, or open a new tab.`);
+    } finally {
+      clearTimeout(timer);
+    }
+    seen.add(tabId);
+    this.#carriedOver.delete(tabId);
+    await chrome.storage.session.set({ historySeen: [...seen] }).catch(() => {});
+  }
+
   /** The tab is gone. */
   forgetLocal(tabId: number) {
+    this.#carriedOver.delete(tabId);
+    void this.#historySeen.then((seen) => { if (seen.delete(tabId)) return chrome.storage.session.set({ historySeen: [...seen] }); }).catch(() => {});
     this.#local.delete(tabId);
     this.#localEpoch.delete(tabId);
   }
@@ -234,7 +308,7 @@ export class DebuggerManager {
   }
 
   #forgetSessions(tabId: number) {
-    for (const set of [this.#agentFetch, this.#runtimeOn]) for (const key of set) if (key.startsWith(`${tabId}:`)) set.delete(key);
+    for (const set of [this.#agentFetch, this.#runtimeOn, this.#frameChecks]) for (const key of set.keys()) if (key.startsWith(`${tabId}:`)) set.delete(key);
     this.#worlds.forget(tabId);
   }
 
@@ -257,7 +331,8 @@ export class DebuggerManager {
   }
 
   async ensureAttached(tabId: number): Promise<void> {
-    if (this.#attached.has(tabId)) return;
+    // Attached, but not ready for commands before #startHistory is over.
+    if (this.#attached.has(tabId)) return this.#starting.get(tabId);
     const inflight = this.#attaching.get(tabId);
     if (inflight) return inflight;
     const p = this.#attach(tabId).finally(() => this.#attaching.delete(tabId));
@@ -314,7 +389,16 @@ export class DebuggerManager {
     this.#forgetSessions(tabId);
     // Before anything else: from here on no local file loads in the tab unseen. A navigation
     // that started before this is seen by the webNavigation events (see main).
-    await this.#command(tabId, 'Fetch.enable', { patterns: LOCAL_PATTERNS }).catch(() => {});
+    const started = this.#command(tabId, 'Fetch.enable', { patterns: LOCAL_PATTERNS }).catch(() => {}).then(() => this.#startHistory(tabId));
+    this.#starting.set(tabId, started);
+    try {
+      await started;
+    } catch (e) {
+      await this.detach(tabId, undefined, true);
+      throw e;
+    } finally {
+      this.#starting.delete(tabId);
+    }
     // Announce before auto-attach so child-session events arrive after the reset.
     this.#onAttach(tabId);
     // New children wait to start until #startChild has set them up.
@@ -386,6 +470,8 @@ export class DebuggerManager {
    *  marked local, and its result dropped when the tab was marked while it ran. */
   async send<T = unknown>(tabId: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
     if (!this.#attached.has(tabId)) throw new OvertakeError(ErrorCode.DEBUGGER_DETACHED, `Debugger is not attached to tab ${tabId}.`);
+    const first = [this.#starting.get(tabId), sessionId && this.#frameChecks.get(`${tabId}:${sessionId}`)].filter(Boolean);
+    if (first.length) await Promise.all(first);
     const local = this.#local.get(tabId);
     if (local !== undefined) throw localError(tabId, local);
     const epoch = this.#localEpoch.get(tabId);
