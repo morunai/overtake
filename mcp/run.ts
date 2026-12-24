@@ -67,6 +67,8 @@ export interface RunOptions {
   args?: unknown;
   timeoutMs: number;
   maxSteps: number;
+  /** Aborted when the client cancels the call: the run then ends as on a hard stop. */
+  signal?: AbortSignal;
   /** step(title, {how, expect}) in the script: marks a step of the tab's repro report. */
   onStep?: (title: string, o: { how?: string; expect?: string }) => Promise<unknown>;
   /** note(text, {target}): a line in the current step, or a box around an element. Answers how long
@@ -99,6 +101,9 @@ export interface RunOutcome {
 
 // Script processes (and their watchdogs) that are alive; killed when the server exits.
 const liveChildren = new Set<ChildProcess>();
+
+/** Runs of this process that have not ended, with the step each is at (for spaces_list). */
+export const activeRuns = new Set<{ spaceId: number; tabId: number; startedAt: number; step: number }>();
 process.on('exit', () => {
   for (const c of liveChildren) c.kill('SIGKILL');
 });
@@ -161,6 +166,9 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       if (lost) onStop(lost.code, lost.message);
     }
   });
+  const onAbort = () => onStop('CANCELLED', 'The call was cancelled.');
+  o.signal?.addEventListener('abort', onAbort, { once: true });
+  if (o.signal?.aborted) onAbort();
   try {
     await engine.listSpaces();
   } catch (e) {
@@ -289,6 +297,8 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     if (worker.stdin!.writable) worker.stdin!.write(`${JSON.stringify(m)}\n`);
   };
   status('Running a script', true);
+  const run = { spaceId, tabId, startedAt: t0, step: 0 };
+  activeRuns.add(run);
 
   const outcome = await new Promise<RunOutcome>((resolve) => {
     let ended = false;
@@ -304,6 +314,8 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       void requestScope.exit(() => client.request('run.cancel', { runId: scope.runId })).catch(() => {});
       clearTimeout(timer);
       unsubscribe();
+      o.signal?.removeEventListener('abort', onAbort);
+      activeRuns.delete(run);
       worker.kill('SIGKILL');
       guard?.kill('SIGKILL');
       resolve({ ...r, steps, ms: Date.now() - t0, logs, trail: trail.slice(-MAX_TRAIL), lastActionAt });
@@ -317,9 +329,10 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
 
     // Control changes stop the run at once, even while the script sleeps or computes.
     onStop = (code, message) => hardStop(code, message);
+    if (pendingStop) hardStop(pendingStop.code, pendingStop.message);
 
     const runOne = async (m: Call) => {
-      const n = ++steps;
+      const n = run.step = ++steps;
       if (n > o.maxSteps) return fail({ code: 'STEP_LIMIT', message: `The script went over maxSteps (${o.maxSteps}).`, step: n, op: m.op, line: m.line });
       // JSON carries an undefined argument as null; the child lists which ones were undefined.
       const args = Array.isArray(m.args) ? [...m.args] : [];
@@ -433,7 +446,8 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     send({ type: 'start', code: o.code, filename: o.filename, args: o.args ?? null });
   });
 
-  if (!outcome.hardStop) status(outcome.ok ? `Script done (${outcome.steps} steps)` : `Script failed at step ${outcome.error?.step ?? '?'}`, true);
+  if (outcome.hardStop?.code === 'CANCELLED') status(`Script cancelled at step ${outcome.error?.step ?? '?'}`, true);
+  else if (!outcome.hardStop) status(outcome.ok ? `Script done (${outcome.steps} steps)` : `Script failed at step ${outcome.error?.step ?? '?'}`, true);
   return outcome;
 }
 
