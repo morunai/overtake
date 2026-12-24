@@ -24,10 +24,9 @@ export const PAGE_HTML = `<!doctype html>
 <section id="tab">
   <header><div id="where"><b id="host">...</b><span id="why"></span></div><button id="more" aria-label="More">&middot;&middot;&middot;</button><button id="giveback" class="main">Give back</button></header>
   <div id="menu" hidden><button id="clean">Open in a clean tab</button><button id="leave">Back to the list</button></div>
-  <div id="screen"><img id="frame" alt="The tab on your computer" draggable="false"><p id="busy">Opening the tab...</p></div>
+  <div id="screen"><input id="text" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" tabindex="-1" aria-label="Text for the page"><img id="frame" alt="The tab on your computer" draggable="false"><p id="busy">Opening the tab...</p></div>
   <footer>
-    <form id="send"><input id="text" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="Tap a field above, then type here" aria-label="Text for the page"><button type="submit">Send</button></form>
-    <div class="keys"><button data-key="Tab">Next field</button><button data-key="Backspace">Delete</button><button data-key="Enter">Enter</button></div>
+    <div class="keys"><button id="keyboard">Keyboard</button><button data-key="Tab">Next field</button><button data-key="Backspace">Delete</button><button data-key="Enter">Enter</button></div>
   </footer>
 </section>
 <div id="ask" role="alertdialog" aria-modal="true" aria-labelledby="askTitle" hidden><div><b id="askTitle"></b><p id="askText"></p><div id="askButtons"></div></div></div>
@@ -64,13 +63,15 @@ header { display: flex; align-items: center; gap: 8px; padding: 8px 10px; backgr
 #menu { display: flex; gap: 8px; padding: 0 10px 8px; background: #1a1a1c; }
 #menu button { flex: 1; font-size: 15px; }
 [hidden] { display: none !important; }
-#screen { flex: 1; min-height: 0; position: relative; overflow: hidden; background: #000; }
-#frame { display: block; width: 100%; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+#screen { flex: 1; min-height: 0; position: relative; overflow: hidden; background: #000; touch-action: none; }
+/* Takes the phone's keyboard. What it gets shows up in the picture, in the page's own field. */
+#text { position: absolute; top: 0; left: 0; width: 100%; height: 44px; opacity: 0; pointer-events: none; }
+#frame { display: block; width: 100%; transform-origin: 0 0; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 #frame:not([src]) { visibility: hidden; }
 #busy { position: absolute; inset: 40% 0 auto; text-align: center; margin: 0; }
 footer { padding: 8px 10px max(8px, env(safe-area-inset-bottom)); background: #1a1a1c; }
-.keys { display: flex; gap: 8px; margin-top: 8px; }
-.keys button { flex: 1; font-size: 15px; padding: 6px; }
+.keys { display: flex; gap: 8px; }
+.keys button { flex: 1; font-size: 14px; padding: 6px 2px; }
 #ask { position: fixed; inset: 0; background: rgb(0 0 0 / .6); display: grid; place-items: center; padding: 24px; }
 #ask > div { background: #232326; border-radius: 18px; padding: 20px; max-width: 360px; }
 #askText { margin: 8px 0 16px; overflow-wrap: anywhere; }
@@ -89,14 +90,26 @@ export const PAGE_JS = `(() => {
   const send = (msg) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
   const input = (i) => send({ type: 'input', input: i });
 
-  // The visible part of the page, without the keyboard.
+  // The picture: how far it is moved up, for the field above the keyboard.
+  let up = 0, room = 0;
+  // Between the fingers' zoom and Chrome's, the picture stands still: one would show on top of the
+  // other. held: the latest picture meanwhile.
+  let zooming = false, held = null, giveUp = null;
   let tapped = 0; // where in the picture the person tapped last, from its top
+  const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+  function place(y) {
+    up = clamp(y, Math.min(0, $('screen').clientHeight - img.clientHeight), 0);
+    img.style.transform = 'translateY(' + up + 'px)';
+  }
+  // The visible part of the page, without the keyboard.
   const fit = () => {
     if (window.visualViewport) document.body.style.setProperty('--h', visualViewport.height + 'px');
     window.scrollTo(0, 0);
-    // With the keyboard up only the top of the picture is left: keep the tapped field in view.
-    const room = $('screen').clientHeight;
-    img.style.marginTop = -Math.max(0, Math.min(tapped - room * 0.6, img.clientHeight - room)) + 'px';
+    const now = $('screen').clientHeight;
+    // The keyboard came: keep the tapped field in view.
+    const y = now < room - 50 && tapped + up > now * 0.7 ? now * 0.5 - tapped : up;
+    room = now;
+    if (!zooming) place(y);
   };
   if (window.visualViewport) {
     visualViewport.addEventListener('resize', fit);
@@ -135,6 +148,10 @@ export const PAGE_JS = `(() => {
     meta = null;
     setField(null);
     tapped = 0;
+    spots = [];
+    zoomDone();
+    place(0);
+    $('text').blur();
     $('note').textContent = note || (spaces.length ? '' : 'Nothing right now. This page updates by itself.');
     $('spaces').replaceChildren(...spaces.map((s) => {
       const b = document.createElement('button');
@@ -162,17 +179,42 @@ export const PAGE_JS = `(() => {
     send({ type: 'open', spaceId: id, viewport: viewport() });
   }
 
-  function setField(kind) {
-    const t = $('text');
-    const next = { password: ['password', 'off', 'text', 'Password'], code: ['text', 'one-time-code', 'numeric', 'Code'], email: ['text', 'off', 'email', 'Email or user name'] }[kind]
-      || ['text', 'off', 'text', kind === 'text' ? 'Text for the field' : 'Tap a field above, then type here'];
-    // Never shown in the open: what was typed as a password.
-    if (t.type === 'password' && next[0] !== 'password') t.value = '';
-    t.type = next[0];
-    t.autocomplete = next[1];
-    t.inputMode = next[2];
-    t.placeholder = next[3];
+  // The keyboard. The hidden input takes what it writes, and each change goes to the page at once:
+  // the person sees it in the page's own field. sent: what of it the page has.
+  const text = $('text');
+  let field = null, spots = [], sent = [], flushing = null, closing = null;
+  const typing = () => document.activeElement === text;
+  function flush() {
+    clearTimeout(flushing);
+    flushing = null;
+    const now = [...text.value.normalize('NFC')];
+    let same = 0;
+    while (same < now.length && same < sent.length && now[same] === sent[same]) same++;
+    const back = sent.length - same, more = now.slice(same).join('');
+    sent = now;
+    if (back || more) input({ type: 'text', text: more, back });
   }
+  function startOver() {
+    flush();
+    text.value = '';
+    sent = [];
+  }
+  function setField(kind) {
+    const next = { password: ['password', 'off', 'text'], code: ['text', 'one-time-code', 'numeric'], email: ['text', 'off', 'email'] }[kind] || ['text', 'off', 'text'];
+    clearTimeout(closing);
+    // Nothing has the caret: the keyboard goes, unless the page is just moving on.
+    if (kind === null && typing()) closing = setTimeout(() => text.blur(), 700);
+    if (kind !== field && kind !== null) {
+      startOver();
+      text.type = next[0];
+      text.autocomplete = next[1];
+      text.inputMode = next[2];
+    }
+    field = kind;
+    waits();
+  }
+  // A field waits for text and the keyboard is down: only a tap may open it.
+  const waits = () => { $('keyboard').className = field && !typing() ? 'main' : ''; };
 
   let dialog = null;
   function onPage(p) {
@@ -181,6 +223,9 @@ export const PAGE_JS = `(() => {
       $('host').className = p.secure ? '' : 'open';
     }
     if (p.field !== undefined) setField(p.field);
+    if (p.spots) spots = p.spots;
+    // The picture of it is on its way.
+    if (p.zoomed) { clearTimeout(giveUp); giveUp = setTimeout(zoomDone, 200); }
     if (p.notice) { $('why').textContent = p.notice; $('giveback').disabled = false; }
     if (p.left) {
       $('giveback').disabled = false;
@@ -196,6 +241,23 @@ export const PAGE_JS = `(() => {
     }
   }
 
+  function show() {
+    if (!held) return;
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(held);
+    held = null;
+    img.onload = () => { if (!zooming) place(up); };
+    img.src = url;
+    $('busy').hidden = true;
+  }
+  function zoomDone() {
+    clearTimeout(giveUp);
+    if (!zooming) return;
+    zooming = false;
+    place(up);
+    show();
+  }
+
   function connect() {
     clearTimeout(timer);
     if (ws || stopped) return;
@@ -205,10 +267,8 @@ export const PAGE_JS = `(() => {
     ws.onmessage = (e) => {
       if (mine !== ws) return;
       if (typeof e.data !== 'string') {
-        if (url) URL.revokeObjectURL(url);
-        url = URL.createObjectURL(e.data);
-        img.src = url;
-        $('busy').hidden = true;
+        held = e.data;
+        if (!zooming) show();
         return;
       }
       const m = JSON.parse(e.data);
@@ -271,62 +331,134 @@ export const PAGE_JS = `(() => {
     const x = (clientX - r.left) * (meta.width / r.width), y = (clientY - r.top) * (meta.height / r.height);
     return x < 0 || y < 0 || x > meta.width || y > meta.height ? null : { x, y };
   }
-  let down = null, moved = false, last = null, pending = null;
+  const fingers = new Map();
+  let down = null, moved = false, last = null, pending = null, pinch = null, speed = null, glide = 0;
+  // One finger moves the picture as far as it goes, and then the page.
+  function drag(dx, dy) {
+    const y = up;
+    place(y + dy);
+    const p = toPage(clamp(down.x, 1, innerWidth - 1), down.y);
+    if (!p) return;
+    const scale = meta.width / img.getBoundingClientRect().width;
+    if (!pending) { pending = { type: 'scroll', x: p.x, y: p.y, dx: 0, dy: 0 }; setTimeout(() => { if (pending.dx || pending.dy) input(pending); pending = null; }, 50); }
+    pending.dx -= dx * scale;
+    pending.dy -= (dy - (up - y)) * scale;
+  }
+  const spread = () => {
+    const [a, b] = [...fingers.values()], r = $('screen').getBoundingClientRect();
+    return { far: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), x: (a.x + b.x) / 2 - r.left, y: (a.y + b.y) / 2 - r.top };
+  };
   img.addEventListener('pointerdown', (e) => {
-    if (!e.isPrimary) return;
-    e.preventDefault();
-    img.setPointerCapture(e.pointerId);
+    cancelAnimationFrame(glide);
+    if (e.isPrimary) fingers.clear();
+    if (fingers.size === 2 || zooming) return;
+    try { img.setPointerCapture(e.pointerId); } catch {}
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (fingers.size === 2) {
+      moved = true;
+      pinch = { ...spread(), up, by: 1, dx: 0, dy: 0, page: null };
+      pinch.page = toPage(pinch.x, pinch.y + $('screen').getBoundingClientRect().top);
+      zooming = true;
+      return;
+    }
     down = last = { x: e.clientX, y: e.clientY };
+    speed = { x: 0, y: 0, t: e.timeStamp };
     moved = false;
+    pinch = null;
   });
   img.addEventListener('pointermove', (e) => {
-    if (!down || !e.isPrimary) return;
+    if (!down || !fingers.has(e.pointerId)) return;
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch) {
+      if (fingers.size < 2) return;
+      const now = spread();
+      pinch.by = clamp(now.far / pinch.far, 0.1, 10);
+      pinch.dx = now.x - pinch.x;
+      pinch.dy = now.y - pinch.y;
+      img.style.transform = 'translate(' + (now.x - pinch.x * pinch.by) + 'px,' + (now.y - (pinch.y - pinch.up) * pinch.by) + 'px) scale(' + pinch.by + ')';
+      return;
+    }
     if (!moved && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 10) moved = true;
     if (!moved) return;
-    const at = toPage(down.x, down.y);
-    const r = img.getBoundingClientRect();
-    const scale = meta && r.width ? meta.width / r.width : 1;
-    if (at) {
-      if (!pending) { pending = { type: 'scroll', x: at.x, y: at.y, dx: 0, dy: 0 }; setTimeout(() => { input(pending); pending = null; }, 50); }
-      pending.dx += (last.x - e.clientX) * scale;
-      pending.dy += (last.y - e.clientY) * scale;
-    }
+    const dx = e.clientX - last.x, dy = e.clientY - last.y, dt = Math.max(1, e.timeStamp - speed.t);
+    speed = { x: speed.x * 0.6 + dx / dt * 0.4, y: speed.y * 0.6 + dy / dt * 0.4, t: e.timeStamp };
+    drag(dx, dy);
     last = { x: e.clientX, y: e.clientY };
   });
-  img.addEventListener('pointerup', (e) => {
-    if (down && !moved) {
-      const at = toPage(e.clientX, e.clientY);
-      if (at) {
-        input({ type: 'tap', x: at.x, y: at.y });
-        tapped = e.clientY - img.getBoundingClientRect().top;
-        const d = document.createElement('i');
-        d.className = 'dot';
-        d.style.left = e.clientX + 'px';
-        d.style.top = e.clientY + 'px';
-        document.body.append(d);
-        setTimeout(() => d.remove(), 500);
-      }
+  const tapAt = (x, y) => {
+    const p = toPage(x, y);
+    if (!p) return;
+    startOver();
+    input({ type: 'tap', x: p.x, y: p.y });
+    tapped = y - img.getBoundingClientRect().top;
+    const d = document.createElement('i');
+    d.className = 'dot';
+    d.style.left = x + 'px';
+    d.style.top = y + 'px';
+    document.body.append(d);
+    setTimeout(() => d.remove(), 500);
+  };
+  const lift = (e) => {
+    if (!fingers.delete(e.pointerId) || !down) return;
+    // After a pinch the finger that stays does nothing.
+    if (pinch) {
+      if (fingers.size === 1) {
+        if (pinch.page && Math.abs(pinch.by - 1) > 0.03) input({ type: 'zoom', x: pinch.page.x, y: pinch.page.y, by: pinch.by, dx: -pinch.dx, dy: -pinch.dy });
+        giveUp = setTimeout(zoomDone, pinch.page && Math.abs(pinch.by - 1) > 0.03 ? 3000 : 0);
+      } else down = pinch = null;
+      return;
     }
-    down = null;
+    if (e.type === 'pointerup' && moved && e.timeStamp - speed.t < 60) {
+      let { x, y } = speed, before = performance.now();
+      const step = (now) => {
+        const dt = Math.min(50, now - before), slower = Math.pow(0.996, dt);
+        before = now;
+        x *= slower; y *= slower;
+        if (Math.hypot(x, y) < 0.05 || spaceId === null) return;
+        drag(x * dt, y * dt);
+        glide = requestAnimationFrame(step);
+      };
+      glide = requestAnimationFrame(step);
+    }
+  };
+  img.addEventListener('pointerup', lift);
+  img.addEventListener('pointercancel', lift);
+  // iOS opens the keyboard only from within a click, before the computer can say what was tapped.
+  img.addEventListener('mousedown', (e) => e.preventDefault());
+  img.addEventListener('click', (e) => {
+    if (moved) return;
+    const p = toPage(e.clientX, e.clientY);
+    tapAt(e.clientX, e.clientY);
+    // The last one is on top, more often than not.
+    const spot = p && spots.filter((s) => p.x >= s.x && p.y >= s.y && p.x <= s.x + s.w && p.y <= s.y + s.h).pop();
+    if (!spot) return;
+    setField(spot.kind === 'frame' ? 'text' : spot.kind);
+    text.focus({ preventScroll: true });
   });
-  img.addEventListener('pointercancel', () => { down = null; });
+  document.addEventListener('gesturestart', (e) => e.preventDefault());
 
-  $('send').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const t = $('text').value;
-    if (t) input({ type: 'text', text: t });
-    $('text').value = '';
+  text.addEventListener('focus', waits);
+  text.addEventListener('blur', () => { startOver(); waits(); });
+  text.addEventListener('input', () => { if (!flushing) flushing = setTimeout(flush, 40); });
+  text.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); press(e.key); }
+    else if (e.key === 'Backspace' && !text.value) press('Backspace');
   });
-  // The keyboard stays open while the buttons under the text are used.
-  for (const b of document.querySelectorAll('[data-key], #send button')) b.addEventListener('pointerdown', (e) => e.preventDefault());
-  for (const b of document.querySelectorAll('[data-key]')) b.addEventListener('click', () => {
-    const t = $('text');
-    // Text not sent yet goes first: Enter after a password should send both.
-    if (t.value && b.dataset.key !== 'Backspace') { input({ type: 'text', text: t.value }); t.value = ''; }
-    else if (t.value) { t.value = t.value.slice(0, -1); return; }
-    input({ type: 'key', key: b.dataset.key });
-  });
+  function press(key) {
+    if (key === 'Backspace' && text.value) { flush(); text.value = [...text.value].slice(0, -1).join(''); flush(); return; }
+    startOver(); // what was typed goes first
+    input({ type: 'key', key });
+  }
+  // The keyboard stays open while the buttons under the picture are used.
+  for (const b of document.querySelectorAll('.keys button')) {
+    b.addEventListener('pointerdown', (e) => e.preventDefault());
+    b.addEventListener('mousedown', (e) => e.preventDefault());
+  }
+  for (const b of document.querySelectorAll('[data-key]')) b.addEventListener('click', () => press(b.dataset.key));
+  $('keyboard').addEventListener('click', () => { typing() ? text.blur() : text.focus({ preventScroll: true }); });
   function giveBack(fields) {
+    startOver();
     $('giveback').disabled = true;
     send({ type: 'giveback', fields });
   }
@@ -340,6 +472,7 @@ export const PAGE_JS = `(() => {
     // Turned. The size without the keyboard, which goes first.
     setTimeout(() => {
       const before = size;
+      place(0);
       if (viewport() !== before) send({ type: 'viewport', viewport: size });
     }, 400);
   }, 300));

@@ -330,7 +330,10 @@ export type RemoteKey = 'Enter' | 'Backspace' | 'Tab' | 'Escape' | 'ArrowUp' | '
 export type RemoteInput =
   | { type: 'tap'; x: number; y: number }
   | { type: 'scroll'; x: number; y: number; dx: number; dy: number }
-  | { type: 'text'; text: string }
+  /** Zoom the page around a point, by a factor, and then move it by dx, dy. */
+  | { type: 'zoom'; x: number; y: number; by: number; dx: number; dy: number }
+  /** back: how many characters before the caret to take away first (the phone's keyboard corrects). */
+  | { type: 'text'; text: string; back?: number }
   | { type: 'key'; key: RemoteKey }
   | { type: 'dialog'; accept: boolean }
   | { type: 'clean' };
@@ -341,6 +344,7 @@ export type RemoteOp =
   | { op: 'input'; input: RemoteInput }
   | { op: 'giveback'; fields: 'ask' | 'clear' | 'keep' }
   | { op: 'end'; reason: string };
+export interface RemoteSpot { x: number; y: number; w: number; h: number; kind: 'password' | 'code' | 'email' | 'text' | 'frame' }
 /** What the phone shows around the picture. Only what changed is sent. */
 export interface RemotePage {
   /** The address, from Chrome and not from the page. */
@@ -348,6 +352,11 @@ export interface RemotePage {
   secure?: boolean;
   /** The kind of field that has the caret. */
   field?: 'password' | 'code' | 'email' | 'text' | null;
+  /** Where a tap wants the phone's keyboard, in points of the picture: the text fields in view, and
+   *  frames, whose fields the top page cannot see. */
+  spots?: RemoteSpot[];
+  /** The zoom the phone asked for is done: pictures from here on show it. */
+  zoomed?: true;
   dialog?: { type: string; message: string } | null;
   /** Give back found a field that still holds a secret, or could not look. */
   left?: boolean | 'unknown';

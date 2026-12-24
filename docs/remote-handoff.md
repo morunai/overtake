@@ -26,7 +26,8 @@ Overtake does not use the port, another program there could, and would get the p
 ## Use
 
 When an agent hands a Space to you, it appears on the phone. Open it, check the address at the top,
-tap a field, type in the box below the page and press Send. **Give back** returns the Space. If a
+tap a field and type: the text goes straight into the page. Drag to scroll, and zoom with two
+fingers. If the phone's keyboard does not come up, press **Keyboard**. **Give back** returns the Space. If a
 password field, or a field you typed into, still holds text, the phone offers to clear it first.
 
 You can switch to another app, for a code in a message say, and come back: the session waits five
@@ -60,6 +61,8 @@ Overtake cannot protect everything:
 
 ## Limits
 
+The computer has to be on and unlocked. With a locked screen it is not tested.
+
 These need the computer: a page dialog that was open before, certificate warnings, passkeys, permission prompts, HTTP sign-in dialogs, Chrome's own password
 fill, drop-down lists and date pickers drawn by the system, file choosers, and CAPTCHAs that need
 a drag. A sign-in that opens in a separate window is not shown; one in a new tab is.
@@ -74,6 +77,6 @@ key in a cookie that page script cannot read. The extension stores only its SHA-
 own storage. The switch lives there too: no file on disk turns the feature on.
 
 The extension (`extension/src/background/remote.ts`) shows the tab with a screencast at the size of
-the phone, and accepts taps, scrolls, text, eight keys, answers to page dialogs, and a clean tab. It
+the phone, and accepts taps, scrolls, zoom, text, eight keys, answers to page dialogs, and a clean tab. It
 accepts them only while the Space waits in that same handoff. The log has the start and end of
 sessions, never what was shown or typed.

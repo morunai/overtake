@@ -168,7 +168,9 @@ test('only taps, scrolls, text and a few keys are accepted from the page', () =>
   assert.deepEqual(parseRemoteInput({ type: 'tap', x: 1, y: 2, button: 'right' }), { type: 'tap', x: 1, y: 2 });
   assert.deepEqual(parseRemoteInput({ type: 'scroll', x: 1, y: 2, dx: 0, dy: 99_999 }), { type: 'scroll', x: 1, y: 2, dx: 0, dy: 5000 });
   assert.deepEqual(parseRemoteInput({ type: 'dialog', accept: false }), { type: 'dialog', accept: false });
-  for (const bad of [null, 1, {}, { type: 'tap', x: -1, y: 0 }, { type: 'tap', x: '1', y: 0 }, { type: 'tap', x: NaN, y: 0 }, { type: 'text', text: '' }, { type: 'text', text: 'x'.repeat(2001) },
+  assert.deepEqual(parseRemoteInput({ type: 'text', text: '', back: 3 }), { type: 'text', text: '', back: 3 });
+  assert.deepEqual(parseRemoteInput({ type: 'zoom', x: 1, y: 2, by: 2, dx: 0, dy: -3, z: 1 }), { type: 'zoom', x: 1, y: 2, by: 2, dx: 0, dy: -3 });
+  for (const bad of [null, 1, {}, { type: 'text', text: 'a', back: -1 }, { type: 'text', text: 'a', back: 1.5 }, { type: 'text', text: 'a', back: 201 }, { type: 'zoom', x: 1, y: 1, by: 0, dx: 0, dy: 0 }, { type: 'zoom', x: 1, y: 1, by: 2 }, { type: 'tap', x: -1, y: 0 }, { type: 'tap', x: '1', y: 0 }, { type: 'tap', x: NaN, y: 0 }, { type: 'text', text: '' }, { type: 'text', text: 'x'.repeat(2001) },
     { type: 'key', key: 'F12' }, { type: 'key', key: 'constructor' }, { type: 'dialog' }, { type: 'navigate', url: 'x' }]) assert.equal(parseRemoteInput(bad), null, JSON.stringify(bad));
   assert.deepEqual(parseViewport({ width: 9999, height: NaN, dpr: 9 }), { width: 1024, height: 700, dpr: 3 });
 });

@@ -186,6 +186,68 @@ test('a failed sign-in keeps the password in the field: the phone is asked, and 
   await A.call('spaces_close', { spaceId: space.spaceId });
 });
 
+test('a wide dashboard: zoom where the fingers are, move, tap; where the fields are', async () => {
+  await handoff('/dash');
+  await A.call('space_handoff', { spaceId: space.spaceId, reason: 'Look' });
+  const phone = await connect();
+  phone.open(space.spaceId, VIEW);
+  const view = () => h.eval<any>(ext, `chrome.scripting.executeScript({ target: { tabId: ${space.tabId} }, func: () => { const v = visualViewport; return { scale: v.scale, x: v.pageLeft, y: v.pageTop }; } }).then((r) => r[0].result)`);
+  // The whole width fits at first, and the phone knows where the one text field is.
+  const find = (await phone.next((m) => m.type === 'page' && m.spots?.length)).spots;
+  const first = await view();
+  assert.ok(first.scale < 0.3, JSON.stringify(first));
+  assert.equal(find.length, 1);
+  assert.ok(Math.abs(find[0].x - 256 * first.scale) < 3 && find[0].kind === 'text', JSON.stringify(find));
+  // A tap on it hits, small as it is.
+  phone.input({ type: 'tap', x: find[0].x + find[0].w / 2, y: find[0].y + find[0].h / 2 });
+  await until('the small field', () => inPage("document.activeElement.id === 'find'"));
+  const near = (a: number, b: number, off: number, what: string) => assert.ok(Math.abs(a - b) <= off, `${what}: ${a}, not ${b}`);
+  const point = (v: any, x: number, y: number) => ({ x: v.x + x / v.scale, y: v.y + y / v.scale });
+  for (const z of [{ x: 200, y: 300, by: 4, dx: 0, dy: 0 }, { x: 100, y: 150, by: 1.5, dx: 30, dy: -40 }, { x: 200, y: 300, by: 2, dx: 0, dy: 0 }]) {
+    const a = await view();
+    phone.input({ type: 'zoom', ...z });
+    await phone.next((m) => m.type === 'page' && m.zoomed);
+    await sleep(300);
+    const b = await view();
+    near(b.scale, a.scale * z.by, 0.02, 'scale');
+    near(point(b, z.x - z.dx, z.y - z.dy).x, point(a, z.x, z.y).x, 4, 'x');
+    near(point(b, z.x - z.dx, z.y - z.dy).y, point(a, z.x, z.y).y, 4, 'y');
+  }
+  // The page follows the finger one to one.
+  const a = await view();
+  phone.input({ type: 'scroll', x: 200, y: 300, dx: 60, dy: 90 });
+  await sleep(500);
+  const b = await view();
+  near((b.x - a.x) * b.scale, 60, 3, 'moved x');
+  near((b.y - a.y) * b.scale, 90, 3, 'moved y');
+  // And a tap still hits what it shows.
+  const cell = await h.eval<any>(ext, `chrome.scripting.executeScript({ target: { tabId: ${space.tabId} }, func: () => { document.querySelectorAll('td').forEach((e) => { e.append(' c' + e.cellIndex); e.onclick = () => { document.querySelector('#got').textContent = 'hit ' + e.textContent; }; }); const v = visualViewport; const e = document.elementFromPoint(v.offsetLeft + 150 / v.scale, v.offsetTop + 250 / v.scale).closest('td'); return e.textContent; } }).then((r) => r[0].result)`);
+  phone.input({ type: 'tap', x: 150, y: 250 });
+  await until('the tapped row', () => inPage(`document.querySelector('#got').textContent === 'hit ${cell}'`));
+  phone.send({ type: 'giveback', fields: 'keep' });
+  await phone.next((m) => m.type === 'ended');
+  await until('the computer\'s own zoom', async () => (await view()).scale === 1);
+  phone.close();
+  await A.call('spaces_close', { spaceId: space.spaceId }).catch(() => {});
+});
+
+test('the keyboard of the phone corrects what it wrote', async () => {
+  await handoff();
+  await A.call('space_handoff', { spaceId: space.spaceId, reason: 'Sign in' });
+  const phone = await connect();
+  await open(phone);
+  const { spots } = await phone.next((m) => m.type === 'page' && m.spots?.some((s: any) => s.kind === 'password'));
+  const user = spots.find((s: any) => s.kind === 'email');
+  phone.input({ type: 'tap', x: user.x + user.w / 2, y: user.y + user.h / 2 });
+  await field(phone, 'email');
+  phone.input({ type: 'text', text: 'tieng viet' });
+  phone.input({ type: 'text', text: 'iệt', back: 3 });
+  await until('the corrected word', () => inPage("document.querySelector('#user').value === 'tieng việt'"));
+  phone.input({ type: 'text', text: '', back: 4 });
+  await until('taken away', () => inPage("document.querySelector('#user').value === 'tieng '"));
+  phone.close();
+});
+
 test('a dialog of the page is answered on the phone; a lost connection goes on', async () => {
   await handoff('/dialog');
   await A.call('space_handoff', { spaceId: space.spaceId, reason: 'Decide' });

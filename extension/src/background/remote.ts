@@ -54,6 +54,11 @@ interface Session {
   sized: boolean;
   frame: { data: string; width: number; height: number } | null;
   sentAt: number;
+  /** Where the fields were when the phone was last told, and the wait before the next look. */
+  spots: string;
+  /** How far Chrome has the page zoomed. */
+  scale: number;
+  looking: boolean;
   /** A page dialog is open: Chrome holds every other command. */
   dialog: boolean;
   /** Stops the steps that wait for the page when a dialog opens. */
@@ -72,6 +77,8 @@ const KEYS: Record<string, { code: string; vk: number; text?: string }> = {
   ArrowRight: { code: 'ArrowRight', vk: 39 },
   ArrowDown: { code: 'ArrowDown', vk: 40 },
 };
+/** Between two looks for the fields of a page that keeps changing. */
+const LOOK_MS = 250;
 /** Chrome can hold a command for a window it does not paint. No step waits longer than this. */
 const STEP_MS = 4000;
 /** At most about eight pictures a second: they share the native port with the agents' work. */
@@ -151,7 +158,7 @@ export class RemoteRelay {
       this.#deps.toBroker({ t: 'remoteEnded', sid, reason: inHandoff(c) ? 'no-tab' : 'left' });
       return;
     }
-    const s: Session = { sid, spaceId, owner: c.owner, tabId, tabs: new Set([tabId]), viewport, viewing: false, detaches: 0, sized: false, frame: null, sentAt: 0, dialog: false, stops: new Set(), queue: Promise.resolve() };
+    const s: Session = { sid, spaceId, owner: c.owner, tabId, tabs: new Set([tabId]), viewport, viewing: false, detaches: 0, sized: false, frame: null, sentAt: 0, spots: '', scale: 1, looking: false, dialog: false, stops: new Set(), queue: Promise.resolve() };
     this.#sessions.set(sid, s);
     this.#deps.changed(spaceId);
     await this.#run(s, () => this.#enter(s, tabId));
@@ -198,7 +205,7 @@ export class RemoteRelay {
   /** Show the tab at the phone's size. */
   async #show(s: Session) {
     const { width, height, dpr } = s.viewport;
-    const start = () => bounded(this.#deps.cdp(s.tabId, 'Page.startScreencast', { format: 'jpeg', quality: 60, everyNthFrame: 1, maxWidth: Math.round(Math.min(width * dpr, 1200)), maxHeight: Math.round(Math.min(height * dpr, 2600)) })).catch(() => {});
+    const start = () => bounded(this.#deps.cdp(s.tabId, 'Page.startScreencast', { format: 'jpeg', quality: 85, everyNthFrame: 1, maxWidth: Math.round(Math.min(width * dpr, 1200)), maxHeight: Math.round(Math.min(height * dpr, 2600)) })).catch(() => {});
     const stop = () => bounded(this.#deps.cdp(s.tabId, 'Page.stopScreencast')).catch(() => {});
     if (s.viewing) await stop();
     s.viewing = true;
@@ -224,6 +231,7 @@ export class RemoteRelay {
       await new Promise((r) => setTimeout(r, 60));
     }
     await this.#tell(s, { field: await this.#kind(s) });
+    this.#look(s);
   }
 
   async #tell(s: Session, page: RemotePage) {
@@ -231,7 +239,7 @@ export class RemoteRelay {
   }
 
   /** A picture of the tab from Chrome. */
-  onFrame(tabId: number, params: { data?: string; sessionId?: number; metadata?: { deviceWidth?: number; deviceHeight?: number } }) {
+  onFrame(tabId: number, params: { data?: string; sessionId?: number; metadata?: { deviceWidth?: number; deviceHeight?: number; pageScaleFactor?: number } }) {
     const s = [...this.#sessions.values()].find((x) => x.tabId === tabId);
     // At once: a picture Chrome holds back for a late acknowledgement is lost, and on a page that
     // stands still no other one follows.
@@ -248,6 +256,7 @@ export class RemoteRelay {
       return;
     }
     s.sized = true;
+    s.scale = Math.max(0.05, params.metadata?.pageScaleFactor || 1);
     // The latest one always goes out, the ones in between do not.
     const first = s.frame === null;
     s.frame = { data: params.data, width, height };
@@ -260,6 +269,25 @@ export class RemoteRelay {
     if (!frame || !s.viewing || this.#sessions.get(s.sid) !== s) return;
     s.sentAt = Date.now();
     this.#deps.toBroker({ t: 'remoteFrame', sid: s.sid, ...frame });
+    this.#look(s);
+  }
+
+  /** The picture changed: tell the phone where the fields are now. iOS opens the keyboard only while
+   *  the finger's own event runs, so the phone has to know before the tap. */
+  #look(s: Session) {
+    if (s.looking) return;
+    s.looking = true;
+    setTimeout(async () => {
+      s.looking = false;
+      if (!s.viewing || s.dialog || this.#sessions.get(s.sid) !== s) return;
+      const { tabId } = s;
+      const found = (await this.#step(s, this.#deps.fields(tabId, 'spots'), 1500).catch(() => [])).find((x) => x.spots)?.spots;
+      if (!found || !s.viewing || s.tabId !== tabId) return;
+      const now = JSON.stringify(found);
+      if (now === s.spots) return;
+      s.spots = now;
+      await this.#tell(s, { spots: found });
+    }, LOOK_MS);
   }
 
   /** The tab is shown on a phone: its events are the person's. */
@@ -334,10 +362,25 @@ export class RemoteRelay {
         await this.#deps.drop(old).catch(() => {});
         return this.#enter(s, tabId);
       }
-      case 'scroll':
-        return send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: input.x, y: input.y, deltaX: input.dx, deltaY: input.dy });
+      case 'scroll': // Chrome counts in the page's pixels here, the phone in those of the picture
+        return send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: input.x / s.scale, y: input.y / s.scale, deltaX: input.dx / s.scale, deltaY: input.dy / s.scale });
+      case 'zoom': {
+        // Chrome's own zoom: the text stays sharp, which a bigger picture on the phone would not be.
+        const look = async () => (await this.#step(s, this.#deps.fields(s.tabId, 'view'), 1500).catch(() => [])).find((x) => x.view)?.view;
+        const from = await look();
+        if (from) {
+          await send('Emulation.setPageScaleFactor', { pageScaleFactor: Math.min(6, from.scale * input.by) }).catch(() => {});
+          const to = await look();
+          if (to) s.scale = to.scale;
+          // It keeps the corner. Move it, so that what was between the fingers is there again.
+          const dx = to && from.x + input.x / from.scale - (input.x - input.dx) / to.scale - to.x, dy = to && from.y + input.y / from.scale - (input.y - input.dy) / to.scale - to.y;
+          if (to?.free && (dx || dy)) await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...to.free, deltaX: dx, deltaY: dy }).catch(() => {});
+        }
+        await this.#tell(s, { zoomed: true });
+        return this.#look(s);
+      }
       case 'tap': {
-        const at = { x: input.x, y: input.y, pointerType: 'mouse' };
+        const at = { x: input.x / s.scale, y: input.y / s.scale, pointerType: 'mouse' };
         await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
         await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', buttons: 1, clickCount: 1 });
         await this.#step(s, this.#deps.cdp(s.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', buttons: 0, clickCount: 1 })).catch(() => {});
@@ -347,10 +390,11 @@ export class RemoteRelay {
         // Without a caret in a field, the keys would be shortcuts of the page.
         if (await this.#kind(s) === null) return this.#tell(s, { field: null, notice: 'Tap a field in the page first.' });
         await this.#step(s, this.#deps.fields(s.tabId, 'typing'), 1500).catch(() => {});
+        for (let i = 0; i < (input.back ?? 0); i++) await key({ key: 'Backspace', ...KEYS.Backspace });
         // Real keys for plain text: a code split into one box per digit moves on by itself.
         if (/^[\x20-\x7e]{1,64}$/.test(input.text)) {
           for (const c of input.text) await key({ key: c, vk: /[a-z0-9]/i.test(c) ? c.toUpperCase().charCodeAt(0) : 0, text: c });
-        } else await send('Input.insertText', { text: input.text });
+        } else if (input.text) await send('Input.insertText', { text: input.text });
         await this.#step(s, this.#deps.fields(s.tabId, 'typed'), 1500).catch(() => {});
         break;
       case 'key':

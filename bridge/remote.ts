@@ -12,7 +12,7 @@
 //    Nothing is served to a device that is not paired, and no link or key ever goes to an agent.
 //  * Requests must name an allowed Host (no DNS rebinding); WebSockets and pairing must come from
 //    that same origin.
-//  * Only taps, scrolls, text and a short list of keys are accepted, and only for a Space that
+//  * Only taps, scrolls, zoom, text and a short list of keys are accepted, and only for a Space that
 //    waits in a handoff. No CDP passthrough, navigation, cookie, storage or file access.
 //  * The log records sessions opening and closing, the Space and the reason. Never frames,
 //    text, keys or codes.
@@ -75,8 +75,15 @@ export function parseRemoteInput(m: unknown): RemoteInput | null {
       const x = num(o.x, 0, 10_000), y = num(o.y, 0, 10_000), dx = num(o.dx, -1e6, 1e6), dy = num(o.dy, -1e6, 1e6);
       return x === null || y === null || dx === null || dy === null ? null : { type: 'scroll', x, y, dx: clamp(dx, -5000, 5000), dy: clamp(dy, -5000, 5000) };
     }
-    case 'text':
-      return typeof o.text === 'string' && o.text.length > 0 && o.text.length <= 2000 ? { type: 'text', text: o.text } : null;
+    case 'zoom': {
+      const x = num(o.x, 0, 10_000), y = num(o.y, 0, 10_000), by = num(o.by, 0.05, 20), dx = num(o.dx, -5000, 5000), dy = num(o.dy, -5000, 5000);
+      return x === null || y === null || by === null || dx === null || dy === null ? null : { type: 'zoom', x, y, by, dx, dy };
+    }
+    case 'text': {
+      const back = o.back === undefined ? 0 : num(o.back, 0, 200);
+      if (typeof o.text !== 'string' || o.text.length > 2000 || back === null || !Number.isInteger(back) || !(o.text.length || back)) return null;
+      return { type: 'text', text: o.text, ...(back ? { back } : {}) };
+    }
     case 'key':
       return (KEYS as readonly string[]).includes(o.key as string) ? { type: 'key', key: o.key as RemoteKey } : null;
     case 'dialog':
