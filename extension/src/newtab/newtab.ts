@@ -9,7 +9,9 @@ async function check() {
   if (typeof name === 'string') document.getElementById('space')!.textContent = `Space: ${name}`;
 }
 void check();
-document.addEventListener('visibilitychange', () => { if (!document.hidden) void check(); });
+const recheck = () => { if (!document.hidden) void check(); };
+document.addEventListener('visibilitychange', recheck);
+setInterval(recheck, 2000);
 
 for (const b of buttons) b.addEventListener('click', async () => {
   for (const x of buttons) x.disabled = true;

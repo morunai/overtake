@@ -90,3 +90,74 @@ test('a raw broker request, past the MCP server\'s own checks, is refused by the
     c.close();
   }
 });
+
+test('a blank page the agent opens belongs to the page before it', async () => {
+  const { tabId, spaceId } = await A.call('spaces_create', { name: 'blank', url: 'about:blank' });
+  const cdp = (method: string, params = {}) => A.call('browser_cdp', { tabId, method, params });
+  const value = async (expression: string) => (await A.call('browser_evaluate', { tabId, expression })).value;
+  const home = () => A.call('browser_navigate', { tabId, url: `${SITE}/index.html` });
+  assert.equal(await value('origin'), 'null');
+  for (const [name, go] of [
+    ['tool', () => A.call('browser_navigate', { tabId, url: 'about:blank' })],
+    ['raw CDP', () => cdp('Page.navigate', { url: 'about:blank' })],
+    ['a query', () => cdp('Page.navigate', { url: 'about:blank?x' })],
+  ] as const) {
+    await home();
+    const r = await go();
+    assert.ok(r.loaderId || r.loaded, name);
+    assert.match(await value('location.href'), /^about:blank/, name);
+    assert.equal(await value('origin'), SITE, name);
+  }
+  // Blank already: a new document again, and no new one for a fragment.
+  await cdp('Page.navigate', { url: 'about:blank' });
+  await value('window.kept = 1');
+  assert.ok((await cdp('Page.navigate', { url: 'about:blank' })).loaderId);
+  assert.equal(await value('typeof kept'), 'undefined');
+  await value('window.kept = 1');
+  assert.equal((await cdp('Page.navigate', { url: 'about:blank#x' })).loaderId, undefined);
+  assert.equal(await value('kept + location.href'), '1about:blank#x');
+  // A frame of the page.
+  await home();
+  await value(`new Promise((r) => { const f = document.createElement('iframe'); f.id = 'blanked'; f.src = '/index.html?f'; f.onload = () => r(1); document.body.append(f); })`);
+  const { frameTree } = await cdp('Page.getFrameTree');
+  const frame = frameTree.childFrames.find((c: { frame: { url: string } }) => c.frame.url.endsWith('?f')).frame.id;
+  await cdp('Page.navigate', { url: 'about:blank', frameId: frame });
+  assert.equal(await value(`(() => { const w = document.getElementById('blanked').contentWindow; return w.location.href + ' ' + w.origin; })()`), `about:blank ${SITE}`);
+  await A.call('spaces_close', { spaceId });
+});
+
+test('a tab stopped on its way to an extension page is left on a blank page of the site before it', async () => {
+  const { tabId, spaceId } = await A.call('spaces_create', { name: 'stopped', url: `${SITE}/index.html` });
+  await h.humanAction(ext, 'takeover', spaceId);
+  for (const url of [own, `${SITE}/index.html`]) {
+    await h.eval(ext, `chrome.tabs.update(${tabId}, { url: ${JSON.stringify(url)} }).then(() => true)`);
+    for (let i = 0; i < 50 && (await tabUrl(tabId)) !== url; i++) await sleep(100);
+  }
+  await sleep(500);
+  await h.humanAction(ext, 'giveback', spaceId);
+  await A.call('space_wait_for_control', { spaceId, timeoutMs: 5000 });
+  await A.call('browser_evaluate', { tabId, expression: 'setTimeout(() => history.back(), 0); 1' });
+  for (let i = 0; i < 50 && (await tabUrl(tabId)) !== 'about:blank'; i++) await sleep(100);
+  assert.equal(await tabUrl(tabId), 'about:blank');
+  await assert.rejects(A.call('browser_evaluate', { tabId, expression: '1' }), /PROTECTED_PAGE/, 'told once');
+  assert.equal((await A.call('browser_evaluate', { tabId, expression: 'origin' })).value, SITE);
+  await A.call('spaces_close', { spaceId });
+});
+
+test('after an extension reload (what an update does), the history of a tab in a Space starts at its page', async () => {
+  const { tabId, spaceId } = await A.call('spaces_create', { name: 'history', url: `${SITE}/index.html?one` });
+  await A.call('browser_navigate', { tabId, url: `${SITE}/index.html?two` });
+  const entries = async () => (await A.call('browser_cdp', { tabId, method: 'Page.getNavigationHistory' })).entries.map((e: { url: string }) => e.url);
+  assert.ok((await entries()).length > 1);
+  await sleep(1500); // the checkpoint of the Space
+  await h.browser.send('Extensions.loadUnpacked', { path: join(process.cwd(), 'dist', 'extension') });
+  await sleep(2500);
+  let claimed = false;
+  for (let i = 0; i < 40 && !claimed; i++) claimed = await A.call('space_claim', { spaceId }).then(() => true, () => sleep(250).then(() => false));
+  assert.ok(claimed);
+  assert.deepEqual(await entries(), [`${SITE}/index.html?two`]);
+  // Once: what comes after stays.
+  await A.call('browser_navigate', { tabId, url: `${SITE}/index.html?three` });
+  assert.equal((await entries()).length, 2);
+  await A.call('spaces_close', { spaceId });
+});

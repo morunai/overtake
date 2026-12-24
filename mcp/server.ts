@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { BrokerClient } from './broker-client.ts';
 import { Engine, DEVICES } from './engine.ts';
 import { redactCdp } from './redact.ts';
-import { readScriptFile, runScript, scriptName } from './run.ts';
+import { activeRuns, readScriptFile, runScript, scriptName } from './run.ts';
 import { checkHostPath, checkPageUrl } from './path-guard.ts';
 import { isAbsolute } from 'node:path';
 import { Reports } from './report.ts';
@@ -93,10 +93,13 @@ function logCall(tool: string, ms: number, outcome: string) {
   }
 }
 
-function wrap<A>(fn: (args: A) => Promise<ToolResult | unknown>) {
-  return async (args: A): Promise<ToolResult> => {
+/** What the SDK gives a call beside its arguments: signal aborts when the client cancels the call. */
+type CallExtra = { signal: AbortSignal };
+
+function wrap<A>(fn: (args: A, extra: CallExtra) => Promise<ToolResult | unknown>) {
+  return async (args: A, extra: CallExtra): Promise<ToolResult> => {
     try {
-      const r = await fn(args);
+      const r = await fn(args, extra);
       if (r && typeof r === 'object' && 'content' in (r as object) && Array.isArray((r as ToolResult).content)) return r as ToolResult;
       return text(r);
     } catch (e) {
@@ -127,12 +130,12 @@ const toolList: ReturnType<typeof toolDefinition>[] = [];
 
 // Time every tool call by name, and keep its result to a size the client can read.
 const register = server.registerTool.bind(server);
-(server as unknown as { registerTool: typeof register }).registerTool = ((name: string, config: never, cb: (a: unknown) => Promise<ToolResult>) => {
+(server as unknown as { registerTool: typeof register }).registerTool = ((name: string, config: never, cb: (a: unknown, extra: CallExtra) => Promise<ToolResult>) => {
   toolList.push(toolDefinition(name, config));
-  const timed = async (a: unknown) => {
+  const timed = async (a: unknown, extra: CallExtra) => {
     const t0 = Date.now();
     running++;
-    const r = capResult(await cb(a).finally(() => running--));
+    const r = capResult(await cb(a, extra).finally(() => running--));
     logCall(name, Date.now() - t0, r.isError ? (r.content[0] as { text: string }).text.split(':')[0] : 'ok');
     // After an update the broker is newer than this process: say so once. Tools keep working.
     const notice = noticeOnce(client.brokerVersion);
@@ -252,9 +255,12 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
 // ---------------------------------------------------------------------------
 // Spaces and control
 
-server.registerTool('spaces_list', { description: 'List Spaces with owner, control state (AGENT_CONTROL, AGENT_PAUSED, USER_CONTROL, STOPPED), status and tabs. `you` is your agent key.', inputSchema: {} },
+server.registerTool('spaces_list', { description: 'List Spaces with owner, control state (AGENT_CONTROL, AGENT_PAUSED, USER_CONTROL, STOPPED), status and tabs. `you` is your agent key. scripts: your browser_run calls still running there.', inputSchema: {} },
   wrap(async () => {
-    const spaces = await engine.listSpaces();
+    const spaces = (await engine.listSpaces()).map((s) => {
+      const scripts = [...activeRuns].filter((r) => r.spaceId === s.spaceId).map((r) => ({ tabId: r.tabId, step: r.step, seconds: Math.round((Date.now() - r.startedAt) / 1000) }));
+      return scripts.length ? { ...s, scripts } : s;
+    });
     return { you: client.agentKey, name: client.agentName, browser: client.browser, spaces };
   }));
 
@@ -305,7 +311,7 @@ server.registerTool('space_mark_error', { description: 'Mark the task as failed 
 // Tabs and navigation
 
 server.registerTool('browser_tabs', {
-  description: 'Tabs of a Space. list (managed: you may operate it), new, close (one you opened), select, adopt (take over a user-opened tab in your Space).',
+  description: 'Tabs of a Space. list (managed: you may operate it; tabs the user opened in your Space show no url or title until adopted), new, close (one you opened), select, adopt (take over a user-opened tab in your Space).',
   inputSchema: { action: z.enum(['list', 'new', 'close', 'select', 'adopt']), spaceId: spaceId.optional(), tabId: tabId.optional(), url: z.string().optional() },
 }, wrap(async (a: { action: string; spaceId?: number; tabId?: number; url?: string }) => {
   const need = (v: number | undefined, n: string) => {
@@ -417,12 +423,12 @@ server.registerTool('browser_run', {
     maxSteps: z.number().int().min(1).max(5000).default(1000).describe('Limit on calls.'),
     ...snapshotOpts,
   },
-}, wrap(async (a: { tabId: number; file?: string; script?: string; args?: unknown; timeoutMs: number; maxSteps: number } & SnapshotOpts) => {
+}, wrap(async (a: { tabId: number; file?: string; script?: string; args?: unknown; timeoutMs: number; maxSteps: number } & SnapshotOpts, { signal }) => {
   if (!!a.file === !!a.script) throw new OvertakeError('BAD_REQUEST', 'Pass exactly one of file or script.');
   if (a.file && isAbsolute(a.file)) checkHostPath(a.file, 'read');
   const code = a.file ? readScriptFile(a.file) : a.script!;
   const r = await runScript(engine, client, {
-    tabId: a.tabId, code, filename: a.file || scriptName(), args: a.args, timeoutMs: a.timeoutMs, maxSteps: a.maxSteps,
+    tabId: a.tabId, code, filename: a.file || scriptName(), args: a.args, timeoutMs: a.timeoutMs, maxSteps: a.maxSteps, signal,
     onStep: (title, o) => reports.step(a.tabId, { title, how: o.how, expect: o.expect }),
     onNote: async (text, o) => {
       await reports.note(a.tabId, { note: text, target: o.target });

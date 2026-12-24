@@ -231,6 +231,7 @@ async function restore() {
       try {
         if (adopting(s)) {
           const space = adopt(s);
+          for (const t of s.tabs) if (t.managed && t.tabId !== undefined && t.tabId !== null) dbg.carriedOver(t.tabId);
           spaces.set(space.id, space);
           await reconcileTabs(space).catch(() => {});
           // After an extension reload (an update, or a reload by hand) the pages that stayed
@@ -308,7 +309,8 @@ async function reopen(spaceId: number): Promise<Space> {
     for (const [i, t] of tabs.entries()) {
       const url = reopenableUrl(t.url);
       // A page Chrome refuses to open becomes a blank tab rather than failing the Space.
-      const open = async (u: string) => i === 0 ? chrome.tabs.update(firstId, { url: u }) : chrome.tabs.create({ windowId: win.id, url: u, active: false, index: i });
+      // The first tab is blank already: it stays as it is.
+      const open = async (u: string) => i === 0 ? (u === 'about:blank' ? win.tabs![0]! : chrome.tabs.update(firstId, { url: u })) : chrome.tabs.create({ windowId: win.id, url: u, active: false, index: i });
       const liveTab = await open(url).catch(() => open('about:blank').catch(() => undefined));
       if (liveTab?.id === undefined) continue;
       addTab(space, { tabId: liveTab.id, openedBy: t.openedBy, managed: t.managed });
@@ -344,12 +346,15 @@ function reopenFor(agentKey: string, proof?: string) {
 // Summaries and notifications
 
 /** The Space as agents (and, with human, the extension's own pages) see it. A tab that shows a
- *  local file gives agents no title: an HTML file's title is part of the file. */
+ *  local file gives agents no title: an HTML file's title is part of the file. A tab the person
+ *  opened in an agent's Space gives them neither address nor title until an agent adopts it; in a
+ *  Space the person made, the tabs are there for the agent to choose from. */
 function summary(s: Space, human = false): SpaceSummary {
   const tab = (t: Space['tabs'] extends Map<number, infer T> ? T : never) => {
     const info = { ...t, ...(tabInfo.get(t.tabId) || {}) };
     if (!human && (isOffLimits(info.url) || dbg.localUrl(t.tabId) !== undefined)) info.title = '';
     if (!human && remote.isPrivate(t.tabId)) info.url = info.title = ''; // an address can hold a sign-in code
+    if (!human && personsOwn(s, t)) { delete info.url; delete info.title; }
     return info;
   };
   return {
@@ -371,6 +376,11 @@ function summary(s: Space, human = false): SpaceSummary {
     isolation: 'shared-profile',
     createdAt: s.createdAt,
   };
+}
+
+/** A tab the person opened in a Space an agent made, and no agent adopted. */
+function personsOwn(s: Space, t: { managed: boolean }): boolean {
+  return s.createdBy === 'agent' && !t.managed;
 }
 
 const tabInfo = new Map<number, { url?: string; title?: string; active?: boolean; index?: number }>();
@@ -1619,6 +1629,7 @@ async function createSpace(name: string, createdBy: 'agent' | 'user', agentKey: 
   // Same size and position as the user's current window (a maximized window cannot be
   // created unfocused, and agent Spaces must not steal focus).
   const ref = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+  if (ref?.id !== undefined && !spaceOfWindow(ref.id)) lastOwnWindow = ref.id;
   const bounds = ref && ref.state !== 'minimized' && ref.width && ref.height
     ? { left: ref.left, top: ref.top, width: ref.width, height: ref.height }
     : { width: 1440, height: 900 };
@@ -1785,7 +1796,9 @@ chrome.downloads.onCreated.addListener((item) => {
     if (owner) emit(owner, { type: 'tab-closed', tabId, spaceId, code: gone.code, reason: gone.message });
   }
   const all = [...spaces.values()];
-  const byReferrer = item.referrer ? all.find((s) => [...s.tabs.keys()].some((id) => tabInfo.get(id)?.url === item.referrer)) : undefined;
+  const from = item.referrer ? all.flatMap((s) => [...s.tabs.values()].filter((t) => tabInfo.get(t.tabId)?.url === item.referrer).map((t) => ({ s, t }))) : [];
+  const byReferrer = from.find(({ s, t }) => !personsOwn(s, t))?.s;
+  if (from.length && !byReferrer) return; // the person's own download, from their own tab
   const byRecent = all.filter((s) => now - (lastAgentAt.get(s.id) ?? 0) < 8000).sort((a, b) => (lastAgentAt.get(b.id) ?? 0) - (lastAgentAt.get(a.id) ?? 0))[0];
   const s = byReferrer ?? byRecent;
   if (!s) return;
@@ -1997,8 +2010,8 @@ const localNotices = new Map<number, string>();
 const localStops = new Map<number, number>();
 
 /** A Space tab got to a local document (see DebuggerManager.markLocal; it is marked already).
- *  While the agent drives, a navigation there is stopped: the tab goes to about:blank, which also
- *  cancels a request still paused. Otherwise (the human has the page, no agent owns the Space,
+ *  While the agent drives, a navigation there is stopped, and the page before it goes to about:blank
+ *  (see leaveForBlank). Otherwise (the human has the page, no agent owns the Space,
  *  or the tab already showed a local file before, such as one the human opened and the agent
  *  adopted) the page is left to the human: the debugger leaves the tab first, so the document
  *  loads with no session on it, and agent commands are refused until the tab shows something
@@ -2014,11 +2027,25 @@ function onLocalPage(tabId: number, signal: LocalSignal, already: boolean) {
   const last = localStops.get(tabId);
   if (last === undefined || Date.now() - last > 500) {
     localStops.set(tabId, Date.now());
-    void chrome.tabs.update(tabId, { url: 'about:blank' }).catch(() => {});
+    void leaveForBlank(tabId);
   }
-  // Once the redirect is on its way, which cancels the request; on its own this would leave an
+  // Once the navigation is stopped, which cancels the request; on its own this would leave an
   // error page under the local URL.
   if (signal.paused) void dbg.failLocalRequest(tabId, signal.paused);
+}
+
+/** Stops what the tab is loading, then has the page it still shows go to about:blank by itself
+ *  (see DebuggerManager.goBlank). A document that is off limits stays as it is. */
+async function leaveForBlank(tabId: number) {
+  if (dbg.isAttached(tabId)) await dbg.sendOwn(tabId, 'Page.stopLoading').catch(() => {});
+  await chrome.scripting.executeScript({
+    target: { tabId }, injectImmediately: true,
+    func: () => {
+      window.stop();
+      if (/^(file|chrome-extension):/.test(location.protocol) || /^(file|chrome-extension):/.test(self.origin)) return;
+      location.href = 'about:blank';
+    },
+  }).catch(() => {});
 }
 
 /** The tab's history can hold a local page the human opened: its title is part of the file. */

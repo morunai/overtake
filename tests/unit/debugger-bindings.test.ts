@@ -10,8 +10,9 @@ onChrome(159);
 const listeners: ((source: unknown, method: string, params: unknown) => void)[] = [];
 const event = { addListener() {}, removeListener() {} };
 (globalThis as any).chrome = {
+  storage: { session: { get: async () => ({}), set: async () => {} } },
   runtime: { id: 'aaaa', getManifest: () => ({ name: 'Own name' }) },
-  debugger: { onEvent: { addListener: (fn: (typeof listeners)[number]) => { listeners.push(fn); } }, onDetach: event, attach: async () => {}, detach: async () => {}, sendCommand: async (_t: unknown, method: string, params: unknown) => { sent.push({ method, params }); return answer(method, params); } },
+  debugger: { onEvent: { addListener: (fn: (typeof listeners)[number]) => { listeners.push(fn); } }, onDetach: event, attach: async () => {}, detach: async () => {}, sendCommand: async (_t: unknown, method: string, params: unknown) => { if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ url: 'https://example.com/' }] }; sent.push({ method, params }); return answer(method, params); } },
   webNavigation: { getAllFrames: async () => [] },
   tabs: { get: async () => ({ url: 'https://a.test/' }) },
 };
