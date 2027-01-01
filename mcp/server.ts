@@ -7,19 +7,20 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { BrokerClient } from './broker-client.ts';
-import { Engine, DEVICES } from './engine.ts';
+import { Engine, DEVICES, type SaveTo } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { activeRuns, readScriptFile, runScript, scriptName } from './run.ts';
 import { checkHostPath, checkPageUrl } from './path-guard.ts';
 import { isAbsolute } from 'node:path';
 import { Reports } from './report.ts';
 import { Recorder } from './recorder.ts';
-import { OvertakeError, toWireError } from '../shared/protocol.ts';
+import { OvertakeError, toWireError, type SpaceSummary } from '../shared/protocol.ts';
 import { overtakeHome } from '../bridge/paths.ts';
 import { markVersionInUse } from '../bridge/layout.ts';
 import { fileURLToPath } from 'node:url';
 import { OVERTAKE_VERSION } from '../shared/version.ts';
 import { updateNotice } from './update-notice.ts';
+import { screenshotShape, emulateShape, attachImages } from './run-images.ts';
 import { capResult, type Content, type ToolResult } from './result-size.ts';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -36,7 +37,7 @@ Rules:
 - A USER_IN_CONTROL error is a hard stop: the human took over. Do not retry or route around it. Tell the user, and resume only after they give control back (space_wait_for_control can wait for that).
 - When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume. A CERT_ERROR (untrusted certificate) cannot be bypassed: hand off so the user clicks "Proceed" once, then navigate again.
 - Work inside a Space you own. Create one per user goal (spaces_create), keep using its spaceId, and close it with spaces_close when finished (user-opened tabs are protected and kept).
-- A TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none of its input reached the page, so retrying is safe, unless the message says "The action ran": then only its waitForText timed out, the action happened, and repeating it would do it twice; check the page instead. INPUT_INTERRUPTED means some of the input reached the page, or may have (the message says what is known): check the page before you act again.
+- A TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none of its input reached the page, so retrying is safe, unless the message says "The action ran": then only its waitForText or download failed, and repeating it would do it twice: check the page instead. INPUT_INTERRUPTED means some of the input reached the page, or may have (the message says what is known): check the page before you act again.
 - INPUT_BLOCKED means Chrome held the input back, most likely a dialog of Chrome itself covers the tab, which page screenshots do not show. Hand off so the user closes it. Then retry only if the message says to; when it says earlier input of the action went out first (or may have), check the page and do only what is missing.
 - An alert, confirm, prompt or "Leave site?" that opens is in the result (dialog) or the error. The page answers nothing (DIALOG_OPEN) until browser_dialog answers it; then check the page before you repeat anything.
 - SPACE_CLOSED or TAB_CLOSED means the Space or tab is gone. Do not retry on it; tell the user or create a new Space. A tab that closed itself after starting a download says so: get the file with browser_downloads.
@@ -98,12 +99,13 @@ type CallExtra = { signal: AbortSignal };
 
 function wrap<A>(fn: (args: A, extra: CallExtra) => Promise<ToolResult | unknown>) {
   return async (args: A, extra: CallExtra): Promise<ToolResult> => {
+    const t0 = Date.now();
     try {
       const r = await fn(args, extra);
       if (r && typeof r === 'object' && 'content' in (r as object) && Array.isArray((r as ToolResult).content)) return r as ToolResult;
       return text(r);
     } catch (e) {
-      const w = toWireError(e);
+      const w = client.lostDuring(toWireError(e), t0);
       return { isError: true, content: [{ type: 'text', text: `${w.code}: ${w.message}` }] };
     }
   };
@@ -201,15 +203,22 @@ const MODAL_SETTLE_MS = 100;
 /** How long a script stays on a note while the tab is recorded: its box ends with the next action. */
 const NOTE_HOLD_MS = 2500;
 
+/** A click whose download could not be saved did click: its receipt says both. */
+function clickReceipt(e: unknown): Record<string, unknown> {
+  const receipt = ((e as OvertakeError).data as { receipt?: Record<string, unknown> } | undefined)?.receipt;
+  if (!receipt) throw e;
+  return receipt;
+}
+
 /** Run an input action: watch for waitForText and note the open modals from before it starts,
  *  then add what it caused to the receipt (the text appearing, the requests the page made, a
  *  modal it opened) and the snapshot. */
-async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => Promise<unknown>): Promise<ToolResult> {
+async function act(a: { tabId: number } & SaveTo & ActionOpts & SnapshotOpts, run: () => Promise<unknown>): Promise<ToolResult> {
   const prev = actChains.get(a.tabId) ?? Promise.resolve();
   const mine = prev.catch(() => {}).then(async () => {
     const t0 = Date.now();
     // The watch outlives the action plus the wait by a margin, then stops itself.
-    const watch = a.waitForText ? await engine.watchText(a.tabId, a.waitForText, (a.waitTimeoutMs ?? 10_000) + 60_000) : undefined;
+    const watch = a.waitForText ? await engine.watchText(a.tabId, a.waitForText, (a.waitTimeoutMs ?? 10_000) + 60_000 + (a.saveTo === undefined ? 0 : a.downloadTimeoutMs ?? 60_000)) : undefined;
     let r: Record<string, unknown>;
     let token: string | undefined;
     let started = 0;
@@ -241,6 +250,12 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
     // One that opened since the receipt was taken (a timer, a reply from the server).
     const dialog = engine.pendingDialog(a.tabId);
     if (dialog && !r.dialog) r.dialog = dialog;
+    // Nor had a download begun yet, maybe.
+    const late = r.downloads ? {} : await engine.startedDownload(a.tabId, { at: started });
+    const saved = r.download as { downloadId?: number } | undefined;
+    if (!saved) Object.assign(r, late);
+    // Further ones of a click whose download was saved.
+    else if (a.saveTo !== undefined && late.downloads) r.otherDownloads = late.downloads.filter((d) => (d as typeof saved).downloadId !== saved.downloadId);
     return { r, t0 };
   });
   actChains.set(a.tabId, mine);
@@ -269,7 +284,8 @@ server.registerTool('spaces_create', {
   inputSchema: { name: z.string().min(1).max(80).describe('Unique, descriptive goal name.'), url: z.string().optional().describe('Initial URL (default about:blank).') },
 }, wrap(async ({ name, url }: { name: string; url?: string }) => {
   checkPageUrl(url);
-  const s = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>('spaces.create', { name, url });
+  const s = await client.request<SpaceSummary>('spaces.create', { name, url });
+  engine.created(s);
   return { ...s, tabId: s.tabs[0]?.tabId };
 }));
 
@@ -350,9 +366,10 @@ server.registerTool('browser_navigate', {
 }));
 
 server.registerTool('browser_wait', {
-  description: 'Wait until all given conditions hold. delayMs is a plain pause (do not use page timers).',
+  description: 'Wait until all given conditions hold. INTERRUPTED: a popup opened over the page meanwhile; nothing was clicked.',
   inputSchema: {
     tabId, delayMs: z.number().int().min(0).max(120_000).optional().describe('Plain pause.'),
+    onInterrupt: z.enum(['error', 'ignore']).optional().describe('ignore: wait on behind a popup.'),
     selector: z.string().optional().describe(`CSS, "xpath=..." or "text=...". ${textSelectors}`), state: z.enum(['visible', 'attached', 'hidden']).optional(), text: z.string().optional(),
     textGone: z.string().optional().describe('Text that must no longer show, e.g. "Loading...", when you do not know what replaces it.'), urlIncludes: z.string().optional(),
     function: z.string().optional().describe('JS expression, truthy = done (may be async).'), networkIdleMs: z.number().int().optional(), load: z.boolean().optional(),
@@ -377,19 +394,16 @@ server.registerTool('browser_snapshot', {
 }));
 
 server.registerTool('browser_screenshot', {
-  description: 'Screenshot of the viewport (default), the full page or one element, for visual checks; read data with browser_evaluate or browser_run. Divide image coordinates by the returned scale before you click (1 unless hiDpi or pinch zoom). Images over 4.5 MB are only saved, by default in ~/.overtake/captures. path: not in "." folders of the home folder, ~/Library or the Overtake state folder.',
-  inputSchema: {
-    tabId, fullPage: z.boolean().default(false), target: target.optional(), format: z.enum(['png', 'jpeg', 'webp']).default('png'), quality: z.number().int().min(1).max(100).optional(),
-    path: z.string().optional().describe('Absolute path to save to; the image is then not returned unless inline is true.'),
-    overwrite: z.boolean().optional().describe('Replace an existing file.'),
-    inline: z.boolean().optional().describe('Return the image. Default: only without path.'), includeOverlay: z.boolean().default(false),
-    hiDpi: z.boolean().default(false).describe('Device pixels (sharper).'),
-  },
+  description: 'Screenshot of the viewport (default), the full page or one element, for visual checks, not to read data. Divide image coordinates by the returned scale before you click (usually 1). Over 4.5 MB you get a smaller copy (see note); the full one is saved, by default in ~/.overtake/captures. path: not in "." folders of the home folder, ~/Library or the Overtake state folder.',
+  inputSchema: { tabId, ...screenshotShape, target: target.optional() },
 }, wrap(async (a: { tabId: number; fullPage: boolean; target?: string; format: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; inline?: boolean; includeOverlay: boolean; hiDpi: boolean }) => {
-  const r = await engine.screenshot(a.tabId, a);
-  const meta = { mimeType: r.mimeType, bytes: r.bytes, savedTo: r.savedTo, viewport: r.viewport, contentSize: r.contentSize, clip: r.clip, fullPage: r.fullPage, scale: r.scale, note: r.note };
+  const inline = a.inline ?? !a.path;
+  const r = await engine.screenshot(a.tabId, { ...a, inline });
+  // What is returned: the image, or a smaller copy of one too large for a result.
+  const image = r.data ? { data: r.data, mimeType: r.mimeType, scale: r.scale } : r.small;
+  const meta = { mimeType: r.mimeType, bytes: r.bytes, savedTo: r.savedTo, viewport: r.viewport, contentSize: r.contentSize, clip: r.clip, fullPage: r.fullPage, scale: (inline && image ? image : r).scale, note: r.note };
   const content: Content[] = [{ type: 'text', text: JSON.stringify(meta) }];
-  if (r.data && (a.inline ?? !a.path)) content.unshift({ type: 'image', data: r.data, mimeType: r.mimeType });
+  if (image && inline) content.unshift({ type: 'image', data: image.data, mimeType: image.mimeType });
   return { content };
 }));
 
@@ -409,8 +423,9 @@ server.registerTool('browser_run', {
   description: [
     'Run a whole flow as one script in this tab: the preferred way for multi-step tasks, since only its result, logs and a short trail of the calls come back. Pass script, or file (write it once, re-run it after fixes).',
     'The script is the body of an async function. Its calls use the same real input, checks and targets as the tools (a target must be a non-empty string; only type() and scroll() take null for none):',
-    'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
-    'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
+    'click(target, {button, clickCount, force, humanlike, label, saveTo, downloadTimeoutMs}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
+    'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs, onInterrupt}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
+    'screenshot(options) -> {savedTo, scale, clip}, emulate(options): as the tools; images without path (at most 6) come with the result,',
     'assert(condition, message), log(...values), args, step(title, {how, expect}) and note(text, {target, holdMs}) for a browser_report on this tab (a note with a target is a box around it in the report and the recording; the script then waits holdMs, by default 2500 while recording, so it can be read).',
     'Errors are thrown (e.code, e.message). An uncaught one fails the run with the step, the line and a snapshot. USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the script at once and cannot be caught.',
   ].join(' '),
@@ -439,11 +454,12 @@ server.registerTool('browser_run', {
     const where = [r.error?.step && `step ${r.error.step}`, r.error?.line && `line ${r.error.line}`].filter(Boolean).join(', ');
     throw new OvertakeError(r.hardStop.code, `${r.hardStop.message} browser_run stopped${where ? ` at ${where}` : ''}; the steps before it ran.`);
   }
-  const { hardStop: _h, lastActionAt, ...receipt } = r;
+  const { hardStop: _h, lastActionAt, images, ...receipt } = r;
   // A failed run always comes with the page, so the script can be fixed without another call;
   // not while paused, where a snapshot would queue behind the pause.
   const paused = engine.isPaused(await engine.spaceOf(a.tabId));
-  return afterAction(a.tabId, paused ? { ...receipt, note: 'The human paused the agent, so no snapshot was taken; your next command will wait for Resume.' } : receipt, { ...a, snapshot: a.snapshot || !r.ok }, lastActionAt);
+  const result = await afterAction(a.tabId, paused ? { ...receipt, note: 'The human paused the agent, so no snapshot was taken; your next command will wait for Resume.' } : receipt, { ...a, snapshot: a.snapshot || !r.ok }, lastActionAt);
+  return attachImages(result, images);
 }));
 
 server.registerTool('browser_network', {
@@ -564,13 +580,15 @@ server.registerTool('browser_record', {
 }));
 
 server.registerTool('browser_click', {
-  description: 'Click an element with real mouse input. Fails when something covers it, unless force. Returns navigation, popups and dialogs; disabled: true means the page most likely ignored the click.',
+  description: 'Click an element with real mouse input. Fails when it is covered, unless force. Returns navigation, popups, dialogs, downloads; disabled: true: most likely ignored.',
   inputSchema: {
     tabId, target, button: z.enum(['left', 'right', 'middle']).default('left'), clickCount: z.number().int().min(1).max(3).default(1), force: z.boolean().default(false),
-    humanlike: z.boolean().default(false).describe('Real pointer moves along the path (slower), for pages that react to them.'),
-    label: z.string().max(60).optional().describe('3-6 words shown next to the agent cursor.'), ...actionOpts, ...snapshotOpts,
+    humanlike: z.boolean().default(false).describe('Move the pointer along a path (slower).'),
+    label: z.string().max(60).optional().describe('3-6 words shown next to the agent cursor.'),
+    saveTo: z.string().optional().describe('Save the download this click starts to this absolute file or folder/ path.'),
+    downloadTimeoutMs: z.number().optional(), overwrite: z.boolean().optional(), removeOriginal: z.boolean().optional(), ...actionOpts, ...snapshotOpts,
   },
-}, wrap(async (a: { tabId: number; target: string; button: 'left' | 'right' | 'middle'; clickCount: number; force: boolean; humanlike: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.click(a.tabId, a.target, a))));
+}, wrap(async (a: { tabId: number; target: string; button: 'left' | 'right' | 'middle'; clickCount: number; force: boolean; humanlike: boolean; label?: string } & SaveTo & ActionOpts & SnapshotOpts) => act(a, () => engine.click(a.tabId, a.target, a).catch(clickReceipt))));
 
 server.registerTool('browser_hover', { description: 'Move the mouse over an element.', inputSchema: { tabId, target, label: z.string().max(60).optional() } },
   wrap(async (a: { tabId: number; target: string; label?: string }) => engine.hover(a.tabId, a.target, a.label)));
@@ -604,14 +622,15 @@ server.registerTool('browser_upload', {
 }, wrap(async (a: { tabId: number; target: string; files: string[]; label?: string }) => engine.upload(a.tabId, a.target, a.files, a.label)));
 
 server.registerTool('browser_downloads', {
-  description: 'Downloads started from your Space: list; wait (for downloadId, or the newest since sinceMs) until complete, in the user\'s normal download folder; save (copy to an absolute path, not in "." folders of the home folder, ~/Library or the Overtake state folder).',
+  description: 'Downloads of your Space: list; wait (for downloadId, or the newest since sinceMs) until complete, in the user\'s download folder; save: copy to an absolute file or folder/ path (saves: several); keeps the original unless removeOriginal.',
   inputSchema: {
     spaceId, action: z.enum(['list', 'wait', 'save']).default('list'), downloadId: z.number().int().optional(),
-    sinceMs: z.number().int().optional().describe('wait: epoch ms, default the last 15 s.'),
-    timeoutMs: z.number().int().min(0).max(600_000).default(30_000), path: z.string().optional().describe('save: absolute destination path.'),
-    overwrite: z.boolean().optional().describe('save: replace an existing file.'),
+    sinceMs: z.number().int().optional().describe('Epoch ms; default: last 15 s.'),
+    timeoutMs: z.number().int().min(0).max(600_000).default(30_000), path: z.string().optional(),
+    saves: z.array(z.object({ downloadId: z.number().int(), path: z.string() })).optional(),
+    overwrite: z.boolean().optional(), removeOriginal: z.boolean().optional(),
   },
-}, wrap(async (a: { spaceId: number; action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs: number; path?: string; overwrite?: boolean }) => engine.downloads(a.spaceId, a)));
+}, wrap(async (a: { spaceId: number; action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs: number; path?: string; saves?: { downloadId: number; path: string }[]; overwrite?: boolean; removeOriginal?: boolean }) => engine.downloads(a.spaceId, a)));
 
 server.registerTool('browser_dialog', { description: 'Answer an open alert, confirm, prompt or "Leave site?" (accept leaves).', inputSchema: { tabId, accept: z.boolean(), promptText: z.string().optional() } },
   wrap(async (a: { tabId: number; accept: boolean; promptText?: string }) => engine.dialog(a.tabId, a.accept, a.promptText)));
@@ -626,7 +645,7 @@ server.registerTool('browser_intercept', {
 
 server.registerTool('browser_emulate', {
   description: `Emulate a device (${Object.keys(DEVICES).join(', ')}) or single values; width and height go together, and touch follows mobile. reset clears all. Lifted while the user has control.`,
-  inputSchema: { tabId, device: z.string().optional(), width: z.number().int().optional(), height: z.number().int().optional(), deviceScaleFactor: z.number().optional(), mobile: z.boolean().optional(), userAgent: z.string().optional(), touch: z.boolean().optional(), colorScheme: z.enum(['light', 'dark']).optional(), offline: z.boolean().optional(), reset: z.boolean().optional() },
+  inputSchema: { tabId, ...emulateShape },
 }, wrap(async (a: { tabId: number } & Record<string, unknown>) => engine.emulate(a.tabId, a as Parameters<Engine['emulate']>[1])));
 
 server.registerTool('browser_trace', {

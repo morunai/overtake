@@ -3,9 +3,8 @@
 // control state and the input gate. The engine never fakes DOM events: input is
 // CDP Input.* only, and unsupported operations surface as errors.
 
-import { mkdir, stat, copyFile } from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { stat } from 'node:fs/promises';
+import { basename, isAbsolute, join } from 'node:path';
 import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { axName, buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, showsAnotherItem, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
@@ -13,7 +12,9 @@ import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, type SpaceSummary, type TypedSoFar, type TypingKind, type TypingProblem } from '../shared/protocol.ts';
 import { OVERRIDES, overrideOf } from '../shared/emulation.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
+import { DownloadLog, PERSON_MS, brief, checkSavePath, saveDownload, type DownloadItem, type Mark, type Saved } from './downloads.ts';
 import { navigationError } from './navigation-error.ts';
+import { ASKED_FRAME, LOOK_MS, POPUP_PROBE, cleanLook, interruptedText, stateText, type Look, type LookFor, type Popup } from './popups.ts';
 import { inputFailure, shownText, showsText, typingFailure, typingNote, type DatePart } from './input-error.ts';
 import { dialogOpenText, type PageDialog } from '../shared/page-dialog.ts';
 import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
@@ -209,6 +210,16 @@ class CoveredError extends OvertakeError {
   }
 }
 
+/** The largest image that is returned in a tool result. */
+const MAX_IMAGE_BYTES = 4_500_000;
+
+/** Why a large image is not returned as it was taken; `copy` is the scale of the one returned instead. */
+function largeImageNote(bytes: number, format: string, scale: number, copy?: number): string {
+  const start = `The image was ${(bytes / 1e6).toFixed(1)} MB, over the ${MAX_IMAGE_BYTES / 1e6} MB limit for an image in a result, `;
+  return copy === undefined ? `${start}and there is no smaller copy, so it is left out. It is in savedTo.`
+    : `${start}so this is a smaller copy (JPEG, scale ${copy}). The full one (${format.toUpperCase()}, scale ${scale}) is in savedTo.`;
+}
+
 const MAX_NET = 400;
 const MAX_CONSOLE = 400;
 const MAX_EVENTS = 1500;
@@ -224,6 +235,15 @@ let evalGroup = 0;
 const HARD_STOP = new Set<string>([ErrorCode.USER_IN_CONTROL, ErrorCode.STOPPED, ErrorCode.NOT_OWNER, ErrorCode.SPACE_CLOSED, ErrorCode.TAB_CLOSED, ErrorCode.SPACE_NOT_FOUND, ErrorCode.TAB_NOT_IN_SPACE, ErrorCode.EXTENSION_NOT_CONNECTED, ErrorCode.AGENT_PAUSED_TIMEOUT]);
 export function isHardStop(code: string) {
   return HARD_STOP.has(code);
+}
+/** Options of click that save the download it starts. */
+export interface SaveTo {
+  /** An absolute file path, or a folder (one that exists, or a path ending in "/"). */
+  saveTo?: string;
+  overwrite?: boolean;
+  /** Delete the file in the download folder after it was copied. */
+  removeOriginal?: boolean;
+  downloadTimeoutMs?: number;
 }
 interface ScrollResult {
   scrolledAt: { x: number; y: number };
@@ -726,7 +746,8 @@ const VISIBLE_TEXT_JS = `
 // A fresh document has no mark and cannot report a modal from its initial render.
 // phase: 'mark' notes the dialogs open now (in the page and the iframes it reaches); 'check'
 // reports one opened since, keeping the mark when there is none yet; 'last' always drops it.
-const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last', frameDocs: () => Document[], frameShown: (e: Element) => boolean) {
+// With `of`, only names that element (POPUP_PROBE).
+const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last', frameDocs: () => Document[], frameShown: (e: Element) => boolean, of?: Element) {
   const w = window as Window & { __overtakeModals?: { token: string; open: WeakSet<Element> } };
   // Shown, as are the iframes around it, and not see-through (a dialog kept at opacity 0 is closed).
   const visible = (e: Element) => {
@@ -741,15 +762,15 @@ const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last',
     for (const e of root.querySelectorAll('*')) if (e.shadowRoot) out.push(...deep(e.shadowRoot));
     return out;
   };
-  const dialogs = frameDocs().flatMap(deep);
+  const dialogs = of ? [] : frameDocs().flatMap(deep);
   if (phase === 'mark') {
     w.__overtakeModals = { token, open: new WeakSet(dialogs.filter(visible)) };
     return token;
   }
   const before = w.__overtakeModals;
-  if (before?.token !== token) return;
-  const modal = dialogs.findLast((e) => visible(e) && !before.open.has(e));
-  if (modal || phase === 'last') delete w.__overtakeModals;
+  if (!of && before?.token !== token) return;
+  const modal = of ?? dialogs.findLast((e) => visible(e) && !before!.open.has(e));
+  if (!of && (modal || phase === 'last')) delete w.__overtakeModals;
   if (!modal) return;
   const clean = (s?: string | null) => (s || '').replace(/\s+/g, ' ').trim();
   // As ARIA names it: aria-labelledby first (when its ids point at text), then aria-label.
@@ -795,6 +816,10 @@ export class Engine {
   /** Tabs whose debugger session ended with reason target_closed, and when (the close event follows
    *  a close; a debugger that is attached again, or a probe that was answered later, clears it). */
   #targetClosed = new Map<number, number>();
+  /** The downloads that began in this agent's tabs. */
+  #downloads = new DownloadLog();
+  /** When the person last had a Space that the agent then got (back). */
+  #personUntil = new Map<number, number>();
 
   constructor(client: BrokerClient) {
     this.client = client;
@@ -844,6 +869,8 @@ export class Engine {
   }
 
   #acted(e: Omit<ActionEvent, 'endedAt'>) {
+    // Clicks are noted by click itself, with the link.
+    if (e.kind === 'press' || e.kind === 'select' || e.kind === 'type' || e.kind === 'drag') this.#downloads.acted(e.tabId, e.at);
     const ev = { ...e, endedAt: Date.now() } as ActionEvent;
     for (const fn of this.#actionListeners) {
       try {
@@ -969,6 +996,21 @@ export class Engine {
   #personHas(tabId: number): boolean {
     const s = this.#spaces.get(this.#tabSpace.get(tabId) ?? -1);
     return !!s && s.control !== 'AGENT_CONTROL' && s.control !== 'AGENT_PAUSED';
+  }
+
+  /** This agent just made the Space: nobody had it before. */
+  created(s: SpaceSummary) {
+    if (!this.#spaces.has(s.spaceId)) this.#spaces.set(s.spaceId, s);
+    this.#personUntil.delete(s.spaceId);
+  }
+
+  /** The latest state of a Space. */
+  #sawSpace(s: SpaceSummary) {
+    const before = this.#spaces.get(s.spaceId);
+    // Not seen before, or another agent's: the person may have had it until now (see created).
+    const persons = !before || before.owner !== this.client.agentKey || (before.control !== 'AGENT_CONTROL' && before.control !== 'AGENT_PAUSED');
+    if (persons && s.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) this.#personUntil.set(s.spaceId, Date.now());
+    this.#spaces.set(s.spaceId, s);
   }
 
   /** Whether the metrics may be sent again now: only while the agent drives the page. */
@@ -1123,7 +1165,7 @@ export class Engine {
     switch (e.type) {
       case 'control': {
         const before = this.#spaces.get(e.space.spaceId);
-        this.#spaces.set(e.space.spaceId, e.space);
+        this.#sawSpace(e.space);
         if (e.space.owner) this.#heldBefore.delete(e.space.spaceId);
         for (const tab of e.space.tabs) this.#joined(tab.tabId, e.space.spaceId);
         if (e.space.control === 'AGENT_CONTROL' && e.space.owner === this.client.agentKey) {
@@ -1223,6 +1265,7 @@ export class Engine {
           // Chrome can reuse tab ids on the next run. No refs, sessions, captured
           // data or interception rules may carry over to a different page.
           this.#tabs.clear();
+          this.#downloads.clear();
           for (const s of this.#spaces.values()) if (s.owner === this.client.agentKey) this.#heldBefore.add(s.spaceId);
           this.#spaces.clear();
           this.#tabSpace.clear();
@@ -1396,6 +1439,10 @@ export class Engine {
         break;
       case 'Page.downloadWillBegin':
         if (!sessionId) t.downloadAt = Date.now();
+        this.#downloadBegan(t, p, sessionId);
+        break;
+      case 'Page.windowOpen':
+        this.#downloadBegan(t, p, sessionId, true);
         break;
       case 'Page.fileChooserOpened':
         for (const w of [...t.chooserWaiters]) w({ backendNodeId: p.backendNodeId as number, mode: p.mode as string, sessionId });
@@ -1477,7 +1524,7 @@ export class Engine {
     if (known !== undefined) return known;
     const { spaces } = await this.client.request<{ spaces: SpaceSummary[] }>('spaces.list');
     for (const s of spaces) {
-      this.#spaces.set(s.spaceId, s);
+      this.#sawSpace(s);
       for (const tab of s.tabs) this.#joined(tab.tabId, s.spaceId);
     }
     const id = this.#tabSpace.get(tabId);
@@ -1512,7 +1559,7 @@ export class Engine {
   async listSpaces(): Promise<SpaceSummary[]> {
     const { spaces } = await this.client.request<{ spaces: SpaceSummary[] }>('spaces.list');
     for (const s of spaces) {
-      this.#spaces.set(s.spaceId, s);
+      this.#sawSpace(s);
       for (const tab of s.tabs) this.#joined(tab.tabId, s.spaceId);
     }
     return spaces;
@@ -1594,7 +1641,7 @@ export class Engine {
       if (opts.waitFor) {
         const left = timeoutMs - (Date.now() - started);
         if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Navigation used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
-        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left }, true);
         found = { found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
       }
       const info = await this.pageInfo(tabId);
@@ -1648,7 +1695,7 @@ export class Engine {
         // One budget: timeoutMs covers the navigation and the wait together.
         const left = timeoutMs - (Date.now() - started);
         if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Navigation used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
-        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left }, true);
         if (w.url !== undefined) this.#saw(t, { url: w.url, title: w.title ?? '' });
         this.#acted({ tabId, kind: 'navigate', at: started, url });
         return { url: w.url, title: w.title, readyState: w.readyState, loaded: isLoaded, sameDocument: !r.loaderId, found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
@@ -1728,7 +1775,7 @@ export class Engine {
       if (opts.waitFor) {
         const left = deadline - Date.now();
         if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Reload used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
-        matched = (await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left })).matched;
+        matched = (await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left }, true)).matched;
       }
       const info = await this.pageInfo(tabId);
       this.#saw(t, info);
@@ -1842,7 +1889,8 @@ export class Engine {
     // After a navigation the watch is gone: then the text anywhere visible on the new page counts.
     const fn = `(() => { const w = window.__overtakeWatch?.[${JSON.stringify(id)}]; if (w) return w.check(); ${VISIBLE_TEXT_JS} return count(${JSON.stringify(text.replace(/\s+/g, ' '))}) > 0; })()`;
     try {
-      await this.wait(tabId, { function: fn, timeoutMs });
+      // Not ended by a popup: the action ran and may have opened it, maybe with the text to come in it.
+      await this.wait(tabId, { function: fn, timeoutMs, onInterrupt: 'ignore' });
     } catch (e) {
       if (e instanceof OvertakeError && e.code === ErrorCode.TIMEOUT) throw new OvertakeError(ErrorCode.TIMEOUT, `The action ran, but "${text.slice(0, 80)}" did not appear on the page within ${timeoutMs} ms (text that was already there does not count).`, { actionRan: true });
       if (e instanceof OvertakeError && e.code === ErrorCode.DIALOG_OPEN) throw new OvertakeError(e.code, `The action ran, but "${text.slice(0, 80)}" had not appeared when a dialog opened. ${e.message}`, { ...(e.data as object), actionRan: true });
@@ -1929,7 +1977,8 @@ export class Engine {
     }
   }
 
-  async wait(tabId: number, cond: { delayMs?: number; selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number }) {
+  async wait(tabId: number, cond: { delayMs?: number; selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number; onInterrupt?: 'error' | 'ignore' }) {
+    if (cond.onInterrupt && cond.onInterrupt !== 'error' && cond.onInterrupt !== 'ignore') throw new OvertakeError(ErrorCode.BAD_REQUEST, 'onInterrupt is "error" or "ignore".');
     if (cond.delayMs) {
       // A plain pause (no page timers, so background throttling cannot stretch it).
       // Control is re-checked afterwards, so a take-over during the pause is reported.
@@ -1951,8 +2000,32 @@ export class Engine {
       'Control changed while waiting: the human has this Space now. This is a hard stop; wait until they give control back.');
   }
 
-  /** The polling part of wait, for callers already inside the tab's action. */
-  async #waitIn(t: TabState, cond: { selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number }) {
+  /** One look at the page during a wait (POPUP_PROBE), followed into the frame at the centre of the
+   *  view when the page cannot see into it. got: told the page's own answer before the frame is asked. */
+  async #look(t: TabState, o: LookFor, timeoutMs: number, got?: (r: Look) => void): Promise<Look | undefined> {
+    let doc: OtherDoc | undefined;
+    let first: Look | undefined;
+    for (let depth = 0; depth < 4; depth++) {
+      const where = doc?.contextId ? { contextId: doc.contextId } : {};
+      const expression = `(${POPUP_PROBE})(${JSON.stringify(o)}, ${FRAME_DOCS}, ${FRAME_SHOWN_JS}, ${MODALS}, ${FIND_ELEMENT})`;
+      const r = (await this.cdp<{ result: { value?: Look } }>(t.tabId, 'Runtime.evaluate', { expression, returnByValue: true, ...where }, doc?.sid, timeoutMs).then((x) => cleanLook(x.result.value)));
+      if (!first && r) got?.(first = r);
+      if (r?.popup || r?.again !== undefined || !r?.frame) return { ...first, ...(r?.popup ? { popup: r.popup } : {}), ...(r?.again !== undefined ? { again: r.again } : {}) };
+      // Which frame that <iframe> holds.
+      const f = await this.cdp<{ result: { objectId?: string } }>(t.tabId, 'Runtime.evaluate', { expression: ASKED_FRAME, ...where }, doc?.sid, timeoutMs);
+      if (!f.result.objectId) return first;
+      const d = await this.cdp<{ node: { frameId?: string } }>(t.tabId, 'DOM.describeNode', { objectId: f.result.objectId }, doc?.sid, timeoutMs);
+      void this.cdp(t.tabId, 'Runtime.releaseObject', { objectId: f.result.objectId }, doc?.sid).catch(() => {});
+      doc = this.#otherDocs(t).find((x) => x.frameId === d.node.frameId);
+      if (!doc) return first;
+      o = { ...o, ...r.frame };
+    }
+    return first;
+  }
+
+  /** The polling part of wait, for callers already inside the tab's action. opened: it is the
+   *  waitFor of a navigation. */
+  async #waitIn(t: TabState, cond: { selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number; onInterrupt?: 'error' | 'ignore' }, opened = false) {
     const tabId = t.tabId;
     {
       // A selector the page cannot parse is a bad request whatever timeoutMs is. Check it once
@@ -2144,13 +2217,42 @@ export class Engine {
         return true;
       };
       const started = Date.now();
-      while (!(await check())) {
-        if (Date.now() > deadline) {
+      // A popup over the page is looked for beside the condition, so that it does not slow its
+      // polls, and only once the condition was not met at first.
+      const lookFor: LookFor = { token: crypto.randomUUID(), phase: 'watch', ...(cond.selector ? parseSelector(cond.selector) : {}), text: cond.text, textGone: cond.textGone };
+      let popup: Popup | undefined;
+      let looking = false;
+      let nextLook = 0;
+      const look = () => {
+        const at = Date.now();
+        if (looking || at < nextLook || at > deadline) return;
+        looking = true;
+        void this.#look(t, lookFor, 2000).catch(() => undefined).then((r) => {
+          looking = false;
+          popup = r?.popup;
+          // Less often on a page where a look takes long.
+          nextLook = Date.now() + (r?.again ?? Math.max(LOOK_MS, 10 * (Date.now() - at)));
+        });
+      };
+      for (;;) {
+        const over = cond.onInterrupt === 'ignore' ? undefined : popup;
+        // With a popup too: the condition is checked once more, and wins.
+        if (await check()) break;
+        if (over || Date.now() > deadline) {
           // A bounded check can hide a take-over error, so ask the latest control state first.
           const s = this.#spaces.get(this.#tabSpace.get(tabId) ?? -1);
           if (s && s.control !== 'AGENT_PAUSED' && (s.owner !== this.client.agentKey || s.control !== 'AGENT_CONTROL')) throw this.#lostControl(s);
-          throw new OvertakeError(ErrorCode.TIMEOUT, `Condition not met within ${timeoutMs} ms: ${JSON.stringify(cond)}`);
+          if (over) throw new OvertakeError(ErrorCode.INTERRUPTED, interruptedText(over, opened));
+          const { tabId: _t, timeoutMs: _ms, delayMs: _d, onInterrupt: _i, ...asked } = cond as Json;
+          const head = `Condition not met within ${timeoutMs} ms: ${JSON.stringify(asked)}.`;
+          if (t.dialog) throw new OvertakeError(ErrorCode.TIMEOUT, head); // its own text follows (see action)
+          let now: Look | undefined;
+          const full = await within(this.#look(t, { ...lookFor, phase: 'state' }, PROBE_MS, (r) => { now = r; }).catch(softFail(undefined)), PROBE_MS, undefined);
+          const at = Date.now();
+          const net = [...t.net.values()].filter((e) => inFlight(e, at) && !isTelemetry(e.url));
+          throw new OvertakeError(ErrorCode.TIMEOUT, `${head} ${stateText(full ?? now, net, at - t.lastNavAt < 2000, capUrl)}`);
         }
+        look();
         // Poll fast at first (most conditions are met within a few hundred ms), then back off.
         const elapsed = Date.now() - started;
         await sleep(elapsed < 1000 ? 20 : elapsed < 5000 ? 50 : 100);
@@ -3028,7 +3130,8 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Actions
 
-  async click(tabId: number, target: string, opts: { button?: 'left' | 'right' | 'middle'; clickCount?: number; label?: string; force?: boolean; modifiers?: number; humanlike?: boolean } = {}) {
+  async click(tabId: number, target: string, opts: { button?: 'left' | 'right' | 'middle'; clickCount?: number; label?: string; force?: boolean; modifiers?: number; humanlike?: boolean; mark?: Mark } & SaveTo = {}): Promise<Record<string, unknown>> {
+    if (opts.saveTo !== undefined) return this.#clickAndSave(tabId, target, opts);
     return this.action(tabId, async (t) => {
       const tm: Record<string, number> = {};
       let t0 = performance.now();
@@ -3040,8 +3143,9 @@ export class Engine {
       const named = await this.#named(t, r);
       // Checked before the click, as the page had it: a disabled control takes the click
       // without doing anything, and the receipt would otherwise read as a success.
-      const disabled = r.node ? await this.#disabled(tabId, r.node) : null;
+      const { disabled, href } = r.node ? await this.#disabled(tabId, r.node) : { disabled: null, href: undefined };
       const navBefore = t.navFrom = Date.now();
+      const mark: Mark = Object.assign(opts.mark ?? {}, { at: navBefore, href, ...(r.node ? { frame: r.node.sessionId ?? '' } : {}) });
       const before = await this.#tabsBefore(tabId);
       lap('tabs');
       await this.#checkSameItem(t, r);
@@ -3072,42 +3176,49 @@ export class Engine {
       if (r.node?.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }, r.node.sessionId).catch(() => {});
       const popups = await this.#popups(tabId, before).catch(() => []);
       lap('popups');
+      this.#downloads.acted(tabId, navBefore, href);
+      const download = opts.mark ? {} : await this.startedDownload(tabId, mark);
       this.#acted({ tabId, kind: 'click', at, desc: named, point: pt, ...(button !== 'left' ? { button } : {}), ...(count > 1 ? { count } : {}) });
       // Click timings only when asked for (benchmarks): in every receipt they cost tokens, and
       // their "popups" step was read as a popup count.
       return {
         clicked: r.desc, at: pt, ...(unconfirmed ? { unconfirmed } : {}),
         ...(disabled ? { disabled: true, note: `The element was disabled (${disabled}) when clicked, so the page most likely ignored the click.` } : {}),
-        ...receipt, ...(popups.length ? { popups } : {}), ...(state ? { state } : {}), ...(process.env.OVERTAKE_TIMING ? { timingMs: tm } : {}),
+        ...receipt, ...(popups.length ? { popups } : {}), ...(state ? { state } : {}), ...download, ...(process.env.OVERTAKE_TIMING ? { timingMs: tm } : {}),
       };
     });
   }
 
   /** Why the control at a node is disabled ("disabled attribute", "aria-disabled", "inside an
-   *  inert region"), or null when it is enabled or the check fails. */
-  async #disabled(tabId: number, node: RefTarget & { objectId?: string }): Promise<string | null> {
+   *  inert region"), or null when it is enabled or the check fails. Also the address of the link
+   *  it is in, to know the download a click on it starts. */
+  async #disabled(tabId: number, node: RefTarget & { objectId?: string }): Promise<{ disabled: string | null; href?: string }> {
     const sid = node.sessionId;
     const existing = sid ? undefined : node.objectId;
     const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
-    if (!objectId) return null;
-    const r = await this.cdp<{ result: { value?: string | null } }>(tabId, 'Runtime.callFunctionOn', {
+    if (!objectId) return { disabled: null };
+    const r = await this.cdp<{ result: { value?: { disabled: string | null; href?: string } } }>(tabId, 'Runtime.callFunctionOn', {
       objectId, returnByValue: true,
       functionDeclaration: `function () {
         let e = this.nodeType === 1 ? this : this.parentElement;
-        if (!e) return null;
+        if (!e) return { disabled: null };
+        const link = e.closest('a[href], area[href]')?.href;
+        // Not one to a place in this page: its script does what the click is for.
+        const href = typeof link === 'string' && /^(https?|blob):/.test(link) && link.split('#')[0] !== document.URL.split('#')[0] ? link : undefined;
+        const why = (disabled) => ({ disabled, href });
         const lab = e.closest('label');
         // A link or button inside a label acts on its own: it does not activate the label's control.
         const own = e.closest('a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]');
         if (lab && lab.control && !(own && own !== lab.control && lab.contains(own))) e = lab.control;
         e = e.closest('button, input, select, textarea, option, optgroup, fieldset, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]') || e;
-        if (e.matches(':disabled')) return 'disabled attribute';
-        if (e.closest('[aria-disabled=true]')) return 'aria-disabled';
-        if (e.closest('[inert]')) return 'inside an inert region';
-        return null;
+        if (e.matches(':disabled')) return why('disabled attribute');
+        if (e.closest('[aria-disabled=true]')) return why('aria-disabled');
+        if (e.closest('[inert]')) return why('inside an inert region');
+        return why(null);
       }`,
     }, sid).catch(() => null);
     if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
-    return r?.result.value ?? null;
+    return r?.result.value ?? { disabled: null };
   }
 
   /** The checked / pressed / expanded / selected state of a control (or of the control a label
@@ -3763,7 +3874,7 @@ export class Engine {
     });
   }
 
-  async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }) {
+  async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; inline?: boolean }) {
     return this.action(tabId, async (t) => {
       // The view's size is read before the capture. A window that changes size in between (the
       // "debugging this browser" bar sliding in after the first attach, a window manager settling
@@ -3772,7 +3883,10 @@ export class Engine {
       const tries: { last: boolean; hiddenFrom?: number } = { last: false };
       for (let attempt = 1; ; attempt++) {
         tries.last = attempt >= 3;
-        const shot = await this.#screenshotOnce(tabId, t, opts, tries);
+        const shot = await this.#screenshotOnce(tabId, t, opts, tries).catch((e) => {
+          if (!(e instanceof OvertakeError) || e.code !== ErrorCode.TIMEOUT) throw e;
+          throw new OvertakeError(e.code, `${e.message} Chrome gave no picture in time: the page may be frozen.`, e.data);
+        });
         if (shot) return shot;
       }
     });
@@ -3811,7 +3925,7 @@ export class Engine {
   /** One try: null when the window changed size or the page was replaced during it and another try
    *  follows. `hiddenFrom` keeps when the first try hid the overlay, so a recording leaves out the
    *  frames of them all. */
-  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; mark?: { x: number; y: number; w: number; h: number; text: string } }, tries: { last: boolean; hiddenFrom?: number }) {
+  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; inline?: boolean; mark?: { x: number; y: number; w: number; h: number; text: string } }, tries: { last: boolean; hiddenFrom?: number }) {
     // Refused before the capture, so a bad path costs nothing; the write checks again.
     if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
     const format = opts.format || 'png';
@@ -3864,7 +3978,7 @@ export class Engine {
     const from = (tries.hiddenFrom ??= Date.now());
     // Image pixels per CSS pixel: 1 unless hiDpi or pinched.
     const scale = rescale || cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000;
-    let r: { data: string; rescaled?: boolean; marked?: string };
+    let r: { data: string; rescaled?: boolean; marked?: string; small?: { data: string; factor: number } };
     // Open until the capture is over: frames without the overlay come in meanwhile.
     if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Infinity });
     try {
@@ -3872,7 +3986,7 @@ export class Engine {
       // those rounded down, while the device pixels times the factor can end in a fraction (719
       // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
       const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
-      r = await this.client.request<{ data: string; rescaled?: boolean; marked?: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}), ...(opts.mark ? { mark: { ...opts.mark, scale } } : {}) }, 60_000);
+      r = await this.client.request<typeof r>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(opts.inline ? { small: { maxBytes: MAX_IMAGE_BYTES, scale } } : {}), ...(rescale ? { rescale, size } : {}), ...(opts.mark ? { mark: { ...opts.mark, scale } } : {}) }, 60_000);
     } catch (e) {
       // Another document came up meanwhile: what to capture has to be worked out on that one.
       if (!tries.last && e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED) return null;
@@ -3895,7 +4009,7 @@ export class Engine {
     if (!viewportHeld && !tries.last) return null;
     let savedTo: string | undefined;
     // A marked picture goes into a report's files, not to the agent: no size limit.
-    const large = bytes.length > 4_500_000 && !opts.mark;
+    const large = bytes.length > MAX_IMAGE_BYTES && !opts.mark;
     if (opts.path || large) {
       if (opts.path && isAbsolute(opts.path)) {
         writeHostFile(opts.path, bytes, !!opts.overwrite);
@@ -3904,8 +4018,16 @@ export class Engine {
         savedTo = writeCaptureFile(`overtake-${tabId}-${Date.now()}.${format}`, bytes);
       }
     }
+    // Not scaled by an extension too old for it.
+    const fullScale = rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : scale;
+    const small = large && opts.inline && r.small ? { data: r.small.data, mimeType: 'image/jpeg', scale: Math.round(fullScale * r.small.factor * 1000) / 1000 } : undefined;
+    const notes = [
+      large && opts.inline ? largeImageNote(bytes.length, format, fullScale, small?.scale) : '',
+      viewportHeld ? '' : 'The window kept changing size during the capture, so the image may not match the viewport given here. Take it again once the window is still.',
+    ].filter(Boolean);
     return {
       data: large ? undefined : r.data,
+      ...(small ? { small } : {}),
       ...(r.marked ? { marked: r.marked } : {}),
       mimeType: `image/${format}`,
       bytes: bytes.length,
@@ -3914,9 +4036,8 @@ export class Engine {
       contentSize: m.cssContentSize,
       clip,
       fullPage: !!opts.fullPage,
-      // Not scaled by an extension too old for it.
-      scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : scale,
-      ...(viewportHeld ? {} : { note: 'The window kept changing size during the capture, so the image may not match the viewport given here. Take it again once the window is still.' }),
+      scale: fullScale,
+      ...(notes.length ? { note: notes.join(' ') } : {}),
     };
   }
 
@@ -4560,37 +4681,191 @@ export class Engine {
     }
   }
 
+  /** A download began in the tab (Page.downloadWillBegin), or the page opened a new tab. */
+  #downloadBegan(t: TabState, p: Json, sessionId: string | undefined, popup = false) {
+    const spaceId = this.#tabSpace.get(t.tabId);
+    const url = p.url as string;
+    if (spaceId === undefined || !url) return;
+    // The request of the navigation that became the download, from its first address on.
+    const hops = popup ? [] : [...t.net.values()].filter((e) => e.type === 'Document' && e.frameId === p.frameId);
+    const last = hops.filter((e) => e.url === url && !e.redirectedTo).sort((a, b) => b.startedAt - a.startedAt)[0];
+    const requestedAt = last && Math.min(...hops.filter((e) => e.requestId === last.requestId || e.requestId.startsWith(`${last.requestId}.r`)).map((e) => e.startedAt));
+    const personUntil = this.#personUntil.get(spaceId) ?? -Infinity;
+    this.#downloads.add({
+      tabId: t.tabId, spaceId, url, at: Date.now(), frame: sessionId ?? '', ...(popup ? { popup } : { name: p.suggestedFilename as string, guid: p.guid as string }),
+      ...(last ? { requestedAt } : {}), ...(this.#personHas(t.tabId) || last?.byPerson ? { byPerson: true } : {}),
+      ...(Date.now() - personUntil < PERSON_MS ? { personUntil } : {}),
+    });
+  }
+
+  /** The Space's downloads, each tied to what began in its tabs where that is clear. */
+  async #listDownloads(spaceId: number): Promise<DownloadItem[]> {
+    const { downloads } = await this.client.request<{ downloads: DownloadItem[] }>('downloads.list', { spaceId });
+    this.#downloads.tie(spaceId, downloads);
+    return downloads;
+  }
+
+  /** The download an action started, for its receipt. Costs nothing when none began. */
+  async startedDownload(tabId: number, mark: Mark): Promise<{ download?: object; downloads?: object[] }> {
+    const spaceId = this.#tabSpace.get(tabId);
+    if (spaceId === undefined || !this.#downloads.any(tabId, mark.at)) return {};
+    const items = await this.#listDownloads(spaceId).catch(() => []);
+    const { started, unsure } = this.#downloads.by(tabId, mark, items, this.#tabs.get(tabId)?.net.values());
+    const all = started.map((s) => {
+      const d = items.find((i) => i.downloadId === s.item);
+      return { ...(d?.filename ? brief(d) : { ...(d ? { downloadId: d.downloadId } : {}), file: s.name }), ...(unsure ? { note: 'Maybe from an earlier action, another site\'s frame or the user.' } : {}) };
+    });
+    return all.length > 1 ? { downloads: all } : all.length ? { download: all[0] } : {};
+  }
+
+  /** click with saveTo: then wait for the download that click started and copy it. What fails after
+   *  the click says that it ran, and has the click's receipt in its data. */
+  async #clickAndSave(tabId: number, target: string, opts: NonNullable<Parameters<Engine['click']>[2]>): Promise<Record<string, unknown>> {
+    const { saveTo, overwrite, removeOriginal, downloadTimeoutMs, ...click } = opts;
+    await checkSavePath(saveTo, !!overwrite);
+    const given = downloadTimeoutMs === undefined ? undefined : Number(downloadTimeoutMs);
+    if (given !== undefined && !(given >= 0 && given <= 600_000)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'downloadTimeoutMs must be from 0 to 600000.');
+    const spaceId = await this.spaceOf(tabId);
+    const mark: Mark = { at: 0 };
+    const receipt = await this.click(tabId, target, { ...click, mark });
+    let id: number | undefined;
+    try {
+      const d = await this.#downloadOf(tabId, spaceId, mark, given, receipt, (x) => { id = x; });
+      const lost = this.controlLost(spaceId);
+      if (lost) throw lost;
+      const { from: _, ...saved } = await saveDownload(d, saveTo!, { overwrite: !!overwrite, remove: !!removeOriginal, mine: () => this.#mayRemove(spaceId, d) });
+      return { ...receipt, download: { downloadId: d.downloadId, file: basename(d.filename), ...saved } };
+    } catch (e) {
+      const w = e as OvertakeError;
+      if (id === undefined) this.#downloads.gaveUp(tabId, mark.at);
+      if (isHardStop(w.code)) throw new OvertakeError(w.code, `${w.message} The click ran before that; its download was not saved.`);
+      const next = id === undefined ? 'Do not repeat the click before you have checked the page and browser_downloads.' : `Do not repeat the click: use browser_downloads with downloadId ${id}.`;
+      const error = `The action ran, but its download was not saved: ${w.message} ${next}`;
+      throw new OvertakeError(w instanceof OvertakeError ? w.code : ErrorCode.BAD_REQUEST, error, { actionRan: true, receipt: { ...receipt, download: { ...(id === undefined ? {} : { downloadId: id }), error } } });
+    }
+  }
+
+  /** Waits until the one download the click started is complete. */
+  async #downloadOf(tabId: number, spaceId: number, mark: Mark, timeoutMs: number | undefined, receipt: Record<string, unknown>, known: (id: number) => void): Promise<DownloadItem> {
+    const scope = requestScope.getStore();
+    const connection = this.#disconnectGeneration;
+    const seen = this.#spaces.has(spaceId);
+    const begin = Date.now();
+    const deadline = begin + (timeoutMs ?? 60_000);
+    const fail = (code: string, message: string) => new OvertakeError(code, message);
+    let busyAt = begin;
+    let startedAt = 0;
+    let settled = false;
+    for (;;) {
+      if (scope?.ended) throw fail(ErrorCode.STOPPED, 'The script run has ended.');
+      if (connection !== this.#disconnectGeneration) throw fail(ErrorCode.EXTENSION_NOT_CONNECTED, 'The Overtake extension disconnected.');
+      const lost = seen ? this.controlLost(spaceId) : null;
+      if (lost) throw lost;
+      const now = Date.now();
+      let items: DownloadItem[] = [];
+      if (this.#downloads.any(tabId, mark.at)) {
+        items = await this.#listDownloads(spaceId);
+        const { started, unsure, linked } = this.#downloads.by(tabId, mark, items, this.#tabs.get(tabId)?.net.values());
+        const mine = started.map((s) => items.find((i) => i.downloadId === s.item));
+        if (started.length) startedAt ||= now;
+        if (started.length > 1 && (mine.every(Boolean) || now - startedAt > 3000)) {
+          throw fail(ErrorCode.BAD_REQUEST, `it started ${started.length} downloads (${mine.map((d, i) => (d ? d.downloadId : started[i]!.name)).join(', ')}); save each with browser_downloads.`);
+        }
+        const d = started.length === 1 ? mine[0] : undefined;
+        if (d && unsure) throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} (${basename(d.filename)}) can be from this click or from an earlier one, another site's frame or the user.`);
+        if (d) {
+          known(d.downloadId);
+          if (d.state === 'interrupted') throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} failed (${d.error ?? 'interrupted'}).`);
+          // Another look: a click that starts several downloads starts them one after the other, a
+          // script's often with a pause between them.
+          if (d.state === 'complete' && settled && now - startedAt >= (linked ? 100 : 600)) return d;
+          if (d.state === 'complete') {
+            settled = true;
+            await sleep(100);
+            continue;
+          }
+          if (now > deadline) throw fail(ErrorCode.TIMEOUT, `download ${d.downloadId} is still ${d.state} (${d.bytesReceived}/${d.totalBytes} bytes${d.danger && !['safe', 'accepted'].includes(d.danger) ? `; Chrome holds it for the user: ${d.danger}` : ''}).`);
+        } else if (started.length === 1 && now - startedAt > 3000) {
+          throw fail(ErrorCode.BAD_REQUEST, `"${started[0]!.name ?? 'a download'}" began, but cannot be told apart in the Space's downloads.`);
+        }
+      }
+      const t = this.#tabs.get(tabId);
+      if (!startedAt) {
+        if (t?.dialog) throw fail(ErrorCode.DIALOG_OPEN, `none has started. ${dialogOpenText(t.dialog)}`);
+        // Without a timeout of the caller's own, a click that leads to no download is not waited for
+        // to the end: a link or a new tab whose server is slow is, and so are open requests.
+        if ((mark.href && !receipt.navigated) || (receipt.popups as unknown[] | undefined)?.length || [...(t?.net.values() ?? [])].some((e) => e.startedAt >= mark.at && inFlight(e, now))) busyAt = now;
+        if (now > deadline || (timeoutMs === undefined && now - busyAt > 10_000)) {
+          const other = (await this.#listDownloads(spaceId)).filter((d) => Date.parse(d.startTime) >= mark.at && !this.#downloads.agentStarted(d.downloadId));
+          throw fail(ErrorCode.TIMEOUT, `no download of this click started within ${Math.round((now - begin) / 1000)} s${other.length ? `; not known to be its own: ${other.map((d) => `${d.downloadId} (${basename(d.filename)})`).join(', ')}` : ''}.`);
+        }
+      }
+      await sleep(startedAt ? 150 : 50);
+    }
+  }
+
+  /** Why the original of a download must stay, or null. Asked right before it is deleted. The
+   *  Space's list can hold the person's own download (one it only guessed from the time), so an
+   *  agent's tab must have been seen to start it. */
+  async #mayRemove(spaceId: number, d: DownloadItem): Promise<string | null> {
+    const items = await this.#listDownloads(spaceId);
+    // Deleting is for the agent in control only, unlike copying.
+    await this.listSpaces();
+    if (this.controlLost(spaceId) || this.isPaused(spaceId)) return 'the user has control or paused the agent';
+    if (requestScope.getStore()?.ended) return 'the script run has ended';
+    const now = items.find((x) => x.downloadId === d.downloadId);
+    if (!now || now.state !== 'complete' || now.filename !== d.filename) return 'the download changed meanwhile';
+    if (items.some((x) => x.downloadId > d.downloadId && x.filename === d.filename)) return 'a later download replaced it';
+    return this.#downloads.agentStarted(d.downloadId) ? null : 'it is not certain that the agent started this download';
+  }
+
   /**
    * Downloads started from a Space (Chrome saves them to the user's download folder; changing
    * that is profile-wide and denied). wait: until the given (or newest recent) download finishes.
-   * save: copy a finished download to an absolute path.
+   * save: copy a finished download, or several (saves), to absolute paths.
    */
-  async downloads(spaceId: number, opts: { action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs?: number; path?: string; overwrite?: boolean }) {
-    type D = { downloadId: number; url: string; filename: string; state: string; startTime: string; error?: string; bytesReceived: number; totalBytes: number };
-    const list = async () => (await this.client.request<{ downloads: D[] }>('downloads.list', { spaceId })).downloads;
-    if (opts.action === 'list') return { downloads: await list() };
+  async downloads(spaceId: number, opts: { action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs?: number; path?: string; saves?: { downloadId: number; path: string }[]; overwrite?: boolean; removeOriginal?: boolean }) {
+    const shown = ({ requestedUrl: _, ...d }: DownloadItem) => d;
+    if (opts.action === 'list') return { downloads: (await this.#listDownloads(spaceId)).map(shown) };
     if (opts.action === 'save') {
-      if (opts.downloadId === undefined || !opts.path) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'save needs downloadId and path.');
-      if (!isAbsolute(opts.path)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'path must be absolute.');
-      const d = (await list()).find((x) => x.downloadId === opts.downloadId);
-      if (!d) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${opts.downloadId} is not one of this Space's downloads.`);
-      if (d.state !== 'complete') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${d.downloadId} is ${d.state}; wait for it first.`);
-      checkHostPath(opts.path, 'write');
-      await mkdir(dirname(opts.path), { recursive: true });
-      await copyFile(d.filename, opts.path, opts.overwrite ? 0 : fsConstants.COPYFILE_EXCL).catch((e: NodeJS.ErrnoException) => {
-        if (e.code === 'EEXIST') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${opts.path} already exists; pass overwrite: true to replace it.`);
-        throw e;
-      });
-      return { saved: opts.path, from: d.filename, bytes: d.totalBytes || d.bytesReceived };
+      const save = async (items: DownloadItem[], downloadId: number, path: string): Promise<Saved> => {
+        if (!isAbsolute(path)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'path must be absolute.');
+        const d = items.find((x) => x.downloadId === downloadId);
+        if (!d) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${downloadId} is not one of this Space's downloads.`);
+        return saveDownload(d, path, { overwrite: opts.overwrite, remove: opts.removeOriginal, mine: () => this.#mayRemove(spaceId, d) });
+      };
+      if (!opts.saves) {
+        if (opts.downloadId === undefined || !opts.path) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'save needs downloadId and path, or saves.');
+        return save(await this.#listDownloads(spaceId), opts.downloadId, opts.path);
+      }
+      if (opts.downloadId !== undefined || opts.path !== undefined) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Pass downloadId and path, or saves, not both.');
+      const items = await this.#listDownloads(spaceId);
+      const results: object[] = [];
+      const written = new Set<string>();
+      for (const { downloadId, path } of opts.saves) {
+        try {
+          // With overwrite, a second save to one path would quietly replace the first.
+          if (written.has(path)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `${path} was just written by another entry of saves.`);
+          const { from: _, ...r } = await save(items, downloadId, path);
+          written.add(r.saved);
+          results.push({ downloadId, ...r });
+        } catch (e) {
+          if (isHardStop((e as OvertakeError).code)) throw e;
+          results.push({ downloadId, error: (e as Error).message });
+        }
+      }
+      return { saves: results };
     }
     const since = opts.sinceMs ?? Date.now() - 15_000;
     const deadline = Date.now() + (opts.timeoutMs ?? 30_000);
     for (;;) {
-      const all = await list();
-      const d = opts.downloadId !== undefined
-        ? all.find((x) => x.downloadId === opts.downloadId)
-        : all.filter((x) => Date.parse(x.startTime) >= since).sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime))[0];
-      if (d?.state === 'complete') return { download: d };
+      const all = await this.#listDownloads(spaceId);
+      const recent = opts.downloadId !== undefined
+        ? all.filter((x) => x.downloadId === opts.downloadId)
+        : all.filter((x) => Date.parse(x.startTime) >= since).sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime));
+      const d = recent[0];
+      // The newest is only a guess at the one that was meant: name the others.
+      if (d?.state === 'complete') return { download: shown(d), ...(recent.length > 1 ? { others: recent.slice(1, 6).map(brief) } : {}) };
       if (d?.state === 'interrupted') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${d.downloadId} failed: ${d.error ?? 'interrupted'}.`);
       if (Date.now() > deadline) throw new OvertakeError(ErrorCode.TIMEOUT, d ? `Download ${d.downloadId} still ${d.state} (${d.bytesReceived}/${d.totalBytes} bytes).` : 'No download from this Space started in the time window.');
       await sleep(250);

@@ -187,6 +187,8 @@ function start(m: Start) {
     wait: (cond: unknown) => call('wait', cond),
     sleep: (ms: number) => call('sleep', ms),
     snapshot: (opts?: object) => call('snapshot', opts),
+    screenshot: (opts?: object) => call('screenshot', opts),
+    emulate: (opts: object) => call('emulate', opts),
     url: () => call('url'),
     step: (title: string, opts?: object) => call('step', title, opts),
     note: (text: string, opts?: object) => call('note', text, opts),

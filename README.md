@@ -246,6 +246,12 @@ handles the wheel itself). When the page opens a JavaScript dialog as it scrolls
 `dialog` in place of the position: the scroll was done, so do not repeat it.
 
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
+When a popup opens over the page during a wait (a modal dialog, or a box that takes the pointer in the
+middle of the view and over half of it, also in an iframe), the wait ends with `INTERRUPTED`, which names
+the popup and its buttons. Nothing is clicked. Cookie bars, toasts, loading overlays without a button and
+popups that were open before do not count, and a condition that is met wins. `onInterrupt: "ignore"` waits
+on. This covers `wait()` in `browser_run` and `waitFor` of a navigation too. A wait that times out says what
+is over the page, whether the page was still changing, its URL and how its text ends.
 A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
 and a click on a disabled control returns `disabled: true`, since the page most likely ignored it.
 When something covers the target (a sticky header, a cookie bar), a click, type or select scrolls it to
@@ -262,6 +268,17 @@ include the page URL and title only when they changed, so apps that keep long st
 do not repeat it after every click. Snapshots mark native drag sources `[draggable]` and give
 them `@refs`.
 
+A click that starts a download names it (`download`). With `saveTo` (an absolute file path, or a
+folder, which takes the download's own name) `browser_click` and `click()` in a script wait for that
+download, a minute unless `downloadTimeoutMs` says otherwise, and copy it there. The download is tied
+to the click by what the clicked tab, its iframes or the new tab it opened reported; when several
+fit, nothing is saved and the result gives their ids. The path is checked before the click. What
+goes wrong after it is in `download.error` (in a script, a thrown error), which says that the click
+ran. `browser_downloads` `save` also takes several at once (`saves`), each with its own result. The
+file in the download folder is kept. With `removeOriginal` it is deleted after the copy, if it is
+unchanged and a tab the agent drives was seen to start that download; otherwise `originalKept` says
+why it stays.
+
 Apps that put their UI in iframes (cloud consoles, embedded editors) work like any other page.
 Selectors (CSS, `text=`, `xpath=`) search the top document first, then same-origin iframes, then
 cross-site ones. `browser_wait` checks every frame, and snapshots follow nested iframes.
@@ -276,11 +293,27 @@ example) is refused before the click, and the error says what to use instead.
 
 Screenshots are in CSS pixels, the same units as click coordinates, also on HiDPI screens
 (`hiDpi: true` gives device pixels). A viewport capture of a pinch-zoomed page is left as it is,
-so the zoom is not reset, and its `scale` says how to convert. `browser_evaluate` awaits a returned Promise, so an async
+so the zoom is not reset, and its `scale` says how to convert. An image over 4.5 MB is saved, and
+the agent gets a smaller copy of it with a note that says so. `browser_evaluate` awaits a returned Promise, so an async
 IIFE returns its value.
 
 A tool result over 8 MB is not returned, since it could end the agent's session: the agent gets
 `RESULT_TOO_LARGE`, which tells it to check what the call already did and to ask for less.
+
+A `browser_run` script can also call `screenshot(options)` and `emulate(options)`, with the options of
+the tools. Without `path`, up to six images come back with the result of the run. Two pages at two
+sizes, saved to files:
+
+```js
+for (const [width, height] of [[1440, 900], [390, 844]]) {
+  await emulate({ width, height });
+  for (const page of ['home', 'pricing']) {
+    await navigate(`http://localhost:3000/${page}`);
+    await screenshot({ path: `/tmp/shots/${page}-${width}.png`, overwrite: true });
+  }
+}
+await emulate({ reset: true });
+```
 
 ### Repro reports
 

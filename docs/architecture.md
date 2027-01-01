@@ -679,6 +679,7 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 | Navigation | the debugger stays attached; refs invalidate (`ELEMENT_NOT_FOUND: stale`); the shield is re-applied at `document_start` |
 | A list reuses an element for another item | acting on its `@ref` fails before any input, also with `force` (`ELEMENT_NOT_FOUND: now shows another item`). Needs proof: the element's name changed, and it is a name another element had and lost, or neighbours changed too. A label that changes alone (Play/Pause, a counter) passes |
 | Something covers the target of a click, type or select | the target is scrolled to the middle of the view once, then must pass the same checks twice in a row at the same point (at most 4 looks, 50 ms apart); otherwise `ELEMENT_NOT_ACTIONABLE` and no input. An element drawn as several boxes (a wrapped link) gets the input at the center of the first box that is on top there. `force` skips all of this |
+| A popup opens over the page during a wait | `INTERRUPTED` with its name and buttons, nothing clicked, unless the condition is met or `onInterrupt` is `ignore`. `mcp/popups.ts` looks four times a second beside the condition's own polls, and only at the frame in the middle of the view when that is cross-site. It must have opened after the first look, hold something to act on and stay 500 ms; what a document shows before its load event counts as how it came |
 | Debugger re-attached (e.g. after Stop) | `debugger-attached` event → the engine rebuilds domain state and child sessions |
 | Agent process exits | broker → extension: Space goes to `USER_CONTROL(agent-disconnected)`, shield removed, queue rejected |
 | Extension reloaded or removed | content scripts detect a dead runtime → shield removes itself (fail-open heartbeat, 2 s) |
@@ -687,3 +688,7 @@ wakes the renderer. Settled paused, reduced-motion and hidden fields request no 
 | Extension reloaded while Chrome runs | a Space window still holding the same tabs and pages is adopted, released; others wait as Saved Spaces |
 | Protected page | `PROTECTED_PAGE`, never a fake success |
 | Tool result over 8 MB (serialized) | `RESULT_TOO_LARGE`, which says that the call ran and may already have taken effect; an action keeps its receipt and loses only the snapshot, an error keeps its code. Sent whole, it could overflow the client's read buffer (10 MiB in the MCP SDK), which ends the session |
+| Images of a `browser_run` result | at most six, and only as many as fit in the 8 MB beside the receipt and the snapshot; the receipt lists the others (`imagesLeftOut`) |
+| Screenshot over 4.5 MB | saved whole; the extension makes the copy for the result from the same capture (JPEG at CSS scale, then half and a quarter), and `scale` is that of the copy. Without a copy (an older extension, or none fits) the note says the image was left out |
+| Reply over Chrome's 64 MiB native messaging limit | `RESULT_TOO_LARGE` at once: the command ran, ask for less |
+| Connection to Chrome lost during a call | `EXTENSION_NOT_CONNECTED`, which says that the action may have run, unless the request only read |

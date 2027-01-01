@@ -12,6 +12,7 @@ import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from '.
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { waitForFirstCommit } from './tab-commit.ts';
 import { captureGrace, captureUnlessReplaced } from './capture.ts';
+import { smallerCopy, unsentReply } from './reply-size.ts';
 import { PanelHub } from './panel-hub.ts';
 import { HandoffNotices, attachNoticeListeners, chromeHost } from './handoff-notice.ts';
 import { FrameInput, focusMoved, type ClickOutcome, type FrameRoute } from './frame-input.ts';
@@ -1692,8 +1693,34 @@ const freshTabs = new Set<number>();
 const recentCloses = new Map<number, { url: string; spaceId: number; at: number; owner?: string }>();
 const userClosed = (tabId: number, spaceId: number) => `The user closed tab ${tabId} in Space ${spaceId}.`;
 
+/** Downloads that a tab's debugger session said began there, and ones chrome.downloads told of,
+ *  until the other report of the same one comes (either can be first). */
+let begunDownloads: { url: string; spaceId: number; at: number }[] = [];
+let guessedDownloads: { id: number; url: string; at: number; sure?: boolean }[] = [];
+const sameDownload = (url: string, at: number) => (d: { url: string; at: number }) => d.url === url && at - d.at <= 3000;
+
+function addDownload(spaceId: number, id: number) {
+  spaceDownloads.set(spaceId, [...(spaceDownloads.get(spaceId) ?? []), id].slice(-50));
+}
+
+/** A download began in an agent's tab: that is its Space, whatever was guessed. */
+function downloadBegan(s: Space, url: string) {
+  const now = Date.now();
+  const same = sameDownload(url, now);
+  // One whose referrer said the Space stays there.
+  const guess = guessedDownloads.find((d) => same(d) && (!d.sure || !!spaceDownloads.get(s.id)?.includes(d.id)));
+  if (!guess) {
+    begunDownloads = [...begunDownloads.slice(-19), { url, spaceId: s.id, at: now }];
+    return;
+  }
+  guessedDownloads = guessedDownloads.filter((d) => d !== guess);
+  for (const [id, list] of spaceDownloads) if (list.includes(guess.id)) spaceDownloads.set(id, list.filter((x) => x !== guess.id));
+  addDownload(s.id, guess.id);
+}
+
 // Downloads: chrome.downloads items carry no tab id, so attribute each new download to the
-// Space whose tab is its referrer, or else to a Space whose agent acted in the last 8 s.
+// Space whose tab is its referrer, or whose tab reported it, or else to a Space whose agent acted
+// in the last 8 s.
 chrome.downloads.onCreated.addListener((item) => {
   const now = Date.now();
   const download = { url: item.url, finalUrl: item.finalUrl, at: now };
@@ -1714,11 +1741,12 @@ chrome.downloads.onCreated.addListener((item) => {
   const byReferrer = from.find(({ s, t }) => !personsOwn(s, t))?.s;
   if (from.length && !byReferrer) return; // the person's own download, from their own tab
   const byRecent = all.filter((s) => now - (lastAgentAt.get(s.id) ?? 0) < 8000).sort((a, b) => (lastAgentAt.get(b.id) ?? 0) - (lastAgentAt.get(a.id) ?? 0))[0];
-  const s = byReferrer ?? byRecent;
-  if (!s) return;
-  const list = spaceDownloads.get(s.id) ?? [];
-  list.push(item.id);
-  spaceDownloads.set(s.id, list.slice(-50));
+  const url = item.finalUrl || item.url;
+  const begun = begunDownloads.find(sameDownload(url, now));
+  if (begun) begunDownloads = begunDownloads.filter((d) => d !== begun);
+  else guessedDownloads = [...guessedDownloads.slice(-19), { id: item.id, url, at: now, sure: !!byReferrer }];
+  const s = byReferrer ?? (begun && spaces.get(begun.spaceId)) ?? byRecent;
+  if (s) addDownload(s.id, item.id);
 });
 
 chrome.tabs.onAttached.addListener(lifecycle((tabId, info) => {
@@ -1999,6 +2027,7 @@ function onCdpEvent(tabId: number, sessionId: string | undefined, method: string
     openDialogs.delete(tabId);
   }
   const s = spaceOfTab(tabId);
+  if (method === 'Page.downloadWillBegin' && s?.ctl.owner && s.tabs.get(tabId)?.managed && !humanHasPage(s)) downloadBegan(s, String((params as { url?: string }).url));
   if (!s?.ctl.owner || !s.ctl.ownerConnected || s.reclaim && !mayReclaim(s.reclaim, s.ctl.owner, agents.get(s.ctl.owner)?.reconnectProof)) return;
   emit(s.ctl.owner, { type: 'cdp', tabId, sessionId, method, params });
 }
@@ -2248,7 +2277,10 @@ async function liftTabEmulation(s: Space, tabId: number) {
  *  when given (see scaledSize), with `mark` drawn on it. */
 async function scaleImage(data: string, factor: number, format: string, quality?: number, size?: Size, mark?: Mark): Promise<string> {
   const type = `image/${format === 'jpeg' || format === 'webp' ? format : 'png'}`;
-  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  // A plain loop: Uint8Array.from with a callback takes seconds for a picture of several MB.
+  const raw = atob(data);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
   const bitmap = await createImageBitmap(new Blob([bytes], { type }));
   try {
     const { width: w, height: h } = scaledSize(bitmap.width, bitmap.height, factor, size);
@@ -2408,7 +2440,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const items = (await Promise.all(ids.map((id) => chrome.downloads.search({ id })))).flat();
       return {
         downloads: items.map((d) => ({
-          downloadId: d.id, url: d.finalUrl || d.url, filename: d.filename, state: d.state, mime: d.mime,
+          downloadId: d.id, url: d.finalUrl || d.url, ...(d.finalUrl && d.finalUrl !== d.url ? { requestedUrl: d.url } : {}), filename: d.filename, state: d.state, mime: d.mime,
           bytesReceived: d.bytesReceived, totalBytes: d.totalBytes, startTime: d.startTime, endTime: d.endTime,
           error: d.error, danger: d.danger,
         })),
@@ -2653,9 +2685,13 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         const quality = typeof params.quality === 'number' ? params.quality : undefined;
         const data = rescale ? await scaleImage(shot.data, rescale, format, quality, size).catch(() => null) : shot.data;
         if (!data) return shot;
+        // A copy that fits in a result, when this picture does not. Only where both fit in the reply.
+        const small = args.small as { maxBytes?: unknown; scale?: unknown } | undefined;
+        const copy = typeof small?.maxBytes === 'number' && typeof small.scale === 'number' && small.scale > 0
+          ? await smallerCopy(data, small.maxBytes, small.scale, (factor) => scaleImage(data, factor, 'jpeg', 80)).catch(() => null) : null;
         // The marked picture is a second one: the picture as captured stays as it is.
         const marked = mark && await scaleImage(data, 1, format, quality, undefined, mark).catch(() => null);
-        return { data, ...(rescale ? { rescaled: true } : {}), ...(marked ? { marked } : {}) };
+        return { data, ...(rescale ? { rescaled: true } : {}), ...(marked ? { marked } : {}), ...(copy ? { small: copy } : {}) };
       }, { tabId, needsPage: true });
     }
   }
@@ -3027,8 +3063,15 @@ async function quietNewWindow() {
 function brokerSend(msg: ExtensionToBroker) {
   try {
     brokerPort?.postMessage(msg);
-  } catch {
-    /* port died; onDisconnect handles it */
+  } catch (e) {
+    // Chrome refuses a message over its size limit: the agent must not wait for that reply until
+    // its request times out. On a port that died this fails as well; onDisconnect handles it.
+    const instead = msg.t === 'res' ? unsentReply(msg.id, e) : null;
+    try {
+      if (instead) brokerPort?.postMessage(instead);
+    } catch {
+      /* port died */
+    }
   }
 }
 

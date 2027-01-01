@@ -12,7 +12,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 /** Per-call context for requests: browser_run tags its requests with its runId, so the
  *  extension can refuse ones still queued (for example behind a pause) after the run ends. */
-export const requestScope = new AsyncLocalStorage<{ runId: string }>();
+export const requestScope = new AsyncLocalStorage<{ runId: string; ended?: boolean }>();
+
+export const CONNECTION_LOST = 'The connection to Chrome closed while this was running (Chrome quit or restarted, or the extension reloaded).';
+export const ACTION_MAY_HAVE_RUN = 'The action may have run: check the page before you repeat it.';
+/** Requests that change nothing: losing one leaves nothing to check. */
+const ONLY_READS: ReadonlySet<Operation> = new Set(['hello', 'capabilities', 'spaces.list', 'tabs.list', 'downloads.list', 'screenshot']);
 
 export interface BrokerClientOptions {
   socketPath?: string;
@@ -33,7 +38,9 @@ export class BrokerClient extends EventEmitter {
   #opts: BrokerClientOptions;
   #sock: net.Socket | null = null;
   #ready: Promise<void> | null = null;
-  #pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: ReturnType<typeof setTimeout> }>();
+  /** When the last connection ended. */
+  #lostAt = 0;
+  #pending = new Map<number, { op: Operation; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: ReturnType<typeof setTimeout> }>();
   #nextId = 1;
   #closed = false;
   readonly #reconnectSecret = randomBytes(32).toString('base64url');
@@ -117,9 +124,10 @@ export class BrokerClient extends EventEmitter {
         this.browser = null;
         this.#sock = null;
         this.#ready = null;
+        if (welcomed) this.#lostAt = Date.now();
         for (const [, p] of this.#pending) {
           clearTimeout(p.timer);
-          p.reject(new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, 'Connection to the Overtake broker closed.'));
+          p.reject(new OvertakeError(ErrorCode.EXTENSION_NOT_CONNECTED, ONLY_READS.has(p.op) ? CONNECTION_LOST : `${CONNECTION_LOST} ${ACTION_MAY_HAVE_RUN}`));
         }
         this.#pending.clear();
         if (welcomed) this.emit('event', { type: 'extension', connected: false } satisfies AgentEvent);
@@ -155,9 +163,17 @@ export class BrokerClient extends EventEmitter {
         // No reply says nothing about what the extension did: mark it, so callers can tell.
         reject(new OvertakeError(ErrorCode.TIMEOUT, `${op} timed out after ${t} ms.`, { noReply: true }));
       }, t);
-      this.#pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      this.#pending.set(id, { op, resolve: resolve as (v: unknown) => void, reject, timer });
       sock.write(JSON.stringify({ t: 'req', id, op, args }) + '\n');
     });
+  }
+
+  /** The error of a call that began at `since`. The engine can pass over the request that failed with
+   *  the connection (a read after a click, say), and the next one then only says that there is no
+   *  broker: what the call did before that is as uncertain. */
+  lostDuring(e: WireError, since: number): WireError {
+    if (e.code !== ErrorCode.EXTENSION_NOT_CONNECTED || this.#lostAt < since || e.message.startsWith(CONNECTION_LOST)) return e;
+    return { ...e, message: `${CONNECTION_LOST} ${ACTION_MAY_HAVE_RUN}` };
   }
 
   close() {

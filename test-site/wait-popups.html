@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wait popups</title>
+<style>
+  body { font: 16px system-ui; margin: 24px; min-height: 90vh }
+  .cover { position: fixed; inset: 0; display: grid; place-items: center; background: rgb(0 0 0 / .5) }
+  .card { background: #fff; padding: 24px; width: 320px }
+  .cookies { position: fixed; left: 0; right: 0; bottom: 0; background: #eee; padding: 12px }
+  .toast { position: fixed; top: 12px; right: 12px; background: #dfd; padding: 12px }
+  .view { position: absolute; inset: 0; background: #fff; padding: 24px }
+  #app { width: 900px; height: 500px; border: 0 }
+</style>
+</head>
+<body>
+<!-- Popups for waits. show(kind, afterMs, goneAfterMs) opens one later; ?open=kind has it open from
+     the start, ?late=kind a moment after the load; ?frame=same|cross puts this page, as an app, in an iframe over the centre. -->
+<main id="main">
+  <h1>Generating</h1>
+  <p id="status">Working on it</p>
+  <label>Password <input type="password" id="pw"></label>
+</main>
+<script>
+  const card = (title, buttons) => `<div class="card"><h2>${title}</h2><p>Only today.</p>${buttons.map((b) => `<button onclick="window.clicked = (window.clicked || 0) + 1">${b}</button>`).join(' ')}</div>`;
+  const offer = card('Get Plus 50% off', ['Claim offer', 'Maybe later', 'Close']);
+  const add = (html) => { const d = document.createElement('div'); d.innerHTML = html; document.body.append(d); return d; };
+  const kinds = {
+    modal: () => { const d = add(`<dialog>${offer}</dialog>`); d.firstChild.showModal(); return d; },
+    aria: () => add(`<div class="cover"></div><div role="dialog" aria-modal="true" aria-label="Terms have changed" style="position:fixed;top:8px;left:8px"><button>Accept</button></div>`),
+    overlay: () => add(`<div class="cover">${offer}</div>`),
+    shadow: () => { const d = add(''); d.attachShadow({ mode: 'open' }).innerHTML = `<style>.cover { position: fixed; inset: 0; display: grid; place-items: center }</style><div class="cover">${offer}</div>`; return d; },
+    frame: () => add(`<iframe class="cover" style="width:100%;height:100%;border:0" src="/wait-popups.html?offer=1"></iframe>`),
+    crossframe: () => add(`<iframe class="cover" style="width:100%;height:100%;border:0" src="http://localhost:__SITE_PORT__/wait-popups.html?offer=1"></iframe>`),
+    cookies: () => add(`<div class="cookies" role="dialog" aria-modal="true" aria-label="Cookies">We use cookies. <button>Accept all</button></div>`),
+    toast: () => add(`<div class="toast" role="status">Saved a draft <button>Undo</button></div>`),
+    corner: () => add(`<div role="dialog" aria-label="Chat" style="position:fixed;right:0;bottom:0;width:200px;height:200px;background:#eef"><button>Send</button></div>`),
+    spinner: () => add(`<div class="cover"><p>Loading...</p></div>`),
+    busy: () => add(`<div class="cover"><p>Loading...</p><button>Cancel</button></div>`),
+    job: () => add(`<div class="cover"><div class="card"><h2>Export</h2><p class="left">Exporting...</p><button>Cancel</button></div></div>`),
+    view: () => { document.getElementById('main').remove(); return add(`<div class="view"><h1>Next view</h1><button>Go</button></div>`); },
+  };
+  window.show = (kind, after = 0, gone = 0) => { setTimeout(() => {
+    const d = kinds[kind]();
+    if (gone) setTimeout(() => d.remove(), gone);
+  }, after); return true; };
+  // An app around its views: a header over them, a picture behind them.
+  window.shell = () => {
+    document.body.prepend(Object.assign(document.createElement('header'), { textContent: 'Shop', style: 'position:fixed;top:0;left:0;right:0;height:48px;background:#eee;z-index:10' }),
+      Object.assign(document.createElement('canvas'), { style: 'position:fixed;inset:0;width:100%;height:100%;z-index:-1' }));
+    return true;
+  };
+  const q = new URLSearchParams(location.search);
+  if (q.get('offer')) document.body.innerHTML = offer;
+  if (q.get('open')) kinds[q.get('open')]();
+  if (q.get('late')) addEventListener('load', () => show(q.get('late'), 700));
+  if (q.get('frame')) add(`<iframe id="app" src="${q.get('frame') === 'cross' ? 'http://localhost:__SITE_PORT__' : ''}/wait-popups.html"></iframe>`);
+</script>
+</body>
+</html>

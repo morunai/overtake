@@ -130,11 +130,20 @@ export function startTestServer(p = port, { sitePort = p } = {}) {
     }
     if (url.pathname === '/shop' || url.pathname === '/shop/cart/add' || url.pathname === '/api/cart') return shop(req, res, url);
     if (url.pathname === '/download') {
-      // ?delay=ms answers late, like an export the server builds first.
-      const delay = Math.min(Number(url.searchParams.get('delay')) || 0, 5000);
+      // ?delay=ms answers late, like an export the server builds first. ?moved=1 redirects first
+      // (an app address that leads to a file server). ?file= names the file, percent-encoded as is.
+      if (url.searchParams.get('moved')) {
+        url.searchParams.delete('moved');
+        res.writeHead(302, { location: `${url.pathname}${url.search}` });
+        res.end();
+        return;
+      }
+      const delay = Math.min(Number(url.searchParams.get('delay')) || 0, 10000);
       if (delay) await new Promise((r) => setTimeout(r, delay));
       const body = `report generated for ${url.searchParams.get('name') || 'test'}\n`;
-      res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': `attachment; filename="overtake-report.txt"`, 'content-length': Buffer.byteLength(body) });
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': url.searchParams.has('file') ? `attachment; filename*=UTF-8''${encodeURIComponent(url.searchParams.get('file'))}` : 'attachment; filename="overtake-report.txt"', 'content-length': Buffer.byteLength(body) });
+      // ?cut=1 breaks the connection halfway.
+      if (url.searchParams.get('cut')) return void res.write(body.slice(0, 5), () => setTimeout(() => res.destroy(), 100));
       res.end(body);
       return;
     }

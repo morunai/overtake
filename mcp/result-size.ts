@@ -12,7 +12,7 @@ const ERROR_CHARS = 4000;
 
 /** Bytes the content takes in the message: escaped JSON in UTF-8. Past the limit the plain size is
  *  enough (and a very long string could not be serialized at all). */
-function size(content: Content[]): number {
+export function contentBytes(content: Content[]): number {
   const plain = content.reduce((n, c) => n + Buffer.byteLength(c.type === 'text' ? c.text : c.data), 0);
   return plain > MAX_RESULT_BYTES ? plain : Buffer.byteLength(JSON.stringify(content));
 }
@@ -20,7 +20,7 @@ function size(content: Content[]): number {
 /** The result, or what can be said instead when it is too large. An error keeps its code and the
  *  start of its message; an action keeps its receipt (the first part) without the snapshot. */
 export function capResult(r: ToolResult): ToolResult {
-  const bytes = size(r.content);
+  const bytes = contentBytes(r.content);
   if (bytes <= MAX_RESULT_BYTES) return r;
   const mb = `${(bytes / 1e6).toFixed(1)} MB, the limit is ${MAX_RESULT_BYTES / 1e6} MB`;
   const [first] = r.content;
@@ -29,7 +29,7 @@ export function capResult(r: ToolResult): ToolResult {
     const start = message.length > ERROR_CHARS ? `${message.slice(0, ERROR_CHARS)}...` : message;
     return { isError: true, content: [{ type: 'text', text: `${start} (cut: the error was ${mb})` }] };
   }
-  if (r.content.length > 1 && size([first]) <= MAX_RESULT_BYTES) {
+  if (r.content.length > 1 && contentBytes([first]) <= MAX_RESULT_BYTES) {
     return { content: [first, { type: 'text', text: `RESULT_TOO_LARGE: the rest of this result was left out (${mb}). The call ran and its receipt is above: do not repeat it to get the rest. To see the page, use browser_snapshot with a root.` }] };
   }
   return { isError: true, content: [{ type: 'text', text: `RESULT_TOO_LARGE: The call ran, but its result is too large to return (${mb}). What it does may already have taken effect: check that before you repeat it, and then ask for less (fewer rows or fields, a slice, one element or frame).` }] };
