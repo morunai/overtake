@@ -23,7 +23,8 @@ import { fileURLToPath } from 'node:url';
 import { extname, isAbsolute, basename } from 'node:path';
 import { OvertakeError, ErrorCode, toWireError } from '../shared/protocol.ts';
 import { isHardStop, type Engine } from './engine.ts';
-import { requestScope, type BrokerClient } from './broker-client.ts';
+import { ACTION_MAY_HAVE_RUN, CONNECTION_LOST, requestScope, type BrokerClient } from './broker-client.ts';
+import { RunImages, readEmulation, readScreenshot } from './run-images.ts';
 
 const SCRIPT_EXT = new Set(['.js', '.mjs', '.cjs']);
 const MAX_SCRIPT_BYTES = 1024 * 1024;
@@ -93,6 +94,8 @@ export interface RunOutcome {
   error?: { code: string; message: string; step?: number; op?: string; line?: number };
   logs: string[];
   trail: Step[];
+  /** What screenshot() calls took for the result. */
+  images: RunImages;
   /** Set when the run ended on a hard stop: the caller reports it as a tool error. */
   hardStop?: { code: string; message: string };
   /** When the last input or navigation started, for settling before a snapshot. */
@@ -159,7 +162,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
   let pendingStop: { code: string; message: string } | null = null;
   let onStop = (code: string, message: string) => { pendingStop ??= { code, message }; };
   const unsubscribe = engine.subscribe((e) => {
-    if (e.type === 'extension' && !e.connected) return onStop(ErrorCode.EXTENSION_NOT_CONNECTED, 'The Overtake extension disconnected.');
+    if (e.type === 'extension' && !e.connected) return onStop(ErrorCode.EXTENSION_NOT_CONNECTED, `${CONNECTION_LOST} ${ACTION_MAY_HAVE_RUN}`);
     if (e.type === 'space-closed' && e.spaceId === spaceId) return onStop(ErrorCode.SPACE_CLOSED, e.reason || `Space ${spaceId} was closed.`);
     if (e.type === 'control' && e.space.spaceId === spaceId) {
       const lost = engine.controlLost(spaceId);
@@ -187,6 +190,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
   const scope: { runId: string; ended?: boolean } = { runId: randomUUID() };
   const logs: string[] = [];
   const trail: Step[] = [];
+  const images = new RunImages();
   let steps = 0;
   let lastActionAt: number | undefined;
   let lastStatusAt = 0;
@@ -241,6 +245,15 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       const s = await engine.snapshot(tabId, { scope: opts?.scope === 'full_page' ? 'full_page' : 'viewport', root: typeof opts?.root === 'string' ? opts.root : undefined });
       return `url: ${s.url}\ntitle: ${s.title}\n\n${s.snapshot}`;
     },
+    screenshot: async (opts: unknown) => {
+      const step = steps;
+      const a = readScreenshot(opts);
+      const r = await engine.screenshot(tabId, a);
+      if (a.inline) images.add(step, a, r);
+      // The image itself stays here: the script gets what it needs to go on.
+      return { savedTo: r.savedTo, bytes: r.bytes, scale: r.scale, clip: r.clip, ...(r.note ? { note: r.note } : {}) };
+    },
+    emulate: (opts: unknown) => engine.emulate(tabId, readEmulation(opts)),
     url: async () => (await engine.pageInfo(tabId)).url,
     step: async (title: string, opts: Opts) => {
       if (!o.onStep) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'step() needs a report: call browser_report with action "start" on this tab first.');
@@ -307,7 +320,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
     let pumping: Promise<void> | null = null;
     let drained: (() => void) | null = null;
 
-    const finish = (r: Omit<RunOutcome, 'steps' | 'ms' | 'logs' | 'trail' | 'lastActionAt'>) => {
+    const finish = (r: Omit<RunOutcome, 'steps' | 'ms' | 'logs' | 'trail' | 'images' | 'lastActionAt'>) => {
       if (ended) return;
       ended = scope.ended = true;
       queue.length = 0; // calls not started yet never run
@@ -318,7 +331,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
       activeRuns.delete(run);
       worker.kill('SIGKILL');
       guard?.kill('SIGKILL');
-      resolve({ ...r, steps, ms: Date.now() - t0, logs, trail: trail.slice(-MAX_TRAIL), lastActionAt });
+      resolve({ ...r, steps, ms: Date.now() - t0, logs, trail: trail.slice(-MAX_TRAIL), images, lastActionAt });
     };
     // Between calls, report the next step so "the steps before it ran" stays accurate.
     const hardStop = (code: string, message: string, where: Where = active ?? { step: steps + 1 }) =>

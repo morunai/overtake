@@ -20,6 +20,7 @@ import { markVersionInUse } from '../bridge/layout.ts';
 import { fileURLToPath } from 'node:url';
 import { OVERTAKE_VERSION } from '../shared/version.ts';
 import { updateNotice } from './update-notice.ts';
+import { screenshotShape, emulateShape, attachImages } from './run-images.ts';
 import { capResult, type Content, type ToolResult } from './result-size.ts';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -98,12 +99,13 @@ type CallExtra = { signal: AbortSignal };
 
 function wrap<A>(fn: (args: A, extra: CallExtra) => Promise<ToolResult | unknown>) {
   return async (args: A, extra: CallExtra): Promise<ToolResult> => {
+    const t0 = Date.now();
     try {
       const r = await fn(args, extra);
       if (r && typeof r === 'object' && 'content' in (r as object) && Array.isArray((r as ToolResult).content)) return r as ToolResult;
       return text(r);
     } catch (e) {
-      const w = toWireError(e);
+      const w = client.lostDuring(toWireError(e), t0);
       return { isError: true, content: [{ type: 'text', text: `${w.code}: ${w.message}` }] };
     }
   };
@@ -391,19 +393,16 @@ server.registerTool('browser_snapshot', {
 }));
 
 server.registerTool('browser_screenshot', {
-  description: 'Screenshot of the viewport (default), the full page or one element, for visual checks; read data with browser_evaluate or browser_run. Divide image coordinates by the returned scale before you click (1 unless hiDpi or pinch zoom). Images over 4.5 MB are only saved, by default in ~/.overtake/captures. path: not in "." folders of the home folder, ~/Library or the Overtake state folder.',
-  inputSchema: {
-    tabId, fullPage: z.boolean().default(false), target: target.optional(), format: z.enum(['png', 'jpeg', 'webp']).default('png'), quality: z.number().int().min(1).max(100).optional(),
-    path: z.string().optional().describe('Absolute path to save to; the image is then not returned unless inline is true.'),
-    overwrite: z.boolean().optional().describe('Replace an existing file.'),
-    inline: z.boolean().optional().describe('Return the image. Default: only without path.'), includeOverlay: z.boolean().default(false),
-    hiDpi: z.boolean().default(false).describe('Device pixels (sharper).'),
-  },
+  description: 'Screenshot of the viewport (default), the full page or one element, for visual checks, not to read data. Divide image coordinates by the returned scale before you click (usually 1). Over 4.5 MB you get a smaller copy (see note); the full one is saved, by default in ~/.overtake/captures. path: not in "." folders of the home folder, ~/Library or the Overtake state folder.',
+  inputSchema: { tabId, ...screenshotShape, target: target.optional() },
 }, wrap(async (a: { tabId: number; fullPage: boolean; target?: string; format: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; inline?: boolean; includeOverlay: boolean; hiDpi: boolean }) => {
-  const r = await engine.screenshot(a.tabId, a);
-  const meta = { mimeType: r.mimeType, bytes: r.bytes, savedTo: r.savedTo, viewport: r.viewport, contentSize: r.contentSize, clip: r.clip, fullPage: r.fullPage, scale: r.scale, note: r.note };
+  const inline = a.inline ?? !a.path;
+  const r = await engine.screenshot(a.tabId, { ...a, inline });
+  // What is returned: the image, or a smaller copy of one too large for a result.
+  const image = r.data ? { data: r.data, mimeType: r.mimeType, scale: r.scale } : r.small;
+  const meta = { mimeType: r.mimeType, bytes: r.bytes, savedTo: r.savedTo, viewport: r.viewport, contentSize: r.contentSize, clip: r.clip, fullPage: r.fullPage, scale: (inline && image ? image : r).scale, note: r.note };
   const content: Content[] = [{ type: 'text', text: JSON.stringify(meta) }];
-  if (r.data && (a.inline ?? !a.path)) content.unshift({ type: 'image', data: r.data, mimeType: r.mimeType });
+  if (image && inline) content.unshift({ type: 'image', data: image.data, mimeType: image.mimeType });
   return { content };
 }));
 
@@ -425,6 +424,7 @@ server.registerTool('browser_run', {
     'The script is the body of an async function. Its calls use the same real input, checks and targets as the tools (a target must be a non-empty string; only type() and scroll() take null for none):',
     'click(target, {button, clickCount, force, humanlike, label, saveTo, downloadTimeoutMs}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
     'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs, onInterrupt}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
+    'screenshot(options) -> {savedTo, scale, clip}, emulate(options): as the tools; images without path (at most 6) come with the result,',
     'assert(condition, message), log(...values), args, step(title, {how, expect}) and note(text, {target, holdMs}) for a browser_report on this tab (a note with a target is a box around it in the report and the recording; the script then waits holdMs, by default 2500 while recording, so it can be read).',
     'Errors are thrown (e.code, e.message). An uncaught one fails the run with the step, the line and a snapshot. USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the script at once and cannot be caught.',
   ].join(' '),
@@ -453,11 +453,12 @@ server.registerTool('browser_run', {
     const where = [r.error?.step && `step ${r.error.step}`, r.error?.line && `line ${r.error.line}`].filter(Boolean).join(', ');
     throw new OvertakeError(r.hardStop.code, `${r.hardStop.message} browser_run stopped${where ? ` at ${where}` : ''}; the steps before it ran.`);
   }
-  const { hardStop: _h, lastActionAt, ...receipt } = r;
+  const { hardStop: _h, lastActionAt, images, ...receipt } = r;
   // A failed run always comes with the page, so the script can be fixed without another call;
   // not while paused, where a snapshot would queue behind the pause.
   const paused = engine.isPaused(await engine.spaceOf(a.tabId));
-  return afterAction(a.tabId, paused ? { ...receipt, note: 'The human paused the agent, so no snapshot was taken; your next command will wait for Resume.' } : receipt, { ...a, snapshot: a.snapshot || !r.ok }, lastActionAt);
+  const result = await afterAction(a.tabId, paused ? { ...receipt, note: 'The human paused the agent, so no snapshot was taken; your next command will wait for Resume.' } : receipt, { ...a, snapshot: a.snapshot || !r.ok }, lastActionAt);
+  return attachImages(result, images);
 }));
 
 server.registerTool('browser_network', {
@@ -643,7 +644,7 @@ server.registerTool('browser_intercept', {
 
 server.registerTool('browser_emulate', {
   description: `Emulate a device (${Object.keys(DEVICES).join(', ')}) or single values; width and height go together, and touch follows mobile. reset clears all. Lifted while the user has control.`,
-  inputSchema: { tabId, device: z.string().optional(), width: z.number().int().optional(), height: z.number().int().optional(), deviceScaleFactor: z.number().optional(), mobile: z.boolean().optional(), userAgent: z.string().optional(), touch: z.boolean().optional(), colorScheme: z.enum(['light', 'dark']).optional(), offline: z.boolean().optional(), reset: z.boolean().optional() },
+  inputSchema: { tabId, ...emulateShape },
 }, wrap(async (a: { tabId: number } & Record<string, unknown>) => engine.emulate(a.tabId, a as Parameters<Engine['emulate']>[1])));
 
 server.registerTool('browser_trace', {
