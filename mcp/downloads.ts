@@ -41,6 +41,9 @@ export interface Started {
   requestedAt?: number;
   /** It began while the person had the page. */
   byPerson?: boolean;
+  /** The person had the page until then, shortly before: a slow answer to their click can begin
+   *  only now. Gone once an action of the agent since then is known to have started it. */
+  personUntil?: number;
   /** The chrome.downloads id, once tied. */
   item?: number;
 }
@@ -55,26 +58,47 @@ export interface Mark {
 const SAME_MOMENT_MS = 10_000;
 /** A new tab can wait this long for the server before it becomes a download. */
 const POPUP_MS = 600_000;
-/** An earlier click on a link counts as one whose download may still come for this long. */
-const LINK_MS = 60_000;
+/** An earlier action counts as one whose download may still come for this long. */
+const EARLIER_MS = 60_000;
+/** A download the person started may still come for this long after they gave the page back. */
+export const PERSON_MS = 600_000;
+/** A download that a page's script starts this soon after an action is taken for the action's. */
+const PROMPT_MS = 1500;
+
+/** An action that may start a download, maybe much later. */
+interface Act { tabId: number; at: number; href?: string; gaveUp?: boolean }
+/** A request of the tab, as far as it matters here. */
+export interface Work { type?: string; startedAt: number; respondedAt?: number; endedAt?: number }
+
+/** Whether the download came from this link, also through a redirect. */
+function from(s: Started, href: string, items: DownloadItem[]) {
+  const bare = (url?: string) => url?.split('#')[0];
+  return [s.url, items.find((i) => i.downloadId === s.item)?.requestedUrl].some((u) => bare(u) === bare(href));
+}
 
 export class DownloadLog {
   #started: Started[] = [];
-  #links: { tabId: number; href: string; at: number }[] = [];
+  #acts: Act[] = [];
 
   add(s: Started) {
     if (s.guid && this.#started.some((x) => x.guid === s.guid)) return;
     this.#started = [...this.#started.slice(-199), s];
   }
 
-  /** A click on a link, which may start a download much later. */
-  clicked(tabId: number, href: string, at: number) {
-    this.#links = [...this.#links.filter((l) => at - l.at < LINK_MS).slice(-49), { tabId, href, at }];
+  /** An action in the tab; href: of the link it clicked. */
+  acted(tabId: number, at: number, href?: string) {
+    this.#acts = [...this.#acts.filter((a) => at - a.at < PERSON_MS).slice(-199), { tabId, at, href }];
+  }
+
+  /** The action at that time was to start a download, and none was seen in the time given: it may
+   *  still come. */
+  gaveUp(tabId: number, at: number) {
+    for (const a of this.#acts) if (a.tabId === tabId && a.at === at) a.gaveUp = true;
   }
 
   clear() {
     this.#started = [];
-    this.#links = [];
+    this.#acts = [];
   }
 
   /** Tie what began in the Space to its items. */
@@ -99,6 +123,17 @@ export class DownloadLog {
       const mine = free().filter((i) => fits(s, i));
       if (mine.length === 1 && !open.some((x) => x !== s && x.item === undefined && fits(x, mine[0]!))) bind(s, mine[0]!);
     }
+    // Begun soon after the person had the page: the agent's only with a sign that it is.
+    for (const s of this.#started) {
+      if (s.spaceId !== spaceId || s.personUntil === undefined) continue;
+      const since = this.#acts.filter((a) => a.tabId === s.tabId && a.at > s.personUntil! && a.at <= s.at);
+      const linked = (x: Started) => since.some((a) => a.href !== undefined && from(x, a.href, items));
+      // One link clicked by both: as many downloads as clicks of the agent, or it is not known whose.
+      const clicks = since.filter((a) => a.href !== undefined && from(s, a.href, items)).length;
+      if (s.requestedAt !== undefined ? s.requestedAt > s.personUntil && since.length
+        : s.popup ? since.some((a) => s.at - a.at < 5000)
+          : clicks && this.#started.filter((x) => x.tabId === s.tabId && !x.popup && x.at > s.personUntil! && linked(x)).length <= clicks) delete s.personUntil;
+    }
   }
 
   /** Something began in the tab since then, or a tab opened that may become a download. */
@@ -107,26 +142,37 @@ export class DownloadLog {
   }
 
   /** What the action started in this tab, as far as it is known now (see tie). unsure: it can as
-   *  well be the download of an earlier click on the same link. */
-  by(tabId: number, mark: Mark, items: DownloadItem[]): { started: Started[]; unsure: boolean } {
+   *  well be the late download of an earlier action, or of the person. net: the tab's requests. */
+  by(tabId: number, mark: Mark, items: DownloadItem[], net: Iterable<Work> = []): { started: Started[]; unsure: boolean; linked: boolean } {
     const mine = this.#started.filter((s) => s.tabId === tabId && s.at >= mark.at && !s.byPerson && (s.popup ? s.item !== undefined : !(s.requestedAt! < mark.at)));
-    const bare = (url?: string) => url?.split('#')[0];
-    const from = (s: Started, href: string) => [s.url, items.find((i) => i.downloadId === s.item)?.requestedUrl].some((u) => bare(u) === bare(href));
     const navigated = (s: Started) => s.popup || s.requestedAt !== undefined;
-    const earlier = this.#links.filter((l) => l.tabId === tabId && l.at < mark.at && mark.at - l.at < LINK_MS);
-    const sure = mine.filter((s) => navigated(s) || (mark.href !== undefined && from(s, mark.href)));
-    const started = sure.length ? sure : mine.filter((s) => !earlier.some((l) => from(s, l.href)));
+    const earlier = this.#acts.filter((a) => a.tabId === tabId && a.at < mark.at && mark.at - a.at < EARLIER_MS);
+    const sure = mine.filter((s) => navigated(s) || (mark.href !== undefined && from(s, mark.href, items)));
+    const started = sure.length ? sure : mine.filter((s) => !earlier.some((a) => a.href !== undefined && from(s, a.href, items)));
+    const first = started[0];
+    if (started.length !== 1 || !first) return { started, unsure: false, linked: false };
+    // Actions whose own download has not been seen.
+    const open = earlier.filter((a) => !this.#started.some((s) => s.tabId === tabId && s.at >= a.at && s.at < mark.at && (a.href === undefined || from(s, a.href, items))));
+    const linked = !!sure.length;
+    let unsure = first.personUntil !== undefined;
     // A link with the download attribute makes no request the tab can see. Clicked twice, its
     // first download can begin after the second click.
-    const first = started[0];
-    const unsure = started.length === 1 && !navigated(first!) && earlier.some((l) => from(first!, l.href)
-      && !this.#started.some((s) => s.tabId === tabId && s.at >= l.at && s.at < mark.at && from(s, l.href)));
-    return { started, unsure };
+    if (linked) unsure ||= !navigated(first) && open.some((a) => a.href !== undefined && from(first, a.href, items));
+    // Started by the page's script, which names no action. An earlier one is as likely when it was
+    // to start a download, when a request it made was still open at this action and answered before
+    // the download, or when the download comes late and this action made no request it could be from.
+    else if (open.some((a) => a.href === undefined)) {
+      const work = [...net].filter((e) => (e.type === 'Fetch' || e.type === 'XHR') && e.startedAt <= first.at);
+      const done = (e: Work) => e.endedAt ?? e.respondedAt ?? Infinity;
+      unsure ||= open.some((a) => a.gaveUp || work.some((e) => e.startedAt >= a.at && e.startedAt < mark.at && done(e) >= mark.at && done(e) <= first.at))
+        || (first.at - mark.at > PROMPT_MS && !work.some((e) => e.startedAt >= mark.at));
+    }
+    return { started, unsure, linked };
   }
 
   /** Whether a tab this agent drove is known to have started it, and not the person. */
   agentStarted(downloadId: number) {
-    return this.#started.some((s) => s.item === downloadId && !s.byPerson);
+    return this.#started.some((s) => s.item === downloadId && !s.byPerson && s.personUntil === undefined);
   }
 }
 

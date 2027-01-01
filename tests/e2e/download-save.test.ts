@@ -54,7 +54,7 @@ test('saveTo a file, and into a folder under the download\'s own name', async ()
   const file = join(dir, 'new', 'report.txt');
   const r = await click('#plain', { saveTo: file });
   assert.equal(r.clicked, '#plain');
-  assert.deepEqual(r.download, { downloadId: (await done('plain')).downloadId, saved: file, bytes: body('plain').length });
+  assert.deepEqual(r.download, { downloadId: (await done('plain')).downloadId, file: 'plain.txt', saved: file, bytes: body('plain').length });
   assert.equal(readFileSync(file, 'utf8'), body('plain'));
   assert.ok(existsSync(join(dl, 'plain.txt')), 'the original is kept by default');
   const folder = await click('#fast', { saveTo: `${join(dir, 'later')}/` });
@@ -100,6 +100,31 @@ test('what cannot be told apart is said, not guessed', async () => {
   assert.match(again.download.error, /The action ran.*can be from this click or from an earlier one/);
   assert.equal(existsSync(join(dir, 'guess.txt')), false);
   await sleep(1000); // the other one
+});
+
+test('a late download that a script starts is not taken for the next click\'s', async () => {
+  const to = (n: string) => join(dir, 'late-script', n);
+  // By a timer: nothing says which click it is from.
+  await click('#timer-a');
+  const b = await click('#timer-b', { saveTo: to('b.txt') });
+  assert.match(b.download.error, /\(timer-a\.txt\) can be from this click or from an earlier one/, JSON.stringify(b));
+  await done('timer-b');
+  // After a request: the earlier click's was still open at this click.
+  await click('#export-a');
+  const c = await click('#export-b', { saveTo: to('c.txt') });
+  assert.match(c.download.error, /\(export-a\.txt\) can be from/, JSON.stringify(c));
+  assert.equal(existsSync(to('b.txt')) || existsSync(to('c.txt')), false);
+  await sleep(1800); // the other one
+  // An earlier click that started nothing does not get in the way.
+  await click('#menu');
+  const d = await click('#export-a', { saveTo: to('d.txt') });
+  assert.equal(d.download.file, 'export-a.txt', JSON.stringify(d));
+  assert.equal(readFileSync(to('d.txt'), 'utf8'), body('export-a'));
+});
+
+test('a click that starts a second download a moment later names both', async () => {
+  const r = await click('#pair', { saveTo: join(dir, 'pair.txt') });
+  assert.match(r.download.error, /started 2 downloads/, JSON.stringify(r));
 });
 
 test('a click without a download, a broken one and a late one: the click ran, and says so', async () => {
@@ -187,6 +212,30 @@ test('a download that begins long after the click, when the page has changed its
   const r = await click('#late', { saveTo: join(dir, 'late.txt') });
   assert.equal(r.download.saved, join(dir, 'late.txt'), JSON.stringify(r));
   assert.equal(readFileSync(join(dir, 'late.txt'), 'utf8'), body('late'));
+});
+
+test('a download the person clicked, which begins after they gave control back, is never removed', async () => {
+  const ui = await h.extensionPage('overview.html');
+  const session = await h.humanSession('/downloads.html');
+  const at = (await A.call('browser_evaluate', { tabId, expression: `(() => { const e = document.getElementById('slower'); e.scrollIntoView(); const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()` })).value;
+  const known = new Set((await list()).map((d) => d.downloadId));
+  await h.humanAction(ui, 'takeover', spaceId);
+  await h.humanClick(session, at[0], at[1]);
+  await sleep(300);
+  await h.humanAction(ui, 'giveback', spaceId);
+  await click('#menu');
+  let his: { downloadId: number; filename: string } | undefined;
+  for (let i = 0; i < 60 && !his; i++) {
+    his = (await list()).find((d) => !known.has(d.downloadId) && d.url.includes('name=slower') && d.state === 'complete');
+    if (!his) await sleep(100);
+  }
+  assert.ok(his, 'the person\'s download is in the list');
+  const s = await A.call('browser_downloads', { spaceId, action: 'save', downloadId: his.downloadId, path: join(dir, 'his.txt'), removeOriginal: true });
+  assert.match(s.originalKept, /not certain that the agent started/, JSON.stringify(s));
+  assert.ok(existsSync(his.filename));
+  // The agent's own, right after that, still goes.
+  const own = await click('#fast', { saveTo: join(dir, 'own.txt'), removeOriginal: true });
+  assert.equal(own.download.removedOriginal, true, JSON.stringify(own));
 });
 
 test('a take-over ends the wait: the click ran, and nothing is saved', async () => {

@@ -12,7 +12,7 @@ import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, type SpaceSummary, type TypedSoFar, type TypingKind, type TypingProblem } from '../shared/protocol.ts';
 import { OVERRIDES, overrideOf } from '../shared/emulation.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
-import { DownloadLog, brief, checkSavePath, saveDownload, type DownloadItem, type Mark, type Saved } from './downloads.ts';
+import { DownloadLog, PERSON_MS, brief, checkSavePath, saveDownload, type DownloadItem, type Mark, type Saved } from './downloads.ts';
 import { navigationError } from './navigation-error.ts';
 import { inputFailure, shownText, showsText, typingFailure, typingNote, type DatePart } from './input-error.ts';
 import { dialogOpenText, type PageDialog } from '../shared/page-dialog.ts';
@@ -806,6 +806,8 @@ export class Engine {
   #targetClosed = new Map<number, number>();
   /** The downloads that began in this agent's tabs. */
   #downloads = new DownloadLog();
+  /** When the person last had a Space that the agent then got (back). */
+  #personUntil = new Map<number, number>();
 
   constructor(client: BrokerClient) {
     this.client = client;
@@ -855,6 +857,8 @@ export class Engine {
   }
 
   #acted(e: Omit<ActionEvent, 'endedAt'>) {
+    // Clicks are noted by click itself, with the link.
+    if (e.kind === 'press' || e.kind === 'select' || e.kind === 'type' || e.kind === 'drag') this.#downloads.acted(e.tabId, e.at);
     const ev = { ...e, endedAt: Date.now() } as ActionEvent;
     for (const fn of this.#actionListeners) {
       try {
@@ -980,6 +984,14 @@ export class Engine {
   #personHas(tabId: number): boolean {
     const s = this.#spaces.get(this.#tabSpace.get(tabId) ?? -1);
     return !!s && s.control !== 'AGENT_CONTROL' && s.control !== 'AGENT_PAUSED';
+  }
+
+  /** The latest state of a Space. */
+  #sawSpace(s: SpaceSummary) {
+    const before = this.#spaces.get(s.spaceId);
+    const persons = before ? before.control !== 'AGENT_CONTROL' && before.control !== 'AGENT_PAUSED' : s.createdBy === 'user';
+    if (persons && s.control === 'AGENT_CONTROL') this.#personUntil.set(s.spaceId, Date.now());
+    this.#spaces.set(s.spaceId, s);
   }
 
   /** Whether the metrics may be sent again now: only while the agent drives the page. */
@@ -1134,7 +1146,7 @@ export class Engine {
     switch (e.type) {
       case 'control': {
         const before = this.#spaces.get(e.space.spaceId);
-        this.#spaces.set(e.space.spaceId, e.space);
+        this.#sawSpace(e.space);
         if (e.space.owner) this.#heldBefore.delete(e.space.spaceId);
         for (const tab of e.space.tabs) this.#joined(tab.tabId, e.space.spaceId);
         if (e.space.control === 'AGENT_CONTROL' && e.space.owner === this.client.agentKey) {
@@ -1493,7 +1505,7 @@ export class Engine {
     if (known !== undefined) return known;
     const { spaces } = await this.client.request<{ spaces: SpaceSummary[] }>('spaces.list');
     for (const s of spaces) {
-      this.#spaces.set(s.spaceId, s);
+      this.#sawSpace(s);
       for (const tab of s.tabs) this.#joined(tab.tabId, s.spaceId);
     }
     const id = this.#tabSpace.get(tabId);
@@ -1528,7 +1540,7 @@ export class Engine {
   async listSpaces(): Promise<SpaceSummary[]> {
     const { spaces } = await this.client.request<{ spaces: SpaceSummary[] }>('spaces.list');
     for (const s of spaces) {
-      this.#spaces.set(s.spaceId, s);
+      this.#sawSpace(s);
       for (const tab of s.tabs) this.#joined(tab.tabId, s.spaceId);
     }
     return spaces;
@@ -3090,7 +3102,7 @@ export class Engine {
       if (r.node?.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }, r.node.sessionId).catch(() => {});
       const popups = await this.#popups(tabId, before).catch(() => []);
       lap('popups');
-      if (href) this.#downloads.clicked(tabId, href, navBefore);
+      this.#downloads.acted(tabId, navBefore, href);
       const download = opts.mark ? {} : await this.startedDownload(tabId, mark);
       this.#acted({ tabId, kind: 'click', at, desc: named, point: pt, ...(button !== 'left' ? { button } : {}), ...(count > 1 ? { count } : {}) });
       // Click timings only when asked for (benchmarks): in every receipt they cost tokens, and
@@ -4594,9 +4606,11 @@ export class Engine {
     const hops = popup ? [] : [...t.net.values()].filter((e) => e.type === 'Document' && e.frameId === p.frameId);
     const last = hops.filter((e) => e.url === url && !e.redirectedTo).sort((a, b) => b.startedAt - a.startedAt)[0];
     const requestedAt = last && Math.min(...hops.filter((e) => e.requestId === last.requestId || e.requestId.startsWith(`${last.requestId}.r`)).map((e) => e.startedAt));
+    const personUntil = this.#personUntil.get(spaceId) ?? -Infinity;
     this.#downloads.add({
       tabId: t.tabId, spaceId, url, at: Date.now(), ...(popup ? { popup } : { name: p.suggestedFilename as string, guid: p.guid as string }),
-      ...(last ? { requestedAt } : {}), ...(this.#personHas(t.tabId) ? { byPerson: true } : {}),
+      ...(last ? { requestedAt } : {}), ...(this.#personHas(t.tabId) || last?.byPerson ? { byPerson: true } : {}),
+      ...(Date.now() - personUntil < PERSON_MS ? { personUntil } : {}),
     });
   }
 
@@ -4612,9 +4626,10 @@ export class Engine {
     const spaceId = this.#tabSpace.get(tabId);
     if (spaceId === undefined || !this.#downloads.any(tabId, mark.at)) return {};
     const items = await this.#listDownloads(spaceId).catch(() => []);
-    const all = this.#downloads.by(tabId, mark, items).started.map((s) => {
+    const { started, unsure } = this.#downloads.by(tabId, mark, items, this.#tabs.get(tabId)?.net.values());
+    const all = started.map((s) => {
       const d = items.find((i) => i.downloadId === s.item);
-      return d?.filename ? brief(d) : { ...(d ? { downloadId: d.downloadId } : {}), file: s.name };
+      return { ...(d?.filename ? brief(d) : { ...(d ? { downloadId: d.downloadId } : {}), file: s.name }), ...(unsure ? { note: 'Maybe from an earlier action or the user.' } : {}) };
     });
     return all.length > 1 ? { downloads: all } : all.length ? { download: all[0] } : {};
   }
@@ -4633,9 +4648,10 @@ export class Engine {
     try {
       const d = await this.#downloadOf(tabId, spaceId, mark, given, receipt, (x) => { id = x; });
       const { from: _, ...saved } = await saveDownload(d, saveTo!, { overwrite: !!overwrite, remove: !!removeOriginal, mine: () => this.#mayRemove(spaceId, d) });
-      return { ...receipt, download: { downloadId: d.downloadId, ...saved } };
+      return { ...receipt, download: { downloadId: d.downloadId, file: basename(d.filename), ...saved } };
     } catch (e) {
       const w = e as OvertakeError;
+      if (id === undefined) this.#downloads.gaveUp(tabId, mark.at);
       if (isHardStop(w.code)) throw new OvertakeError(w.code, `${w.message} The click ran before that; its download was not saved.`);
       const next = id === undefined ? 'Do not repeat the click before you have checked the page and browser_downloads.' : `Do not repeat the click: use browser_downloads with downloadId ${id}.`;
       const error = `The action ran, but its download was not saved: ${w.message} ${next}`;
@@ -4663,19 +4679,20 @@ export class Engine {
       let items: DownloadItem[] = [];
       if (this.#downloads.any(tabId, mark.at)) {
         items = await this.#listDownloads(spaceId);
-        const { started, unsure } = this.#downloads.by(tabId, mark, items);
+        const { started, unsure, linked } = this.#downloads.by(tabId, mark, items, this.#tabs.get(tabId)?.net.values());
         const mine = started.map((s) => items.find((i) => i.downloadId === s.item));
         if (started.length) startedAt ||= now;
         if (started.length > 1 && (mine.every(Boolean) || now - startedAt > 3000)) {
           throw fail(ErrorCode.BAD_REQUEST, `it started ${started.length} downloads (${mine.map((d, i) => (d ? d.downloadId : started[i]!.name)).join(', ')}); save each with browser_downloads.`);
         }
         const d = started.length === 1 ? mine[0] : undefined;
-        if (d && unsure) throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} can be from this click or from an earlier one on the same link.`);
+        if (d && unsure) throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} (${basename(d.filename)}) can be from this click or from an earlier one, or the user's.`);
         if (d) {
           known(d.downloadId);
           if (d.state === 'interrupted') throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} failed (${d.error ?? 'interrupted'}).`);
-          // Another look: a click that starts several downloads starts them one after the other.
-          if (d.state === 'complete' && settled) return d;
+          // Another look: a click that starts several downloads starts them one after the other, a
+          // script's often with a pause between them.
+          if (d.state === 'complete' && settled && now - startedAt >= (linked ? 100 : 600)) return d;
           if (d.state === 'complete') {
             settled = true;
             await sleep(100);

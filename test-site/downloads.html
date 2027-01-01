@@ -28,6 +28,14 @@
         Object.assign(document.createElement('a'), { href: url, download: 'blob.txt' }).click();
       } });
       add('both', { onclick: () => { start('/download?name=one&file=one.txt'); setTimeout(() => start('/download?name=two&file=two.txt'), 30); } });
+      // Exports that a script starts, which name no click: by a timer, and after a request.
+      for (const [id, ms] of [['timer-a', 3000], ['timer-b', 4000]]) add(id, { onclick: () => void setTimeout(() => start(`/download?name=${id}&file=${id}.txt`), ms) });
+      for (const [id, ms] of [['export-a', 1500], ['export-b', 2500]]) add(id, { onclick: async () => {
+        const url = URL.createObjectURL(await (await fetch(`/download?name=${id}&delay=${ms}`)).blob());
+        Object.assign(document.createElement('a'), { href: url, download: `${id}.txt` }).click();
+      } });
+      add('menu', { onclick: () => {} });
+      add('pair', { onclick: () => { start('/download?name=p1&file=p1.txt'); setTimeout(() => start('/download?name=p2&file=p2.txt'), 400); } });
       add('odd', { href: `/download?name=odd&file=${encodeURIComponent('../../.odd\u202etxt\u0007.txt')}` });
       add('broken', { href: '/download?name=broken&file=broken.txt&cut=1' });
       // The page changes its address meanwhile (an app route), so the referrer names no open tab.

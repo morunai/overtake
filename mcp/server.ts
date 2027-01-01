@@ -211,12 +211,12 @@ function clickReceipt(e: unknown): Record<string, unknown> {
 /** Run an input action: watch for waitForText and note the open modals from before it starts,
  *  then add what it caused to the receipt (the text appearing, the requests the page made, a
  *  modal it opened) and the snapshot. */
-async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => Promise<unknown>): Promise<ToolResult> {
+async function act(a: { tabId: number } & SaveTo & ActionOpts & SnapshotOpts, run: () => Promise<unknown>): Promise<ToolResult> {
   const prev = actChains.get(a.tabId) ?? Promise.resolve();
   const mine = prev.catch(() => {}).then(async () => {
     const t0 = Date.now();
     // The watch outlives the action plus the wait by a margin, then stops itself.
-    const watch = a.waitForText ? await engine.watchText(a.tabId, a.waitForText, (a.waitTimeoutMs ?? 10_000) + 60_000) : undefined;
+    const watch = a.waitForText ? await engine.watchText(a.tabId, a.waitForText, (a.waitTimeoutMs ?? 10_000) + 60_000 + (a.saveTo === undefined ? 0 : a.downloadTimeoutMs ?? 60_000)) : undefined;
     let r: Record<string, unknown>;
     let token: string | undefined;
     let started = 0;
@@ -249,7 +249,11 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
     const dialog = engine.pendingDialog(a.tabId);
     if (dialog && !r.dialog) r.dialog = dialog;
     // Nor had a download begun yet, maybe.
-    if (!r.download && !r.downloads) Object.assign(r, await engine.startedDownload(a.tabId, { at: started }));
+    const late = r.downloads ? {} : await engine.startedDownload(a.tabId, { at: started });
+    const saved = r.download as { downloadId?: number } | undefined;
+    if (!saved) Object.assign(r, late);
+    // Further ones of a click whose download was saved.
+    else if (a.saveTo !== undefined && late.downloads) r.otherDownloads = late.downloads.filter((d) => (d as typeof saved).downloadId !== saved.downloadId);
     return { r, t0 };
   });
   actChains.set(a.tabId, mine);

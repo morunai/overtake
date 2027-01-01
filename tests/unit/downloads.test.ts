@@ -25,7 +25,7 @@ test('reports of one address are tied in order, and only when their numbers agre
 
 test('a download of an earlier click, or of the person, is not this click\'s', () => {
   const log = new DownloadLog();
-  log.clicked(1, 'http://a/first', T);
+  log.acted(1, T, 'http://a/first');
   log.add({ tabId: 1, spaceId: 9, url: 'http://cdn/first', at: T + 2000, guid: 'a' }); // redirected
   log.add({ tabId: 1, spaceId: 9, url: 'http://a/nav', at: T + 2000, guid: 'b', requestedAt: T + 500 });
   log.add({ tabId: 1, spaceId: 9, url: 'http://a/his', at: T + 2000, guid: 'c', byPerson: true });
