@@ -132,3 +132,23 @@ test('a listener that throws does not lose the messages after it', async (t) => 
   assert.equal(thrown.length, 1, 'the error is still raised');
   client.close();
 });
+
+test('a request lost with the connection says whether its action may have run', async (t) => {
+  const { client, socket } = await connected(t);
+  const t0 = Date.now();
+  const lost = (['input.batch', 'cdp', 'tabs.create', 'spaces.list', 'downloads.list', 'screenshot'] as const).map((op) => client.request(op).then(() => null, (e) => [op, e.code, e.message]));
+  await settle();
+  socket.destroy();
+  for (const [op, code, message] of (await Promise.all(lost)) as string[][]) {
+    assert.equal(code, 'EXTENSION_NOT_CONNECTED', op);
+    assert.match(message, /^The connection to Chrome closed while this was running/, op);
+    assert.equal(/may have run: check the page before you repeat it/.test(message), ['input.batch', 'cdp', 'tabs.create'].includes(op), `${op}: ${message}`);
+  }
+  // The next request of the same call only finds no broker. A call that began later has run nothing.
+  const gone = { code: 'EXTENSION_NOT_CONNECTED', message: 'The Overtake broker is not running.' };
+  assert.match(client.lostDuring(gone, t0).message, /The action may have run/);
+  assert.equal(client.lostDuring(gone, Date.now() + 1), gone);
+  const other = { code: 'TIMEOUT', message: 'x' };
+  assert.equal(client.lostDuring(other, t0), other);
+  client.close();
+});

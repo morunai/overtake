@@ -4,6 +4,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Engine } from '../../mcp/engine.ts';
 import { OvertakeError, ErrorCode } from '../../shared/protocol.ts';
 import type { BrokerClient } from '../../mcp/broker-client.ts';
@@ -88,4 +91,48 @@ test('coordinates and an element out of view cannot be marked', async () => {
   await assert.rejects(marking([[0, 0, 1, 1]]).engine.markedShot(7, '10,20', 'Here'), /must be an element/);
   await assert.rejects(marking([[-500, 20, 30, 40]]).engine.markedShot(7, '#el', 'Here'), /not in view/);
   await assert.rejects(marking([[10, 20, 0, 0]]).engine.markedShot(7, '#el', 'Here'), /not in view/);
+});
+
+/** An engine whose extension answers the capture with `reply`. */
+function capturing(reply: () => unknown) {
+  const client = Object.assign(new EventEmitter(), {
+    async request(op: string, args: { method?: string }) {
+      if (op === 'spaces.list') return { spaces: [{ spaceId: 1, tabs: [{ tabId: 7 }] }] };
+      if (op === 'screenshot') return reply();
+      if (args.method === 'Page.getLayoutMetrics') return METRICS;
+      if (args.method === 'Runtime.evaluate') return { result: { value: [2, 800, 600] } };
+      if (args.method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      return {};
+    },
+  });
+  return new Engine(client as unknown as BrokerClient);
+}
+
+test('an image too large for a result comes as a smaller copy, or the note says it was left out', async () => {
+  const before = process.env.OVERTAKE_HOME;
+  process.env.OVERTAKE_HOME = mkdtempSync(join(tmpdir(), 'overtake-shot-'));
+  try {
+    const data = Buffer.alloc(5_100_000).toString('base64');
+    const small = await capturing(() => ({ data, small: { data: 'c21hbGw=', factor: 0.25 } })).screenshot(7, { inline: true, hiDpi: true });
+    assert.equal(small.data, undefined);
+    assert.deepEqual(small.small, { data: 'c21hbGw=', mimeType: 'image/jpeg', scale: 0.5 });
+    assert.equal(small.scale, 2);
+    assert.match(small.note!, /^The image was 5\.1 MB, over the 4\.5 MB limit.* a smaller copy \(JPEG, scale 0\.5\)\. The full one \(PNG, scale 2\) is in savedTo\.$/);
+    // An extension from before this release sends no copy.
+    const old = await capturing(() => ({ data })).screenshot(7, { inline: true });
+    assert.equal(old.small, undefined);
+    assert.match(old.note!, /it is left out\. It is in savedTo/);
+    assert.ok(existsSync(old.savedTo!));
+    // Not asked for: nothing to explain.
+    assert.equal((await capturing(() => ({ data })).screenshot(7, {})).note, undefined);
+  } finally {
+    rmSync(process.env.OVERTAKE_HOME, { recursive: true, force: true });
+    if (before === undefined) delete process.env.OVERTAKE_HOME;
+    else process.env.OVERTAKE_HOME = before;
+  }
+});
+
+test('a capture that times out says that the page may be frozen', async () => {
+  const late = capturing(() => { throw new OvertakeError(ErrorCode.TIMEOUT, 'screenshot timed out after 60000 ms.', { noReply: true }); });
+  await assert.rejects(late.screenshot(7, {}), (e: OvertakeError) => e.code === 'TIMEOUT' && /^screenshot timed out after 60000 ms\. .*may be frozen/.test(e.message));
 });

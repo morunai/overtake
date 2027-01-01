@@ -209,6 +209,16 @@ class CoveredError extends OvertakeError {
   }
 }
 
+/** The largest image that is returned in a tool result. */
+const MAX_IMAGE_BYTES = 4_500_000;
+
+/** Why a large image is not returned as it was taken; `copy` is the scale of the one returned instead. */
+function largeImageNote(bytes: number, format: string, scale: number, copy?: number): string {
+  const start = `The image was ${(bytes / 1e6).toFixed(1)} MB, over the ${MAX_IMAGE_BYTES / 1e6} MB limit for an image in a result, `;
+  return copy === undefined ? `${start}and there is no smaller copy, so it is left out. It is in savedTo.`
+    : `${start}so this is a smaller copy (JPEG, scale ${copy}). The full one (${format.toUpperCase()}, scale ${scale}) is in savedTo.`;
+}
+
 const MAX_NET = 400;
 const MAX_CONSOLE = 400;
 const MAX_EVENTS = 1500;
@@ -3763,7 +3773,7 @@ export class Engine {
     });
   }
 
-  async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean }) {
+  async screenshot(tabId: number, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; inline?: boolean }) {
     return this.action(tabId, async (t) => {
       // The view's size is read before the capture. A window that changes size in between (the
       // "debugging this browser" bar sliding in after the first attach, a window manager settling
@@ -3772,7 +3782,10 @@ export class Engine {
       const tries: { last: boolean; hiddenFrom?: number } = { last: false };
       for (let attempt = 1; ; attempt++) {
         tries.last = attempt >= 3;
-        const shot = await this.#screenshotOnce(tabId, t, opts, tries);
+        const shot = await this.#screenshotOnce(tabId, t, opts, tries).catch((e) => {
+          if (!(e instanceof OvertakeError) || e.code !== ErrorCode.TIMEOUT) throw e;
+          throw new OvertakeError(e.code, `${e.message} Chrome gave no picture in time: the page may be frozen.`, e.data);
+        });
         if (shot) return shot;
       }
     });
@@ -3811,7 +3824,7 @@ export class Engine {
   /** One try: null when the window changed size or the page was replaced during it and another try
    *  follows. `hiddenFrom` keeps when the first try hid the overlay, so a recording leaves out the
    *  frames of them all. */
-  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; mark?: { x: number; y: number; w: number; h: number; text: string } }, tries: { last: boolean; hiddenFrom?: number }) {
+  async #screenshotOnce(tabId: number, t: TabState, opts: { fullPage?: boolean; target?: string; format?: 'png' | 'jpeg' | 'webp'; quality?: number; path?: string; overwrite?: boolean; includeOverlay?: boolean; hiDpi?: boolean; inline?: boolean; mark?: { x: number; y: number; w: number; h: number; text: string } }, tries: { last: boolean; hiddenFrom?: number }) {
     // Refused before the capture, so a bad path costs nothing; the write checks again.
     if (opts.path && isAbsolute(opts.path)) checkHostWrite(opts.path, !!opts.overwrite);
     const format = opts.format || 'png';
@@ -3864,7 +3877,7 @@ export class Engine {
     const from = (tries.hiddenFrom ??= Date.now());
     // Image pixels per CSS pixel: 1 unless hiDpi or pinched.
     const scale = rescale || cssScale || Math.abs(native - 1) <= 0.01 ? 1 : Math.round(native * 1000) / 1000;
-    let r: { data: string; rescaled?: boolean; marked?: string };
+    let r: { data: string; rescaled?: boolean; marked?: string; small?: { data: string; factor: number } };
     // Open until the capture is over: frames without the overlay come in meanwhile.
     if (!opts.includeOverlay) this.#overlayHidden.set(tabId, { from, to: Infinity });
     try {
@@ -3872,7 +3885,7 @@ export class Engine {
       // those rounded down, while the device pixels times the factor can end in a fraction (719
       // device pixels at 80% zoom are 898.75 CSS pixels): the extension makes the image this size.
       const size = rescale && clip ? { width: Math.round(clip.width), height: Math.round(clip.height) } : undefined;
-      r = await this.client.request<{ data: string; rescaled?: boolean; marked?: string }>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(rescale ? { rescale, size } : {}), ...(opts.mark ? { mark: { ...opts.mark, scale } } : {}) }, 60_000);
+      r = await this.client.request<typeof r>('screenshot', { tabId, params, includeOverlay: !!opts.includeOverlay, ...(opts.inline ? { small: { maxBytes: MAX_IMAGE_BYTES, scale } } : {}), ...(rescale ? { rescale, size } : {}), ...(opts.mark ? { mark: { ...opts.mark, scale } } : {}) }, 60_000);
     } catch (e) {
       // Another document came up meanwhile: what to capture has to be worked out on that one.
       if (!tries.last && e instanceof OvertakeError && e.code === ErrorCode.PAGE_NAVIGATED) return null;
@@ -3895,7 +3908,7 @@ export class Engine {
     if (!viewportHeld && !tries.last) return null;
     let savedTo: string | undefined;
     // A marked picture goes into a report's files, not to the agent: no size limit.
-    const large = bytes.length > 4_500_000 && !opts.mark;
+    const large = bytes.length > MAX_IMAGE_BYTES && !opts.mark;
     if (opts.path || large) {
       if (opts.path && isAbsolute(opts.path)) {
         writeHostFile(opts.path, bytes, !!opts.overwrite);
@@ -3904,8 +3917,16 @@ export class Engine {
         savedTo = writeCaptureFile(`overtake-${tabId}-${Date.now()}.${format}`, bytes);
       }
     }
+    // Not scaled by an extension too old for it.
+    const fullScale = rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : scale;
+    const small = large && opts.inline && r.small ? { data: r.small.data, mimeType: 'image/jpeg', scale: Math.round(fullScale * r.small.factor * 1000) / 1000 } : undefined;
+    const notes = [
+      large && opts.inline ? largeImageNote(bytes.length, format, fullScale, small?.scale) : '',
+      viewportHeld ? '' : 'The window kept changing size during the capture, so the image may not match the viewport given here. Take it again once the window is still.',
+    ].filter(Boolean);
     return {
       data: large ? undefined : r.data,
+      ...(small ? { small } : {}),
       ...(r.marked ? { marked: r.marked } : {}),
       mimeType: `image/${format}`,
       bytes: bytes.length,
@@ -3914,9 +3935,8 @@ export class Engine {
       contentSize: m.cssContentSize,
       clip,
       fullPage: !!opts.fullPage,
-      // Not scaled by an extension too old for it.
-      scale: rescale && !r.rescaled ? Math.round(1000 / rescale) / 1000 : scale,
-      ...(viewportHeld ? {} : { note: 'The window kept changing size during the capture, so the image may not match the viewport given here. Take it again once the window is still.' }),
+      scale: fullScale,
+      ...(notes.length ? { note: notes.join(' ') } : {}),
     };
   }
 

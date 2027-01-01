@@ -12,6 +12,7 @@ import { closeTabs, RemovalRequests, type CloseHost, type CloseOutcome } from '.
 import { checkCdpMethod, checkCdpScope } from './cdp-policy.ts';
 import { waitForFirstCommit } from './tab-commit.ts';
 import { captureGrace, captureUnlessReplaced } from './capture.ts';
+import { smallerCopy, unsentReply } from './reply-size.ts';
 import { PanelHub } from './panel-hub.ts';
 import { HandoffNotices, attachNoticeListeners, chromeHost } from './handoff-notice.ts';
 import { FrameInput, focusMoved, type ClickOutcome, type FrameRoute } from './frame-input.ts';
@@ -2248,7 +2249,10 @@ async function liftTabEmulation(s: Space, tabId: number) {
  *  when given (see scaledSize), with `mark` drawn on it. */
 async function scaleImage(data: string, factor: number, format: string, quality?: number, size?: Size, mark?: Mark): Promise<string> {
   const type = `image/${format === 'jpeg' || format === 'webp' ? format : 'png'}`;
-  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  // A plain loop: Uint8Array.from with a callback takes seconds for a picture of several MB.
+  const raw = atob(data);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
   const bitmap = await createImageBitmap(new Blob([bytes], { type }));
   try {
     const { width: w, height: h } = scaledSize(bitmap.width, bitmap.height, factor, size);
@@ -2653,9 +2657,13 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
         const quality = typeof params.quality === 'number' ? params.quality : undefined;
         const data = rescale ? await scaleImage(shot.data, rescale, format, quality, size).catch(() => null) : shot.data;
         if (!data) return shot;
+        // A copy that fits in a result, when this picture does not. Only where both fit in the reply.
+        const small = args.small as { maxBytes?: unknown; scale?: unknown } | undefined;
+        const copy = typeof small?.maxBytes === 'number' && typeof small.scale === 'number' && small.scale > 0
+          ? await smallerCopy(data, small.maxBytes, small.scale, (factor) => scaleImage(data, factor, 'jpeg', 80)).catch(() => null) : null;
         // The marked picture is a second one: the picture as captured stays as it is.
         const marked = mark && await scaleImage(data, 1, format, quality, undefined, mark).catch(() => null);
-        return { data, ...(rescale ? { rescaled: true } : {}), ...(marked ? { marked } : {}) };
+        return { data, ...(rescale ? { rescaled: true } : {}), ...(marked ? { marked } : {}), ...(copy ? { small: copy } : {}) };
       }, { tabId, needsPage: true });
     }
   }
@@ -3027,8 +3035,15 @@ async function quietNewWindow() {
 function brokerSend(msg: ExtensionToBroker) {
   try {
     brokerPort?.postMessage(msg);
-  } catch {
-    /* port died; onDisconnect handles it */
+  } catch (e) {
+    // Chrome refuses a message over its size limit: the agent must not wait for that reply until
+    // its request times out. On a port that died this fails as well; onDisconnect handles it.
+    const instead = msg.t === 'res' ? unsentReply(msg.id, e) : null;
+    try {
+      if (instead) brokerPort?.postMessage(instead);
+    } catch {
+      /* port died */
+    }
   }
 }
 
