@@ -208,6 +208,8 @@ export const POPUP_PROBE = (function look(
       for (const s of a.parentNode.children) {
         if (s === a || /^(overtake-overlay|script|style|template|link|noscript)$/.test(s.localName) || (o.phase === 'watch' && !st!.known.has(s))) continue;
         const cs = getComputedStyle(s);
+        // A picture fixed behind the app is no content that a popup could cover.
+        if (cs.position === 'fixed' && !clean(s.textContent) && !s.matches('iframe, input') && !s.querySelector('iframe, input')) continue;
         if (cs.display === 'none' || cs.visibility === 'hidden' || !(clean(s.textContent) || s.matches('img, video, canvas, iframe, input') || s.querySelector('img, video, canvas, iframe, input'))) continue;
         let b = box(s);
         if (!some(b)) {
@@ -217,7 +219,9 @@ export const POPUP_PROBE = (function look(
           const c = r.getBoundingClientRect();
           b = out(s.ownerDocument, [c.left, c.top, c.right, c.bottom]);
         }
-        if (some(meet(meet(mine, b), view))) return true;
+        const both = meet(meet(mine, b), view);
+        // Not what lies over the new box itself: an app's header stays above each of its views.
+        if (some(both) && !within(hit([(both[0] + both[2]) / 2, (both[1] + both[3]) / 2]).e, s)) return true;
       }
     }
     return false;

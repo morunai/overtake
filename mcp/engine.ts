@@ -1844,7 +1844,8 @@ export class Engine {
     // After a navigation the watch is gone: then the text anywhere visible on the new page counts.
     const fn = `(() => { const w = window.__overtakeWatch?.[${JSON.stringify(id)}]; if (w) return w.check(); ${VISIBLE_TEXT_JS} return count(${JSON.stringify(text.replace(/\s+/g, ' '))}) > 0; })()`;
     try {
-      await this.wait(tabId, { function: fn, timeoutMs });
+      // Not ended by a popup: the action ran and may have opened it, maybe with the text to come in it.
+      await this.wait(tabId, { function: fn, timeoutMs, onInterrupt: 'ignore' });
     } catch (e) {
       if (e instanceof OvertakeError && e.code === ErrorCode.TIMEOUT) throw new OvertakeError(ErrorCode.TIMEOUT, `The action ran, but "${text.slice(0, 80)}" did not appear on the page within ${timeoutMs} ms (text that was already there does not count).`, { actionRan: true });
       if (e instanceof OvertakeError && e.code === ErrorCode.DIALOG_OPEN) throw new OvertakeError(e.code, `The action ran, but "${text.slice(0, 80)}" had not appeared when a dialog opened. ${e.message}`, { ...(e.data as object), actionRan: true });

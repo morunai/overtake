@@ -71,7 +71,7 @@ for (const where of ['same', 'cross']) {
 for (const [what, call] of [
   ['a cookie bar', `show('cookies', 300)`], ['a toast', `show('toast', 300)`], ['a dialog in a corner', `show('corner', 300)`],
   ['a loading overlay that stays', `show('spinner', 300)`], ['an overlay with a button that goes away at once', `show('busy', 300, 250)`],
-  ['a new view of the app', `show('view', 300)`],
+  ['a new view of the app', `show('view', 300)`], ['a new view under the app\'s header', `shell(), show('view', 300)`],
 ]) {
   test(`does not interrupt: ${what}`, async () => {
     await open();
@@ -80,6 +80,21 @@ for (const [what, call] of [
     assert.equal(e.code, 'TIMEOUT', e.message);
   });
 }
+
+test('a popup over an app with a header and a background still interrupts', async () => {
+  await open();
+  await page(`shell(), show('overlay', 300)`);
+  const { e } = await failed();
+  assert.equal(e.code, 'INTERRUPTED', e.message);
+  assert.match(e.message, OFFER);
+});
+
+test('waitForText of an action waits on behind a popup that the action opened', async () => {
+  await open();
+  await page(`document.getElementById('status').onclick = () => { show('job', 600); setTimeout(() => { document.querySelector('.left').textContent = 'Ready now'; }, 2600); }, true`);
+  const r = await A.call('browser_click', { tabId, target: '#status', waitForText: 'Ready now' });
+  assert.equal(r.appeared, 'Ready now', JSON.stringify(r));
+});
 
 test('a popup that was open before the wait does not interrupt, and the timeout names it', async () => {
   for (const kind of ['modal', 'overlay']) {
