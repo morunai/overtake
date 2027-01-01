@@ -1,0 +1,209 @@
+// Downloads: which one an action started, and copying a finished one to where the agent wants it.
+//
+// Chrome reports a download twice, and neither report names the other: the tab's debugger session
+// says that one began (Page.downloadWillBegin: a URL and a name, no chrome.downloads id), and
+// chrome.downloads lists the file (an id and a path, no tab). DownloadLog keeps the first kind and
+// ties it to the second by URL and time. Where that leaves a choice, nothing is tied: the callers
+// say so instead of guessing.
+import { constants } from 'node:fs';
+import { copyFile, lstat, mkdir, stat, unlink } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { OvertakeError, ErrorCode } from '../shared/protocol.ts';
+import { checkHostPath, checkHostWrite } from './path-guard.ts';
+
+/** A download as the extension lists it for a Space. */
+export interface DownloadItem {
+  downloadId: number;
+  url: string;
+  /** The address asked for, when a redirect led to url (older extensions do not say). */
+  requestedUrl?: string;
+  filename: string;
+  state: string;
+  startTime: string;
+  endTime?: string;
+  error?: string;
+  danger?: string;
+  bytesReceived: number;
+  totalBytes: number;
+}
+
+/** A download that began in a tab; or a new tab the page opened, which may become one (Chrome
+ *  closes such a tab before its own debugger session could tell). */
+export interface Started {
+  tabId: number;
+  spaceId: number;
+  url: string;
+  at: number;
+  popup?: boolean;
+  name?: string;
+  guid?: string;
+  /** When the navigation that became this download was requested. */
+  requestedAt?: number;
+  /** It began while the person had the page. */
+  byPerson?: boolean;
+  /** The chrome.downloads id, once tied. */
+  item?: number;
+}
+
+/** What is known of an action when it ran: the link it clicked, and when. */
+export interface Mark {
+  at: number;
+  href?: string;
+}
+
+/** Chrome's two reports of one download are this close, a busy machine included. */
+const SAME_MOMENT_MS = 10_000;
+/** A new tab can wait this long for the server before it becomes a download. */
+const POPUP_MS = 600_000;
+/** An earlier click on a link counts as one whose download may still come for this long. */
+const LINK_MS = 60_000;
+
+export class DownloadLog {
+  #started: Started[] = [];
+  #links: { tabId: number; href: string; at: number }[] = [];
+
+  add(s: Started) {
+    if (s.guid && this.#started.some((x) => x.guid === s.guid)) return;
+    this.#started = [...this.#started.slice(-199), s];
+  }
+
+  /** A click on a link, which may start a download much later. */
+  clicked(tabId: number, href: string, at: number) {
+    this.#links = [...this.#links.filter((l) => at - l.at < LINK_MS).slice(-49), { tabId, href, at }];
+  }
+
+  clear() {
+    this.#started = [];
+    this.#links = [];
+  }
+
+  /** Tie what began in the Space to its items. */
+  tie(spaceId: number, items: DownloadItem[]) {
+    const open = this.#started.filter((s) => s.spaceId === spaceId && s.item === undefined);
+    const taken = new Set(this.#started.map((s) => s.item));
+    const free = () => items.filter((i) => !taken.has(i.downloadId)).sort((a, b) => a.downloadId - b.downloadId);
+    const fits = (s: Started, i: DownloadItem) => {
+      const late = Date.parse(i.startTime) - s.at;
+      return s.popup ? (i.url === s.url || i.requestedUrl === s.url) && late > -1000 && late < POPUP_MS : i.url === s.url && Math.abs(late) < SAME_MOMENT_MS;
+    };
+    const bind = (s: Started, i: DownloadItem) => { s.item = i.downloadId; taken.add(i.downloadId); };
+    for (const s of open.filter((x) => !x.popup)) {
+      if (s.item !== undefined) continue;
+      const mine = free().filter((i) => fits(s, i));
+      // The same address several times: both reports come in the order the downloads began.
+      const same = open.filter((x) => !x.popup && x.item === undefined && mine.some((i) => fits(x, i))).sort((a, b) => a.at - b.at);
+      if (mine.length && mine.length === same.length && same.every((x, n) => fits(x, mine[n]!))) same.forEach((x, n) => bind(x, mine[n]!));
+    }
+    // A new tab's download begins when its server answers, so the order says nothing here.
+    for (const s of open.filter((x) => x.popup)) {
+      const mine = free().filter((i) => fits(s, i));
+      if (mine.length === 1 && !open.some((x) => x !== s && x.item === undefined && fits(x, mine[0]!))) bind(s, mine[0]!);
+    }
+  }
+
+  /** Something began in the tab since then, or a tab opened that may become a download. */
+  any(tabId: number, since: number) {
+    return this.#started.some((s) => s.tabId === tabId && s.at >= since);
+  }
+
+  /** What the action started in this tab, as far as it is known now (see tie). unsure: it can as
+   *  well be the download of an earlier click on the same link. */
+  by(tabId: number, mark: Mark, items: DownloadItem[]): { started: Started[]; unsure: boolean } {
+    const mine = this.#started.filter((s) => s.tabId === tabId && s.at >= mark.at && !s.byPerson && (s.popup ? s.item !== undefined : !(s.requestedAt! < mark.at)));
+    const bare = (url?: string) => url?.split('#')[0];
+    const from = (s: Started, href: string) => [s.url, items.find((i) => i.downloadId === s.item)?.requestedUrl].some((u) => bare(u) === bare(href));
+    const navigated = (s: Started) => s.popup || s.requestedAt !== undefined;
+    const earlier = this.#links.filter((l) => l.tabId === tabId && l.at < mark.at && mark.at - l.at < LINK_MS);
+    const sure = mine.filter((s) => navigated(s) || (mark.href !== undefined && from(s, mark.href)));
+    const started = sure.length ? sure : mine.filter((s) => !earlier.some((l) => from(s, l.href)));
+    // A link with the download attribute makes no request the tab can see. Clicked twice, its
+    // first download can begin after the second click.
+    const first = started[0];
+    const unsure = started.length === 1 && !navigated(first!) && earlier.some((l) => from(first!, l.href)
+      && !this.#started.some((s) => s.tabId === tabId && s.at >= l.at && s.at < mark.at && from(s, l.href)));
+    return { started, unsure };
+  }
+
+  /** Whether a tab this agent drove is known to have started it, and not the person. */
+  agentStarted(downloadId: number) {
+    return this.#started.some((s) => s.item === downloadId && !s.byPerson);
+  }
+}
+
+/** The file name of a download, safe to use in a folder the agent chose: a name only, with no
+ *  control or text direction characters, and not hidden. */
+export function safeName(filename: string): string {
+  const name = filename.split(/[\\/]/).pop()!.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/^[.\s]+/, '').trim();
+  return name || 'download';
+}
+
+/** Checks where a download is to be saved, before anything is done. A folder that exists, or a
+ *  path that ends in "/", takes the download's own name. */
+export async function checkSavePath(path: unknown, overwrite = false): Promise<{ folder: boolean }> {
+  if (typeof path !== 'string' || !path) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'The path to save to must be a non-empty string.');
+  checkHostPath(path, 'write');
+  const st = await stat(path).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT') return null;
+    if (e.code === 'ENOTDIR') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${path} cannot be written: a folder on its way is a file.`);
+    throw e;
+  });
+  if (st ? st.isDirectory() : path.endsWith('/')) return { folder: true };
+  checkHostWrite(path, overwrite);
+  return { folder: false };
+}
+
+export interface Saved {
+  saved: string;
+  from?: string;
+  bytes: number;
+  removedOriginal?: true;
+  originalKept?: string;
+}
+
+/** Copy a finished download to a file or folder the agent chose. remove: then delete the file in
+ *  the download folder; `mine` is asked right before that, and says why not, if so. */
+export async function saveDownload(d: DownloadItem, path: string, opts: { overwrite?: boolean; remove?: boolean; mine?: () => Promise<string | null> }): Promise<Saved> {
+  if (d.state !== 'complete') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${d.downloadId} is ${d.state}; wait for it first.`);
+  const to = (await checkSavePath(path, opts.overwrite)).folder ? join(path, safeName(d.filename)) : path;
+  checkHostWrite(to, opts.overwrite);
+  const source = await lstat(d.filename, { bigint: true }).catch((e: NodeJS.ErrnoException) => {
+    throw e.code === 'ENOENT' ? new OvertakeError(ErrorCode.BAD_REQUEST, `The file of download ${d.downloadId} is no longer at ${d.filename} (moved or deleted).`) : e;
+  });
+  const there = await stat(to, { bigint: true }).catch(() => null);
+  const same = !!there && there.dev === source.dev && there.ino === source.ino;
+  if (!same) {
+    await mkdir(dirname(to), { recursive: true });
+    await copyFile(d.filename, to, opts.overwrite ? 0 : constants.COPYFILE_EXCL).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === 'EEXIST') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${to} already exists; pass overwrite: true to replace it.`);
+      throw e;
+    });
+  }
+  const copy = await stat(to, { bigint: true });
+  const r: Saved = { saved: to, bytes: Number(copy.size) };
+  if (!opts.remove) return { ...r, from: d.filename };
+  const kept = same ? 'it is the saved file' : await removeOriginal(d, source, copy, opts.mine).catch((e: Error) => e.message);
+  return kept ? { ...r, from: d.filename, originalKept: kept } : { ...r, removedOriginal: true };
+}
+
+type Stat = Awaited<ReturnType<typeof bigStat>>;
+const bigStat = (p: string) => lstat(p, { bigint: true });
+
+/** Deletes the downloaded file, or answers why it stays. Only the very file that was downloaded and
+ *  copied: a regular file, with the size Chrome wrote, not touched since. */
+async function removeOriginal(d: DownloadItem, source: Stat, copy: { size: bigint; dev: bigint; ino: bigint }, mine?: () => Promise<string | null>): Promise<string | null> {
+  if (!source.isFile()) return 'it is not a regular file';
+  if (copy.size !== source.size || source.size !== BigInt(d.bytesReceived)) return 'the sizes of the download, the file and the copy differ';
+  // Chrome's last write can be a little after the end it reports.
+  if (!d.endTime || !(Number(source.mtimeMs) <= Date.parse(d.endTime) + 5000)) return 'it was changed after the download';
+  checkHostPath(d.filename, 'write');
+  const no = mine ? await mine() : 'it is not known to be this Space\'s';
+  if (no) return no;
+  const now = await bigStat(d.filename);
+  if (!now.isFile() || now.dev !== source.dev || now.ino !== source.ino || now.size !== source.size || now.mtimeNs !== source.mtimeNs) return 'it changed while it was copied';
+  if (now.dev === copy.dev && now.ino === copy.ino) return 'it is the saved file';
+  await unlink(d.filename);
+  return null;
+}
+
+/** A download in a few words, for a result. */
+export const brief = (d: DownloadItem) => ({ downloadId: d.downloadId, file: basename(d.filename), ...(d.state === 'complete' ? {} : { state: d.state }) });

@@ -184,7 +184,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
   // Requests made for this run carry its runId. When the run ends, run.cancel tells the
   // extension to refuse any of them still queued (behind a pause, say), and later sub-steps
   // of an action in flight are refused the same way.
-  const scope = { runId: randomUUID() };
+  const scope: { runId: string; ended?: boolean } = { runId: randomUUID() };
   const logs: string[] = [];
   const trail: Step[] = [];
   let steps = 0;
@@ -309,7 +309,7 @@ export async function runScript(engine: Engine, client: BrokerClient, o: RunOpti
 
     const finish = (r: Omit<RunOutcome, 'steps' | 'ms' | 'logs' | 'trail' | 'lastActionAt'>) => {
       if (ended) return;
-      ended = true;
+      ended = scope.ended = true;
       queue.length = 0; // calls not started yet never run
       void requestScope.exit(() => client.request('run.cancel', { runId: scope.runId })).catch(() => {});
       clearTimeout(timer);

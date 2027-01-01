@@ -1692,8 +1692,32 @@ const freshTabs = new Set<number>();
 const recentCloses = new Map<number, { url: string; spaceId: number; at: number; owner?: string }>();
 const userClosed = (tabId: number, spaceId: number) => `The user closed tab ${tabId} in Space ${spaceId}.`;
 
+/** Downloads that a tab's debugger session said began there, and ones chrome.downloads told of,
+ *  until the other report of the same one comes (either can be first). */
+let begunDownloads: { url: string; spaceId: number; at: number }[] = [];
+let guessedDownloads: { id: number; url: string; at: number }[] = [];
+const sameDownload = (url: string, at: number) => (d: { url: string; at: number }) => d.url === url && at - d.at <= 3000;
+
+function addDownload(spaceId: number, id: number) {
+  spaceDownloads.set(spaceId, [...(spaceDownloads.get(spaceId) ?? []), id].slice(-50));
+}
+
+/** A download began in an agent's tab: that is its Space, whatever was guessed. */
+function downloadBegan(s: Space, url: string) {
+  const now = Date.now();
+  const guess = guessedDownloads.find(sameDownload(url, now));
+  if (!guess) {
+    begunDownloads = [...begunDownloads.slice(-19), { url, spaceId: s.id, at: now }];
+    return;
+  }
+  guessedDownloads = guessedDownloads.filter((d) => d !== guess);
+  for (const [id, list] of spaceDownloads) if (list.includes(guess.id)) spaceDownloads.set(id, list.filter((x) => x !== guess.id));
+  addDownload(s.id, guess.id);
+}
+
 // Downloads: chrome.downloads items carry no tab id, so attribute each new download to the
-// Space whose tab is its referrer, or else to a Space whose agent acted in the last 8 s.
+// Space whose tab is its referrer, or whose tab reported it, or else to a Space whose agent acted
+// in the last 8 s.
 chrome.downloads.onCreated.addListener((item) => {
   const now = Date.now();
   const download = { url: item.url, finalUrl: item.finalUrl, at: now };
@@ -1714,11 +1738,12 @@ chrome.downloads.onCreated.addListener((item) => {
   const byReferrer = from.find(({ s, t }) => !personsOwn(s, t))?.s;
   if (from.length && !byReferrer) return; // the person's own download, from their own tab
   const byRecent = all.filter((s) => now - (lastAgentAt.get(s.id) ?? 0) < 8000).sort((a, b) => (lastAgentAt.get(b.id) ?? 0) - (lastAgentAt.get(a.id) ?? 0))[0];
-  const s = byReferrer ?? byRecent;
-  if (!s) return;
-  const list = spaceDownloads.get(s.id) ?? [];
-  list.push(item.id);
-  spaceDownloads.set(s.id, list.slice(-50));
+  const url = item.finalUrl || item.url;
+  const begun = begunDownloads.find(sameDownload(url, now));
+  if (begun) begunDownloads = begunDownloads.filter((d) => d !== begun);
+  else guessedDownloads = [...guessedDownloads.slice(-19), { id: item.id, url, at: now }];
+  const s = byReferrer ?? (begun && spaces.get(begun.spaceId)) ?? byRecent;
+  if (s) addDownload(s.id, item.id);
 });
 
 chrome.tabs.onAttached.addListener(lifecycle((tabId, info) => {
@@ -1999,6 +2024,7 @@ function onCdpEvent(tabId: number, sessionId: string | undefined, method: string
     openDialogs.delete(tabId);
   }
   const s = spaceOfTab(tabId);
+  if (method === 'Page.downloadWillBegin' && s?.ctl.owner && s.tabs.get(tabId)?.managed && !humanHasPage(s)) downloadBegan(s, String((params as { url?: string }).url));
   if (!s?.ctl.owner || !s.ctl.ownerConnected || s.reclaim && !mayReclaim(s.reclaim, s.ctl.owner, agents.get(s.ctl.owner)?.reconnectProof)) return;
   emit(s.ctl.owner, { type: 'cdp', tabId, sessionId, method, params });
 }
@@ -2408,7 +2434,7 @@ async function handleRequest(agentKey: string, op: Operation, args: Record<strin
       const items = (await Promise.all(ids.map((id) => chrome.downloads.search({ id })))).flat();
       return {
         downloads: items.map((d) => ({
-          downloadId: d.id, url: d.finalUrl || d.url, filename: d.filename, state: d.state, mime: d.mime,
+          downloadId: d.id, url: d.finalUrl || d.url, ...(d.finalUrl && d.finalUrl !== d.url ? { requestedUrl: d.url } : {}), filename: d.filename, state: d.state, mime: d.mime,
           bytesReceived: d.bytesReceived, totalBytes: d.totalBytes, startTime: d.startTime, endTime: d.endTime,
           error: d.error, danger: d.danger,
         })),

@@ -18,7 +18,7 @@ regressions elsewhere, and CI runs it on every pull request.
    | Input, the input gate, clicks, typing, drags, control (pause, take over, resume) | `acceptance.test.ts`, `navigate-input.test.ts`, `human-input-race.test.ts`, `rewritten-document.test.ts`, `type-focus.test.ts` for typing, `human-hold.test.ts` for control |
    | Selectors, waits, snapshots, iframes, shadow roots | `iframes.test.ts`, `results.test.ts` |
    | Raw CDP policy and site scope | `cdp-scope.test.ts`, `isolation.test.ts` |
-   | Uploads, downloads, popups | `files.test.ts` |
+   | Uploads, downloads, popups | `files.test.ts`, `download-save.test.ts` |
    | Side panel, reports, recordings | `panel.test.ts`, `report.test.ts`, `record.test.ts`, `record-start-restart.test.ts` |
    | Overview, dock, the on-page overlay | `overview.test.ts`, `dock-persistence.test.ts`, `agent-field.test.ts` |
    | Space restore after a restart | `restore-spaces.test.ts` |

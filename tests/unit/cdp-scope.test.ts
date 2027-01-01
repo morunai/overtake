@@ -225,7 +225,7 @@ const EVENTS = new Set([
   'Network.loadingFailed', 'Network.loadingFinished', 'Network.requestServedFromCache', 'Network.requestWillBeSent',
   'Network.responseReceived', 'Page.downloadWillBegin', 'Page.fileChooserOpened', 'Page.frameNavigated',
   'Page.frameRequestedNavigation', 'Page.frameStartedNavigating', 'Page.frameStartedLoading', 'Page.javascriptDialogClosed', 'Page.javascriptDialogOpening',
-  'Page.loadEventFired', 'Page.navigatedWithinDocument', 'Page.screencastFrame', 'Runtime.consoleAPICalled',
+  'Page.loadEventFired', 'Page.navigatedWithinDocument', 'Page.screencastFrame', 'Page.windowOpen', 'Runtime.consoleAPICalled',
   'Runtime.exceptionThrown', 'Runtime.executionContextCreated', 'Runtime.executionContextDestroyed',
   'Runtime.executionContextsCleared', 'Target.attachedToTarget', 'Target.detachedFromTarget', 'Target.targetCreated',
   'Target.targetInfoChanged', 'Tracing.dataCollected',

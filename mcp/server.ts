@@ -7,7 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { BrokerClient } from './broker-client.ts';
-import { Engine, DEVICES } from './engine.ts';
+import { Engine, DEVICES, type SaveTo } from './engine.ts';
 import { redactCdp } from './redact.ts';
 import { activeRuns, readScriptFile, runScript, scriptName } from './run.ts';
 import { checkHostPath, checkPageUrl } from './path-guard.ts';
@@ -36,7 +36,7 @@ Rules:
 - A USER_IN_CONTROL error is a hard stop: the human took over. Do not retry or route around it. Tell the user, and resume only after they give control back (space_wait_for_control can wait for that).
 - When the user must act (login without provided credentials, CAPTCHA, 2FA, permission prompts), call space_handoff with a short reason, end your turn, and resume later with space_resume. A CERT_ERROR (untrusted certificate) cannot be bypassed: hand off so the user clicks "Proceed" once, then navigate again.
 - Work inside a Space you own. Create one per user goal (spaces_create), keep using its spaceId, and close it with spaces_close when finished (user-opened tabs are protected and kept).
-- A TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none of its input reached the page, so retrying is safe, unless the message says "The action ran": then only its waitForText timed out, the action happened, and repeating it would do it twice; check the page instead. INPUT_INTERRUPTED means some of the input reached the page, or may have (the message says what is known): check the page before you act again.
+- A TIMEOUT from browser_click, browser_type, browser_press or browser_drag means none of its input reached the page, so retrying is safe, unless the message says "The action ran": then only its waitForText or download failed, and repeating it would do it twice: check the page instead. INPUT_INTERRUPTED means some of the input reached the page, or may have (the message says what is known): check the page before you act again.
 - INPUT_BLOCKED means Chrome held the input back, most likely a dialog of Chrome itself covers the tab, which page screenshots do not show. Hand off so the user closes it. Then retry only if the message says to; when it says earlier input of the action went out first (or may have), check the page and do only what is missing.
 - An alert, confirm, prompt or "Leave site?" that opens is in the result (dialog) or the error. The page answers nothing (DIALOG_OPEN) until browser_dialog answers it; then check the page before you repeat anything.
 - SPACE_CLOSED or TAB_CLOSED means the Space or tab is gone. Do not retry on it; tell the user or create a new Space. A tab that closed itself after starting a download says so: get the file with browser_downloads.
@@ -201,6 +201,13 @@ const MODAL_SETTLE_MS = 100;
 /** How long a script stays on a note while the tab is recorded: its box ends with the next action. */
 const NOTE_HOLD_MS = 2500;
 
+/** A click whose download could not be saved did click: its receipt says both. */
+function clickReceipt(e: unknown): Record<string, unknown> {
+  const receipt = ((e as OvertakeError).data as { receipt?: Record<string, unknown> } | undefined)?.receipt;
+  if (!receipt) throw e;
+  return receipt;
+}
+
 /** Run an input action: watch for waitForText and note the open modals from before it starts,
  *  then add what it caused to the receipt (the text appearing, the requests the page made, a
  *  modal it opened) and the snapshot. */
@@ -241,6 +248,8 @@ async function act(a: { tabId: number } & ActionOpts & SnapshotOpts, run: () => 
     // One that opened since the receipt was taken (a timer, a reply from the server).
     const dialog = engine.pendingDialog(a.tabId);
     if (dialog && !r.dialog) r.dialog = dialog;
+    // Nor had a download begun yet, maybe.
+    if (!r.download && !r.downloads) Object.assign(r, await engine.startedDownload(a.tabId, { at: started }));
     return { r, t0 };
   });
   actChains.set(a.tabId, mine);
@@ -409,7 +418,7 @@ server.registerTool('browser_run', {
   description: [
     'Run a whole flow as one script in this tab: the preferred way for multi-step tasks, since only its result, logs and a short trail of the calls come back. Pass script, or file (write it once, re-run it after fixes).',
     'The script is the body of an async function. Its calls use the same real input, checks and targets as the tools (a target must be a non-empty string; only type() and scroll() take null for none):',
-    'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
+    'click(target, {button, clickCount, force, humanlike, label, saveTo, downloadTimeoutMs}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
     'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
     'assert(condition, message), log(...values), args, step(title, {how, expect}) and note(text, {target, holdMs}) for a browser_report on this tab (a note with a target is a box around it in the report and the recording; the script then waits holdMs, by default 2500 while recording, so it can be read).',
     'Errors are thrown (e.code, e.message). An uncaught one fails the run with the step, the line and a snapshot. USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the script at once and cannot be caught.',
@@ -564,13 +573,15 @@ server.registerTool('browser_record', {
 }));
 
 server.registerTool('browser_click', {
-  description: 'Click an element with real mouse input. Fails when something covers it, unless force. Returns navigation, popups and dialogs; disabled: true means the page most likely ignored the click.',
+  description: 'Click an element with real mouse input. Fails when it is covered, unless force. Returns navigation, popups, dialogs, downloads; disabled: true: most likely ignored.',
   inputSchema: {
     tabId, target, button: z.enum(['left', 'right', 'middle']).default('left'), clickCount: z.number().int().min(1).max(3).default(1), force: z.boolean().default(false),
-    humanlike: z.boolean().default(false).describe('Real pointer moves along the path (slower), for pages that react to them.'),
-    label: z.string().max(60).optional().describe('3-6 words shown next to the agent cursor.'), ...actionOpts, ...snapshotOpts,
+    humanlike: z.boolean().default(false).describe('Move the pointer along a path (slower).'),
+    label: z.string().max(60).optional().describe('3-6 words shown next to the agent cursor.'),
+    saveTo: z.string().optional().describe('Save the download this click starts to this absolute file or folder/ path.'),
+    downloadTimeoutMs: z.number().optional(), overwrite: z.boolean().optional(), removeOriginal: z.boolean().optional(), ...actionOpts, ...snapshotOpts,
   },
-}, wrap(async (a: { tabId: number; target: string; button: 'left' | 'right' | 'middle'; clickCount: number; force: boolean; humanlike: boolean; label?: string } & ActionOpts & SnapshotOpts) => act(a, () => engine.click(a.tabId, a.target, a))));
+}, wrap(async (a: { tabId: number; target: string; button: 'left' | 'right' | 'middle'; clickCount: number; force: boolean; humanlike: boolean; label?: string } & SaveTo & ActionOpts & SnapshotOpts) => act(a, () => engine.click(a.tabId, a.target, a).catch(clickReceipt))));
 
 server.registerTool('browser_hover', { description: 'Move the mouse over an element.', inputSchema: { tabId, target, label: z.string().max(60).optional() } },
   wrap(async (a: { tabId: number; target: string; label?: string }) => engine.hover(a.tabId, a.target, a.label)));
@@ -604,14 +615,15 @@ server.registerTool('browser_upload', {
 }, wrap(async (a: { tabId: number; target: string; files: string[]; label?: string }) => engine.upload(a.tabId, a.target, a.files, a.label)));
 
 server.registerTool('browser_downloads', {
-  description: 'Downloads started from your Space: list; wait (for downloadId, or the newest since sinceMs) until complete, in the user\'s normal download folder; save (copy to an absolute path, not in "." folders of the home folder, ~/Library or the Overtake state folder).',
+  description: 'Downloads of your Space: list; wait (for downloadId, or the newest since sinceMs) until complete, in the user\'s download folder; save: copy to an absolute file or folder/ path (saves: several); keeps the original unless removeOriginal.',
   inputSchema: {
     spaceId, action: z.enum(['list', 'wait', 'save']).default('list'), downloadId: z.number().int().optional(),
-    sinceMs: z.number().int().optional().describe('wait: epoch ms, default the last 15 s.'),
-    timeoutMs: z.number().int().min(0).max(600_000).default(30_000), path: z.string().optional().describe('save: absolute destination path.'),
-    overwrite: z.boolean().optional().describe('save: replace an existing file.'),
+    sinceMs: z.number().int().optional().describe('Epoch ms; default: last 15 s.'),
+    timeoutMs: z.number().int().min(0).max(600_000).default(30_000), path: z.string().optional(),
+    saves: z.array(z.object({ downloadId: z.number().int(), path: z.string() })).optional(),
+    overwrite: z.boolean().optional(), removeOriginal: z.boolean().optional(),
   },
-}, wrap(async (a: { spaceId: number; action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs: number; path?: string; overwrite?: boolean }) => engine.downloads(a.spaceId, a)));
+}, wrap(async (a: { spaceId: number; action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs: number; path?: string; saves?: { downloadId: number; path: string }[]; overwrite?: boolean; removeOriginal?: boolean }) => engine.downloads(a.spaceId, a)));
 
 server.registerTool('browser_dialog', { description: 'Answer an open alert, confirm, prompt or "Leave site?" (accept leaves).', inputSchema: { tabId, accept: z.boolean(), promptText: z.string().optional() } },
   wrap(async (a: { tabId: number; accept: boolean; promptText?: string }) => engine.dialog(a.tabId, a.accept, a.promptText)));
