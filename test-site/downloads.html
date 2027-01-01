@@ -12,7 +12,10 @@
     const far = `http://localhost:${location.port}`;
     const add = (id, attrs) => document.getElementById('links').append(Object.assign(document.createElement(attrs.href ? 'a' : 'button'), { id, textContent: id, ...attrs }));
     const start = (href) => Object.assign(document.createElement('a'), { href, download: '' }).click();
-    if (framed) add('in-frame', { href: '/download?name=frame&file=frame.txt' });
+    if (framed) {
+      add('in-frame', { href: '/download?name=frame&file=frame.txt' });
+      addEventListener('message', () => start('/download?name=theirs&file=theirs.txt'));
+    }
     else {
       // With the download attribute the tab sees no request, only the download once it begins.
       add('slow', { href: '/download?name=slow&file=slow.txt&delay=1500', download: '' });
@@ -34,6 +37,8 @@
         const url = URL.createObjectURL(await (await fetch(`/download?name=${id}&delay=${ms}`)).blob());
         Object.assign(document.createElement('a'), { href: url, download: `${id}.txt` }).click();
       } });
+      // The iframe of another site starts one of its own before this button's comes.
+      add('raced', { onclick: () => { document.getElementById('frame').contentWindow.postMessage(1, '*'); setTimeout(() => start('/download?name=ours&file=ours.txt'), 2500); } });
       add('menu', { onclick: () => {} });
       add('pair', { onclick: () => { start('/download?name=p1&file=p1.txt'); setTimeout(() => start('/download?name=p2&file=p2.txt'), 400); } });
       add('odd', { href: `/download?name=odd&file=${encodeURIComponent('../../.odd\u202etxt\u0007.txt')}` });

@@ -122,6 +122,22 @@ test('a late download that a script starts is not taken for the next click\'s', 
   assert.equal(readFileSync(to('d.txt'), 'utf8'), body('export-a'));
 });
 
+test('a download that an iframe of another site starts is not saved as the click\'s', async () => {
+  const r = await click('#raced', { saveTo: join(dir, 'raced.txt') });
+  assert.match(r.download.error, /\(theirs\.txt\) can be from/, JSON.stringify(r));
+  assert.equal(existsSync(join(dir, 'raced.txt')), false);
+  await done('ours');
+});
+
+test('in a folder the server cannot choose which file is replaced', async () => {
+  const folder = join(dir, 'project');
+  mkdirSync(folder);
+  writeFileSync(join(folder, 'fast.txt'), 'mine\n');
+  const r = await click('#fast', { saveTo: folder, overwrite: true });
+  assert.match(r.download.error, /fast\.txt already exists; to replace it, give the path of the file/, JSON.stringify(r));
+  assert.equal(readFileSync(join(folder, 'fast.txt'), 'utf8'), 'mine\n');
+});
+
 test('a click that starts a second download a moment later names both', async () => {
   const r = await click('#pair', { saveTo: join(dir, 'pair.txt') });
   assert.match(r.download.error, /started 2 downloads/, JSON.stringify(r));
@@ -236,6 +252,37 @@ test('a download the person clicked, which begins after they gave control back, 
   // The agent's own, right after that, still goes.
   const own = await click('#fast', { saveTo: join(dir, 'own.txt'), removeOriginal: true });
   assert.equal(own.download.removedOriginal, true, JSON.stringify(own));
+});
+
+test('nothing is deleted while the person has control or paused the agent', async () => {
+  const ui = await h.extensionPage('overview.html');
+  await click('#plain');
+  const d = await done('plain');
+  for (const [hold, back] of [['pause', 'resume'], ['takeover', 'giveback']] as const) {
+    await h.humanAction(ui, hold, spaceId);
+    const s = await A.call('browser_downloads', { spaceId, action: 'save', downloadId: d.downloadId, path: join(dir, `${hold}.txt`), removeOriginal: true });
+    assert.match(s.originalKept, /the user has control or paused/, JSON.stringify(s));
+    assert.ok(existsSync(d.filename));
+    await h.humanAction(ui, back, spaceId);
+  }
+});
+
+test('a claimed Space: what was clicked there before is not taken for the agent\'s', async () => {
+  const C = await h.agent('before');
+  const s = await C.call('spaces_create', { name: 'claimed', url: `${SITE}/downloads.html?claimed` });
+  await C.call('browser_wait', { tabId: s.tabId, selector: '#in-frame' });
+  const at = (await C.call('browser_evaluate', { tabId: s.tabId, expression: `(() => { const b = document.getElementById('slower').getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()` })).value;
+  await C.call('space_release', { spaceId: s.spaceId });
+  await h.humanClick(await h.humanSession('downloads.html?claimed'), at[0], at[1]);
+  await sleep(200);
+  // An agent that knows nothing of the Space from before.
+  const B = await h.agent('after');
+  await B.call('space_claim', { spaceId: s.spaceId });
+  const r = await B.call('browser_click', { tabId: s.tabId, target: '#menu', saveTo: join(dir, 'claimed.txt'), removeOriginal: true });
+  assert.match(r.download.error, /can be from this click or from|no download of this click/, JSON.stringify(r));
+  assert.equal(existsSync(join(dir, 'claimed.txt')), false);
+  assert.ok(readdirSync(dl).includes('slower.txt'));
+  await B.call('spaces_close', { spaceId: s.spaceId });
 });
 
 test('a take-over ends the wait: the click ran, and nothing is saved', async () => {

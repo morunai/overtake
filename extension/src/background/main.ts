@@ -1696,7 +1696,7 @@ const userClosed = (tabId: number, spaceId: number) => `The user closed tab ${ta
 /** Downloads that a tab's debugger session said began there, and ones chrome.downloads told of,
  *  until the other report of the same one comes (either can be first). */
 let begunDownloads: { url: string; spaceId: number; at: number }[] = [];
-let guessedDownloads: { id: number; url: string; at: number }[] = [];
+let guessedDownloads: { id: number; url: string; at: number; sure?: boolean }[] = [];
 const sameDownload = (url: string, at: number) => (d: { url: string; at: number }) => d.url === url && at - d.at <= 3000;
 
 function addDownload(spaceId: number, id: number) {
@@ -1706,7 +1706,9 @@ function addDownload(spaceId: number, id: number) {
 /** A download began in an agent's tab: that is its Space, whatever was guessed. */
 function downloadBegan(s: Space, url: string) {
   const now = Date.now();
-  const guess = guessedDownloads.find(sameDownload(url, now));
+  const same = sameDownload(url, now);
+  // One whose referrer said the Space stays there.
+  const guess = guessedDownloads.find((d) => same(d) && (!d.sure || !!spaceDownloads.get(s.id)?.includes(d.id)));
   if (!guess) {
     begunDownloads = [...begunDownloads.slice(-19), { url, spaceId: s.id, at: now }];
     return;
@@ -1742,7 +1744,7 @@ chrome.downloads.onCreated.addListener((item) => {
   const url = item.finalUrl || item.url;
   const begun = begunDownloads.find(sameDownload(url, now));
   if (begun) begunDownloads = begunDownloads.filter((d) => d !== begun);
-  else guessedDownloads = [...guessedDownloads.slice(-19), { id: item.id, url, at: now }];
+  else guessedDownloads = [...guessedDownloads.slice(-19), { id: item.id, url, at: now, sure: !!byReferrer }];
   const s = byReferrer ?? (begun && spaces.get(begun.spaceId)) ?? byRecent;
   if (s) addDownload(s.id, item.id);
 });

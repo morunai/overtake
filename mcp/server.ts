@@ -14,7 +14,7 @@ import { checkHostPath, checkPageUrl } from './path-guard.ts';
 import { isAbsolute } from 'node:path';
 import { Reports } from './report.ts';
 import { Recorder } from './recorder.ts';
-import { OvertakeError, toWireError } from '../shared/protocol.ts';
+import { OvertakeError, toWireError, type SpaceSummary } from '../shared/protocol.ts';
 import { overtakeHome } from '../bridge/paths.ts';
 import { markVersionInUse } from '../bridge/layout.ts';
 import { fileURLToPath } from 'node:url';
@@ -284,7 +284,8 @@ server.registerTool('spaces_create', {
   inputSchema: { name: z.string().min(1).max(80).describe('Unique, descriptive goal name.'), url: z.string().optional().describe('Initial URL (default about:blank).') },
 }, wrap(async ({ name, url }: { name: string; url?: string }) => {
   checkPageUrl(url);
-  const s = await client.request<{ spaceId: number; tabs: { tabId: number }[] }>('spaces.create', { name, url });
+  const s = await client.request<SpaceSummary>('spaces.create', { name, url });
+  engine.created(s);
   return { ...s, tabId: s.tabs[0]?.tabId };
 }));
 

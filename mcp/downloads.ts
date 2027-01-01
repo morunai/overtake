@@ -35,6 +35,8 @@ export interface Started {
   url: string;
   at: number;
   popup?: boolean;
+  /** The debugger session that told of it: '' for the page, an id for an iframe of another site. */
+  frame?: string;
   name?: string;
   guid?: string;
   /** When the navigation that became this download was requested. */
@@ -52,6 +54,8 @@ export interface Started {
 export interface Mark {
   at: number;
   href?: string;
+  /** Where the clicked element is, as in Started. */
+  frame?: string;
 }
 
 /** Chrome's two reports of one download are this close, a busy machine included. */
@@ -154,7 +158,8 @@ export class DownloadLog {
     // Actions whose own download has not been seen.
     const open = earlier.filter((a) => !this.#started.some((s) => s.tabId === tabId && s.at >= a.at && s.at < mark.at && (a.href === undefined || from(s, a.href, items))));
     const linked = !!sure.length;
-    let unsure = first.personUntil !== undefined;
+    // An iframe of another site can start one of its own just then.
+    let unsure = first.personUntil !== undefined || (mark.frame !== undefined && first.frame !== undefined && first.frame !== mark.frame && !(mark.href !== undefined && from(first, mark.href, items)));
     // A link with the download attribute makes no request the tab can see. Clicked twice, its
     // first download can begin after the second click.
     if (linked) unsure ||= !navigated(first) && open.some((a) => a.href !== undefined && from(first, a.href, items));
@@ -210,8 +215,12 @@ export interface Saved {
  *  the download folder; `mine` is asked right before that, and says why not, if so. */
 export async function saveDownload(d: DownloadItem, path: string, opts: { overwrite?: boolean; remove?: boolean; mine?: () => Promise<string | null> }): Promise<Saved> {
   if (d.state !== 'complete') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${d.downloadId} is ${d.state}; wait for it first.`);
-  const to = (await checkSavePath(path, opts.overwrite)).folder ? join(path, safeName(d.filename)) : path;
-  checkHostWrite(to, opts.overwrite);
+  const { folder } = await checkSavePath(path, opts.overwrite);
+  const to = folder ? join(path, safeName(d.filename)) : path;
+  // In a folder the server names the file: it must not choose what is replaced.
+  if (folder && opts.overwrite && await lstat(to).then(() => true, () => false)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `${to} already exists; to replace it, give the path of the file, not the folder.`);
+  const overwrite = !folder && opts.overwrite;
+  checkHostWrite(to, overwrite);
   const source = await lstat(d.filename, { bigint: true }).catch((e: NodeJS.ErrnoException) => {
     throw e.code === 'ENOENT' ? new OvertakeError(ErrorCode.BAD_REQUEST, `The file of download ${d.downloadId} is no longer at ${d.filename} (moved or deleted).`) : e;
   });
@@ -219,7 +228,7 @@ export async function saveDownload(d: DownloadItem, path: string, opts: { overwr
   const same = !!there && there.dev === source.dev && there.ino === source.ino;
   if (!same) {
     await mkdir(dirname(to), { recursive: true });
-    await copyFile(d.filename, to, opts.overwrite ? 0 : constants.COPYFILE_EXCL).catch((e: NodeJS.ErrnoException) => {
+    await copyFile(d.filename, to, overwrite ? 0 : constants.COPYFILE_EXCL).catch((e: NodeJS.ErrnoException) => {
       if (e.code === 'EEXIST') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${to} already exists; pass overwrite: true to replace it.`);
       throw e;
     });

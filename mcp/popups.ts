@@ -302,6 +302,26 @@ export const POPUP_PROBE = (function look(
 /** Page-side: the frame the last look asked about (Look.frame). */
 export const ASKED_FRAME = 'window.__overtakeWait?.frame?.deref()';
 
+/** A look as the page gave it: its script can change what the probe returns, so types and lengths
+ *  are checked here again, and characters that change how text is shown are taken out. */
+export function cleanLook(v: unknown): Look | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const r = v as Record<string, any>;
+  const str = (x: unknown, n: number) => typeof x === 'string' ? x.slice(0, 4 * n).replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ').slice(0, n) : '';
+  const num = (x: unknown) => typeof x === 'number' && Number.isFinite(x) ? Math.max(0, x) : undefined;
+  const nums = (x: unknown, n: number) => Array.isArray(x) && x.length === n && x.every((y) => typeof y === 'number' && Number.isFinite(y));
+  const p = r.popup && typeof r.popup === 'object' ? r.popup : undefined;
+  const f = r.frame && typeof r.frame === 'object' && ['watch', 'state', 'face'].includes(r.frame.phase) && nums(r.frame.at, 2) && nums(r.frame.view, 4) ? r.frame : undefined;
+  const again = num(r.again);
+  const changed = num(r.changed);
+  return {
+    ...(p ? { popup: { name: str(p.name, 80), text: str(p.text, 160), buttons: (Array.isArray(p.buttons) ? p.buttons : []).slice(0, 5).map((b: unknown) => str(b, 40)).filter(Boolean) } } : {}),
+    ...(f ? { frame: { phase: f.phase, at: f.at, view: f.view } } : {}),
+    ...(again !== undefined ? { again: Math.min(again, 1000) } : {}), ...(changed !== undefined ? { changed } : {}),
+    watched: num(r.watched), url: typeof r.url === 'string' ? str(r.url, 2000) : undefined, tail: str(r.tail, 301),
+  };
+}
+
 const buttonsOf = (p: Popup) => p.buttons.length ? ` Buttons: ${p.buttons.map((b) => JSON.stringify(b)).join(', ')}.` : '';
 
 /** The INTERRUPTED message. opened: the wait was the waitFor of a navigation, which is done. */

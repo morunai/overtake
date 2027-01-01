@@ -14,7 +14,7 @@ import { OVERRIDES, overrideOf } from '../shared/emulation.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { DownloadLog, PERSON_MS, brief, checkSavePath, saveDownload, type DownloadItem, type Mark, type Saved } from './downloads.ts';
 import { navigationError } from './navigation-error.ts';
-import { ASKED_FRAME, LOOK_MS, POPUP_PROBE, interruptedText, stateText, type Look, type LookFor, type Popup } from './popups.ts';
+import { ASKED_FRAME, LOOK_MS, POPUP_PROBE, cleanLook, interruptedText, stateText, type Look, type LookFor, type Popup } from './popups.ts';
 import { inputFailure, shownText, showsText, typingFailure, typingNote, type DatePart } from './input-error.ts';
 import { dialogOpenText, type PageDialog } from '../shared/page-dialog.ts';
 import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
@@ -998,11 +998,18 @@ export class Engine {
     return !!s && s.control !== 'AGENT_CONTROL' && s.control !== 'AGENT_PAUSED';
   }
 
+  /** This agent just made the Space: nobody had it before. */
+  created(s: SpaceSummary) {
+    if (!this.#spaces.has(s.spaceId)) this.#spaces.set(s.spaceId, s);
+    this.#personUntil.delete(s.spaceId);
+  }
+
   /** The latest state of a Space. */
   #sawSpace(s: SpaceSummary) {
     const before = this.#spaces.get(s.spaceId);
-    const persons = before ? before.control !== 'AGENT_CONTROL' && before.control !== 'AGENT_PAUSED' : s.createdBy === 'user';
-    if (persons && s.control === 'AGENT_CONTROL') this.#personUntil.set(s.spaceId, Date.now());
+    // Not seen before, or another agent's: the person may have had it until now (see created).
+    const persons = !before || before.owner !== this.client.agentKey || (before.control !== 'AGENT_CONTROL' && before.control !== 'AGENT_PAUSED');
+    if (persons && s.control === 'AGENT_CONTROL' && s.owner === this.client.agentKey) this.#personUntil.set(s.spaceId, Date.now());
     this.#spaces.set(s.spaceId, s);
   }
 
@@ -1432,10 +1439,10 @@ export class Engine {
         break;
       case 'Page.downloadWillBegin':
         if (!sessionId) t.downloadAt = Date.now();
-        this.#downloadBegan(t, p);
+        this.#downloadBegan(t, p, sessionId);
         break;
       case 'Page.windowOpen':
-        this.#downloadBegan(t, p, true);
+        this.#downloadBegan(t, p, sessionId, true);
         break;
       case 'Page.fileChooserOpened':
         for (const w of [...t.chooserWaiters]) w({ backendNodeId: p.backendNodeId as number, mode: p.mode as string, sessionId });
@@ -2001,7 +2008,7 @@ export class Engine {
     for (let depth = 0; depth < 4; depth++) {
       const where = doc?.contextId ? { contextId: doc.contextId } : {};
       const expression = `(${POPUP_PROBE})(${JSON.stringify(o)}, ${FRAME_DOCS}, ${FRAME_SHOWN_JS}, ${MODALS}, ${FIND_ELEMENT})`;
-      const r = (await this.cdp<{ result: { value?: Look } }>(t.tabId, 'Runtime.evaluate', { expression, returnByValue: true, ...where }, doc?.sid, timeoutMs)).result.value;
+      const r = (await this.cdp<{ result: { value?: Look } }>(t.tabId, 'Runtime.evaluate', { expression, returnByValue: true, ...where }, doc?.sid, timeoutMs).then((x) => cleanLook(x.result.value)));
       if (!first && r) got?.(first = r);
       if (r?.popup || r?.again !== undefined || !r?.frame) return { ...first, ...(r?.popup ? { popup: r.popup } : {}), ...(r?.again !== undefined ? { again: r.again } : {}) };
       // Which frame that <iframe> holds.
@@ -3138,7 +3145,7 @@ export class Engine {
       // without doing anything, and the receipt would otherwise read as a success.
       const { disabled, href } = r.node ? await this.#disabled(tabId, r.node) : { disabled: null, href: undefined };
       const navBefore = t.navFrom = Date.now();
-      const mark: Mark = Object.assign(opts.mark ?? {}, { at: navBefore, href });
+      const mark: Mark = Object.assign(opts.mark ?? {}, { at: navBefore, href, ...(r.node ? { frame: r.node.sessionId ?? '' } : {}) });
       const before = await this.#tabsBefore(tabId);
       lap('tabs');
       await this.#checkSameItem(t, r);
@@ -4675,7 +4682,7 @@ export class Engine {
   }
 
   /** A download began in the tab (Page.downloadWillBegin), or the page opened a new tab. */
-  #downloadBegan(t: TabState, p: Json, popup = false) {
+  #downloadBegan(t: TabState, p: Json, sessionId: string | undefined, popup = false) {
     const spaceId = this.#tabSpace.get(t.tabId);
     const url = p.url as string;
     if (spaceId === undefined || !url) return;
@@ -4685,7 +4692,7 @@ export class Engine {
     const requestedAt = last && Math.min(...hops.filter((e) => e.requestId === last.requestId || e.requestId.startsWith(`${last.requestId}.r`)).map((e) => e.startedAt));
     const personUntil = this.#personUntil.get(spaceId) ?? -Infinity;
     this.#downloads.add({
-      tabId: t.tabId, spaceId, url, at: Date.now(), ...(popup ? { popup } : { name: p.suggestedFilename as string, guid: p.guid as string }),
+      tabId: t.tabId, spaceId, url, at: Date.now(), frame: sessionId ?? '', ...(popup ? { popup } : { name: p.suggestedFilename as string, guid: p.guid as string }),
       ...(last ? { requestedAt } : {}), ...(this.#personHas(t.tabId) || last?.byPerson ? { byPerson: true } : {}),
       ...(Date.now() - personUntil < PERSON_MS ? { personUntil } : {}),
     });
@@ -4706,7 +4713,7 @@ export class Engine {
     const { started, unsure } = this.#downloads.by(tabId, mark, items, this.#tabs.get(tabId)?.net.values());
     const all = started.map((s) => {
       const d = items.find((i) => i.downloadId === s.item);
-      return { ...(d?.filename ? brief(d) : { ...(d ? { downloadId: d.downloadId } : {}), file: s.name }), ...(unsure ? { note: 'Maybe from an earlier action or the user.' } : {}) };
+      return { ...(d?.filename ? brief(d) : { ...(d ? { downloadId: d.downloadId } : {}), file: s.name }), ...(unsure ? { note: 'Maybe from an earlier action, another site\'s frame or the user.' } : {}) };
     });
     return all.length > 1 ? { downloads: all } : all.length ? { download: all[0] } : {};
   }
@@ -4724,6 +4731,8 @@ export class Engine {
     let id: number | undefined;
     try {
       const d = await this.#downloadOf(tabId, spaceId, mark, given, receipt, (x) => { id = x; });
+      const lost = this.controlLost(spaceId);
+      if (lost) throw lost;
       const { from: _, ...saved } = await saveDownload(d, saveTo!, { overwrite: !!overwrite, remove: !!removeOriginal, mine: () => this.#mayRemove(spaceId, d) });
       return { ...receipt, download: { downloadId: d.downloadId, file: basename(d.filename), ...saved } };
     } catch (e) {
@@ -4763,7 +4772,7 @@ export class Engine {
           throw fail(ErrorCode.BAD_REQUEST, `it started ${started.length} downloads (${mine.map((d, i) => (d ? d.downloadId : started[i]!.name)).join(', ')}); save each with browser_downloads.`);
         }
         const d = started.length === 1 ? mine[0] : undefined;
-        if (d && unsure) throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} (${basename(d.filename)}) can be from this click or from an earlier one, or the user's.`);
+        if (d && unsure) throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} (${basename(d.filename)}) can be from this click or from an earlier one, another site's frame or the user.`);
         if (d) {
           known(d.downloadId);
           if (d.state === 'interrupted') throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} failed (${d.error ?? 'interrupted'}).`);
@@ -4800,6 +4809,10 @@ export class Engine {
    *  agent's tab must have been seen to start it. */
   async #mayRemove(spaceId: number, d: DownloadItem): Promise<string | null> {
     const items = await this.#listDownloads(spaceId);
+    // Deleting is for the agent in control only, unlike copying.
+    await this.listSpaces();
+    if (this.controlLost(spaceId) || this.isPaused(spaceId)) return 'the user has control or paused the agent';
+    if (requestScope.getStore()?.ended) return 'the script run has ended';
     const now = items.find((x) => x.downloadId === d.downloadId);
     if (!now || now.state !== 'complete' || now.filename !== d.filename) return 'the download changed meanwhile';
     if (items.some((x) => x.downloadId > d.downloadId && x.filename === d.filename)) return 'a later download replaced it';
