@@ -350,9 +350,10 @@ server.registerTool('browser_navigate', {
 }));
 
 server.registerTool('browser_wait', {
-  description: 'Wait until all given conditions hold. delayMs is a plain pause (do not use page timers).',
+  description: 'Wait until all given conditions hold. INTERRUPTED: a popup opened over the page meanwhile; nothing was clicked.',
   inputSchema: {
     tabId, delayMs: z.number().int().min(0).max(120_000).optional().describe('Plain pause.'),
+    onInterrupt: z.enum(['error', 'ignore']).optional().describe('ignore: wait on behind a popup.'),
     selector: z.string().optional().describe(`CSS, "xpath=..." or "text=...". ${textSelectors}`), state: z.enum(['visible', 'attached', 'hidden']).optional(), text: z.string().optional(),
     textGone: z.string().optional().describe('Text that must no longer show, e.g. "Loading...", when you do not know what replaces it.'), urlIncludes: z.string().optional(),
     function: z.string().optional().describe('JS expression, truthy = done (may be async).'), networkIdleMs: z.number().int().optional(), load: z.boolean().optional(),
@@ -410,7 +411,7 @@ server.registerTool('browser_run', {
     'Run a whole flow as one script in this tab: the preferred way for multi-step tasks, since only its result, logs and a short trail of the calls come back. Pass script, or file (write it once, re-run it after fixes).',
     'The script is the body of an async function. Its calls use the same real input, checks and targets as the tools (a target must be a non-empty string; only type() and scroll() take null for none):',
     'click(target, {button, clickCount, force, humanlike, label}), type(target|null, text, {clear, submit, slowly}), fill(target, text), select(target, valueOrLabel | [values]), press(keys, {repeat}), hover(target), scroll({target, dx, dy}), drag(from, to), upload(target, files), dialog(accept, promptText),',
-    'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
+    'navigate(url, {waitFor, waitUntil, timeoutMs}), reload({ignoreCache, waitFor}), wait(selector | ms | {selector, state, text, textGone, urlIncludes, function, networkIdleMs, load, timeoutMs, onInterrupt}), sleep(ms), snapshot({scope, root}) -> text with @refs, url(), evaluate(expressionOrFunction, ...args) -> value in the page,',
     'assert(condition, message), log(...values), args, step(title, {how, expect}) and note(text, {target, holdMs}) for a browser_report on this tab (a note with a target is a box around it in the report and the recording; the script then waits holdMs, by default 2500 while recording, so it can be read).',
     'Errors are thrown (e.code, e.message). An uncaught one fails the run with the step, the line and a snapshot. USER_IN_CONTROL, STOPPED and SPACE_CLOSED end the script at once and cannot be caught.',
   ].join(' '),

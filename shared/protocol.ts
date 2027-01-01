@@ -46,6 +46,8 @@ export const ErrorCode = {
   CDP_METHOD_DENIED: 'CDP_METHOD_DENIED',
   UNSUPPORTED: 'UNSUPPORTED',
   TIMEOUT: 'TIMEOUT',
+  /** A popup opened over the page during a wait: nothing was clicked, and the wait ended early. */
+  INTERRUPTED: 'INTERRUPTED',
   /** Input ended early after some of it reached the page; data.dispatched says how much. */
   INPUT_INTERRUPTED: 'INPUT_INTERRUPTED',
   /** Chrome did not pass the agent's input to the page (a browser dialog over the tab, say). */

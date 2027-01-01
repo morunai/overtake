@@ -14,6 +14,7 @@ import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, t
 import { OVERRIDES, overrideOf } from '../shared/emulation.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
 import { navigationError } from './navigation-error.ts';
+import { ASKED_FRAME, LOOK_MS, POPUP_PROBE, interruptedText, stateText, type Look, type LookFor, type Popup } from './popups.ts';
 import { inputFailure, shownText, showsText, typingFailure, typingNote, type DatePart } from './input-error.ts';
 import { dialogOpenText, type PageDialog } from '../shared/page-dialog.ts';
 import { FOCUS_STATE_FN, FOCUSED_FROM_FN, HELD_FOCUS_STATES, type FocusState, type HeldFocusState } from '../shared/focus.ts';
@@ -726,7 +727,8 @@ const VISIBLE_TEXT_JS = `
 // A fresh document has no mark and cannot report a modal from its initial render.
 // phase: 'mark' notes the dialogs open now (in the page and the iframes it reaches); 'check'
 // reports one opened since, keeping the mark when there is none yet; 'last' always drops it.
-const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last', frameDocs: () => Document[], frameShown: (e: Element) => boolean) {
+// With `of`, only names that element (POPUP_PROBE).
+const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last', frameDocs: () => Document[], frameShown: (e: Element) => boolean, of?: Element) {
   const w = window as Window & { __overtakeModals?: { token: string; open: WeakSet<Element> } };
   // Shown, as are the iframes around it, and not see-through (a dialog kept at opacity 0 is closed).
   const visible = (e: Element) => {
@@ -741,15 +743,15 @@ const MODALS = (function modals(token: string, phase: 'mark' | 'check' | 'last',
     for (const e of root.querySelectorAll('*')) if (e.shadowRoot) out.push(...deep(e.shadowRoot));
     return out;
   };
-  const dialogs = frameDocs().flatMap(deep);
+  const dialogs = of ? [] : frameDocs().flatMap(deep);
   if (phase === 'mark') {
     w.__overtakeModals = { token, open: new WeakSet(dialogs.filter(visible)) };
     return token;
   }
   const before = w.__overtakeModals;
-  if (before?.token !== token) return;
-  const modal = dialogs.findLast((e) => visible(e) && !before.open.has(e));
-  if (modal || phase === 'last') delete w.__overtakeModals;
+  if (!of && before?.token !== token) return;
+  const modal = of ?? dialogs.findLast((e) => visible(e) && !before!.open.has(e));
+  if (!of && (modal || phase === 'last')) delete w.__overtakeModals;
   if (!modal) return;
   const clean = (s?: string | null) => (s || '').replace(/\s+/g, ' ').trim();
   // As ARIA names it: aria-labelledby first (when its ids point at text), then aria-label.
@@ -1594,7 +1596,7 @@ export class Engine {
       if (opts.waitFor) {
         const left = timeoutMs - (Date.now() - started);
         if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Navigation used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
-        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left }, true);
         found = { found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
       }
       const info = await this.pageInfo(tabId);
@@ -1648,7 +1650,7 @@ export class Engine {
         // One budget: timeoutMs covers the navigation and the wait together.
         const left = timeoutMs - (Date.now() - started);
         if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Navigation used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
-        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left });
+        const w = await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left }, true);
         if (w.url !== undefined) this.#saw(t, { url: w.url, title: w.title ?? '' });
         this.#acted({ tabId, kind: 'navigate', at: started, url });
         return { url: w.url, title: w.title, readyState: w.readyState, loaded: isLoaded, sameDocument: !r.loaderId, found: opts.waitFor, ...(w.matched ? { matched: w.matched } : {}) };
@@ -1728,7 +1730,7 @@ export class Engine {
       if (opts.waitFor) {
         const left = deadline - Date.now();
         if (left <= 0) throw new OvertakeError(ErrorCode.TIMEOUT, `Reload used the whole ${timeoutMs} ms; ${opts.waitFor} was not checked.`);
-        matched = (await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left })).matched;
+        matched = (await this.#waitIn(t, { selector: opts.waitFor, state: 'visible', timeoutMs: left }, true)).matched;
       }
       const info = await this.pageInfo(tabId);
       this.#saw(t, info);
@@ -1929,7 +1931,8 @@ export class Engine {
     }
   }
 
-  async wait(tabId: number, cond: { delayMs?: number; selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number }) {
+  async wait(tabId: number, cond: { delayMs?: number; selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number; onInterrupt?: 'error' | 'ignore' }) {
+    if (cond.onInterrupt && cond.onInterrupt !== 'error' && cond.onInterrupt !== 'ignore') throw new OvertakeError(ErrorCode.BAD_REQUEST, 'onInterrupt is "error" or "ignore".');
     if (cond.delayMs) {
       // A plain pause (no page timers, so background throttling cannot stretch it).
       // Control is re-checked afterwards, so a take-over during the pause is reported.
@@ -1951,8 +1954,32 @@ export class Engine {
       'Control changed while waiting: the human has this Space now. This is a hard stop; wait until they give control back.');
   }
 
-  /** The polling part of wait, for callers already inside the tab's action. */
-  async #waitIn(t: TabState, cond: { selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number }) {
+  /** One look at the page during a wait (POPUP_PROBE), followed into the frame at the centre of the
+   *  view when the page cannot see into it. got: told the page's own answer before the frame is asked. */
+  async #look(t: TabState, o: LookFor, timeoutMs: number, got?: (r: Look) => void): Promise<Look | undefined> {
+    let doc: OtherDoc | undefined;
+    let first: Look | undefined;
+    for (let depth = 0; depth < 4; depth++) {
+      const where = doc?.contextId ? { contextId: doc.contextId } : {};
+      const expression = `(${POPUP_PROBE})(${JSON.stringify(o)}, ${FRAME_DOCS}, ${FRAME_SHOWN_JS}, ${MODALS}, ${FIND_ELEMENT})`;
+      const r = (await this.cdp<{ result: { value?: Look } }>(t.tabId, 'Runtime.evaluate', { expression, returnByValue: true, ...where }, doc?.sid, timeoutMs)).result.value;
+      if (!first && r) got?.(first = r);
+      if (r?.popup || r?.again !== undefined || !r?.frame) return { ...first, ...(r?.popup ? { popup: r.popup } : {}), ...(r?.again !== undefined ? { again: r.again } : {}) };
+      // Which frame that <iframe> holds.
+      const f = await this.cdp<{ result: { objectId?: string } }>(t.tabId, 'Runtime.evaluate', { expression: ASKED_FRAME, ...where }, doc?.sid, timeoutMs);
+      if (!f.result.objectId) return first;
+      const d = await this.cdp<{ node: { frameId?: string } }>(t.tabId, 'DOM.describeNode', { objectId: f.result.objectId }, doc?.sid, timeoutMs);
+      void this.cdp(t.tabId, 'Runtime.releaseObject', { objectId: f.result.objectId }, doc?.sid).catch(() => {});
+      doc = this.#otherDocs(t).find((x) => x.frameId === d.node.frameId);
+      if (!doc) return first;
+      o = { ...o, ...r.frame };
+    }
+    return first;
+  }
+
+  /** The polling part of wait, for callers already inside the tab's action. opened: it is the
+   *  waitFor of a navigation. */
+  async #waitIn(t: TabState, cond: { selector?: string; state?: 'visible' | 'attached' | 'hidden'; text?: string; textGone?: string; urlIncludes?: string; function?: string; networkIdleMs?: number; load?: boolean; timeoutMs?: number; onInterrupt?: 'error' | 'ignore' }, opened = false) {
     const tabId = t.tabId;
     {
       // A selector the page cannot parse is a bad request whatever timeoutMs is. Check it once
@@ -2144,13 +2171,42 @@ export class Engine {
         return true;
       };
       const started = Date.now();
-      while (!(await check())) {
-        if (Date.now() > deadline) {
+      // A popup over the page is looked for beside the condition, so that it does not slow its
+      // polls, and only once the condition was not met at first.
+      const lookFor: LookFor = { token: crypto.randomUUID(), phase: 'watch', ...(cond.selector ? parseSelector(cond.selector) : {}), text: cond.text, textGone: cond.textGone };
+      let popup: Popup | undefined;
+      let looking = false;
+      let nextLook = 0;
+      const look = () => {
+        const at = Date.now();
+        if (looking || at < nextLook || at > deadline) return;
+        looking = true;
+        void this.#look(t, lookFor, 2000).catch(() => undefined).then((r) => {
+          looking = false;
+          popup = r?.popup;
+          // Less often on a page where a look takes long.
+          nextLook = Date.now() + (r?.again ?? Math.max(LOOK_MS, 10 * (Date.now() - at)));
+        });
+      };
+      for (;;) {
+        const over = cond.onInterrupt === 'ignore' ? undefined : popup;
+        // With a popup too: the condition is checked once more, and wins.
+        if (await check()) break;
+        if (over || Date.now() > deadline) {
           // A bounded check can hide a take-over error, so ask the latest control state first.
           const s = this.#spaces.get(this.#tabSpace.get(tabId) ?? -1);
           if (s && s.control !== 'AGENT_PAUSED' && (s.owner !== this.client.agentKey || s.control !== 'AGENT_CONTROL')) throw this.#lostControl(s);
-          throw new OvertakeError(ErrorCode.TIMEOUT, `Condition not met within ${timeoutMs} ms: ${JSON.stringify(cond)}`);
+          if (over) throw new OvertakeError(ErrorCode.INTERRUPTED, interruptedText(over, opened));
+          const { tabId: _t, timeoutMs: _ms, delayMs: _d, onInterrupt: _i, ...asked } = cond as Json;
+          const head = `Condition not met within ${timeoutMs} ms: ${JSON.stringify(asked)}.`;
+          if (t.dialog) throw new OvertakeError(ErrorCode.TIMEOUT, head); // its own text follows (see action)
+          let now: Look | undefined;
+          const full = await within(this.#look(t, { ...lookFor, phase: 'state' }, PROBE_MS, (r) => { now = r; }).catch(softFail(undefined)), PROBE_MS, undefined);
+          const at = Date.now();
+          const net = [...t.net.values()].filter((e) => inFlight(e, at) && !isTelemetry(e.url));
+          throw new OvertakeError(ErrorCode.TIMEOUT, `${head} ${stateText(full ?? now, net, at - t.lastNavAt < 2000, capUrl)}`);
         }
+        look();
         // Poll fast at first (most conditions are met within a few hundred ms), then back off.
         const elapsed = Date.now() - started;
         await sleep(elapsed < 1000 ? 20 : elapsed < 5000 ? 50 : 100);

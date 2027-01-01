@@ -246,6 +246,12 @@ handles the wheel itself). When the page opens a JavaScript dialog as it scrolls
 `dialog` in place of the position: the scroll was done, so do not repeat it.
 
 `browser_wait` takes `textGone` to wait until text such as "Running..." is no longer shown.
+When a popup opens over the page during a wait (a modal dialog, or a box that takes the pointer in the
+middle of the view and over half of it, also in an iframe), the wait ends with `INTERRUPTED`, which names
+the popup and its buttons. Nothing is clicked. Cookie bars, toasts, loading overlays without a button and
+popups that were open before do not count, and a condition that is met wins. `onInterrupt: "ignore"` waits
+on. This covers `wait()` in `browser_run` and `waitFor` of a navigation too. A wait that times out says what
+is over the page, whether the page was still changing, its URL and how its text ends.
 A click on a checkbox, switch, toggle button or disclosure reports the control's new `state`,
 and a click on a disabled control returns `disabled: true`, since the page most likely ignored it.
 When something covers the target (a sticky header, a cookie bar), a click, type or select scrolls it to
