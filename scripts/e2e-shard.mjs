@@ -25,6 +25,7 @@ export const WEIGHTS = {
   'covered-targets.test.ts': 34,
   'dialogs.test.ts': 34,
   'dock-persistence.test.ts': 11,
+  'download-save.test.ts': 45,
   'emulation-hidpi.test.ts': 23,
   'emulation.test.ts': 56,
   'files.test.ts': 15,

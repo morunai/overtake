@@ -3,9 +3,8 @@
 // control state and the input gate. The engine never fakes DOM events: input is
 // CDP Input.* only, and unsupported operations surface as errors.
 
-import { mkdir, stat, copyFile } from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { stat } from 'node:fs/promises';
+import { basename, isAbsolute, join } from 'node:path';
 import { checkHostPath, checkHostWrite, checkPageUrl, writeCaptureFile, writeHostFile, writeHostFileOrCapture } from './path-guard.ts';
 import { BrokerClient, requestScope } from './broker-client.ts';
 import { axName, buildSnapshot, describeMatch, frameKey, holdsField, nameChecks, showsAnotherItem, type DomNode, type AXNode, type FrameTree, type RefTarget } from './snapshot.ts';
@@ -13,6 +12,7 @@ import { chordSteps, typeSteps } from './keys.ts';
 import { OvertakeError, ErrorCode, noneTaken, type AgentEvent, type InputStep, type SpaceSummary, type TypedSoFar, type TypingKind, type TypingProblem } from '../shared/protocol.ts';
 import { OVERRIDES, overrideOf } from '../shared/emulation.ts';
 import { redactCdp, redactNetworkEntry, redactUrl } from './redact.ts';
+import { DownloadLog, PERSON_MS, brief, checkSavePath, saveDownload, type DownloadItem, type Mark, type Saved } from './downloads.ts';
 import { navigationError } from './navigation-error.ts';
 import { ASKED_FRAME, LOOK_MS, POPUP_PROBE, interruptedText, stateText, type Look, type LookFor, type Popup } from './popups.ts';
 import { inputFailure, shownText, showsText, typingFailure, typingNote, type DatePart } from './input-error.ts';
@@ -225,6 +225,15 @@ let evalGroup = 0;
 const HARD_STOP = new Set<string>([ErrorCode.USER_IN_CONTROL, ErrorCode.STOPPED, ErrorCode.NOT_OWNER, ErrorCode.SPACE_CLOSED, ErrorCode.TAB_CLOSED, ErrorCode.SPACE_NOT_FOUND, ErrorCode.TAB_NOT_IN_SPACE, ErrorCode.EXTENSION_NOT_CONNECTED, ErrorCode.AGENT_PAUSED_TIMEOUT]);
 export function isHardStop(code: string) {
   return HARD_STOP.has(code);
+}
+/** Options of click that save the download it starts. */
+export interface SaveTo {
+  /** An absolute file path, or a folder (one that exists, or a path ending in "/"). */
+  saveTo?: string;
+  overwrite?: boolean;
+  /** Delete the file in the download folder after it was copied. */
+  removeOriginal?: boolean;
+  downloadTimeoutMs?: number;
 }
 interface ScrollResult {
   scrolledAt: { x: number; y: number };
@@ -797,6 +806,10 @@ export class Engine {
   /** Tabs whose debugger session ended with reason target_closed, and when (the close event follows
    *  a close; a debugger that is attached again, or a probe that was answered later, clears it). */
   #targetClosed = new Map<number, number>();
+  /** The downloads that began in this agent's tabs. */
+  #downloads = new DownloadLog();
+  /** When the person last had a Space that the agent then got (back). */
+  #personUntil = new Map<number, number>();
 
   constructor(client: BrokerClient) {
     this.client = client;
@@ -846,6 +859,8 @@ export class Engine {
   }
 
   #acted(e: Omit<ActionEvent, 'endedAt'>) {
+    // Clicks are noted by click itself, with the link.
+    if (e.kind === 'press' || e.kind === 'select' || e.kind === 'type' || e.kind === 'drag') this.#downloads.acted(e.tabId, e.at);
     const ev = { ...e, endedAt: Date.now() } as ActionEvent;
     for (const fn of this.#actionListeners) {
       try {
@@ -971,6 +986,14 @@ export class Engine {
   #personHas(tabId: number): boolean {
     const s = this.#spaces.get(this.#tabSpace.get(tabId) ?? -1);
     return !!s && s.control !== 'AGENT_CONTROL' && s.control !== 'AGENT_PAUSED';
+  }
+
+  /** The latest state of a Space. */
+  #sawSpace(s: SpaceSummary) {
+    const before = this.#spaces.get(s.spaceId);
+    const persons = before ? before.control !== 'AGENT_CONTROL' && before.control !== 'AGENT_PAUSED' : s.createdBy === 'user';
+    if (persons && s.control === 'AGENT_CONTROL') this.#personUntil.set(s.spaceId, Date.now());
+    this.#spaces.set(s.spaceId, s);
   }
 
   /** Whether the metrics may be sent again now: only while the agent drives the page. */
@@ -1125,7 +1148,7 @@ export class Engine {
     switch (e.type) {
       case 'control': {
         const before = this.#spaces.get(e.space.spaceId);
-        this.#spaces.set(e.space.spaceId, e.space);
+        this.#sawSpace(e.space);
         if (e.space.owner) this.#heldBefore.delete(e.space.spaceId);
         for (const tab of e.space.tabs) this.#joined(tab.tabId, e.space.spaceId);
         if (e.space.control === 'AGENT_CONTROL' && e.space.owner === this.client.agentKey) {
@@ -1225,6 +1248,7 @@ export class Engine {
           // Chrome can reuse tab ids on the next run. No refs, sessions, captured
           // data or interception rules may carry over to a different page.
           this.#tabs.clear();
+          this.#downloads.clear();
           for (const s of this.#spaces.values()) if (s.owner === this.client.agentKey) this.#heldBefore.add(s.spaceId);
           this.#spaces.clear();
           this.#tabSpace.clear();
@@ -1398,6 +1422,10 @@ export class Engine {
         break;
       case 'Page.downloadWillBegin':
         if (!sessionId) t.downloadAt = Date.now();
+        this.#downloadBegan(t, p);
+        break;
+      case 'Page.windowOpen':
+        this.#downloadBegan(t, p, true);
         break;
       case 'Page.fileChooserOpened':
         for (const w of [...t.chooserWaiters]) w({ backendNodeId: p.backendNodeId as number, mode: p.mode as string, sessionId });
@@ -1479,7 +1507,7 @@ export class Engine {
     if (known !== undefined) return known;
     const { spaces } = await this.client.request<{ spaces: SpaceSummary[] }>('spaces.list');
     for (const s of spaces) {
-      this.#spaces.set(s.spaceId, s);
+      this.#sawSpace(s);
       for (const tab of s.tabs) this.#joined(tab.tabId, s.spaceId);
     }
     const id = this.#tabSpace.get(tabId);
@@ -1514,7 +1542,7 @@ export class Engine {
   async listSpaces(): Promise<SpaceSummary[]> {
     const { spaces } = await this.client.request<{ spaces: SpaceSummary[] }>('spaces.list');
     for (const s of spaces) {
-      this.#spaces.set(s.spaceId, s);
+      this.#sawSpace(s);
       for (const tab of s.tabs) this.#joined(tab.tabId, s.spaceId);
     }
     return spaces;
@@ -3085,7 +3113,8 @@ export class Engine {
   // -------------------------------------------------------------------------
   // Actions
 
-  async click(tabId: number, target: string, opts: { button?: 'left' | 'right' | 'middle'; clickCount?: number; label?: string; force?: boolean; modifiers?: number; humanlike?: boolean } = {}) {
+  async click(tabId: number, target: string, opts: { button?: 'left' | 'right' | 'middle'; clickCount?: number; label?: string; force?: boolean; modifiers?: number; humanlike?: boolean; mark?: Mark } & SaveTo = {}): Promise<Record<string, unknown>> {
+    if (opts.saveTo !== undefined) return this.#clickAndSave(tabId, target, opts);
     return this.action(tabId, async (t) => {
       const tm: Record<string, number> = {};
       let t0 = performance.now();
@@ -3097,8 +3126,9 @@ export class Engine {
       const named = await this.#named(t, r);
       // Checked before the click, as the page had it: a disabled control takes the click
       // without doing anything, and the receipt would otherwise read as a success.
-      const disabled = r.node ? await this.#disabled(tabId, r.node) : null;
+      const { disabled, href } = r.node ? await this.#disabled(tabId, r.node) : { disabled: null, href: undefined };
       const navBefore = t.navFrom = Date.now();
+      const mark: Mark = Object.assign(opts.mark ?? {}, { at: navBefore, href });
       const before = await this.#tabsBefore(tabId);
       lap('tabs');
       await this.#checkSameItem(t, r);
@@ -3129,42 +3159,49 @@ export class Engine {
       if (r.node?.objectId) void this.cdp(tabId, 'Runtime.releaseObject', { objectId: r.node.objectId }, r.node.sessionId).catch(() => {});
       const popups = await this.#popups(tabId, before).catch(() => []);
       lap('popups');
+      this.#downloads.acted(tabId, navBefore, href);
+      const download = opts.mark ? {} : await this.startedDownload(tabId, mark);
       this.#acted({ tabId, kind: 'click', at, desc: named, point: pt, ...(button !== 'left' ? { button } : {}), ...(count > 1 ? { count } : {}) });
       // Click timings only when asked for (benchmarks): in every receipt they cost tokens, and
       // their "popups" step was read as a popup count.
       return {
         clicked: r.desc, at: pt, ...(unconfirmed ? { unconfirmed } : {}),
         ...(disabled ? { disabled: true, note: `The element was disabled (${disabled}) when clicked, so the page most likely ignored the click.` } : {}),
-        ...receipt, ...(popups.length ? { popups } : {}), ...(state ? { state } : {}), ...(process.env.OVERTAKE_TIMING ? { timingMs: tm } : {}),
+        ...receipt, ...(popups.length ? { popups } : {}), ...(state ? { state } : {}), ...download, ...(process.env.OVERTAKE_TIMING ? { timingMs: tm } : {}),
       };
     });
   }
 
   /** Why the control at a node is disabled ("disabled attribute", "aria-disabled", "inside an
-   *  inert region"), or null when it is enabled or the check fails. */
-  async #disabled(tabId: number, node: RefTarget & { objectId?: string }): Promise<string | null> {
+   *  inert region"), or null when it is enabled or the check fails. Also the address of the link
+   *  it is in, to know the download a click on it starts. */
+  async #disabled(tabId: number, node: RefTarget & { objectId?: string }): Promise<{ disabled: string | null; href?: string }> {
     const sid = node.sessionId;
     const existing = sid ? undefined : node.objectId;
     const objectId = existing ?? (await this.cdp<{ object: { objectId: string } }>(tabId, 'DOM.resolveNode', { backendNodeId: node.backendNodeId }, sid).catch(() => null))?.object.objectId;
-    if (!objectId) return null;
-    const r = await this.cdp<{ result: { value?: string | null } }>(tabId, 'Runtime.callFunctionOn', {
+    if (!objectId) return { disabled: null };
+    const r = await this.cdp<{ result: { value?: { disabled: string | null; href?: string } } }>(tabId, 'Runtime.callFunctionOn', {
       objectId, returnByValue: true,
       functionDeclaration: `function () {
         let e = this.nodeType === 1 ? this : this.parentElement;
-        if (!e) return null;
+        if (!e) return { disabled: null };
+        const link = e.closest('a[href], area[href]')?.href;
+        // Not one to a place in this page: its script does what the click is for.
+        const href = typeof link === 'string' && /^(https?|blob):/.test(link) && link.split('#')[0] !== document.URL.split('#')[0] ? link : undefined;
+        const why = (disabled) => ({ disabled, href });
         const lab = e.closest('label');
         // A link or button inside a label acts on its own: it does not activate the label's control.
         const own = e.closest('a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]');
         if (lab && lab.control && !(own && own !== lab.control && lab.contains(own))) e = lab.control;
         e = e.closest('button, input, select, textarea, option, optgroup, fieldset, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option]') || e;
-        if (e.matches(':disabled')) return 'disabled attribute';
-        if (e.closest('[aria-disabled=true]')) return 'aria-disabled';
-        if (e.closest('[inert]')) return 'inside an inert region';
-        return null;
+        if (e.matches(':disabled')) return why('disabled attribute');
+        if (e.closest('[aria-disabled=true]')) return why('aria-disabled');
+        if (e.closest('[inert]')) return why('inside an inert region');
+        return why(null);
       }`,
     }, sid).catch(() => null);
     if (!existing) void this.cdp(tabId, 'Runtime.releaseObject', { objectId }, sid).catch(() => {});
-    return r?.result.value ?? null;
+    return r?.result.value ?? { disabled: null };
   }
 
   /** The checked / pressed / expanded / selected state of a control (or of the control a label
@@ -4617,37 +4654,185 @@ export class Engine {
     }
   }
 
+  /** A download began in the tab (Page.downloadWillBegin), or the page opened a new tab. */
+  #downloadBegan(t: TabState, p: Json, popup = false) {
+    const spaceId = this.#tabSpace.get(t.tabId);
+    const url = p.url as string;
+    if (spaceId === undefined || !url) return;
+    // The request of the navigation that became the download, from its first address on.
+    const hops = popup ? [] : [...t.net.values()].filter((e) => e.type === 'Document' && e.frameId === p.frameId);
+    const last = hops.filter((e) => e.url === url && !e.redirectedTo).sort((a, b) => b.startedAt - a.startedAt)[0];
+    const requestedAt = last && Math.min(...hops.filter((e) => e.requestId === last.requestId || e.requestId.startsWith(`${last.requestId}.r`)).map((e) => e.startedAt));
+    const personUntil = this.#personUntil.get(spaceId) ?? -Infinity;
+    this.#downloads.add({
+      tabId: t.tabId, spaceId, url, at: Date.now(), ...(popup ? { popup } : { name: p.suggestedFilename as string, guid: p.guid as string }),
+      ...(last ? { requestedAt } : {}), ...(this.#personHas(t.tabId) || last?.byPerson ? { byPerson: true } : {}),
+      ...(Date.now() - personUntil < PERSON_MS ? { personUntil } : {}),
+    });
+  }
+
+  /** The Space's downloads, each tied to what began in its tabs where that is clear. */
+  async #listDownloads(spaceId: number): Promise<DownloadItem[]> {
+    const { downloads } = await this.client.request<{ downloads: DownloadItem[] }>('downloads.list', { spaceId });
+    this.#downloads.tie(spaceId, downloads);
+    return downloads;
+  }
+
+  /** The download an action started, for its receipt. Costs nothing when none began. */
+  async startedDownload(tabId: number, mark: Mark): Promise<{ download?: object; downloads?: object[] }> {
+    const spaceId = this.#tabSpace.get(tabId);
+    if (spaceId === undefined || !this.#downloads.any(tabId, mark.at)) return {};
+    const items = await this.#listDownloads(spaceId).catch(() => []);
+    const { started, unsure } = this.#downloads.by(tabId, mark, items, this.#tabs.get(tabId)?.net.values());
+    const all = started.map((s) => {
+      const d = items.find((i) => i.downloadId === s.item);
+      return { ...(d?.filename ? brief(d) : { ...(d ? { downloadId: d.downloadId } : {}), file: s.name }), ...(unsure ? { note: 'Maybe from an earlier action or the user.' } : {}) };
+    });
+    return all.length > 1 ? { downloads: all } : all.length ? { download: all[0] } : {};
+  }
+
+  /** click with saveTo: then wait for the download that click started and copy it. What fails after
+   *  the click says that it ran, and has the click's receipt in its data. */
+  async #clickAndSave(tabId: number, target: string, opts: NonNullable<Parameters<Engine['click']>[2]>): Promise<Record<string, unknown>> {
+    const { saveTo, overwrite, removeOriginal, downloadTimeoutMs, ...click } = opts;
+    await checkSavePath(saveTo, !!overwrite);
+    const given = downloadTimeoutMs === undefined ? undefined : Number(downloadTimeoutMs);
+    if (given !== undefined && !(given >= 0 && given <= 600_000)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'downloadTimeoutMs must be from 0 to 600000.');
+    const spaceId = await this.spaceOf(tabId);
+    const mark: Mark = { at: 0 };
+    const receipt = await this.click(tabId, target, { ...click, mark });
+    let id: number | undefined;
+    try {
+      const d = await this.#downloadOf(tabId, spaceId, mark, given, receipt, (x) => { id = x; });
+      const { from: _, ...saved } = await saveDownload(d, saveTo!, { overwrite: !!overwrite, remove: !!removeOriginal, mine: () => this.#mayRemove(spaceId, d) });
+      return { ...receipt, download: { downloadId: d.downloadId, file: basename(d.filename), ...saved } };
+    } catch (e) {
+      const w = e as OvertakeError;
+      if (id === undefined) this.#downloads.gaveUp(tabId, mark.at);
+      if (isHardStop(w.code)) throw new OvertakeError(w.code, `${w.message} The click ran before that; its download was not saved.`);
+      const next = id === undefined ? 'Do not repeat the click before you have checked the page and browser_downloads.' : `Do not repeat the click: use browser_downloads with downloadId ${id}.`;
+      const error = `The action ran, but its download was not saved: ${w.message} ${next}`;
+      throw new OvertakeError(w instanceof OvertakeError ? w.code : ErrorCode.BAD_REQUEST, error, { actionRan: true, receipt: { ...receipt, download: { ...(id === undefined ? {} : { downloadId: id }), error } } });
+    }
+  }
+
+  /** Waits until the one download the click started is complete. */
+  async #downloadOf(tabId: number, spaceId: number, mark: Mark, timeoutMs: number | undefined, receipt: Record<string, unknown>, known: (id: number) => void): Promise<DownloadItem> {
+    const scope = requestScope.getStore();
+    const connection = this.#disconnectGeneration;
+    const seen = this.#spaces.has(spaceId);
+    const begin = Date.now();
+    const deadline = begin + (timeoutMs ?? 60_000);
+    const fail = (code: string, message: string) => new OvertakeError(code, message);
+    let busyAt = begin;
+    let startedAt = 0;
+    let settled = false;
+    for (;;) {
+      if (scope?.ended) throw fail(ErrorCode.STOPPED, 'The script run has ended.');
+      if (connection !== this.#disconnectGeneration) throw fail(ErrorCode.EXTENSION_NOT_CONNECTED, 'The Overtake extension disconnected.');
+      const lost = seen ? this.controlLost(spaceId) : null;
+      if (lost) throw lost;
+      const now = Date.now();
+      let items: DownloadItem[] = [];
+      if (this.#downloads.any(tabId, mark.at)) {
+        items = await this.#listDownloads(spaceId);
+        const { started, unsure, linked } = this.#downloads.by(tabId, mark, items, this.#tabs.get(tabId)?.net.values());
+        const mine = started.map((s) => items.find((i) => i.downloadId === s.item));
+        if (started.length) startedAt ||= now;
+        if (started.length > 1 && (mine.every(Boolean) || now - startedAt > 3000)) {
+          throw fail(ErrorCode.BAD_REQUEST, `it started ${started.length} downloads (${mine.map((d, i) => (d ? d.downloadId : started[i]!.name)).join(', ')}); save each with browser_downloads.`);
+        }
+        const d = started.length === 1 ? mine[0] : undefined;
+        if (d && unsure) throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} (${basename(d.filename)}) can be from this click or from an earlier one, or the user's.`);
+        if (d) {
+          known(d.downloadId);
+          if (d.state === 'interrupted') throw fail(ErrorCode.BAD_REQUEST, `download ${d.downloadId} failed (${d.error ?? 'interrupted'}).`);
+          // Another look: a click that starts several downloads starts them one after the other, a
+          // script's often with a pause between them.
+          if (d.state === 'complete' && settled && now - startedAt >= (linked ? 100 : 600)) return d;
+          if (d.state === 'complete') {
+            settled = true;
+            await sleep(100);
+            continue;
+          }
+          if (now > deadline) throw fail(ErrorCode.TIMEOUT, `download ${d.downloadId} is still ${d.state} (${d.bytesReceived}/${d.totalBytes} bytes${d.danger && !['safe', 'accepted'].includes(d.danger) ? `; Chrome holds it for the user: ${d.danger}` : ''}).`);
+        } else if (started.length === 1 && now - startedAt > 3000) {
+          throw fail(ErrorCode.BAD_REQUEST, `"${started[0]!.name ?? 'a download'}" began, but cannot be told apart in the Space's downloads.`);
+        }
+      }
+      const t = this.#tabs.get(tabId);
+      if (!startedAt) {
+        if (t?.dialog) throw fail(ErrorCode.DIALOG_OPEN, `none has started. ${dialogOpenText(t.dialog)}`);
+        // Without a timeout of the caller's own, a click that leads to no download is not waited for
+        // to the end: a link or a new tab whose server is slow is, and so are open requests.
+        if ((mark.href && !receipt.navigated) || (receipt.popups as unknown[] | undefined)?.length || [...(t?.net.values() ?? [])].some((e) => e.startedAt >= mark.at && inFlight(e, now))) busyAt = now;
+        if (now > deadline || (timeoutMs === undefined && now - busyAt > 10_000)) {
+          const other = (await this.#listDownloads(spaceId)).filter((d) => Date.parse(d.startTime) >= mark.at && !this.#downloads.agentStarted(d.downloadId));
+          throw fail(ErrorCode.TIMEOUT, `no download of this click started within ${Math.round((now - begin) / 1000)} s${other.length ? `; not known to be its own: ${other.map((d) => `${d.downloadId} (${basename(d.filename)})`).join(', ')}` : ''}.`);
+        }
+      }
+      await sleep(startedAt ? 150 : 50);
+    }
+  }
+
+  /** Why the original of a download must stay, or null. Asked right before it is deleted. The
+   *  Space's list can hold the person's own download (one it only guessed from the time), so an
+   *  agent's tab must have been seen to start it. */
+  async #mayRemove(spaceId: number, d: DownloadItem): Promise<string | null> {
+    const items = await this.#listDownloads(spaceId);
+    const now = items.find((x) => x.downloadId === d.downloadId);
+    if (!now || now.state !== 'complete' || now.filename !== d.filename) return 'the download changed meanwhile';
+    if (items.some((x) => x.downloadId > d.downloadId && x.filename === d.filename)) return 'a later download replaced it';
+    return this.#downloads.agentStarted(d.downloadId) ? null : 'it is not certain that the agent started this download';
+  }
+
   /**
    * Downloads started from a Space (Chrome saves them to the user's download folder; changing
    * that is profile-wide and denied). wait: until the given (or newest recent) download finishes.
-   * save: copy a finished download to an absolute path.
+   * save: copy a finished download, or several (saves), to absolute paths.
    */
-  async downloads(spaceId: number, opts: { action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs?: number; path?: string; overwrite?: boolean }) {
-    type D = { downloadId: number; url: string; filename: string; state: string; startTime: string; error?: string; bytesReceived: number; totalBytes: number };
-    const list = async () => (await this.client.request<{ downloads: D[] }>('downloads.list', { spaceId })).downloads;
-    if (opts.action === 'list') return { downloads: await list() };
+  async downloads(spaceId: number, opts: { action: 'list' | 'wait' | 'save'; downloadId?: number; sinceMs?: number; timeoutMs?: number; path?: string; saves?: { downloadId: number; path: string }[]; overwrite?: boolean; removeOriginal?: boolean }) {
+    const shown = ({ requestedUrl: _, ...d }: DownloadItem) => d;
+    if (opts.action === 'list') return { downloads: (await this.#listDownloads(spaceId)).map(shown) };
     if (opts.action === 'save') {
-      if (opts.downloadId === undefined || !opts.path) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'save needs downloadId and path.');
-      if (!isAbsolute(opts.path)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'path must be absolute.');
-      const d = (await list()).find((x) => x.downloadId === opts.downloadId);
-      if (!d) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${opts.downloadId} is not one of this Space's downloads.`);
-      if (d.state !== 'complete') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${d.downloadId} is ${d.state}; wait for it first.`);
-      checkHostPath(opts.path, 'write');
-      await mkdir(dirname(opts.path), { recursive: true });
-      await copyFile(d.filename, opts.path, opts.overwrite ? 0 : fsConstants.COPYFILE_EXCL).catch((e: NodeJS.ErrnoException) => {
-        if (e.code === 'EEXIST') throw new OvertakeError(ErrorCode.BAD_REQUEST, `${opts.path} already exists; pass overwrite: true to replace it.`);
-        throw e;
-      });
-      return { saved: opts.path, from: d.filename, bytes: d.totalBytes || d.bytesReceived };
+      const save = async (items: DownloadItem[], downloadId: number, path: string): Promise<Saved> => {
+        if (!isAbsolute(path)) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'path must be absolute.');
+        const d = items.find((x) => x.downloadId === downloadId);
+        if (!d) throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${downloadId} is not one of this Space's downloads.`);
+        return saveDownload(d, path, { overwrite: opts.overwrite, remove: opts.removeOriginal, mine: () => this.#mayRemove(spaceId, d) });
+      };
+      if (!opts.saves) {
+        if (opts.downloadId === undefined || !opts.path) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'save needs downloadId and path, or saves.');
+        return save(await this.#listDownloads(spaceId), opts.downloadId, opts.path);
+      }
+      if (opts.downloadId !== undefined || opts.path !== undefined) throw new OvertakeError(ErrorCode.BAD_REQUEST, 'Pass downloadId and path, or saves, not both.');
+      const items = await this.#listDownloads(spaceId);
+      const results: object[] = [];
+      const written = new Set<string>();
+      for (const { downloadId, path } of opts.saves) {
+        try {
+          // With overwrite, a second save to one path would quietly replace the first.
+          if (written.has(path)) throw new OvertakeError(ErrorCode.BAD_REQUEST, `${path} was just written by another entry of saves.`);
+          const { from: _, ...r } = await save(items, downloadId, path);
+          written.add(r.saved);
+          results.push({ downloadId, ...r });
+        } catch (e) {
+          if (isHardStop((e as OvertakeError).code)) throw e;
+          results.push({ downloadId, error: (e as Error).message });
+        }
+      }
+      return { saves: results };
     }
     const since = opts.sinceMs ?? Date.now() - 15_000;
     const deadline = Date.now() + (opts.timeoutMs ?? 30_000);
     for (;;) {
-      const all = await list();
-      const d = opts.downloadId !== undefined
-        ? all.find((x) => x.downloadId === opts.downloadId)
-        : all.filter((x) => Date.parse(x.startTime) >= since).sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime))[0];
-      if (d?.state === 'complete') return { download: d };
+      const all = await this.#listDownloads(spaceId);
+      const recent = opts.downloadId !== undefined
+        ? all.filter((x) => x.downloadId === opts.downloadId)
+        : all.filter((x) => Date.parse(x.startTime) >= since).sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime));
+      const d = recent[0];
+      // The newest is only a guess at the one that was meant: name the others.
+      if (d?.state === 'complete') return { download: shown(d), ...(recent.length > 1 ? { others: recent.slice(1, 6).map(brief) } : {}) };
       if (d?.state === 'interrupted') throw new OvertakeError(ErrorCode.BAD_REQUEST, `Download ${d.downloadId} failed: ${d.error ?? 'interrupted'}.`);
       if (Date.now() > deadline) throw new OvertakeError(ErrorCode.TIMEOUT, d ? `Download ${d.downloadId} still ${d.state} (${d.bytesReceived}/${d.totalBytes} bytes).` : 'No download from this Space started in the time window.');
       await sleep(250);

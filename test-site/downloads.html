@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Downloads fixture</title>
+<style>body{font:15px system-ui;margin:30px} a,button{font:inherit;display:inline-block;margin:6px;padding:6px 10px}</style>
+</head>
+<body>
+  <h1>Downloads fixture</h1>
+  <div id="links"></div>
+  <script>
+    // ?frame=1 is the page inside the cross-site iframe (the same server as localhost).
+    const framed = new URLSearchParams(location.search).has('frame');
+    const far = `http://localhost:${location.port}`;
+    const add = (id, attrs) => document.getElementById('links').append(Object.assign(document.createElement(attrs.href ? 'a' : 'button'), { id, textContent: id, ...attrs }));
+    const start = (href) => Object.assign(document.createElement('a'), { href, download: '' }).click();
+    if (framed) add('in-frame', { href: '/download?name=frame&file=frame.txt' });
+    else {
+      // With the download attribute the tab sees no request, only the download once it begins.
+      add('slow', { href: '/download?name=slow&file=slow.txt&delay=1500', download: '' });
+      add('fast', { href: '/download?name=fast&file=fast.txt', download: '' });
+      add('slower', { href: '/download?name=slower&file=slower.txt&delay=3000', download: '' });
+      add('plain', { href: '/download?name=plain&file=plain.txt&delay=200' });
+      add('moved', { href: '/download?name=moved&file=moved.txt&delay=200&moved=1', download: '' });
+      add('tab', { href: '/download?name=tab&file=tab.txt&delay=1200', target: '_blank' });
+      add('tab-now', { href: '/download?name=now&file=now.txt', target: '_blank' });
+      add('tab-moved', { href: '/download?name=tabmoved&file=tabmoved.txt&delay=500&moved=1', target: '_blank' });
+      add('blob', { onclick: async () => {
+        const url = URL.createObjectURL(await (await fetch('/download?name=blob&delay=300')).blob());
+        Object.assign(document.createElement('a'), { href: url, download: 'blob.txt' }).click();
+      } });
+      add('both', { onclick: () => { start('/download?name=one&file=one.txt'); setTimeout(() => start('/download?name=two&file=two.txt'), 30); } });
+      // Exports that a script starts, which name no click: by a timer, and after a request.
+      for (const [id, ms] of [['timer-a', 3000], ['timer-b', 4000]]) add(id, { onclick: () => void setTimeout(() => start(`/download?name=${id}&file=${id}.txt`), ms) });
+      for (const [id, ms] of [['export-a', 1500], ['export-b', 2500]]) add(id, { onclick: async () => {
+        const url = URL.createObjectURL(await (await fetch(`/download?name=${id}&delay=${ms}`)).blob());
+        Object.assign(document.createElement('a'), { href: url, download: `${id}.txt` }).click();
+      } });
+      add('menu', { onclick: () => {} });
+      add('pair', { onclick: () => { start('/download?name=p1&file=p1.txt'); setTimeout(() => start('/download?name=p2&file=p2.txt'), 400); } });
+      add('odd', { href: `/download?name=odd&file=${encodeURIComponent('../../.odd\u202etxt\u0007.txt')}` });
+      add('broken', { href: '/download?name=broken&file=broken.txt&cut=1' });
+      // The page changes its address meanwhile (an app route), so the referrer names no open tab.
+      add('late', { href: '/download?name=late&file=late.txt&delay=9000', download: '', onclick: () => void setTimeout(() => history.pushState({}, '', '?route=next'), 200) });
+      add('nothing', { onclick: () => {} });
+      const frame = Object.assign(document.createElement('iframe'), { id: 'frame', src: `${far}/downloads.html?frame=1`, width: 500, height: 200 });
+      document.body.append(frame);
+    }
+  </script>
+</body>
+</html>

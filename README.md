@@ -268,6 +268,17 @@ include the page URL and title only when they changed, so apps that keep long st
 do not repeat it after every click. Snapshots mark native drag sources `[draggable]` and give
 them `@refs`.
 
+A click that starts a download names it (`download`). With `saveTo` (an absolute file path, or a
+folder, which takes the download's own name) `browser_click` and `click()` in a script wait for that
+download, a minute unless `downloadTimeoutMs` says otherwise, and copy it there. The download is tied
+to the click by what the clicked tab, its iframes or the new tab it opened reported; when several
+fit, nothing is saved and the result gives their ids. The path is checked before the click. What
+goes wrong after it is in `download.error` (in a script, a thrown error), which says that the click
+ran. `browser_downloads` `save` also takes several at once (`saves`), each with its own result. The
+file in the download folder is kept. With `removeOriginal` it is deleted after the copy, if it is
+unchanged and a tab the agent drives was seen to start that download; otherwise `originalKept` says
+why it stays.
+
 Apps that put their UI in iframes (cloud consoles, embedded editors) work like any other page.
 Selectors (CSS, `text=`, `xpath=`) search the top document first, then same-origin iframes, then
 cross-site ones. `browser_wait` checks every frame, and snapshots follow nested iframes.

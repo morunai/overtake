@@ -12,7 +12,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 /** Per-call context for requests: browser_run tags its requests with its runId, so the
  *  extension can refuse ones still queued (for example behind a pause) after the run ends. */
-export const requestScope = new AsyncLocalStorage<{ runId: string }>();
+export const requestScope = new AsyncLocalStorage<{ runId: string; ended?: boolean }>();
 
 export interface BrokerClientOptions {
   socketPath?: string;
